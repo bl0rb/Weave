@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.33] - 2026-11-30
+
 ### Added
 - **REST APIs as sources** ([docs/wissensportal.md](../../docs/wissensportal.md#api-quellen-rest-schnittstellen)):
   an API connection (`kind: api`, Verbindungen › APIs) holds a base URL, the auth (none, HTTP
