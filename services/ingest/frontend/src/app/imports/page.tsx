@@ -9,7 +9,7 @@ import { PortalPage } from '@/components/portal/shared';
 import { ImportSyncButton } from '@/components/portal/import-sync';
 import { ApiError, apiJson } from '@/lib/api';
 import { formatBytes } from '@/components/dashboard/shared';
-import { type ImportRun, type ImportRunListResponse, isRunActive, runStatusChip, runTitle } from '@/lib/imports';
+import { type ImportRun, type ImportRunListResponse, isRunActive, runScopeLabel, runStatusChip, runTitle } from '@/lib/imports';
 import { WeaveIngestLogo } from '@/components/weave-ingest-logo';
 import { useI18n } from '@/i18n/provider';
 
@@ -96,7 +96,7 @@ export default function ImportsPage() {
                         {runTitle(run, locale)}
                       </Link>
                       <p className="mt-1 text-xs text-slate-500">
-                        {run.scope_type === 'space' ? t('portal.importsList.spaceKeyLabel', { value: run.scope_value }) : run.scope_type === 'url' ? t('portal.imports.scopeUrl', { value: run.scope_value }) : t('portal.importsList.pageIdLabel', { value: run.scope_value })}
+                        {run.scope_type === 'space' ? t('portal.importsList.spaceKeyLabel', { value: run.scope_value }) : run.scope_type === 'url' ? t('portal.imports.scopeUrl', { value: run.scope_value }) : run.scope_type === 'api' ? runScopeLabel(run, locale) : t('portal.importsList.pageIdLabel', { value: run.scope_value })}
                         {run.owner ? ` · ${run.owner.username}` : ''}
                       </p>
                     </td>

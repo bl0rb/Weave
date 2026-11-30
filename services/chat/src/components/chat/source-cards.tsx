@@ -81,8 +81,11 @@ export function getSourceLink(source: Source, t: Translator = translateDefault):
 
 /**
  * Where a source came from: the exact wiki page as a link, or who uploaded
- * the document and when. Documents released before provenance existed fall
- * back to the raw `source` label (a link if it is one).
+ * the document and when. An API record without a human-facing link (no link
+ * template on its source) shows when it was fetched instead of its raw
+ * `source` (the connection name, not a reader-facing locator). Documents
+ * released before provenance existed fall back to the raw `source` label (a
+ * link if it is one).
  */
 export function SourceOrigin({ source }: { source: Source }) {
   const { t, locale } = useI18n();
@@ -103,6 +106,10 @@ export function SourceOrigin({ source }: { source: Source }) {
   }
   if (source.source_kind === 'mail') {
     return <span>{date ? t('chat.sources.mailOn', { date }) : t('chat.sources.mail')}</span>;
+  }
+  if (source.source_kind === 'api') {
+    const fetched = formatDate(source.fetched_at);
+    return <span>{fetched ? t('chat.sources.apiFetchedOn', { date: fetched }) : t('chat.sources.api')}</span>;
   }
   if (source.source_kind === 'upload') {
     const name = source.uploaded_by;

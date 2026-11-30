@@ -1099,12 +1099,22 @@ class ImportAuthType(str, enum.Enum):
     NONE = 'none'                # public page, no credential
     HTTP_BASIC = 'http_basic'    # Basic base64(username:password)
     BEARER = 'bearer'            # Authorization: Bearer <token>
+    # API connections (ImportSource.kind == 'api', app/services/api_source.py)
+    # additionally accept these; the non-secret details (header name, login
+    # request, token URL) live in ImportSource.api_config.
+    API_KEY = 'api_key'              # key in a custom header or query parameter
+    TOKEN_LOGIN = 'token_login'      # username/password -> session token (e.g. sabio)
+    OAUTH2_CLIENT = 'oauth2_client'  # OAuth 2.0 client-credentials grant
 
 
 # Auth types valid per ImportSource.kind.
 IMPORT_AUTH_TYPES_BY_KIND: dict[str, frozenset[ImportAuthType]] = {
     'confluence': frozenset({ImportAuthType.CLOUD_BASIC, ImportAuthType.PAT_BEARER}),
     'website': frozenset({ImportAuthType.NONE, ImportAuthType.HTTP_BASIC, ImportAuthType.BEARER}),
+    'api': frozenset({
+        ImportAuthType.NONE, ImportAuthType.HTTP_BASIC, ImportAuthType.BEARER,
+        ImportAuthType.API_KEY, ImportAuthType.TOKEN_LOGIN, ImportAuthType.OAUTH2_CLIENT,
+    }),
 }
 
 
@@ -1136,13 +1146,14 @@ class ImportSource(Base):
         String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
-    # 'confluence' (the original importer) or 'website' (generic website /
-    # intranet crawl through app/services/website.py). Selects the auth
-    # types (IMPORT_AUTH_TYPES_BY_KIND), the test probe and the worker client.
+    # 'confluence' (the original importer), 'website' (generic website /
+    # intranet crawl through app/services/website.py) or 'api' (REST/JSON
+    # records through app/services/api_source.py). Selects the auth types
+    # (IMPORT_AUTH_TYPES_BY_KIND), the test probe and the worker client.
     kind: Mapped[str] = mapped_column(String(16), default='confluence', server_default='confluence', nullable=False)
-    # Website sources only: exempts the connection's host from safe_fetch's
-    # private-address block (intranet targets). Admin-only to set -- an
-    # explicit release per connection, never a global switch.
+    # Website and API sources only: exempts the connection's host from
+    # safe_fetch's private-address block (intranet targets). Admin-only to
+    # set -- an explicit release per connection, never a global switch.
     allow_private_target: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
     # Normalized, no trailing slash, e.g. https://acme.atlassian.net
     base_url: Mapped[str] = mapped_column(String(1024), nullable=False)
@@ -1151,13 +1162,21 @@ class ImportSource(Base):
     server_kind: Mapped[str] = mapped_column(String(16), default='', nullable=False)
     # '/wiki/api/v2' (Cloud) or '/rest/api' (Server/DC), resolved on /test.
     api_base_path: Mapped[str] = mapped_column(String(64), default='', nullable=False)
+    # VARCHAR(32) since migration 0065 ('oauth2_client' did not fit the
+    # original 11 characters).
     auth_type: Mapped[ImportAuthType] = mapped_column(
-        Enum(ImportAuthType, name='import_auth_type', native_enum=False, validate_strings=True),
+        Enum(ImportAuthType, name='import_auth_type', native_enum=False, validate_strings=True, length=32),
         nullable=False,
     )
-    # Email for cloud_basic; empty for pat_bearer.
+    # Email for cloud_basic; username for http_basic / token_login, the
+    # client id for oauth2_client; empty otherwise.
     auth_username: Mapped[str] = mapped_column(String(320), default='', nullable=False)
     credential_encrypted: Mapped[str] = mapped_column(Text, nullable=False)
+    # API sources only (ApiConnectionConfig in app/schemas/import_.py):
+    # non-secret auth details (api-key header name, login request, OAuth
+    # token URL), an optional connection-test request and the preset id.
+    # Never a secret -- that lives in credential_encrypted alone.
+    api_config: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     # Set by a successful /test only.
     last_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Set by EVERY /test attempt (success or failure) -- DB-backed cooldown
@@ -1219,8 +1238,10 @@ class ImportSync(Base):
     owner_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
     )
-    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)  # 'space' | 'page' | 'url' (website)
-    scope_value: Mapped[str] = mapped_column(String(512), nullable=False)  # space key, page id or start URL
+    scope_type: Mapped[str] = mapped_column(String(16), nullable=False)  # 'space' | 'page' | 'url' (website) | 'api'
+    # Space key, page id, start URL, or for API sources
+    # '<METHOD> <list path> #<request hash>' (import_routes._api_scope_value).
+    scope_value: Mapped[str] = mapped_column(String(512), nullable=False)
     # Display only; refreshed from each finished run's root page.
     root_page_title: Mapped[str] = mapped_column(String(512), default='', server_default='', nullable=False)
     # NULL only for legacy imports without a knowledge space.
@@ -1270,7 +1291,7 @@ class ImportRun(Base):
     owner_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
     )
-    # 'confluence' today; discriminator for a future 'website' importer.
+    # Copied from ImportSource.kind: 'confluence' | 'website' | 'api'.
     kind: Mapped[str] = mapped_column(String(16), default='confluence', nullable=False)
     status: Mapped[ImportRunStatus] = mapped_column(
         Enum(ImportRunStatus, name='import_run_status', native_enum=False, validate_strings=True),

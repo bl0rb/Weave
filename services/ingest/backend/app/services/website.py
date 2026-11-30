@@ -157,12 +157,21 @@ def private_hosts_for(*, kind: str, base_url: str, allow_private_target: bool, g
     """safe_fetch's allowed_private_hosts for one connection: the global
     allowlist plus, for a website connection an admin released for an
     internal target, exactly that connection's host (host:port when the
-    base URL names a port). Shared by the API's /test and the worker."""
+    base URL names a port). An API connection's release is always
+    `host:effective_port` (default port written out): a bare host entry
+    would match every port of the released host. Shared by the API's /test
+    and the worker."""
     hosts = set(global_allowlist)
     if kind == 'website' and allow_private_target:
         host, port = _host_key(base_url)
         if host:
             hosts.add(f'{host}:{port}' if port else host)
+    elif kind == 'api' and allow_private_target:
+        host, port = _host_key(base_url)
+        if host:
+            scheme = urlsplit(base_url).scheme.lower()
+            effective_port = port or (443 if scheme == 'https' else 80)
+            hosts.add(f'[{host}]:{effective_port}' if ':' in host else f'{host}:{effective_port}')
     return frozenset(hosts)
 
 

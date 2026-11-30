@@ -361,6 +361,8 @@ button.portal-inline-link { padding: 0; border: 0; background: none; font-family
 .portal-source-types > label { display: flex; align-items: center; gap: 12px; padding: 18px; border: 1px solid var(--line-2); border-radius: var(--radius-control); cursor: pointer; }
 .portal-source-types > label.selected { border-color: var(--accent); background: var(--accent-soft); }
 .portal-source-types small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); margin-top: 3px; }
+/* An odd number of source types: the last one spans the row instead of leaving a gap. */
+.portal-source-types > label:last-child:nth-child(odd) { grid-column: 1 / -1; }
 .portal-upload { display: block; padding: 0; }
 .portal-source-form .portal-upload input[type="file"] { border: 0; border-radius: 0; background: transparent; padding: 8px 0; }
 .portal-upload span { display: block; margin-top: 10px; font-size: 12px; font-weight: 400; color: var(--muted); }

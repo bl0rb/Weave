@@ -114,6 +114,8 @@ export const chat = {
   'sources.uploaded': 'Hochgeladen',
   'sources.mailOn': 'Per E-Mail eingegangen am {date}',
   'sources.mail': 'Per E-Mail eingegangen',
+  'sources.apiFetchedOn': 'API-Quelle · abgerufen am {date}',
+  'sources.api': 'API-Quelle',
   'sources.noCollection': 'ohne Collection',
   'sources.page': 'S. {page}',
   'sources.pageRange': 'S. {start}–{end}',

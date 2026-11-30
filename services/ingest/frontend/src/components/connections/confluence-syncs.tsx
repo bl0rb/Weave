@@ -21,7 +21,7 @@ import {
 import { syncScopeLabel } from '@/components/portal/import-sync';
 import { useI18n } from '@/i18n/provider';
 
-/** The configured imports (syncs) of one Confluence connection: what is
+/** The configured imports (syncs) of one connection (Confluence, website or API): what is
  * imported where, its auto-sync schedule and state, and the actions to run,
  * edit or remove it. A connection can have any number of them. */
 export function ConfluenceSyncs({
@@ -33,32 +33,33 @@ export function ConfluenceSyncs({
   sourceId: string;
   syncs: ImportSync[];
   onChanged: () => Promise<void>;
-  // Website connections: new sources start in the "add source" form, and
-  // there is no Confluence wizard to edit them with.
+  // Website and API connections: new sources start in the "add source" form,
+  // and there is no Confluence wizard to edit them with.
   kind?: ImportSourceKind;
 }) {
   const { t } = useI18n();
   const [removing, setRemoving] = useState<ImportSync | null>(null);
-  const website = kind === 'website';
+  // Only Confluence imports are added and edited in the Confluence wizard.
+  const confluence = kind === 'confluence';
 
   return (
     <div className="mt-4 border-t border-slate-100 pt-3">
       <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <p className="text-sm font-semibold text-slate-950">{t('portal.connections.confluence.syncsHeading', { count: syncs.length })}</p>
         <Link
-          href={website ? `/sources/new?kind=website&source=${encodeURIComponent(sourceId)}` : `/imports/new?source=${encodeURIComponent(sourceId)}`}
+          href={confluence ? `/imports/new?source=${encodeURIComponent(sourceId)}` : `/sources/new?kind=${kind}&source=${encodeURIComponent(sourceId)}`}
           className="inline-flex items-center gap-1 text-sm font-medium text-emerald-700 hover:text-emerald-800"
         >
           <Plus className="h-4 w-4" aria-hidden="true" />
-          {website ? t('portal.connections.website.syncAdd') : t('portal.connections.confluence.syncAdd')}
+          {confluence ? t('portal.connections.confluence.syncAdd') : t('portal.connections.website.syncAdd')}
         </Link>
       </div>
       {syncs.length === 0 ? (
-        <p className="text-xs text-slate-500">{website ? t('portal.connections.website.syncNone') : t('portal.connections.confluence.syncNone')}</p>
+        <p className="text-xs text-slate-500">{confluence ? t('portal.connections.confluence.syncNone') : t('portal.connections.website.syncNone')}</p>
       ) : (
         <ul className="space-y-2">
           {syncs.map((sync) => (
-            <SyncRow key={sync.id} sync={sync} website={website} onChanged={onChanged} onRemove={() => setRemoving(sync)} />
+            <SyncRow key={sync.id} sync={sync} confluence={confluence} onChanged={onChanged} onRemove={() => setRemoving(sync)} />
           ))}
         </ul>
       )}
@@ -79,7 +80,7 @@ export function ConfluenceSyncs({
   );
 }
 
-function SyncRow({ sync, website, onChanged, onRemove }: { sync: ImportSync; website: boolean; onChanged: () => Promise<void>; onRemove: () => void }) {
+function SyncRow({ sync, confluence, onChanged, onRemove }: { sync: ImportSync; confluence: boolean; onChanged: () => Promise<void>; onRemove: () => void }) {
   const { t, locale } = useI18n();
   const intervalOptions = refreshIntervalOptions(locale);
   const [busy, setBusy] = useState<'patch' | 'run' | null>(null);
@@ -126,7 +127,8 @@ function SyncRow({ sync, website, onChanged, onRemove }: { sync: ImportSync; web
             {runTitle(sync, locale)}
             {sync.root_page_title.trim() && <span className="font-normal text-slate-500"> · {runScopeLabel(sync, locale)}</span>}
           </p>
-          {website && <p className="mt-0.5">{t('portal.importSync.scopeLabel')}: {syncScopeLabel(sync, t)}</p>}
+          {/* Website: crawl scope and options; API: the list endpoint. */}
+          {!confluence && <p className="mt-0.5">{t('portal.importSync.scopeLabel')}: {syncScopeLabel(sync, t)}</p>}
           <p className="mt-0.5">
             {sync.collection_name
               ? t('portal.connections.confluence.syncTarget', { name: sync.collection_name })
@@ -138,7 +140,7 @@ function SyncRow({ sync, website, onChanged, onRemove }: { sync: ImportSync; web
             {busy === 'run' ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
             {t('portal.connections.confluence.syncNow')}
           </Button>
-          {!website && <Link
+          {confluence && <Link
             href={`/imports/new?sync=${encodeURIComponent(sync.id)}`}
             aria-label={t('portal.connections.confluence.syncEditAria', { title: runTitle(sync, locale) })}
             title={t('portal.connections.confluence.syncEdit')}

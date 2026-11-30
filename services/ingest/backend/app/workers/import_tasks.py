@@ -23,11 +23,14 @@ _record_refresh_outcome.
 """
 
 import hashlib
+import json
 import logging
 import re
 import socket
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from celery.exceptions import SoftTimeLimitExceeded
 from kombu.exceptions import OperationalError as BrokerOperationalError
@@ -53,7 +56,19 @@ from app.models.models import (
     Tag,
     User,
 )
+from app.schemas.import_ import ApiEndpointConfig
 from app.services import object_store, security
+from app.services.api_source import (
+    ApiAuthError,
+    ApiClient,
+    ApiSkipped,
+    AttachmentListingIncomplete,
+    convert_api_record,
+    create_api_client,
+    initial_enum_state,
+    oauth_private_hosts,
+    resolve_artifact_refs,
+)
 from app.services.reingest import is_manually_edited
 from app.services.collection_access import collection_role, role_at_least
 from app.services.confluence import AttachmentMeta, ConfluenceError, Page, PageSource, create_client, is_transient
@@ -260,6 +275,30 @@ class _RunState:
         self.transient_retries = int(raw.get('transient_retries') or 0)
         page_retries = raw.get('page_retries') if isinstance(raw.get('page_retries'), dict) else {}
         self.page_retries: dict[str, int] = {str(key): int(value) for key, value in page_retries.items()}
+        # API runs (kind 'api'): the resumable enumeration position --
+        # {'done', 'cursor', 'requests', 'truncated', 'last_total'} (see
+        # app/services/api_source.py's initial_enum_state) -- and the list
+        # data of every enumerated, not yet processed record: id -> [title,
+        # list version hash]. Both stay empty for other kinds; the cursor
+        # and the item map are dropped at finalize.
+        api_enum = raw.get('api_enum') if isinstance(raw.get('api_enum'), dict) else {}
+        self.api_enum: dict = dict(api_enum)
+        api_items = raw.get('api_items') if isinstance(raw.get('api_items'), dict) else {}
+        self.api_items: dict[str, list] = {
+            str(key): list(value) for key, value in api_items.items() if isinstance(value, list) and len(value) == 2
+        }
+        # API runs: ids of the missing-detection baseline this run could
+        # neither confirm nor report (incomplete enumeration, or no refresh),
+        # carried forward to the next run's baseline (_detect_missing_api_records).
+        missing_baseline = raw.get('missing_baseline') if isinstance(raw.get('missing_baseline'), list) else []
+        self.missing_baseline: list[str] = [str(page_id) for page_id in missing_baseline]
+        # API runs: records read (a detail call that returned a record, or a
+        # list-version fast skip) / detail calls that hit a skip status. A
+        # run whose every read was skipped (e.g. a key that lost its
+        # read permission answers 403 everywhere) cannot judge which records
+        # are gone (_detect_missing_api_records).
+        self.api_detail_ok = int(raw.get('api_detail_ok') or 0)
+        self.api_detail_skipped = int(raw.get('api_detail_skipped') or 0)
 
     def add_error(self, page_id: str, title: str, error: str, *, level: int = logging.WARNING) -> None:
         # Every recorded per-page problem also becomes a log line -- this is
@@ -307,6 +346,11 @@ class _RunState:
             'requeued_at': self.requeued_at,
             'transient_retries': self.transient_retries,
             'page_retries': dict(self.page_retries),
+            'api_enum': {key: (dict(value) if isinstance(value, dict) else value) for key, value in self.api_enum.items()},
+            'api_items': {key: list(value) for key, value in self.api_items.items()},
+            'missing_baseline': list(self.missing_baseline),
+            'api_detail_ok': self.api_detail_ok,
+            'api_detail_skipped': self.api_detail_skipped,
         }
 
 
@@ -532,7 +576,162 @@ def _page_state_in_space(collection_id: str | None):
     return ImportPageState.collection_id == collection_id
 
 
+def api_ids_delivered_elsewhere(db, run: ImportRun) -> set[str]:
+    """Record ids the OTHER API imports (syncs) of the same connection and
+    knowledge space still deliver: the visited ids of each one's most recent
+    finished run. ImportPageState is shared per (connection, space, record
+    id), so a record that left this import's list but is still listed by
+    another one is not missing -- withdrawing it would remove the other
+    import's document too."""
+    collection_id = _run_collection_id(run)
+    in_space = ImportSync.collection_id.is_(None) if collection_id is None else ImportSync.collection_id == collection_id
+    scopes = set(db.scalars(select(ImportSync.scope_value).where(
+        ImportSync.source_id == run.source_id, ImportSync.scope_type == 'api', in_space,
+        ImportSync.scope_value != run.scope_value,
+    )))
+    if not scopes:
+        return set()
+    delivered: set[str] = set()
+    pending = set(scopes)
+    for candidate in db.scalars(select(ImportRun).where(
+        ImportRun.source_id == run.source_id, ImportRun.scope_type == 'api', ImportRun.scope_value.in_(scopes),
+        ImportRun.status == ImportRunStatus.FINISHED,
+    ).order_by(ImportRun.created_at.desc(), ImportRun.id.desc())):
+        if candidate.scope_value not in pending or _run_collection_id(candidate) != collection_id:
+            continue
+        pending.discard(candidate.scope_value)
+        delivered.update(str(key) for key in ((candidate.state or {}).get('visited') or {}))
+        if not pending:
+            break
+    return delivered
+
+
+def api_record_identity(api, include_attachments: bool = True) -> str | None:
+    """How an API import reads and versions ONE record: its detail request
+    (method, path, query, body, headers), the mapping key that salts every
+    record version (app/services/api_source.py), the list version path and
+    the effective attachment configuration (it feeds the per-record
+    attachments signature the refresh check compares). Imports of one
+    connection and knowledge space share ImportPageState per record id, so
+    they may differ in their list request only -- with any other difference,
+    equal ids would overwrite each other's document on every refresh. None
+    for a configuration that does not validate."""
+    try:
+        endpoint = api if isinstance(api, ApiEndpointConfig) else ApiEndpointConfig.model_validate(api or {})
+    except ValueError:
+        return None
+    request = endpoint.detail.request
+    attachments = endpoint.attachments if include_attachments and endpoint.attachments.enabled else None
+    identity = {
+        'method': request.method, 'path': request.path, 'query': request.query, 'body': request.body,
+        # Header names are case-insensitive.
+        'headers': {name.lower(): value for name, value in request.headers.items()},
+        # The client's own computation (it only reads .endpoint), so the two
+        # can never drift apart.
+        'mapping_key': ApiClient._compute_mapping_key(SimpleNamespace(endpoint=endpoint)),
+        'version_path': endpoint.list.version_path,
+        # Disabled attachments (by the switch or the run option) are one
+        # identity, whatever else their configuration still holds.
+        'attachments': attachments.model_dump(mode='json') if attachments is not None else None,
+    }
+    return json.dumps(identity, sort_keys=True, separators=(',', ':'), default=str)
+
+
+def _api_identity_of(options) -> str | None:
+    options = options if isinstance(options, dict) else {}
+    return api_record_identity(options.get('api'), bool(options.get('include_attachments', True)))
+
+
+def conflicting_api_sync(db, *, source_id: str, collection_id: str | None, scope_value: str, options: dict) -> ImportSync | None:
+    """Another API import (sync) of the same connection and knowledge space
+    whose record identity (api_record_identity) differs from the one of
+    `options` (run/sync options: 'api' and 'include_attachments'); None when
+    there is none. A sync whose stored configuration no longer validates is
+    ignored here (its own runs fail)."""
+    identity = _api_identity_of(options)
+    if identity is None:
+        return None
+    in_space = ImportSync.collection_id.is_(None) if collection_id is None else ImportSync.collection_id == collection_id
+    for other in db.scalars(select(ImportSync).where(
+        ImportSync.source_id == source_id, ImportSync.scope_type == 'api', in_space, ImportSync.scope_value != scope_value,
+    ).order_by(ImportSync.created_at.asc(), ImportSync.id.asc())):
+        other_identity = _api_identity_of(other.options)
+        if other_identity is not None and other_identity != identity:
+            return other
+    return None
+
+
+def api_identity_conflict_message(other: ImportSync) -> str:
+    return (
+        f'Ein anderer API-Import dieser Verbindung im selben Wissensbereich ({other.scope_value}) liest die '
+        'Datensätze mit einer anderen Detail-Abfrage, Zuordnung, Versionsangabe oder Anhang-Einstellung. Gleiche Datensatz-IDs '
+        'würden sich gegenseitig überschreiben: gleiche die Einstellungen an oder importiere in einen anderen '
+        'Wissensbereich bzw. über eine eigene Verbindung.'
+    )
+
+
+def _detect_missing_api_records(db, run: ImportRun, state: _RunState) -> None:
+    """Missing-record detection of an API run: complete when the
+    enumeration finished untruncated and nothing is left in the frontier --
+    per-record errors do not block it (failed records sit in `visited` as
+    None, so they are never "missing"); records that now return 404/410
+    (`unavailable_pages`) are always missing, other skip statuses (403 ...)
+    never are. A run whose every detail call hit a skip status cannot judge
+    at all (like an incomplete one, plus a note). Compared
+    against the MOST RECENT previous finished run of the same import only:
+    its visited ids, its still-open missing findings and the baseline ids it
+    carried forward. A run that cannot judge (incomplete, or not a refresh)
+    carries its unconfirmed baseline ids forward instead of dropping them."""
+    is_refresh = bool((run.options or {}).get('is_refresh'))
+    complete = bool(state.api_enum.get('done')) and not state.api_enum.get('truncated') and not state.frontier
+    collection_id = _run_collection_id(run)
+    previous = next((candidate for candidate in db.scalars(select(ImportRun).where(
+        ImportRun.source_id == run.source_id, ImportRun.id != run.id,
+        ImportRun.scope_type == run.scope_type, ImportRun.scope_value == run.scope_value,
+        ImportRun.status == ImportRunStatus.FINISHED,
+    ).order_by(ImportRun.created_at.desc(), ImportRun.id.desc())).all() if _run_collection_id(candidate) == collection_id), None)
+    page_ids: set[str] = set()
+    if previous is not None:
+        previous_state = previous.state if isinstance(previous.state, dict) else {}
+        page_ids.update(str(key) for key in (previous_state.get('visited') or {}))
+        page_ids.update(
+            str(entry.get('page_id')) for entry in previous_state.get('missing_pages') or []
+            if isinstance(entry, dict) and entry.get('page_id')
+        )
+        page_ids.update(str(page_id) for page_id in previous_state.get('missing_baseline') or [])
+    unconfirmed = page_ids.difference(state.visited)
+    unreadable = state.api_detail_skipped > 0 and state.api_detail_ok == 0
+    if unreadable:
+        state.add_error(
+            '', '', f'Kein Datensatz konnte gelesen werden: alle {state.api_detail_skipped} Detail-Abrufe endeten mit '
+            'einem Überspringen-Status (z. B. HTTP 403 nach entzogenen Leserechten). Fehlende Datensätze werden in '
+            'diesem Lauf nicht gemeldet; bitte die Berechtigungen der Verbindung prüfen.',
+        )
+    if not is_refresh or unreadable:
+        state.missing_baseline = sorted(unconfirmed)
+        return
+    if complete:
+        missing_ids = unconfirmed | page_ids.intersection(state.unavailable_pages)
+        state.missing_baseline = []
+    else:
+        missing_ids = page_ids.intersection(state.unavailable_pages)
+        state.missing_baseline = sorted(unconfirmed)
+    if missing_ids:
+        missing_ids -= api_ids_delivered_elsewhere(db, run)
+    tracked = db.scalars(select(ImportPageState).where(
+        ImportPageState.source_id == run.source_id, _page_state_in_space(collection_id),
+        ImportPageState.page_id.in_(missing_ids),
+    )).all() if missing_ids else []
+    state.missing_pages = [
+        {'page_id': page.page_id, 'title': page.title, 'job_id': page.job_id, 'url': page.url}
+        for page in tracked if page.job_id
+    ]
+
+
 def _detect_missing_pages(db, run: ImportRun, state: _RunState) -> None:
+    if run.scope_type == 'api' and run.source_id:
+        _detect_missing_api_records(db, run, state)
+        return
     if not (run.options or {}).get('is_refresh') or not run.source_id:
         return
     complete = not (state.errors or state.frontier or run.pages_failed) and state.discovery_complete
@@ -569,7 +768,9 @@ def _finalize_run(db, run: ImportRun, state: _RunState, claimed_seq: int) -> Non
     """End-of-run cross-page link rewrite (§2.2) + children_titles stamp
     (spec AUFGABE 2) + terminal transition + re-enqueue backstop for
     stranded attachment-OCR children."""
-    mapping = {str(page_id): job_id for page_id, job_id in state.visited.items() if job_id}
+    # API record ids are arbitrary strings: never treat them as Confluence
+    # page ids in links (rewrite_cross_page_links matches /pages/<n>).
+    mapping = {str(page_id): job_id for page_id, job_id in state.visited.items() if job_id} if run.kind != 'api' else {}
     if mapping or state.children_titles:
         page_jobs = db.scalars(
             select(Job)
@@ -599,6 +800,11 @@ def _finalize_run(db, run: ImportRun, state: _RunState, claimed_seq: int) -> Non
                 job.result_markdown = rewritten
 
     _detect_missing_pages(db, run, state)
+    if run.kind == 'api':
+        # State size: the list data and the pagination position are only
+        # needed while the run is active (visited stays: missing detection).
+        state.api_items = {}
+        state.api_enum.pop('cursor', None)
     run.status = ImportRunStatus.FINISHED
     run.finished_at = datetime.now(timezone.utc)
     run.current_page_title = ''
@@ -688,22 +894,43 @@ def _attachments_signature(attachments: list[AttachmentMeta]) -> str:
     return hashlib.sha256('\n'.join(lines).encode('utf-8')).hexdigest()
 
 
+# Versions a page gets for attachments that keep failing with a transient
+# error (or the run byte cap): the first import plus two retries. After that
+# an unchanged page stays unchanged until its content or attachment listing
+# changes, instead of a new version on every refresh.
+_ATTACHMENT_RETRY_ROUNDS = 3
+
+
+def _attachment_retry_due(import_settings: dict) -> bool:
+    """Whether the last version left attachments to fetch again
+    (_store_attachments) and may still be retried as a new version."""
+    if not import_settings.get('attachments_retry'):
+        return False
+    attempts = import_settings.get('attachments_retry_attempts')
+    return (attempts if isinstance(attempts, int) else 1) < _ATTACHMENT_RETRY_ROUNDS
+
+
 def _attachments_changed(db, client: PageSource, page: Page, existing_job: Job) -> bool:
     """Whether an unchanged-version page's attachments differ from what its
-    last job stored. Adding/removing an attachment in Confluence does NOT
-    bump the page version, so the version compare alone misses it. Listing
-    failures count as unchanged (the page keeps its last good import)."""
+    last job stored -- or files it could not fetch are due for a retry
+    (_attachment_retry_due). Adding/removing an attachment in Confluence
+    does NOT bump the page version, so the version compare alone misses it.
+    Listing failures count as unchanged (the page keeps its last good
+    import)."""
     try:
         attachments = list(client.iter_attachments(page.id))
+    except ApiAuthError:
+        raise  # rejected API credentials fail the whole run (import_confluence)
     except ConfluenceError as exc:
         logger.warning('attachment listing for refresh check of page %s failed: %s', page.id, exc)
         return False
     import_settings = ((existing_job.processing_info or {}).get('settings') or {}).get('import') or {}
     stored_signature = import_settings.get('attachments_signature')
     if stored_signature is not None:
-        return stored_signature != _attachments_signature(attachments)
-    # Job imported before signatures were recorded: fall back to "is any
-    # listed attachment not stored as an artifact yet".
+        return stored_signature != _attachments_signature(attachments) or _attachment_retry_due(import_settings)
+    # Job imported before signatures were recorded, or after an incomplete
+    # listing: fall back to "is any listed attachment not stored as an
+    # artifact yet".
     stored_urls = set(db.scalars(select(JobArtifact.source_url).where(JobArtifact.job_id == existing_job.id)))
     return any(attachment.download_url[:2048] not in stored_urls for attachment in attachments)
 
@@ -789,10 +1016,14 @@ def _store_attachments(
     folder: str,
     subfolder: str,
     claimed_seq: int,
+    stored_names: dict[str, str] | None = None,
 ) -> list[str]:
     """Apply the ordered §2.2 attachment rules for one page. Returns the ids
     of created child OCR jobs (to enqueue after the page commit). Attachment
     problems are recorded as run errors and never fail the page.
+    `stored_names`, when given, receives attachment id -> stored filename
+    for every artifact saved (API records resolve their inline references
+    with it).
 
     Commits (lease-guarded) after every download attempt: the attachment
     phase is the one stretch of a page whose duration is unbounded relative
@@ -806,15 +1037,29 @@ def _store_attachments(
     per_attachment_cap = settings.import_attachment_max_bytes
     total_cap = settings.import_run_max_total_bytes
 
+    # The signature (recorded at the end) lets a later refresh see
+    # attachment-only changes, which do not bump the Confluence page version
+    # (_attachments_changed). Files lost to a transient download failure or
+    # the run byte cap are recorded next to it (attachments_retry), so an
+    # otherwise unchanged refresh fetches them again as the next version --
+    # a bounded number of times (_ATTACHMENT_RETRY_ROUNDS). Deliberately
+    # skipped files (type, size cap, permanent failure) never cause one.
+    # After an incomplete listing (or an interruption) no signature is
+    # recorded: the next refresh compares the listing against the stored
+    # artifacts instead.
+    listing_complete = True
+    retry_ids: list[str] = []
     try:
         attachments: list[AttachmentMeta] = list(client.iter_attachments(page.id))
+    except AttachmentListingIncomplete as exc:
+        state.add_error(page.id, page.title, f'attachment listing incomplete: {exc}')
+        attachments = list(exc.partial)
+        listing_complete = False
+    except ApiAuthError:
+        raise  # rejected API credentials fail the whole run (import_confluence)
     except ConfluenceError as exc:
         state.add_error(page.id, page.title, f'attachment listing failed: {exc}')
         return child_job_ids
-    # Remembered so a later refresh can see attachment-only changes, which
-    # do not bump the Confluence page version (_attachments_changed).
-    job.processing_info['settings']['import']['attachments_signature'] = _attachments_signature(attachments)
-    flag_modified(job, 'processing_info')
 
     for attachment in attachments:
         display_name = attachment.filename or attachment.id
@@ -826,12 +1071,17 @@ def _store_attachments(
             state.add_error(
                 page.id, page.title, f'attachment {display_name!r} skipped: run byte cap reached', level=logging.INFO
             )
+            retry_ids.append(attachment.id)
             continue
 
         try:
             data = attachment.fetch_bytes()
+        except ApiAuthError:
+            raise
         except ConfluenceError as exc:
             state.add_error(page.id, page.title, f'attachment {display_name!r} download failed: {exc}')
+            if is_transient(exc):
+                retry_ids.append(attachment.id)
             data = None
         # Heartbeat after every download attempt (success or failure), lease-
         # guarded; raises _LeaseLost if this execution was superseded.
@@ -846,6 +1096,7 @@ def _store_attachments(
             state.add_error(
                 page.id, page.title, f'attachment {display_name!r} skipped: run byte cap reached', level=logging.INFO
             )
+            retry_ids.append(attachment.id)
             continue
 
         classified = _classify_attachment(attachment.filename, data)
@@ -879,6 +1130,8 @@ def _store_attachments(
         )
         run.attachments_saved += 1
         run.artifact_bytes += len(data)
+        if stored_names is not None:
+            stored_names.setdefault(attachment.id, filename)
 
         if extension in _OCR_DOC_SPECS and options.get('ocr_attachments'):
             # A page converted again by an admin re-ingest chains its
@@ -926,6 +1179,9 @@ def _store_attachments(
                         'import': {
                             'parent_job_id': job.id,
                             'source_page_id': page.id,
+                            # The parent's provenance, so a released
+                            # attachment is attributed to the right origin.
+                            **_child_provenance(job),
                             **({'forced_reimport': True} if page_forced else {}),
                         },
                         # Admin re-ingest: process_job nudges the run when it
@@ -948,7 +1204,55 @@ def _store_attachments(
             _attach_tags(db, child, options.get('tags') or [])
             child_job_ids.append(child_id)
 
+    if listing_complete:
+        import_info = job.processing_info['settings']['import']
+        signature = _attachments_signature(attachments)
+        import_info['attachments_signature'] = signature
+        import_info.pop('attachments_retry', None)
+        import_info.pop('attachments_retry_attempts', None)
+        if retry_ids:
+            attempts = _previous_attachment_retry_attempts(db, job, signature) + 1
+            import_info['attachments_retry'] = sorted(set(retry_ids))
+            import_info['attachments_retry_attempts'] = attempts
+            if attempts >= _ATTACHMENT_RETRY_ROUNDS:
+                state.add_error(
+                    page.id, page.title,
+                    f'{len(import_info["attachments_retry"])} attachment(s) still not fetched after {attempts} attempts: '
+                    'not retried again until the page or its attachments change',
+                )
+        flag_modified(job, 'processing_info')
     return child_job_ids
+
+
+def _previous_attachment_retry_attempts(db, job: Job, signature: str) -> int:
+    """How many versions in a row before `job` already failed to fetch some
+    attachment of the same listing (0 when the previous version did not,
+    or listed other attachments)."""
+    previous = db.get(Job, job.previous_job_id) if job.previous_job_id else None
+    info = previous.processing_info if previous is not None and isinstance(previous.processing_info, dict) else {}
+    job_settings = info.get('settings') if isinstance(info.get('settings'), dict) else {}
+    import_info = job_settings.get('import') if isinstance(job_settings.get('import'), dict) else {}
+    if import_info.get('attachments_signature') != signature or not import_info.get('attachments_retry'):
+        return 0
+    attempts = import_info.get('attachments_retry_attempts')
+    return attempts if isinstance(attempts, int) else 1
+
+
+def _child_provenance(page_job: Job) -> dict:
+    """source_kind / source_url (http(s) only) / fetched_at of a page job,
+    for its attachment children."""
+    info = page_job.processing_info if isinstance(page_job.processing_info, dict) else {}
+    job_settings = info.get('settings') if isinstance(info.get('settings'), dict) else {}
+    import_info = job_settings.get('import') if isinstance(job_settings.get('import'), dict) else {}
+    provenance: dict = {}
+    for key in ('source_kind', 'fetched_at'):
+        value = import_info.get(key)
+        if isinstance(value, str) and value:
+            provenance[key] = value
+    source_url = import_info.get('source_url')
+    if isinstance(source_url, str) and source_url.startswith(('https://', 'http://')):
+        provenance['source_url'] = source_url
+    return provenance
 
 
 def _seed_page_states_if_empty(db, run: ImportRun, claimed_seq: int) -> None:
@@ -1020,6 +1324,14 @@ def _seed_page_states_if_empty(db, run: ImportRun, claimed_seq: int) -> None:
             )
         )
     _commit_owned(db, run.id, claimed_seq)
+
+
+# Stored original of an API record per options.api.content_format.
+_API_UPLOAD_TYPES = {
+    'html': ('.html', 'text/html'),
+    'markdown': ('.md', 'text/markdown'),
+    'text': ('.txt', 'text/plain'),
+}
 
 
 def _job_tags(options: dict, path_titles: list[str] | None) -> list[str]:
@@ -1197,12 +1509,19 @@ def _import_one_page(
 
     # Provenance stored on the job for release-time citations
     # (app/services/publications.py): source_url always, plus fetched_at /
-    # legal_status / source_kind for website pages.
+    # legal_status / source_kind for website pages; source_kind 'api',
+    # fetched_at, external_id (and source_url only for an http(s) link) for
+    # API records.
     provenance: dict = {'source_url': page.url}
+    record_tags: list[str] = []
     if run.kind == 'website':
         conversion, provenance = convert_web_page(
             page, import_run_id=run.id, legal_source=bool(options.get('legal_source')),
         )
+    elif run.kind == 'api':
+        record = client.record(page.id)
+        conversion, provenance = convert_api_record(page, record, import_run_id=run.id)
+        record_tags = record.tags
     else:
         conversion = convert_page(
             page.html,
@@ -1232,17 +1551,25 @@ def _import_one_page(
     job_id = str(uuid.uuid4())
     storage_folder = f'{folder_path}/{job_id}'
 
+    # The stored original: the export_view / page HTML, or an API record's
+    # raw content in its own format.
+    upload_extension, upload_mime = _API_UPLOAD_TYPES.get(
+        str(((options.get('api') or {}) if run.kind == 'api' else {}).get('content_format') or 'html'), ('.html', 'text/html'),
+    )
     job = Job(
         id=job_id,
         original_filename=f'{_slug(page.title)}.md',
         # .html: the stored original is the export_view HTML (kept for a
         # future re-convert; restart endpoints 409 on mode='import').
-        upload_path=f'{storage_folder}/{job_id}.html',
-        upload_object_id=object_store.put_bytes(db, html_bytes, content_type='text/html').id,
-        upload_mime_type='text/html',
+        upload_path=f'{storage_folder}/{job_id}{upload_extension}',
+        upload_object_id=object_store.put_bytes(db, html_bytes, content_type=upload_mime).id,
+        upload_mime_type=upload_mime,
         upload_size_bytes=len(html_bytes),
         content_sha256=hashlib.sha256(html_bytes).hexdigest(),
-        result_markdown=conversion.markdown,
+        # API records: labels only until the attachments are stored -- the
+        # job row is committed during the attachment phase, so placeholder
+        # links must never reach it (resolved again below).
+        result_markdown=resolve_artifact_refs(conversion.markdown, {}) if run.kind == 'api' else conversion.markdown,
         status=JobStatus.FINISHED,
         owner_id=run.owner_id,
         import_run_id=run.id,
@@ -1284,7 +1611,9 @@ def _import_one_page(
     # PRAGMA foreign_keys=ON, which is why the test suite pins that on; see
     # tests/conftest.py.)
     db.flush()
-    _attach_tags(db, job, _job_tags(options, path_titles))
+    job_tags = _job_tags(options, path_titles)
+    job_tags.extend(tag for tag in record_tags if tag not in job_tags)
+    _attach_tags(db, job, job_tags)
 
     # Upsert ImportPageState -- spec AUFGABE 2/5: written for BOTH normal
     # and refresh runs, so a later refresh always has real prior state to
@@ -1316,10 +1645,16 @@ def _import_one_page(
     run.content_bytes += len(html_bytes)
 
     child_job_ids: list[str] = []
+    stored_names: dict[str, str] = {}
     if options.get('include_attachments', True):
         child_job_ids = _store_attachments(
-            db, run, state, job, page, client, options, folder, subfolder, claimed_seq
+            db, run, state, job, page, client, options, folder, subfolder, claimed_seq, stored_names=stored_names,
         )
+    if run.kind == 'api':
+        # Inline file references now point at what was actually stored
+        # (sanitized, extension-appended, de-duplicated names), or become
+        # plain text.
+        job.result_markdown = resolve_artifact_refs(conversion.markdown, stored_names)
 
     state.persist(run)
     # Lease-guarded commit; also the per-page staleness heartbeat.
@@ -1397,6 +1732,173 @@ def _discover_children(
     _commit_owned(db, run.id, claimed_seq)
 
 
+def _api_max_items(options: dict) -> int:
+    requested = ((options.get('api') or {}) if isinstance(options.get('api'), dict) else {}).get('max_items')
+    cap = settings.import_api_max_items
+    return min(int(requested), cap) if isinstance(requested, int) and requested > 0 else cap
+
+
+def _api_token_private_hosts(source: ImportSource) -> frozenset[str]:
+    oauth2 = (source.api_config or {}).get('oauth2') if isinstance(source.api_config, dict) else None
+    token_url = oauth2.get('token_url') if isinstance(oauth2, dict) else None
+    if not token_url:
+        return frozenset()
+    return oauth_private_hosts(
+        token_url=token_url, base_url=source.base_url, allow_private_target=source.allow_private_target,
+        global_allowlist=settings.import_private_host_allowlist,
+    )
+
+
+def _api_enumeration_budget_seconds() -> float:
+    # Leaves the rest of the chunk's soft time limit for the commit and the
+    # continuation; a long enumeration simply spans several chunks.
+    return min(600.0, 0.4 * settings.celery_task_soft_time_limit_seconds)
+
+
+def _drain_api_notes(client, state: _RunState, page_id: str) -> None:
+    notes = getattr(client, 'notes', None)
+    while notes:
+        state.add_error(page_id, '', notes.pop(0), level=logging.INFO)
+
+
+def _enumerate_api_records(db, run: ImportRun, state: _RunState, client, source: ImportSource, options: dict, claimed_seq: int, app) -> bool:
+    """Enumerate an API run's list endpoint into the frontier, one committed
+    list page at a time (the commit is the heartbeat). Resumable: the
+    position lives in state.api_enum, so a time-budget stop, a soft time
+    limit, a deferral or a lost worker continues where it left off. Returns
+    True when the enumeration is complete and records may be imported; False
+    when this execution ended (continuation sent, run deferred, failed or
+    cancelled)."""
+    if not state.api_enum:
+        # Also guarded when a sync is saved (import_routes.py); checked again
+        # here for scheduled runs and for syncs saved before that check.
+        conflict = conflicting_api_sync(
+            db, source_id=run.source_id, collection_id=_run_collection_id(run), scope_value=run.scope_value,
+            options=options,
+        )
+        if conflict is not None:
+            _fail_run(db, run, state, api_identity_conflict_message(conflict), claimed_seq)
+            return False
+        logger.info(
+            'import run %s starting: scope=%s max_items=%s include_attachments=%s ocr_attachments=%s is_refresh=%s',
+            run.id, _describe_run_scope(run), _api_max_items(options), options.get('include_attachments', True),
+            bool(options.get('ocr_attachments')), bool(options.get('is_refresh')),
+        )
+        if options.get('is_refresh'):
+            # Before ANY record is compared -- see _seed_page_states_if_empty.
+            _seed_page_states_if_empty(db, run, claimed_seq)
+        state.api_enum = initial_enum_state()
+        # True again only after a clean, untruncated finish.
+        state.discovery_complete = False
+        # The run's display root is the connection, not the first record.
+        run.root_page_title = (source.name or run.scope_value)[:512]
+        state.persist(run)
+        _commit_owned(db, run.id, claimed_seq)
+
+    max_items = _api_max_items(options)
+    seen = {str(entry[0]) for entry in state.frontier} | set(state.visited) | set(state.api_items)
+    started = time.monotonic()
+    budget = _api_enumeration_budget_seconds()
+    try:
+        while not state.api_enum.get('done'):
+            if _cancel_requested(db, run.id):
+                _cancel_run(db, run, state, claimed_seq)
+                return False
+            refs, enum_state = client.list_page(state.api_enum, seen, max_items)
+            # Records first, then the position. A soft time limit restores
+            # the last commit (below); a lost worker resumes from it too, so
+            # the page is re-read, and list_page's stop rule does not end the
+            # enumeration on a page whose ids are already known.
+            for ref in refs:
+                seen.add(ref.id)
+                state.frontier.append([ref.id, 0, [], None])
+                state.api_items[ref.id] = [ref.title, ref.version]
+            run.pages_discovered += len(refs)
+            state.api_enum = enum_state
+            _drain_api_notes(client, state, '')
+            _note_progress(run, state)
+            state.persist(run)
+            _commit_owned(db, run.id, claimed_seq)
+            if not state.api_enum.get('done') and time.monotonic() - started > budget:
+                # Checked after a page, so every chunk makes progress.
+                state.recoveries = 0
+                state.persist(run)
+                _commit_owned(db, run.id, claimed_seq)
+                _send_continuation(app, run.id, claimed_seq)
+                return False
+    except SoftTimeLimitExceeded:
+        db.rollback()
+        fresh = db.get(ImportRun, run.id)
+        if fresh is None:
+            return False
+        # Continue from the last committed snapshot, never from the
+        # in-memory state: the limit may have hit between the frontier
+        # append and the api_enum assignment of a page (the page is re-read).
+        committed = _RunState(fresh)
+        committed.recoveries = 0
+        committed.persist(fresh)
+        _commit_owned(db, fresh.id, claimed_seq)
+        _send_continuation(app, fresh.id, claimed_seq)
+        return False
+    except ConfluenceError as exc:
+        message = f'API-Liste konnte nicht gelesen werden: {exc}'
+        if is_transient(exc):
+            _defer_run(db, run, state, message, claimed_seq, app)
+        else:
+            _fail_run(db, run, state, message, claimed_seq)
+        return False
+
+    truncated = bool(state.api_enum.get('truncated'))
+    state.discovery_complete = not truncated
+    if truncated:
+        state.add_error(
+            '', '', f'enumeration incomplete (item cap {max_items}, request cap, a changing total, a repeated page, '
+            'a page without the list or fewer records than the reported total); '
+            'records beyond it were not imported and missing records are not reported', level=logging.INFO,
+        )
+    logger.info('import run %s: enumeration done, %d records discovered (truncated=%s)', run.id, run.pages_discovered, truncated)
+    state.persist(run)
+    _commit_owned(db, run.id, claimed_seq)
+    return True
+
+
+def _api_fast_skip(db, run: ImportRun, state: _RunState, options: dict, page_id: str, list_version, claimed_seq: int) -> bool:
+    """Refresh fast-skip of an unchanged API record WITHOUT a detail call:
+    only when the list carries a version (list.version_path), the stored
+    page_version equals it, the record's job still exists, attachments (if
+    imported at all) were recorded, and this is not a forced re-import.
+    Counts like the unchanged case (b) of _import_one_page."""
+    api = options.get('api') if isinstance(options.get('api'), dict) else {}
+    if (
+        not options.get('is_refresh')
+        or options.get('force_reimport')
+        or list_version is None
+        or not ((api.get('list') or {}).get('version_path'))
+        or not run.source_id
+    ):
+        return False
+    existing_state = db.scalar(select(ImportPageState).where(
+        ImportPageState.source_id == run.source_id,
+        _page_state_in_space(options.get('collection_id') or None),
+        ImportPageState.page_id == page_id,
+    ))
+    if existing_state is None or existing_state.page_version != list_version or not existing_state.job_id:
+        return False
+    existing_job = db.get(Job, existing_state.job_id)
+    if existing_job is None:
+        return False
+    if options.get('include_attachments', True):
+        import_settings = ((existing_job.processing_info or {}).get('settings') or {}).get('import') or {}
+        if import_settings.get('attachments_signature') is None or _attachment_retry_due(import_settings):
+            return False
+    state.visited[page_id] = existing_state.job_id
+    state.api_items.pop(page_id, None)
+    run.pages_discovered = max(run.pages_discovered - 1, 0)
+    state.persist(run)
+    _commit_owned(db, run.id, claimed_seq)
+    return True
+
+
 @celery_app.task(name=IMPORT_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
 def import_confluence(self, run_id: str, chunk_seq: int) -> None:
     db = SessionLocal()
@@ -1471,8 +1973,26 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
             )
             return
         try:
-            if source.kind == 'website':
-                client: PageSource = create_website_client(
+            if source.kind == 'api':
+                client: PageSource = create_api_client(
+                    base_url=source.base_url,
+                    endpoint=options.get('api'),
+                    connection=source.api_config or {},
+                    auth_type=source.auth_type,
+                    auth_username=source.auth_username,
+                    credential=credential,
+                    allowed_private_hosts=private_hosts_for(
+                        kind=source.kind, base_url=source.base_url, allow_private_target=source.allow_private_target,
+                        global_allowlist=settings.import_private_host_allowlist,
+                    ),
+                    token_private_hosts=_api_token_private_hosts(source),
+                    timeout=float(settings.import_fetch_timeout_seconds),
+                    max_response_bytes=settings.import_fetch_max_bytes,
+                    max_attachment_bytes=settings.import_attachment_max_bytes,
+                    connection_name=source.name,
+                )
+            elif source.kind == 'website':
+                client = create_website_client(
                     base_url=source.base_url,
                     start_url=run.scope_value,
                     crawl_scope=str(options.get('crawl_scope') or 'prefix'),
@@ -1511,15 +2031,25 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
         # options are a snapshot and max_depth=0 is a legal value (root only).
         raw_max_pages = options.get('max_pages')
         max_pages = settings.import_max_pages if not raw_max_pages else min(int(raw_max_pages), settings.import_max_pages)
+        if run.kind == 'api':
+            # Flat records, not a page tree: options.max_pages does not apply;
+            # the API item cap (and the sync's own api.max_items) does.
+            max_pages = _api_max_items(options)
         raw_max_depth = options.get('max_depth')
         max_depth = (
             settings.import_max_depth if raw_max_depth is None else min(int(raw_max_depth), settings.import_max_depth)
         )
 
+        # API runs: enumerate the list endpoint into the frontier first --
+        # resumable across chunks (state.api_enum); records are imported only
+        # once the enumeration is done.
+        if run.scope_type == 'api' and not state.api_enum.get('done'):
+            if not _enumerate_api_records(db, run, state, client, source, options, claimed_seq, self.app):
+                return
         # First chunk: count the seeded frontier as discovered, and resolve
         # the space homepage for space-scoped runs (creation makes no
         # outbound requests, so their frontier starts empty).
-        if run.pages_discovered == 0 and not state.visited:
+        elif run.scope_type != 'api' and run.pages_discovered == 0 and not state.visited:
             logger.info(
                 'import run %s starting: scope=%s server_kind=%s max_pages=%s max_depth=%s '
                 'include_attachments=%s ocr_attachments=%s is_refresh=%s',
@@ -1594,9 +2124,20 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                 page_id, depth, path_titles, parent_page_id = state.frontier.pop(0)
                 page_id = str(page_id)
                 if page_id in state.visited:
+                    state.api_items.pop(page_id, None)
                     continue
                 in_flight = (page_id, int(depth), list(path_titles), parent_page_id)
                 pages_this_chunk += 1
+
+                if run.kind == 'api':
+                    list_title, list_version = state.api_items.get(page_id) or [None, None]
+                    client.prime(page_id, list_title, list_version)
+                    if _api_fast_skip(db, run, state, options, page_id, list_version, claimed_seq):
+                        # Confirmed readable through the list version: counts as
+                        # a successful read for the "nothing readable" rule.
+                        state.api_detail_ok += 1
+                        in_flight = None
+                        continue
 
                 try:
                     page, byte_cap_hit = _import_one_page(
@@ -1625,6 +2166,31 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                         )
                         _defer_run(db, run, state, f'page {page_id}: {exc}', claimed_seq, self.app)
                         return
+                    if getattr(exc, 'fatal', False):
+                        # API credentials rejected even after a fresh login
+                        # (detail call or attachment phase): every further
+                        # record would fail the same way. A page whose job
+                        # row was rolled back is not visited.
+                        committed_job_id = state.visited.get(page_id)
+                        if committed_job_id is not None and db.scalar(select(Job.id).where(Job.id == committed_job_id)) is None:
+                            del state.visited[page_id]
+                        _fail_run(db, run, state, str(exc), claimed_seq)
+                        return
+                    state.api_items.pop(page_id, None)
+                    if isinstance(exc, ApiSkipped):
+                        # A configured skip status (e.g. a never-approved
+                        # text): skipped, not a failure. Only 404/410 say
+                        # the record is gone (missing detection); any other
+                        # skip status (403 ...) keeps its last import.
+                        logger.info('import run %s, record %s skipped: %s', run.id, page_id, exc)
+                        state.api_detail_skipped += 1
+                        if exc.status_code in (404, 410):
+                            state.unavailable_pages.add(page_id)
+                        state.visited[page_id] = None
+                        state.persist(run)
+                        _commit_owned(db, run.id, claimed_seq)
+                        in_flight = None
+                        continue
                     run.pages_failed += 1
                     if isinstance(exc, ConfluenceError) and exc.status_code in (404, 410):
                         state.unavailable_pages.add(page_id)
@@ -1636,13 +2202,21 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                     continue
 
                 _note_progress(run, state)
+                if run.kind == 'api':
+                    state.api_detail_ok += 1
+                    _drain_api_notes(client, state, page_id)
+                    state.api_items.pop(page_id, None)
                 if byte_cap_hit:
                     state.discovery_complete = False
+                    if run.kind == 'api':
+                        state.api_enum['truncated'] = True  # records left unimported: not a complete view
                     state.frontier = []
                     state.persist(run)
                     _commit_owned(db, run.id, claimed_seq)
                     break
-                if page is not None and int(depth) < max_depth:
+                if run.kind == 'api':
+                    pass  # flat records: no children, and no depth rule
+                elif page is not None and int(depth) < max_depth:
                     _discover_children(db, run, state, client, page, int(depth), max_pages, claimed_seq, path_titles=path_titles)
                 elif page is not None:
                     state.discovery_complete = False

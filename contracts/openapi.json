@@ -471,6 +471,970 @@
         "title": "AgentLimits",
         "type": "object"
       },
+      "ApiAttachmentLookup": {
+        "description": "Per-record lookup call listing attachments, e.g. sabio's\nGET /relation/textelement/{fragmentId}: one call per id found at\nids_path in the record.",
+        "properties": {
+          "filters": {
+            "items": {
+              "$ref": "#/components/schemas/ApiItemFilter"
+            },
+            "maxItems": 10,
+            "title": "Filters",
+            "type": "array"
+          },
+          "ids_path": {
+            "maxLength": 256,
+            "title": "Ids Path",
+            "type": "string"
+          },
+          "items_path": {
+            "maxLength": 256,
+            "title": "Items Path",
+            "type": "string"
+          },
+          "max_requests": {
+            "default": 20,
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Max Requests",
+            "type": "integer"
+          },
+          "request": {
+            "$ref": "#/components/schemas/ApiRequest"
+          }
+        },
+        "required": [
+          "ids_path",
+          "request",
+          "items_path"
+        ],
+        "title": "ApiAttachmentLookup",
+        "type": "object"
+      },
+      "ApiAttachmentsConfig": {
+        "properties": {
+          "download": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "download_url_base": {
+            "default": "base_url",
+            "enum": [
+              "base_url",
+              "origin"
+            ],
+            "title": "Download Url Base",
+            "type": "string"
+          },
+          "download_url_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Download Url Path"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "filename_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Filename Path"
+          },
+          "html_attribute": {
+            "anyOf": [
+              {
+                "pattern": "^[a-z][a-z0-9-]{0,63}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Html Attribute"
+          },
+          "id_path": {
+            "default": "id",
+            "maxLength": 256,
+            "title": "Id Path",
+            "type": "string"
+          },
+          "items_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Items Path"
+          },
+          "lookup": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiAttachmentLookup"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_per_record": {
+            "default": 50,
+            "maximum": 200.0,
+            "minimum": 1.0,
+            "title": "Max Per Record",
+            "type": "integer"
+          },
+          "media_type_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Media Type Path"
+          },
+          "metadata": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metadata_filename_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Filename Path"
+          },
+          "metadata_media_type_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Media Type Path"
+          },
+          "metadata_size_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Metadata Size Path"
+          },
+          "size_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Size Path"
+          },
+          "url_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url Path"
+          }
+        },
+        "title": "ApiAttachmentsConfig",
+        "type": "object"
+      },
+      "ApiConnectionConfig": {
+        "description": "ImportSource.api_config: non-secret connection details.",
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiKeyAuthConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "oauth2": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OAuth2ClientConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "preset": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset"
+          },
+          "test_request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiRequest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "token_login": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TokenLoginAuthConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "ApiConnectionConfig",
+        "type": "object"
+      },
+      "ApiDetailConfig": {
+        "properties": {
+          "request": {
+            "$ref": "#/components/schemas/ApiRequest"
+          },
+          "skip_statuses": {
+            "items": {
+              "type": "integer"
+            },
+            "maxItems": 10,
+            "title": "Skip Statuses",
+            "type": "array"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "title": "ApiDetailConfig",
+        "type": "object"
+      },
+      "ApiEndpointConfig": {
+        "description": "options.api: which records to import and how to map them.",
+        "properties": {
+          "attachments": {
+            "$ref": "#/components/schemas/ApiAttachmentsConfig"
+          },
+          "content_format": {
+            "default": "html",
+            "enum": [
+              "html",
+              "markdown",
+              "text"
+            ],
+            "title": "Content Format",
+            "type": "string"
+          },
+          "content_paths": {
+            "items": {
+              "maxLength": 256,
+              "type": "string"
+            },
+            "maxItems": 10,
+            "minItems": 1,
+            "title": "Content Paths",
+            "type": "array"
+          },
+          "detail": {
+            "$ref": "#/components/schemas/ApiDetailConfig"
+          },
+          "link_template": {
+            "anyOf": [
+              {
+                "maxLength": 1024,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Link Template"
+          },
+          "list": {
+            "$ref": "#/components/schemas/ApiListConfig"
+          },
+          "max_items": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Items"
+          },
+          "metadata": {
+            "items": {
+              "$ref": "#/components/schemas/ApiMetadataField"
+            },
+            "maxItems": 40,
+            "title": "Metadata",
+            "type": "array"
+          },
+          "preset": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Preset"
+          },
+          "record_path": {
+            "default": "$",
+            "maxLength": 256,
+            "title": "Record Path",
+            "type": "string"
+          },
+          "success_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Success Path"
+          },
+          "tags_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags Path"
+          },
+          "title_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "title",
+            "title": "Title Path"
+          },
+          "updated_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated Path"
+          }
+        },
+        "required": [
+          "list",
+          "detail",
+          "content_paths"
+        ],
+        "title": "ApiEndpointConfig",
+        "type": "object"
+      },
+      "ApiItemFilter": {
+        "properties": {
+          "path": {
+            "maxLength": 256,
+            "title": "Path",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "title": "Values",
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "values"
+        ],
+        "title": "ApiItemFilter",
+        "type": "object"
+      },
+      "ApiKeyAuthConfig": {
+        "properties": {
+          "location": {
+            "default": "header",
+            "enum": [
+              "header",
+              "query"
+            ],
+            "title": "Location",
+            "type": "string"
+          },
+          "name": {
+            "default": "X-API-Key",
+            "title": "Name",
+            "type": "string"
+          },
+          "prefix": {
+            "default": "",
+            "title": "Prefix",
+            "type": "string"
+          }
+        },
+        "title": "ApiKeyAuthConfig",
+        "type": "object"
+      },
+      "ApiListConfig": {
+        "properties": {
+          "id_path": {
+            "default": "id",
+            "maxLength": 256,
+            "title": "Id Path",
+            "type": "string"
+          },
+          "items_path": {
+            "default": "$",
+            "maxLength": 256,
+            "title": "Items Path",
+            "type": "string"
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/ApiPagination"
+          },
+          "request": {
+            "$ref": "#/components/schemas/ApiRequest"
+          },
+          "title_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "title",
+            "title": "Title Path"
+          },
+          "version_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version Path"
+          }
+        },
+        "required": [
+          "request"
+        ],
+        "title": "ApiListConfig",
+        "type": "object"
+      },
+      "ApiMetadataField": {
+        "properties": {
+          "key": {
+            "pattern": "^[a-z][a-z0-9_]{0,39}$",
+            "title": "Key",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 256,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "path"
+        ],
+        "title": "ApiMetadataField",
+        "type": "object"
+      },
+      "ApiPagination": {
+        "description": "How the list endpoint pages. Stop rules: offset -- empty page,\noffset >= total (when total_path is set), a page repeating the previous\npage's ids, or a new id beyond the item cap (the offset advances by the\nnumber of items received); page -- empty or repeated page; cursor --\nmissing/empty/repeated cursor, empty or repeated page; next_url --\nmissing link, empty or repeated page. There is no short-page rule (APIs\nclamp page sizes). `location='body'` needs a POST list request.",
+        "properties": {
+          "cursor_param": {
+            "default": "cursor",
+            "title": "Cursor Param",
+            "type": "string"
+          },
+          "cursor_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cursor Path"
+          },
+          "first_page": {
+            "default": 1,
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "First Page",
+            "type": "integer"
+          },
+          "location": {
+            "default": "query",
+            "enum": [
+              "query",
+              "body"
+            ],
+            "title": "Location",
+            "type": "string"
+          },
+          "next_url_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Url Path"
+          },
+          "next_url_source": {
+            "default": "body",
+            "enum": [
+              "body",
+              "link_header"
+            ],
+            "title": "Next Url Source",
+            "type": "string"
+          },
+          "offset_param": {
+            "default": "offset",
+            "title": "Offset Param",
+            "type": "string"
+          },
+          "page_param": {
+            "default": "page",
+            "title": "Page Param",
+            "type": "string"
+          },
+          "page_size": {
+            "default": 50,
+            "maximum": 1000.0,
+            "minimum": 1.0,
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "size_param": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "limit",
+            "title": "Size Param"
+          },
+          "total_path": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Path"
+          },
+          "type": {
+            "default": "none",
+            "enum": [
+              "none",
+              "offset",
+              "page",
+              "cursor",
+              "next_url"
+            ],
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "title": "ApiPagination",
+        "type": "object"
+      },
+      "ApiPresetListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ApiPresetResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "ApiPresetListResponse",
+        "type": "object"
+      },
+      "ApiPresetResponse": {
+        "properties": {
+          "auth_types": {
+            "items": {
+              "$ref": "#/components/schemas/ImportAuthType"
+            },
+            "title": "Auth Types",
+            "type": "array"
+          },
+          "base_url_hint": {
+            "default": "",
+            "title": "Base Url Hint",
+            "type": "string"
+          },
+          "connection": {
+            "$ref": "#/components/schemas/ApiConnectionConfig"
+          },
+          "default_auth_type": {
+            "$ref": "#/components/schemas/ImportAuthType"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "docs_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Docs Url"
+          },
+          "endpoint": {
+            "$ref": "#/components/schemas/ApiEndpointConfig"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "auth_types",
+          "default_auth_type",
+          "connection",
+          "endpoint"
+        ],
+        "title": "ApiPresetResponse",
+        "type": "object"
+      },
+      "ApiPreviewAttachment": {
+        "properties": {
+          "filename": {
+            "default": "",
+            "title": "Filename",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "media_type": {
+            "default": "",
+            "title": "Media Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ApiPreviewAttachment",
+        "type": "object"
+      },
+      "ApiPreviewRequest": {
+        "properties": {
+          "api": {
+            "$ref": "#/components/schemas/ApiEndpointConfig"
+          }
+        },
+        "required": [
+          "api"
+        ],
+        "title": "ApiPreviewRequest",
+        "type": "object"
+      },
+      "ApiPreviewResponse": {
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "items_on_first_page": {
+            "default": 0,
+            "title": "Items On First Page",
+            "type": "integer"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/ApiPreviewSample"
+            },
+            "title": "Samples",
+            "type": "array"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total"
+          }
+        },
+        "required": [
+          "ok"
+        ],
+        "title": "ApiPreviewResponse",
+        "type": "object"
+      },
+      "ApiPreviewSample": {
+        "properties": {
+          "attachments": {
+            "items": {
+              "$ref": "#/components/schemas/ApiPreviewAttachment"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "markdown": {
+            "default": "",
+            "title": "Markdown",
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "title": "Metadata",
+            "type": "object"
+          },
+          "source_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source Url"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "title": {
+            "default": "",
+            "title": "Title",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "ApiPreviewSample",
+        "type": "object"
+      },
+      "ApiRequest": {
+        "description": "One HTTP call template, relative to the connection's base URL.\n'{id}' in path/query/body is replaced by the record or attachment id\n(URL-encoded in path and query; in the body only strings exactly equal\nto '{id}' are replaced).",
+        "properties": {
+          "body": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "items": {},
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Body"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
+          },
+          "method": {
+            "default": "GET",
+            "enum": [
+              "GET",
+              "POST"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "query": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Query",
+            "type": "object"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "ApiRequest",
+        "type": "object"
+      },
       "ApiTokenCreateRequest": {
         "properties": {
           "expires_in_days": {
@@ -3602,7 +4566,10 @@
           "pat_bearer",
           "none",
           "http_basic",
-          "bearer"
+          "bearer",
+          "api_key",
+          "token_login",
+          "oauth2_client"
         ],
         "title": "ImportAuthType",
         "type": "string"
@@ -3947,6 +4914,16 @@
       },
       "ImportRunOptions": {
         "properties": {
+          "api": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiEndpointConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "auto_release": {
             "default": false,
             "title": "Auto Release",
@@ -4240,7 +5217,8 @@
             "enum": [
               "space",
               "page",
-              "url"
+              "url",
+              "api"
             ],
             "title": "Type",
             "type": "string"
@@ -4277,6 +5255,16 @@
             "title": "Allow Private Target",
             "type": "boolean"
           },
+          "api_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiConnectionConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "auth_type": {
             "$ref": "#/components/schemas/ImportAuthType"
           },
@@ -4302,7 +5290,8 @@
             "default": "confluence",
             "enum": [
               "confluence",
-              "website"
+              "website",
+              "api"
             ],
             "title": "Kind",
             "type": "string"
@@ -4344,6 +5333,18 @@
             "default": false,
             "title": "Allow Private Target",
             "type": "boolean"
+          },
+          "api_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Config"
           },
           "auth_type": {
             "$ref": "#/components/schemas/ImportAuthType"
@@ -4460,6 +5461,16 @@
               }
             ],
             "title": "Allow Private Target"
+          },
+          "api_config": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ApiConnectionConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "auth_type": {
             "anyOf": [
@@ -7762,6 +8773,33 @@
         "title": "ModelConfig",
         "type": "object"
       },
+      "OAuth2ClientConfig": {
+        "description": "OAuth 2.0 client-credentials grant; client id = auth_username, client\nsecret = the credential (sent as HTTP Basic, RFC 6749 2.3.1).",
+        "properties": {
+          "scope": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scope"
+          },
+          "token_url": {
+            "maxLength": 1024,
+            "title": "Token Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token_url"
+        ],
+        "title": "OAuth2ClientConfig",
+        "type": "object"
+      },
       "OwnedItem": {
         "properties": {
           "id": {
@@ -8505,6 +9543,17 @@
             "title": "Created At",
             "type": "string"
           },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -8654,6 +9703,17 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
           },
           "id": {
             "title": "Id",
@@ -8824,6 +9884,8 @@
             "enum": [
               "upload",
               "confluence",
+              "website",
+              "api",
               "mail",
               "unknown"
             ],
@@ -12876,6 +13938,35 @@
           }
         },
         "title": "TechnicalIdentityUpdateRequest",
+        "type": "object"
+      },
+      "TokenLoginAuthConfig": {
+        "description": "username/password -> session token (e.g. sabio). Strings exactly\n'{username}' / '{password}' in the login body and query are replaced at\nrun time; the token is sent in header_name on every further call.",
+        "properties": {
+          "header_name": {
+            "default": "Authorization",
+            "title": "Header Name",
+            "type": "string"
+          },
+          "header_prefix": {
+            "default": "",
+            "title": "Header Prefix",
+            "type": "string"
+          },
+          "request": {
+            "$ref": "#/components/schemas/ApiRequest"
+          },
+          "token_path": {
+            "maxLength": 256,
+            "title": "Token Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "request",
+          "token_path"
+        ],
+        "title": "TokenLoginAuthConfig",
         "type": "object"
       },
       "TopicSubscriptionCreate": {
@@ -18396,6 +19487,25 @@
         "summary": "Healthcheck"
       }
     },
+    "/api/v1/import/api-presets": {
+      "get": {
+        "description": "Static preset data for API connections (app/services/api_presets.py).",
+        "operationId": "list_api_presets_api_v1_import_api_presets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiPresetListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Api Presets"
+      }
+    },
     "/api/v1/import/runs": {
       "get": {
         "operationId": "list_import_runs_api_v1_import_runs_get",
@@ -18817,6 +19927,56 @@
           }
         },
         "summary": "Update Import Source"
+      }
+    },
+    "/api/v1/import/sources/{source_id}/api-preview": {
+      "post": {
+        "description": "Dry run of an API import configuration against the connection: the\nfirst list page plus detail and conversion of the first records, with no\nattachment calls. Never writes jobs; failures are ok=false (HTTP 200),\nlike /test. Shares /test's cooldown and probe semaphore.",
+        "operationId": "preview_api_source_api_v1_import_sources__source_id__api_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "source_id",
+            "required": true,
+            "schema": {
+              "title": "Source Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApiPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiPreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Api Source"
       }
     },
     "/api/v1/import/sources/{source_id}/test": {

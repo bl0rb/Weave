@@ -289,12 +289,17 @@ def _summary(release: DocumentRelease | None, released_by: str | None = None) ->
     )
 
 
-def _confluence_label(title: str | None) -> str:
+# Origin label of an imported document per import kind
+# (processing_info.settings.import.source_kind; absent = Confluence).
+_IMPORT_SOURCE_LABELS = {'confluence': 'Confluence-Seite', 'website': 'Webseite', 'api': 'API-Datensatz'}
+
+
+def _confluence_label(title: str | None, default: str = 'Confluence-Seite') -> str:
     # ImportPageState.title is set to job.original_filename (a slugified
     # '<title>.md' filename), not the real Confluence page title -- strip
     # the extension so the label at least doesn't look like a filename.
     if not title:
-        return 'Confluence-Seite'
+        return default
     return title[:-3] if title.lower().endswith('.md') else title
 
 
@@ -337,18 +342,22 @@ def _source(
     reported as 'unknown', never silently as 'upload'.
     """
     if job.import_run_id:
+        import_settings = _settings_for_job(job).get('import')
+        import_settings = import_settings if isinstance(import_settings, dict) else {}
+        kind = import_settings.get('source_kind')
+        kind = kind if kind in ('website', 'api') else 'confluence'
         if page_state is not None:
             return PortalDocumentSource(
-                kind='confluence',
-                label=_confluence_label(page_state.title),
+                kind=kind,
+                label=_confluence_label(page_state.title, _IMPORT_SOURCE_LABELS[kind]),
                 path=None,
                 url=page_state.url or None,
                 **_provenance(job, uploaded_by),
             )
-        import_settings = _settings_for_job(job).get('import')
-        fallback_url = import_settings.get('source_url') if isinstance(import_settings, dict) else None
+        fallback_url = import_settings.get('source_url')
         return PortalDocumentSource(
-            kind='confluence', label='Confluence-Seite', path=None, url=fallback_url, **_provenance(job, uploaded_by)
+            kind=kind, label=_IMPORT_SOURCE_LABELS[kind], path=None,
+            url=fallback_url if isinstance(fallback_url, str) else None, **_provenance(job, uploaded_by),
         )
     if job.mail_message_id:
         if mail is not None:

@@ -28,8 +28,8 @@ export type KnowledgeSpace = {
 };
 export type Publication = { id: string; created_at: string; status: 'pending' | 'sent' | 'failed'; error_message: string | null; released_by: string | null };
 export type PortalSource = {
-  kind: 'upload' | 'confluence' | 'mail' | 'unknown'; label: string; path: string | null; url: string | null;
-  /** Uploader (for Confluence: who ran the import) and when; kept by an edited version. */
+  kind: 'upload' | 'confluence' | 'website' | 'api' | 'mail' | 'unknown'; label: string; path: string | null; url: string | null;
+  /** Uploader (for imports: who ran the import) and when; kept by an edited version. */
   uploaded_by?: string | null; uploaded_at?: string | null;
   /** Last change made in the portal editor. */
   edited_by?: string | null; edited_at?: string | null;

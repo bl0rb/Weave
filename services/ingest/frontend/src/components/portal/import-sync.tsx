@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { LoaderCircle, RefreshCw, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
-import { formatRefreshInterval, friendlySyncError, type ImportRun, type ImportSync, type MissingConfluencePage } from '@/lib/imports';
+import { apiEndpointLabel, apiRequestLabel, formatRefreshInterval, friendlySyncError, type ImportRun, type ImportSync, type MissingConfluencePage } from '@/lib/imports';
 import { INTL_LOCALE } from '@/i18n/config';
 import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
@@ -64,8 +64,13 @@ export function MissingConfluencePages({ runId, pages, canRemove, onChanged }: {
   </section>;
 }
 
-/** Readable scope of a sync: Confluence page/space, or the website crawl scope plus options. */
+/** Readable scope of a sync: Confluence page/space, the website crawl scope plus options, or an API's list endpoint. */
 export function syncScopeLabel(sync: ImportSync, t: (key: MessageKey, vars?: Record<string, string | number>) => string): string {
+  if (sync.source_kind === 'api' || sync.scope_type === 'api') {
+    const request = sync.options.api?.list?.request;
+    const endpoint = request ? apiRequestLabel(request) : apiEndpointLabel(sync.scope_value);
+    return [endpoint, sync.options.include_attachments ? t('portal.importSync.attachments') : null].filter(Boolean).join(' · ');
+  }
   if (sync.source_kind === 'website' || sync.scope_type === 'url') {
     const scope = sync.options.crawl_scope === 'page' ? t('portal.importSync.scopePage')
       : sync.options.crawl_scope === 'host' ? t('portal.importSync.scopeHost') : t('portal.importSync.scopePrefix');
@@ -79,7 +84,8 @@ export function syncScopeLabel(sync: ImportSync, t: (key: MessageKey, vars?: Rec
 export function ImportSyncSummary({ sync }: { sync: ImportSync }) {
   const { t, locale } = useI18n();
   const run = sync.last_run;
-  const website = sync.source_kind === 'website' || sync.scope_type === 'url';
+  const api = sync.source_kind === 'api' || sync.scope_type === 'api';
+  const website = !api && (sync.source_kind === 'website' || sync.scope_type === 'url');
   const when = (value: string) => new Date(value).toLocaleString(INTL_LOCALE[locale], { dateStyle: 'medium', timeStyle: 'short' });
   const schedule = sync.enabled && sync.interval_seconds ? formatRefreshInterval(sync.interval_seconds, locale) : t('portal.importSync.manualOnly');
   const next = sync.enabled && sync.next_refresh_at
@@ -87,7 +93,7 @@ export function ImportSyncSummary({ sync }: { sync: ImportSync }) {
     : null;
   return <div className="min-w-0 text-sm">
     <strong className="block break-words text-[var(--ink)]">{sync.root_page_title || sync.scope_value}</strong>
-    <span className="block text-xs text-[var(--muted)]">{t('portal.importSync.origin')}: {website ? t('portal.importSync.originWebsite') : t('portal.importSync.originConfluence')} · {sync.source_name}{website && ` · ${sync.scope_value}`}</span>
+    <span className="block text-xs text-[var(--muted)]">{t('portal.importSync.origin')}: {api ? t('portal.importSync.originApi') : website ? t('portal.importSync.originWebsite') : t('portal.importSync.originConfluence')} · {sync.source_name}{website && ` · ${sync.scope_value}`}</span>
     <span className="block text-xs text-[var(--muted)]">{t('portal.importSync.scopeLabel')}: {syncScopeLabel(sync, t)}</span>
     <span className="block text-xs text-[var(--muted)]">{t('portal.importSync.schedule')}: {schedule}{next && ` · ${next}`} · {t('portal.importSync.lastSuccess')}: {sync.last_success_at ? when(sync.last_success_at) : t('portal.importSync.never')}</span>
     <span className="block text-xs text-[var(--muted)]">{run

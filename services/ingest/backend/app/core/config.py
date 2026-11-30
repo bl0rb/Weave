@@ -267,6 +267,15 @@ class Settings(BaseSettings):
     import_test_cooldown_seconds: int = 10
     # Per-process asyncio semaphore capping concurrent outbound test probes.
     import_probe_concurrency: int = 4
+    # Records one API-source run imports at most (app/services/api_source.py);
+    # replaces import_max_pages for kind 'api', whose records are flat, not a
+    # page tree. A sync's own api.max_items can only lower it.
+    import_api_max_items: int = 5000
+    # Floor for the refresh interval of API-source syncs, on top of
+    # confluence_refresh_min_interval_seconds: a full API enumeration is
+    # expensive, so the scheduler never re-runs one more often than this.
+    # For large APIs a daily interval is recommended.
+    import_api_min_interval_seconds: int = 3600
 
     # --- Individual .eml uploads (app/services/mail_ingest.py).
     # Inline Content-ID parts such as signature images stay out of the

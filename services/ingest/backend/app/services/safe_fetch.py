@@ -271,6 +271,22 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
 
 
+def _display_url(url: str) -> str:
+    """`scheme://host[:port]/path` of `url` for error messages: never the
+    query string or fragment (an API key, a signed download token or a
+    session id may travel there), never embedded user info."""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        port = parts.port
+    except ValueError:
+        return '(invalid URL)'
+    if ':' in host:
+        host = f'[{host}]'
+    netloc = f'{host}:{port}' if port else host
+    return f'{parts.scheme}://{netloc}{parts.path}'
+
+
 def _single_request(
     url: str,
     *,
@@ -286,7 +302,7 @@ def _single_request(
     if scheme not in _ALLOWED_SCHEMES:
         raise SafeFetchError(f'unsupported URL scheme {parts.scheme!r} (only http/https allowed)')
     if not parts.hostname:
-        raise SafeFetchError(f'URL has no hostname: {url!r}')
+        raise SafeFetchError(f'URL has no hostname: {_display_url(url)!r}')
 
     hostname = parts.hostname
     port = parts.port or _DEFAULT_PORTS[scheme]
@@ -320,7 +336,7 @@ def _single_request(
             raise SafeFetchError(f'response body exceeds {max_bytes} byte cap')
         location = response_headers.get('Location') or response_headers.get('location')
     except (OSError, http.client.HTTPException) as exc:
-        raise SafeFetchError(f'request to {url!r} failed: {exc}', transient=True) from exc
+        raise SafeFetchError(f'request to {_display_url(url)!r} failed: {exc}', transient=True) from exc
     finally:
         conn.close()
 
@@ -337,13 +353,22 @@ def safe_fetch(
     max_redirects: int = 5,
     max_bytes: int = 2 * 1024 * 1024,
     allowed_private_hosts: frozenset[str] | None = None,
+    extra_sensitive_headers: frozenset[str] = frozenset(),
+    refuse_cross_origin_body: bool = False,
 ) -> SafeFetchResponse:
     """Fetch `url`, following redirects manually (each hop re-validated),
     with total size and per-request timeout caps.
 
     `body` (e.g. a form-encoded OAuth token exchange payload) is resent
     unchanged on 307/308 redirects and dropped when a 303 downgrades the
-    request to GET, per RFC 7231 redirect semantics.
+    request to GET, per RFC 7231 redirect semantics. With
+    `refuse_cross_origin_body=True` a redirect that would replay the body
+    to ANOTHER origin is refused instead (SafeFetchError): for callers whose
+    body may carry a password, client secret or other credential.
+
+    `extra_sensitive_headers` (case-insensitive names) are stripped on a
+    cross-origin hop exactly like Authorization/Cookie -- for credentials
+    sent in a custom header (e.g. an API key header).
 
     `allowed_private_hosts` (`host` or `host:port` entries) exempts matching
     hosts from the private-address block, re-evaluated for every redirect
@@ -364,6 +389,7 @@ def safe_fetch(
     # or compromised server could bounce the credential to a third party (or
     # onto cleartext http) via a 3xx Location.
     origin = _credential_origin(url)
+    sensitive_headers = _SENSITIVE_HEADERS | frozenset(name.lower() for name in extra_sensitive_headers)
 
     for _hop in range(max_redirects + 1):
         status_code, response_headers, response_body, location = _single_request(
@@ -382,10 +408,14 @@ def safe_fetch(
                 method = 'GET'
                 request_body = None
             if _strips_credentials(origin, _credential_origin(current_url)):
+                if refuse_cross_origin_body and request_body is not None:
+                    raise SafeFetchError(
+                        f'cross-origin redirect with request body refused (to {_display_url(current_url)!r})'
+                    )
                 request_headers = {
                     key: value
                     for key, value in request_headers.items()
-                    if key.lower() not in _SENSITIVE_HEADERS
+                    if key.lower() not in sensitive_headers
                 }
             continue
 
@@ -396,4 +426,4 @@ def safe_fetch(
             final_url=current_url,
         )
 
-    raise SafeFetchError(f'exceeded max_redirects={max_redirects} fetching {url!r}')
+    raise SafeFetchError(f'exceeded max_redirects={max_redirects} fetching {_display_url(url)!r}')

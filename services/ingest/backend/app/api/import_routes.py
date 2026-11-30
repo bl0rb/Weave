@@ -8,8 +8,11 @@ dependencies as the main job router. Artifact serving lives in
 app/api/routes.py next to the other /jobs endpoints.
 """
 
+import hashlib
+import json
 import re
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -51,6 +54,12 @@ from app.models.models import (
     UserRole,
 )
 from app.schemas.import_ import (
+    ApiConnectionConfig,
+    ApiEndpointConfig,
+    ApiPresetListResponse,
+    ApiPresetResponse,
+    ApiPreviewRequest,
+    ApiPreviewResponse,
     ImportRunCancelResponse,
     ImportRunCreateRequest,
     ImportRunDeleteResponse,
@@ -81,7 +90,7 @@ from app.services.confluence import (
 )
 from app.services.import_syncs import sync_options
 from app.services.paddle_service import resolve_profile_selection
-from app.services import website
+from app.services import api_presets, api_source, website
 # Module-object access (security.encrypt_import_credential /
 # security.decrypt_import_credential) rather than from-imports: the helpers
 # live in the services slice of this feature and late binding keeps them
@@ -196,7 +205,7 @@ def _can_edit_run(run: ImportRun, user: User) -> bool:
 
 
 def _can_sync_run(db: Session, run: ImportRun, user: User) -> bool:
-    if run.kind not in ('confluence', 'website') or not _run_finished_and_owned(run, user) or not run.source_id:
+    if run.kind not in ('confluence', 'website', 'api') or not _run_finished_and_owned(run, user) or not run.source_id:
         return False
     source = db.get(ImportSource, run.source_id)
     return source is not None and source.owner_id == run.owner_id and run.sync_id is not None
@@ -279,11 +288,77 @@ def _validate_source_auth(kind: str, auth_type: ImportAuthType, auth_username: s
         )
     if auth_type == ImportAuthType.HTTP_BASIC and not auth_username:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='auth_username is required for http_basic')
+    if auth_type == ImportAuthType.TOKEN_LOGIN and not auth_username:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='auth_username is required for token_login')
+    if auth_type == ImportAuthType.OAUTH2_CLIENT and not auth_username:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='auth_username (the OAuth client id) is required for oauth2_client',
+        )
     if auth_type != ImportAuthType.NONE and not has_credential:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='credential is required for this auth_type')
-    if auth_type in (ImportAuthType.PAT_BEARER, ImportAuthType.BEARER, ImportAuthType.NONE):
+    if auth_type in (ImportAuthType.PAT_BEARER, ImportAuthType.BEARER, ImportAuthType.NONE, ImportAuthType.API_KEY):
         return ''
     return auth_username
+
+
+# Kinds whose connection an admin may release for a private-network host.
+_PRIVATE_TARGET_KINDS = ('website', 'api')
+
+
+def _require_header_safe(field: str, value: str, *, latin1: bool = True) -> None:
+    """API connections send username and credential in an HTTP header, a
+    login body, a form or the query: control characters (CR/LF ...) are
+    refused for every auth type. A value sent verbatim as a header value
+    (`latin1`: bearer, api_key in a header) must also be latin-1, or
+    http.client would fail the request -- and echo the value in its error.
+    Refused without echoing the value."""
+    if any(ord(char) < 0x20 or ord(char) == 0x7F or (latin1 and ord(char) > 0xFF) for char in value):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f'{field} contains control or non-latin-1 characters' if latin1 else f'{field} contains control characters',
+        )
+
+
+def _credential_in_header(auth_type: ImportAuthType, api_config: dict | None) -> bool:
+    """Whether an API connection sends its credential verbatim as a header
+    value (app/services/api_source.py's _auth_headers). http_basic
+    base64-encodes UTF-8, token_login sends it in a JSON body or URL-encoded
+    query, oauth2_client form-encodes it, an api_key in the query is
+    URL-encoded."""
+    if auth_type == ImportAuthType.BEARER:
+        return True
+    if auth_type == ImportAuthType.API_KEY:
+        api_key = (api_config or {}).get('api_key') if isinstance(api_config, dict) else None
+        return isinstance(api_key, dict) and api_key.get('location', 'header') == 'header'
+    return False
+
+
+def _validated_api_config(auth_type: ImportAuthType, config: ApiConnectionConfig | dict | None) -> dict:
+    """The connection details an API source stores: present, and carrying the
+    sub-configuration its auth type needs."""
+    if config is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='api_config is required for API connections')
+    if isinstance(config, dict):
+        try:
+            config = ApiConnectionConfig.model_validate(config)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='stored api_config is invalid; send a new one') from None
+    required = {
+        ImportAuthType.API_KEY: ('api_key', config.api_key),
+        ImportAuthType.TOKEN_LOGIN: ('token_login', config.token_login),
+        ImportAuthType.OAUTH2_CLIENT: ('oauth2', config.oauth2),
+    }.get(auth_type)
+    if required is not None and required[1] is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f'api_config.{required[0]} is required for auth_type {auth_type.value!r}',
+        )
+    return config.model_dump(mode='json')
+
+
+def _oauth_token_url(config: dict | None) -> str | None:
+    oauth2 = (config or {}).get('oauth2') if isinstance(config, dict) else None
+    return oauth2.get('token_url') if isinstance(oauth2, dict) else None
 
 
 def _require_private_target_admin(user: User) -> None:
@@ -303,6 +378,74 @@ def _private_hosts_for(source: ImportSource) -> frozenset[str]:
     )
 
 
+def _api_client(source: ImportSource, credential: str, endpoint: ApiEndpointConfig | None = None, **overrides):
+    """An ApiClient for /test and /api-preview, built exactly like the
+    worker builds its own (app/workers/import_tasks.py)."""
+    token_url = _oauth_token_url(source.api_config)
+    return api_source.create_api_client(
+        base_url=source.base_url,
+        endpoint=endpoint,
+        connection=source.api_config or {},
+        auth_type=source.auth_type,
+        auth_username=source.auth_username,
+        credential=credential,
+        allowed_private_hosts=_private_hosts_for(source),
+        token_private_hosts=api_source.oauth_private_hosts(
+            token_url=token_url, base_url=source.base_url, allow_private_target=source.allow_private_target,
+            global_allowlist=settings.import_private_host_allowlist,
+        ) if token_url else frozenset(),
+        timeout=float(settings.import_fetch_timeout_seconds),
+        max_response_bytes=settings.import_fetch_max_bytes,
+        max_attachment_bytes=settings.import_attachment_max_bytes,
+        connection_name=source.name,
+        **overrides,
+    )
+
+
+def _api_scope_value(api: ApiEndpointConfig) -> str:
+    """The stored scope of an API import: '<METHOD> <path> #<hash>', the hash
+    over the canonical list request (method, path, query, body and extra
+    headers such as Accept-Language). Distinct filters are distinct imports;
+    an identical request upserts the same one. The hash is always kept, the
+    readable part shortened if needed."""
+    request = api.list.request
+    identity = {'method': request.method, 'path': request.path, 'query': request.query, 'body': request.body}
+    if request.headers:
+        # Only when present, so requests without headers keep their hash.
+        # Header names are case-insensitive.
+        identity['headers'] = {name.lower(): value for name, value in request.headers.items()}
+    canonical = json.dumps(identity, sort_keys=True, separators=(',', ':'))
+    digest = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:12]
+    return f'{f"{request.method} {request.path}"[:512 - 14]} #{digest}'
+
+
+def _claim_test_slot(db: Session, source: ImportSource) -> None:
+    """DB-backed cooldown: anchored on last_test_at (set by EVERY attempt), so
+    the outbound-probe floor holds even when the Redis rate limiter fails
+    open during an outage. Claimed with a single guarded UPDATE (not
+    read-check-then-write) so N parallel requests can never all pass the
+    check before any of them commits -- exactly one claims the slot. Shared
+    by /test and /api-preview."""
+    now = datetime.now(timezone.utc)
+    cooldown_cutoff = now - timedelta(seconds=settings.import_test_cooldown_seconds)
+    claimed = db.execute(
+        update(ImportSource)
+        .where(ImportSource.id == source.id)
+        .where(or_(ImportSource.last_test_at.is_(None), ImportSource.last_test_at < cooldown_cutoff))
+        .values(last_test_at=now),
+        # The ORM 'evaluate' synchronizer cannot compare the naive datetime
+        # on the loaded `source` against the aware cutoff (sqlite); the row
+        # is re-read after commit anyway.
+        execution_options={'synchronize_session': False},
+    )
+    db.commit()
+    if not claimed.rowcount:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail='Connection was tested too recently; wait a few seconds and try again',
+        )
+
+
 # --- Sources ------------------------------------------------------------------
 
 @router.post('/sources', response_model=ImportSourceResponse, status_code=status.HTTP_201_CREATED)
@@ -317,12 +460,24 @@ def create_import_source(
     name = payload.name.strip()
     if not name:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='name is required')
+    credential = payload.credential
+    api_config = None
+    if payload.kind == 'api':
+        credential = credential.strip()
+        api_config = _validated_api_config(payload.auth_type, payload.api_config)
+        _require_header_safe('credential', credential, latin1=_credential_in_header(payload.auth_type, api_config))
+        # Never a verbatim header value (base64, JSON body, form or query).
+        _require_header_safe('auth_username', payload.auth_username.strip(), latin1=False)
+    elif payload.api_config is not None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='api_config applies to API connections only')
     auth_username = _validate_source_auth(
-        payload.kind, payload.auth_type, payload.auth_username.strip(), has_credential=bool(payload.credential),
+        payload.kind, payload.auth_type, payload.auth_username.strip(), has_credential=bool(credential),
     )
     if payload.allow_private_target:
-        if payload.kind != 'website':
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='allow_private_target applies to website connections only')
+        if payload.kind not in _PRIVATE_TARGET_KINDS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='allow_private_target applies to website and API connections only',
+            )
         _require_private_target_admin(user)
 
     source = ImportSource(
@@ -336,7 +491,8 @@ def create_import_source(
         # Write-only from here on: encrypted at rest, never logged, never in
         # any response schema. An empty credential (auth 'none') is stored
         # encrypted too, so the column stays uniform.
-        credential_encrypted=security.encrypt_import_credential(payload.credential or ''),
+        credential_encrypted=security.encrypt_import_credential(credential or ''),
+        api_config=api_config,
     )
     db.add(source)
     db.commit()
@@ -385,16 +541,57 @@ def update_import_source(
         connection_changed = True
     if payload.auth_username is not None:
         source.auth_username = payload.auth_username.strip()
+        if source.kind == 'api':
+            _require_header_safe('auth_username', source.auth_username, latin1=False)
+    credential = payload.credential
+    if credential and source.kind == 'api':
+        credential = credential.strip()
+        # The latin-1 rule depends on the final auth type and api_config:
+        # checked below, once both are known.
+        _require_header_safe('credential', credential, latin1=False)
+    scheme_changed = payload.auth_type is not None or payload.api_config is not None
     # Write-only update contract: omitted or empty credential keeps the
     # stored one.
-    if payload.credential:
-        source.credential_encrypted = security.encrypt_import_credential(payload.credential)
+    if credential:
+        source.credential_encrypted = security.encrypt_import_credential(credential)
         connection_changed = True
     elif payload.auth_type is not None and payload.auth_type == ImportAuthType.NONE:
         source.credential_encrypted = security.encrypt_import_credential('')
+    if source.kind == 'api':
+        # Re-validated on every update: a changed auth type needs its own
+        # sub-configuration even when api_config itself is not sent.
+        new_config = _validated_api_config(
+            source.auth_type, payload.api_config if payload.api_config is not None else source.api_config,
+        )
+        if _credential_in_header(source.auth_type, new_config):
+            if credential:
+                _require_header_safe('credential', credential)
+            elif scheme_changed:
+                # Switched to a header-borne scheme with the stored
+                # credential (an undecryptable one is reported by /test).
+                try:
+                    stored = security.decrypt_import_credential(source.credential_encrypted)
+                except ValueError:
+                    stored = ''
+                _require_header_safe('credential', stored)
+        if new_config != source.api_config:
+            # Like a changed base URL: the private-target release does not
+            # follow a retargeted OAuth token URL unless an admin makes the
+            # change.
+            if (
+                _oauth_token_url(new_config) != _oauth_token_url(source.api_config)
+                and source.allow_private_target and user.role != UserRole.ADMIN
+            ):
+                source.allow_private_target = False
+            source.api_config = new_config
+            connection_changed = True
+    elif payload.api_config is not None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='api_config applies to API connections only')
     if payload.allow_private_target is not None and payload.allow_private_target != source.allow_private_target:
-        if source.kind != 'website':
-            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='allow_private_target applies to website connections only')
+        if source.kind not in _PRIVATE_TARGET_KINDS:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='allow_private_target applies to website and API connections only',
+            )
         _require_private_target_admin(user)
         source.allow_private_target = payload.allow_private_target
         connection_changed = True
@@ -402,7 +599,7 @@ def update_import_source(
     # A credentialed scheme needs a credential on file: the one just sent,
     # or the stored one (an undecryptable stored one still counts as
     # present here -- /test is where that problem is reported).
-    if payload.credential or payload.auth_type is None:
+    if credential or payload.auth_type is None:
         has_credential = True  # unchanged scheme keeps whatever is on file; a rename never decrypts
     else:
         try:
@@ -448,30 +645,7 @@ def test_import_source(
 ) -> ImportSourceTestResponse:
     enforce_rate_limit(request)
     source = _get_owned_source(db, source_id, user)
-
-    now = datetime.now(timezone.utc)
-    # DB-backed cooldown: anchored on last_test_at (set by EVERY attempt), so
-    # the outbound-probe floor holds even when the Redis rate limiter above
-    # fails open during an outage. Claimed with a single guarded UPDATE (not
-    # read-check-then-write) so N parallel requests can never all pass the
-    # check before any of them commits -- exactly one claims the slot.
-    cooldown_cutoff = now - timedelta(seconds=settings.import_test_cooldown_seconds)
-    claimed = db.execute(
-        update(ImportSource)
-        .where(ImportSource.id == source.id)
-        .where(or_(ImportSource.last_test_at.is_(None), ImportSource.last_test_at < cooldown_cutoff))
-        .values(last_test_at=now),
-        # The ORM 'evaluate' synchronizer cannot compare the naive datetime
-        # on the loaded `source` against the aware cutoff (sqlite); the row
-        # is re-read after commit anyway.
-        execution_options={'synchronize_session': False},
-    )
-    db.commit()
-    if not claimed.rowcount:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail='Connection was tested too recently; wait a few seconds and try again',
-        )
+    _claim_test_slot(db, source)
 
     try:
         credential = security.decrypt_import_credential(source.credential_encrypted)
@@ -488,6 +662,15 @@ def test_import_source(
             detail='Too many concurrent connection tests; try again shortly',
         )
     try:
+        if source.kind == 'api':
+            ok, detail = _api_client(source, credential).test_connection()
+            if not ok:
+                return ImportSourceTestResponse(ok=False, detail=detail, server_kind=None)
+            source.server_kind = 'api'
+            source.api_base_path = ''
+            source.last_validated_at = datetime.now(timezone.utc)
+            db.commit()
+            return ImportSourceTestResponse(ok=True, detail=detail, server_kind='api')
         if source.kind == 'website':
             ok, detail = website.probe(
                 source.base_url,
@@ -527,6 +710,74 @@ def test_import_source(
     db.commit()
     label = 'Confluence Cloud' if server_kind == 'cloud' else 'Confluence Server/Data Center'
     return ImportSourceTestResponse(ok=True, detail=f'Connected ({label})', server_kind=server_kind)
+
+
+# Preview limits: one list page of at most 10 items, 3 records, 6 outbound
+# requests (login included) and a 45 s overall deadline.
+_PREVIEW_PAGE_SIZE = 10
+_PREVIEW_RECORDS = 3
+_PREVIEW_REQUEST_BUDGET = 6
+_PREVIEW_DEADLINE_SECONDS = 45.0
+
+
+@router.post('/sources/{source_id}/api-preview', response_model=ApiPreviewResponse)
+def preview_api_source(
+    source_id: str,
+    payload: ApiPreviewRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ApiPreviewResponse:
+    """Dry run of an API import configuration against the connection: the
+    first list page plus detail and conversion of the first records, with no
+    attachment calls. Never writes jobs; failures are ok=false (HTTP 200),
+    like /test. Shares /test's cooldown and probe semaphore."""
+    enforce_rate_limit(request)
+    source = _get_owned_source(db, source_id, user)
+    if source.kind != 'api':
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Preview is only available for API connections')
+    try:
+        connection = ApiConnectionConfig.model_validate(source.api_config or {})
+    except ValueError:  # pydantic's ValidationError
+        return ApiPreviewResponse(ok=False, detail='Stored api_config of the connection is invalid; save the connection again')
+    conflict = api_source.conflicting_auth_name(payload.api, connection, source.auth_type)
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f'{conflict!r} is the connection\'s own credential name and cannot be set in the import configuration',
+        )
+    _claim_test_slot(db, source)
+    try:
+        credential = security.decrypt_import_credential(source.credential_encrypted)
+    except ValueError:
+        return ApiPreviewResponse(
+            ok=False, detail='Stored credential can no longer be decrypted (SECRET_KEY changed?); the credential must be re-entered',
+        )
+    if not _probe_semaphore.acquire(timeout=float(settings.import_fetch_timeout_seconds)):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail='Too many concurrent connection tests; try again shortly',
+        )
+    try:
+        try:
+            client = _api_client(
+                source, credential, payload.api,
+                request_budget=_PREVIEW_REQUEST_BUDGET,
+                deadline=time.monotonic() + _PREVIEW_DEADLINE_SECONDS,
+                list_page_size_cap=_PREVIEW_PAGE_SIZE,
+            )
+        except ConfluenceError as exc:
+            return ApiPreviewResponse(ok=False, detail=str(exc))
+        result = api_source.run_preview(client, max_records=_PREVIEW_RECORDS)
+    finally:
+        _probe_semaphore.release()
+    return ApiPreviewResponse.model_validate(result)
+
+
+@router.get('/api-presets', response_model=ApiPresetListResponse)
+def list_api_presets(user: User = Depends(get_current_user)) -> ApiPresetListResponse:
+    """Static preset data for API connections (app/services/api_presets.py)."""
+    return ApiPresetListResponse(items=[ApiPresetResponse.model_validate(item) for item in api_presets.list_presets()])
 
 
 # --- Runs ---------------------------------------------------------------------
@@ -585,6 +836,13 @@ def _validated_run_options(
     if requested.webhook_connection_id:
         _validated_webhook_connection(db, user, requested.webhook_connection_id)
 
+    # options.api is the whole import configuration of an API source and
+    # meaningless for any other kind.
+    if source_kind == 'api' and requested.api is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='options.api is required for API connections')
+    if source_kind != 'api' and requested.api is not None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='options.api applies to API connections only')
+
     collection = None
     if requested.collection_id is not None:
         collection = db.get(Collection, requested.collection_id.strip())
@@ -610,7 +868,12 @@ def _validated_run_options(
         'collection_name': collection.name if collection is not None else None,
         # Linked documents are opt-in for websites: left out, a website
         # import follows none (Confluence keeps its attachments-on default).
-        'include_attachments': requested.include_attachments if source_kind != 'website' or 'include_attachments' in requested.model_fields_set else False,
+        # API imports follow their own attachments switch.
+        'include_attachments': (
+            requested.api.attachments.enabled if source_kind == 'api'
+            else requested.include_attachments if source_kind != 'website' or 'include_attachments' in requested.model_fields_set
+            else False
+        ),
         'ocr_attachments': requested.ocr_attachments,
         'ocr_profile_id': requested.ocr_profile_id,
         'folder': _sanitize_storage_path(requested.folder),
@@ -629,7 +892,53 @@ def _validated_run_options(
         # PATCH echoes the stored options) simply no longer resolves.
         entry = db.get(SourceCatalogEntry, requested.catalog_entry_id.strip())
         options['catalog_entry_id'] = entry.id if entry is not None else None
+    if source_kind == 'api':
+        # Nothing secret in it by construction (ApiEndpointConfig refuses
+        # secret-looking names); stored as sent.
+        options['api'] = requested.api.model_dump(mode='json')
     return collection, options
+
+
+def _require_api_identity_free(
+    db: Session, source_id: str, collection_id: str | None, scope_value: str, options: dict | None,
+) -> None:
+    """API imports of one connection and knowledge space share the record
+    state per record id: they may differ in their list request only, not in
+    how a record is read and versioned (import_tasks.api_record_identity).
+    `options` are the run/sync options ('api', 'include_attachments')."""
+    # Imported lazily: the API process otherwise never loads the worker.
+    from app.workers.import_tasks import api_identity_conflict_message, conflicting_api_sync
+
+    conflict = conflicting_api_sync(
+        db, source_id=source_id, collection_id=collection_id, scope_value=scope_value, options=options or {},
+    )
+    if conflict is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=api_identity_conflict_message(conflict))
+
+
+def _require_api_names_free(source: ImportSource, api: ApiEndpointConfig | None) -> None:
+    """At run time: options.api must not set the connection's own api-key
+    or token header name (it would shadow -- or leak -- the credential)."""
+    if api is None or source.kind != 'api':
+        return
+    try:
+        connection = ApiConnectionConfig.model_validate(source.api_config or {})
+    except ValueError:
+        return  # reported by /test and the worker
+    conflict = api_source.conflicting_auth_name(api, connection, source.auth_type)
+    if conflict is not None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f'{conflict!r} is the connection\'s own credential name and cannot be set in the import configuration',
+        )
+
+
+# Which scope types each connection kind accepts.
+_SCOPE_TYPES_BY_KIND: dict[str, tuple[str, ...]] = {
+    'confluence': ('space', 'page'),
+    'website': ('url',),
+    'api': ('api',),
+}
 
 
 def _website_start_url(source: ImportSource, raw: str) -> str:
@@ -652,11 +961,14 @@ def _website_start_url(source: ImportSource, raw: str) -> str:
     return start_url
 
 
-def _clamped_interval(interval_seconds: int | None) -> int:
+def _clamped_interval(interval_seconds: int | None, kind: str = 'confluence') -> int:
     # A client value can only raise the interval, never lower it below the
-    # configured floor (clamp-never-widen, like max_pages/max_depth).
-    return max(interval_seconds or settings.confluence_refresh_min_interval_seconds,
-               settings.confluence_refresh_min_interval_seconds)
+    # configured floor (clamp-never-widen, like max_pages/max_depth). API
+    # sources have a higher floor (a full enumeration per run).
+    floor = settings.confluence_refresh_min_interval_seconds
+    if kind == 'api':
+        floor = max(floor, settings.import_api_min_interval_seconds)
+    return max(interval_seconds or floor, floor)
 
 
 def _upsert_sync(
@@ -683,7 +995,7 @@ def _upsert_sync(
     if schedule is not None:
         sync.enabled = schedule.enabled
         if schedule.interval_seconds is not None or schedule.enabled:
-            sync.interval_seconds = _clamped_interval(schedule.interval_seconds or sync.interval_seconds)
+            sync.interval_seconds = _clamped_interval(schedule.interval_seconds or sync.interval_seconds, source.kind)
     db.flush()
     return sync
 
@@ -709,13 +1021,18 @@ def create_import_run(
         )
 
     collection, options = _validated_run_options(db, user, payload.options, source_kind=source.kind)
+    _require_api_names_free(source, payload.options.api)
 
-    if (payload.scope.type == 'url') != (source.kind == 'website'):
+    if payload.scope.type not in _SCOPE_TYPES_BY_KIND.get(source.kind, ()):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail='scope.type must be "url" for a website connection and "page" or "space" for Confluence',
+            detail='scope.type must be "page" or "space" for Confluence, "url" for a website and "api" for an API connection',
         )
-    if payload.scope.type == 'url':
+    if payload.scope.type == 'api':
+        # Always derived from the list request, whatever label the client sent.
+        scope_value = _api_scope_value(payload.options.api)
+        _require_api_identity_free(db, source.id, collection.id if collection is not None else None, scope_value, options)
+    elif payload.scope.type == 'url':
         scope_value = _website_start_url(source, payload.scope.value)
     elif payload.scope.type == 'page':
         scope_value = extract_page_id(payload.scope.value)
@@ -765,7 +1082,8 @@ def create_import_run(
     # Page/url scope seeds the frontier directly; space scope leaves it
     # empty -- run creation makes no outbound requests, so the worker
     # resolves the space homepage (resolve_space_root) on its first chunk
-    # when the frontier is empty and nothing has been discovered yet.
+    # when the frontier is empty and nothing has been discovered yet. An
+    # API scope starts empty too: the worker enumerates the list endpoint.
     frontier = [[scope_value, 0]] if payload.scope.type in ('page', 'url') else []
     run = ImportRun(
         source_id=source.id,
@@ -883,6 +1201,12 @@ def get_import_run(
 def _start_sync(db: Session, sync: ImportSync) -> ImportRun:
     from app.workers.refresh_tasks import start_sync_run
 
+    if sync.scope_type == 'api':
+        # Syncs saved before this check existed (the worker refuses such a
+        # run too, for the scheduler).
+        _require_api_identity_free(
+            db, sync.source_id, sync.collection_id, sync.scope_value, sync.options if isinstance(sync.options, dict) else {},
+        )
     try:
         run = start_sync_run(db, sync)
     except ValueError as exc:
@@ -902,7 +1226,7 @@ def sync_import_run(
     enforce_rate_limit(request)
     template = _get_visible_run(db, run_id, user)
     _require_run_control(db, template, user)
-    if template.kind not in ('confluence', 'website') or template.status in (ImportRunStatus.PENDING, ImportRunStatus.RUNNING):
+    if template.kind not in ('confluence', 'website', 'api') or template.status in (ImportRunStatus.PENDING, ImportRunStatus.RUNNING):
         raise HTTPException(status_code=409, detail='Only completed import runs can be synchronized')
     source = db.get(ImportSource, template.source_id) if template.source_id else None
     if source is None or source.owner_id != template.owner_id:
@@ -1000,17 +1324,29 @@ def update_import_sync(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail='The knowledge space of an import cannot be changed; create a new import instead',
             )
+        source_kind = sync.source.kind if sync.source is not None else 'confluence'
         _collection, options = _validated_run_options(
             db, user, payload.options.model_copy(update={'collection_id': sync.collection_id}),
-            source_kind=sync.source.kind if sync.source is not None else 'confluence',
+            source_kind=source_kind,
         )
+        if source_kind == 'api':
+            # The list request IS the import's identity (its scope): mapping,
+            # detail and attachments may change, the request may not.
+            if _api_scope_value(payload.options.api) != sync.scope_value:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail='Listen-Abfrage ändern = neue Quelle anlegen (the list request of an API import cannot be changed)',
+                )
+            _require_api_names_free(sync.source, payload.options.api)
+            _require_api_identity_free(db, sync.source_id, sync.collection_id, sync.scope_value, options)
         sync.options = sync_options(options)
+    kind = sync.source.kind if sync.source is not None else 'confluence'
     if payload.enabled is not None:
         sync.enabled = payload.enabled
     if payload.interval_seconds is not None:
-        sync.interval_seconds = _clamped_interval(payload.interval_seconds)
+        sync.interval_seconds = _clamped_interval(payload.interval_seconds, kind)
     if sync.enabled and sync.interval_seconds is None:
-        sync.interval_seconds = _clamped_interval(None)
+        sync.interval_seconds = _clamped_interval(None, kind)
     db.commit()
     return _sync_to_response(db, sync)
 
@@ -1087,6 +1423,14 @@ def withdraw_missing_page(
     source_runs = db.scalars(select(ImportRun).where(ImportRun.source_id == source.id)).all()
     if any(_aware_utc(item.created_at) > _aware_utc(run.created_at) and page_id in ((item.state or {}).get('visited') or {}) for item in source_runs):
         raise HTTPException(status_code=409, detail='Page was seen by a newer sync; synchronize again')
+    if run.scope_type == 'api':
+        # Imported lazily: the API process otherwise never loads the worker.
+        from app.workers.import_tasks import api_ids_delivered_elsewhere
+
+        if page_id in api_ids_delivered_elsewhere(db, run):
+            raise HTTPException(
+                status_code=409, detail='Record is still delivered by another API import of this connection; removal refused',
+            )
     jobs = db.scalars(select(Job).where(Job.import_run_id.in_([item.id for item in source_runs])).options(*_JOB_BLOB_DEFER_OPTIONS)).all()
     matching = [
         job for job in jobs

@@ -112,6 +112,8 @@ export const chat: Record<keyof typeof de, string> = {
   'sources.uploaded': 'Uploaded',
   'sources.mailOn': 'Received by email on {date}',
   'sources.mail': 'Received by email',
+  'sources.apiFetchedOn': 'API source · fetched on {date}',
+  'sources.api': 'API source',
   'sources.noCollection': 'no collection',
   'sources.page': 'p. {page}',
   'sources.pageRange': 'p. {start}–{end}',

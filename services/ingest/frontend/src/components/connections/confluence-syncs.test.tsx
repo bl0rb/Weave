@@ -45,3 +45,20 @@ it('explains an empty connection', () => {
   render(<ConfluenceSyncs sourceId="source-1" syncs={[]} onChanged={async () => {}} />);
   expect(screen.getByText('Über diese Verbindung ist noch kein Import eingerichtet.')).toBeTruthy();
 });
+
+it('adds API sources through the source form and shows their list endpoint instead of a Confluence edit link', () => {
+  const apiSync = sync({
+    source_name: 'Serviceware Knowledge', source_kind: 'api', scope_type: 'api', scope_value: 'POST /text/search #0123456789ab', root_page_title: 'Serviceware Knowledge',
+    options: { ...sync().options, include_attachments: true, api: { list: { request: { method: 'POST', path: '/text/search', query: { lang: 'de' } } }, detail: { request: { method: 'GET', path: '/text/{id}' } }, content_paths: ['fragments[*].content'] } },
+  });
+  render(<ConfluenceSyncs kind="api" sourceId="source-1" syncs={[apiSync]} onChanged={async () => {}} />);
+  expect(screen.getByRole('link', { name: /Quelle hinzufügen/ }).getAttribute('href')).toBe('/sources/new?kind=api&source=source-1');
+  expect(screen.getByText('Umfang: POST /text/search?lang=de · inkl. Anhänge')).toBeTruthy();
+  expect(screen.getByText('· Endpunkt: POST /text/search', { exact: false })).toBeTruthy();
+  expect(screen.queryByRole('link', { name: 'Serviceware Knowledge bearbeiten' })).toBeNull();
+});
+
+it('explains an empty API connection', () => {
+  render(<ConfluenceSyncs kind="api" sourceId="source-1" syncs={[]} onChanged={async () => {}} />);
+  expect(screen.getByText('Über diese Verbindung ist noch keine Quelle eingerichtet.')).toBeTruthy();
+});

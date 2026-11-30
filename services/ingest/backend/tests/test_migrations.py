@@ -1859,3 +1859,56 @@ def test_0064_memory_cards_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'memory_cards_enabled' in {column['name'] for column in inspect(engine).get_columns('collections')}
     engine.dispose()
+
+
+def test_0065_api_sources_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "api_sources.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0064_memory_cards')
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO users (id, username, email, role, is_active, created_at, updated_at) VALUES ('u1', 'owner', 'o@example.com', 'user', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
+        conn.execute(text(
+            "INSERT INTO import_sources (id, owner_id, name, base_url, server_kind, api_base_path, auth_type, auth_username, credential_encrypted, created_at, updated_at) "
+            "VALUES ('s1', 'u1', 'Wiki', 'https://wiki.example.com', 'cloud', '/wiki/api/v2', 'cloud_basic', 'a@example.com', 'enc', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ))
+    command.upgrade(cfg, '0065_api_sources')
+    columns = {column['name']: column for column in inspect(engine).get_columns('import_sources')}
+    assert columns['api_config']['nullable'] is True
+    assert getattr(columns['auth_type']['type'], 'length', None) == 32
+    with engine.begin() as conn:
+        # Existing connections keep their values and get no API config.
+        assert conn.execute(text("SELECT auth_type, api_config FROM import_sources WHERE id = 's1'")).one() == ('cloud_basic', None)
+        conn.execute(text(
+            "INSERT INTO import_sources (id, owner_id, name, kind, base_url, server_kind, api_base_path, auth_type, auth_username, credential_encrypted, api_config, created_at, updated_at) "
+            "VALUES ('s2', 'u1', 'API', 'api', 'https://api.example.com', '', '', 'oauth2_client', 'client', 'enc', '{\"preset\": null}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ))
+    # The downgrade refuses while any API connection is left: 'oauth2_client'
+    # would be truncated ...
+    with pytest.raises(RuntimeError, match='delete all API connections'):
+        command.downgrade(cfg, '0064_memory_cards')
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM import_sources WHERE id = 's2'"))
+        conn.execute(text(
+            "INSERT INTO import_sources (id, owner_id, name, kind, base_url, server_kind, api_base_path, auth_type, auth_username, credential_encrypted, api_config, created_at, updated_at) "
+            "VALUES ('s3', 'u1', 'API key', 'api', 'https://api.example.com', '', '', 'api_key', '', 'enc', '{\"preset\": null}', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ))
+    # ... and an 'api_key' (or 'token_login') connection fits 11 characters
+    # but is unknown to the previous release.
+    with pytest.raises(RuntimeError, match='delete all API connections'):
+        command.downgrade(cfg, '0064_memory_cards')
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM import_sources WHERE id = 's3'"))
+    # ... and reverses cleanly once no such connection is left.
+    command.downgrade(cfg, '0064_memory_cards')
+    columns = {column['name']: column for column in inspect(engine).get_columns('import_sources')}
+    assert 'api_config' not in columns
+    assert getattr(columns['auth_type']['type'], 'length', None) == 11
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT auth_type FROM import_sources WHERE id = 's1'")).scalar_one() == 'cloud_basic'
+    command.upgrade(cfg, 'head')
+    assert 'api_config' in {column['name'] for column in inspect(engine).get_columns('import_sources')}
+    engine.dispose()

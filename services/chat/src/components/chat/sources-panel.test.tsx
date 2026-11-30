@@ -50,6 +50,12 @@ describe('SourcesPanel', () => {
     expect(screen.getByText('Collection: ohne Collection · Relevanz 87 %')).toBeTruthy();
   });
 
+  it('shows the fetch date of an API record that has no link', () => {
+    render(<SourcesPanel sources={[makeSource({ page_start: null, page_end: null, source: 'Serviceware Knowledge', source_kind: 'api', fetched_at: '2026-11-03T12:00:00Z' })]} />);
+    expect(screen.queryByRole('link')).toBeNull();
+    expect(screen.getByText('API-Quelle · abgerufen am 3.11.2026')).toBeTruthy();
+  });
+
   it('marks a knowledge-space overview from the knowledge memory', () => {
     render(<SourcesPanel sources={[makeSource({ document_id: 'collection:personal', original_filename: 'Übersicht: Personal', page_start: null, page_end: null, memory_kind: 'collection' })]} />);
     expect(screen.getByText('Übersicht: Personal')).toBeTruthy();

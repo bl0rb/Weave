@@ -5,6 +5,8 @@ import { apiJson } from '@/lib/api';
 import { SourceForm } from './source-form';
 
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
+// The website / API setup dialogs gate the private-target release on the role.
+vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ user: { role: 'user' } }) }));
 const api = vi.mocked(apiJson);
 const space = { collection_id: 'area', name: 'Service', visibility: 'restricted', grants: [], can_manage: true };
 beforeEach(() => {
@@ -293,4 +295,201 @@ it('keeps adjusted catalog options when switching away and back, and imports the
   const body = JSON.parse(run?.[1]?.body as string);
   expect(body.scope).toEqual({ type: 'url', value: entry.start_url });
   expect(body.options.crawl_scope).toBe('page');
+});
+
+const sabioEndpoint = {
+  preset: 'serviceware_knowledge',
+  list: {
+    request: { method: 'POST', path: '/text/search', query: {}, body: { query: '*', fields: ['id', 'title'] }, headers: {} },
+    pagination: { type: 'offset', location: 'body', offset_param: 'start', size_param: 'limit', page_size: 100, total_path: 'data.total' },
+    items_path: 'data.result', id_path: 'id', title_path: 'title', version_path: null,
+  },
+  detail: { request: { method: 'GET', path: '/text/{id}', query: { mode: 'view' }, body: null, headers: {} }, skip_statuses: [403, 404, 410] },
+  record_path: 'data.result', title_path: 'title', content_paths: ['fragments[*].content'], content_format: 'html',
+  updated_path: null, tags_path: 'fragments[*].tags[*]', metadata: [{ key: 'language', path: 'branches[*].language' }], link_template: null, success_path: 'success',
+  attachments: { enabled: true, html_attribute: 'data-sabio-file-id', download: { method: 'POST', path: '/fm/resource/{id}', query: { download: 'true' } }, download_url_path: 'data.result.relativeUrl' },
+  max_items: null,
+};
+const sabioPreset = { id: 'serviceware_knowledge', label: 'Serviceware Knowledge (sabio)', description: null, docs_url: null, base_url_hint: null, auth_types: ['api_key'], default_auth_type: 'api_key', connection: {}, endpoint: sabioEndpoint };
+const apiSources = [
+  { id: 'wiki', name: 'Firmenwiki', kind: 'confluence', server_kind: 'server' },
+  { id: 'intra', name: 'Intranet', kind: 'website', base_url: 'https://intranet.example.com', server_kind: 'website', auth_type: 'none' },
+  { id: 'kb', name: 'Wissensdatenbank', kind: 'api', base_url: 'https://kb.example.com/sabio-web/services', server_kind: 'api', auth_type: 'api_key', api_config: { preset: 'serviceware_knowledge' } },
+  { id: 'crm', name: 'CRM', kind: 'api', base_url: 'https://crm.example.com/api', server_kind: 'api', auth_type: 'bearer', api_config: { preset: null } },
+];
+
+it('imports API records with the preset endpoint, previews them and sends the exact run body', async () => {
+  sessionStorage.clear();
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: apiSources };
+    if (path === '/api/v1/import/api-presets') return [sabioPreset];
+    if (path === '/api/v1/import/sources/kb/api-preview') return {
+      ok: true, detail: null, total: 1234, items_on_first_page: 10,
+      samples: [{ id: '42', title: 'Passwort zurücksetzen', version: '2026-10-01', source_url: null, markdown: '# Passwort zurücksetzen\n\nSo geht es.', metadata: { language: 'de' }, tags: ['Konto'], attachments: [{ id: 'f1', filename: 'anleitung.pdf', media_type: 'application/pdf' }], error: null }],
+    };
+    if (path === '/api/v1/import/runs') return { id: 'run-5', kind: 'api', status: 'pending', scope_type: 'api', scope_value: 'POST /text/search #0123456789ab' };
+    return normal(path, options);
+  });
+  render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="kb" />);
+  await screen.findByRole('option', { name: 'Standard – schnell' });
+  const connection = await screen.findByRole('combobox', { name: 'Deine API-Verbindung' }) as HTMLSelectElement;
+  expect(connection.value).toBe('kb');
+  // Only API connections are offered.
+  expect(screen.getByRole('option', { name: /CRM/ })).toBeTruthy();
+  expect(screen.queryByRole('option', { name: 'Firmenwiki' })).toBeNull();
+  expect(screen.queryByRole('option', { name: /Intranet/ })).toBeNull();
+  // The editor starts from the connection's preset.
+  expect((await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ }) as HTMLInputElement).value).toBe('/text/search');
+  expect((screen.getByRole('textbox', { name: /Pfad der Detailabfrage/ }) as HTMLInputElement).value).toBe('/text/{id}');
+  expect(screen.getByText(/Maximum laut API, Sabio: 100/)).toBeTruthy();
+  fireEvent.change(screen.getByRole('textbox', { name: /Link-Vorlage/ }), { target: { value: 'https://kb.example.com/text/{id}' } });
+  const expectedApi = { ...sabioEndpoint, link_template: 'https://kb.example.com/text/{id}' };
+
+  fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }));
+  const result = await screen.findByRole('region', { name: 'Vorschau der Datensätze' });
+  const preview = api.mock.calls.find(([path]) => path === '/api/v1/import/sources/kb/api-preview');
+  expect(preview?.[1]?.method).toBe('POST');
+  expect(JSON.parse(preview?.[1]?.body as string)).toEqual({ api: expectedApi });
+  expect(result.textContent).toContain('1234 Datensätze insgesamt');
+  expect(result.textContent).toContain('Passwort zurücksetzen');
+  expect(result.querySelector('pre')?.textContent).toBe('# Passwort zurücksetzen\n\nSo geht es.');
+  expect(result.textContent).toContain('language');
+  expect(result.textContent).toContain('Schlagwörter: Konto');
+  expect(result.textContent).toContain('anleitung.pdf (application/pdf)');
+
+  fireEvent.click(screen.getByRole('checkbox', { name: /Ich prüfe die Berechtigten/ }));
+  fireEvent.submit(screen.getByRole('button', { name: 'Import starten' }).closest('form')!);
+  await screen.findByRole('heading', { name: 'API-Import gestartet' });
+  const run = api.mock.calls.find(([path]) => path === '/api/v1/import/runs');
+  expect(JSON.parse(run?.[1]?.body as string)).toEqual({
+    source_id: 'kb',
+    scope: { type: 'api', value: 'POST /text/search' },
+    options: { collection_id: 'area', api: expectedApi, include_attachments: true, ocr_attachments: true, ocr_profile_id: 'ppocrv6_tiny_structurev3', auto_release: false },
+    sync: { enabled: true, interval_seconds: 86400 },
+  });
+});
+
+it('validates the endpoint JSON on blur, keeps the import blocked while it is wrong and applies a valid edit to the fields', async () => {
+  sessionStorage.clear();
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: apiSources };
+    if (path === '/api/v1/import/api-presets') return [];
+    if (path === '/api/v1/import/runs') return { id: 'run-6', kind: 'api', status: 'pending', scope_type: 'api', scope_value: 'GET /articles #0123456789ab' };
+    return normal(path, options);
+  });
+  render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="crm" />);
+  await screen.findByRole('option', { name: 'Standard – schnell' });
+  // No preset: the generic default (with its required detail call) applies.
+  expect((await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ }) as HTMLInputElement).value).toBe('/items');
+  expect((screen.getByRole('textbox', { name: /Pfad der Detailabfrage/ }) as HTMLInputElement).value).toBe('/items/{id}');
+  fireEvent.click(screen.getByRole('checkbox', { name: /Ich prüfe die Berechtigten/ }));
+  const submit = screen.getByRole('button', { name: 'Import starten' }) as HTMLButtonElement;
+  expect(submit.disabled).toBe(false);
+
+  const json = screen.getByLabelText('Endpunkt-Konfiguration (JSON)') as HTMLTextAreaElement;
+  const config = JSON.parse(json.value);
+  fireEvent.change(json, { target: { value: '{"list":' } });
+  fireEvent.blur(json);
+  await screen.findByText(/Kein gültiges JSON/);
+  expect(submit.disabled).toBe(true);
+
+  fireEvent.change(json, { target: { value: JSON.stringify({ ...config, list: { ...config.list, request: { ...config.list.request, headers: { 'X-Api-Key': 'abc' } } } }) } });
+  fireEvent.blur(json);
+  await screen.findByText(/nach Zugangsdaten aussieht/);
+  expect(submit.disabled).toBe(true);
+
+  fireEvent.change(json, { target: { value: JSON.stringify({ ...config, detail: undefined }) } });
+  fireEvent.blur(json);
+  await screen.findByText(/gültige Detailabfrage/);
+
+  const edited = { ...config, list: { ...config.list, request: { ...config.list.request, path: '/articles' } }, detail: { request: { method: 'GET', path: '/articles/{id}' } }, content_paths: ['body', 'summary'] };
+  fireEvent.change(json, { target: { value: JSON.stringify(edited) } });
+  fireEvent.blur(json);
+  await waitFor(() => expect((screen.getByRole('textbox', { name: /Pfad der Listenabfrage/ }) as HTMLInputElement).value).toBe('/articles'));
+  expect((screen.getByRole('textbox', { name: /Pfade zum Inhalt/ }) as HTMLTextAreaElement).value).toBe('body\nsummary');
+  expect(submit.disabled).toBe(false);
+  fireEvent.submit(submit.closest('form')!);
+  await screen.findByRole('heading', { name: 'API-Import gestartet' });
+  const run = api.mock.calls.find(([path]) => path === '/api/v1/import/runs');
+  const body = JSON.parse(run?.[1]?.body as string);
+  expect(body.scope).toEqual({ type: 'api', value: 'GET /articles' });
+  expect(body.options.api).toEqual(edited);
+  expect(body.options).toMatchObject({ include_attachments: false, ocr_attachments: false });
+});
+
+it('blocks preview and import while enabled attachments have no source or download method, pointing to the JSON editor', async () => {
+  sessionStorage.clear();
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: apiSources };
+    if (path === '/api/v1/import/api-presets') return [];
+    return normal(path, options);
+  });
+  render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="crm" />);
+  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ });
+  fireEvent.click(screen.getByRole('checkbox', { name: /Ich prüfe die Berechtigten/ }));
+  const submit = screen.getByRole('button', { name: 'Import starten' }) as HTMLButtonElement;
+  const preview = screen.getByRole('button', { name: 'Vorschau' }) as HTMLButtonElement;
+  expect(submit.disabled).toBe(false);
+
+  // The generic config has no attachment source: ticking the box alone cannot work.
+  fireEvent.click(screen.getByRole('checkbox', { name: /Anhänge und referenzierte Dateien/ }));
+  expect(screen.getByRole('alert').textContent).toContain('„JSON bearbeiten“');
+  expect(submit.disabled).toBe(true);
+  expect(preview.disabled).toBe(true);
+
+  const json = screen.getByLabelText('Endpunkt-Konfiguration (JSON)') as HTMLTextAreaElement;
+  const config = JSON.parse(json.value);
+  fireEvent.change(json, { target: { value: JSON.stringify({ ...config, attachments: { enabled: true, items_path: 'files[*]' } }) } });
+  fireEvent.blur(json);
+  await waitFor(() => expect(screen.getAllByText(/Für Anhänge fehlt noch/).length).toBeGreaterThan(0));
+  expect(submit.disabled).toBe(true);
+
+  fireEvent.change(json, { target: { value: JSON.stringify({ ...config, attachments: { enabled: true, items_path: 'files[*]', url_path: 'url' } }) } });
+  fireEvent.blur(json);
+  await waitFor(() => expect(screen.queryByText(/Für Anhänge fehlt noch/)).toBeNull());
+  expect(submit.disabled).toBe(false);
+  expect(preview.disabled).toBe(false);
+});
+
+it('drops the preview of the previous connection when another API connection is chosen', async () => {
+  sessionStorage.clear();
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: apiSources };
+    if (path === '/api/v1/import/api-presets') return [sabioPreset];
+    if (path === '/api/v1/import/sources/kb/api-preview') return {
+      ok: true, detail: null, total: 1, items_on_first_page: 1,
+      samples: [{ id: '42', title: 'Passwort zurücksetzen', version: null, source_url: null, markdown: '# Passwort', metadata: {}, tags: [], attachments: [], error: null }],
+    };
+    return normal(path, options);
+  });
+  render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="kb" />);
+  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ });
+  fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }));
+  await screen.findByRole('region', { name: 'Vorschau der Datensätze' });
+
+  fireEvent.change(screen.getByRole('combobox', { name: 'Deine API-Verbindung' }), { target: { value: 'crm' } });
+  await waitFor(() => expect((screen.getByRole('textbox', { name: /Pfad der Listenabfrage/ }) as HTMLInputElement).value).toBe('/items'));
+  expect(screen.queryByRole('region', { name: 'Vorschau der Datensätze' })).toBeNull();
+  expect(screen.queryByText('Passwort zurücksetzen')).toBeNull();
+});
+
+it('starts the API setup right away when API is chosen without an API connection', async () => {
+  sessionStorage.clear();
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: [apiSources[0], apiSources[1]] };
+    if (path === '/api/v1/import/api-presets') return [sabioPreset];
+    return normal(path, options);
+  });
+  render(<SourceForm initialCollection="area" />);
+  await screen.findByRole('option', { name: 'Standard – schnell' });
+  fireEvent.click(screen.getByRole('radio', { name: /API \/ Schnittstelle/ }));
+  await screen.findByRole('heading', { name: 'API-Verbindung hinzufügen' });
+  expect(screen.getByText(/noch keine API-Verbindung/)).toBeTruthy();
 });

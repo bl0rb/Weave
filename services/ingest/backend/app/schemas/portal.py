@@ -19,7 +19,9 @@ class PortalReleaseSummary(BaseModel):
     released_by: str | None = None
 
 
-SourceKind = Literal['upload', 'confluence', 'mail', 'unknown']
+# 'website' / 'api': imports from those connection kinds (the 'confluence'
+# document filter still means "any import").
+SourceKind = Literal['upload', 'confluence', 'website', 'api', 'mail', 'unknown']
 
 
 class PortalDocumentSource(BaseModel):

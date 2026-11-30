@@ -64,6 +64,9 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
 - **[integrations/mail-ingestion.md](integrations/mail-ingestion.md)** — wie
   Dokumente per Mail hereinkommen und warum die frühere separate Mail-API
   entfernt wurde.
+- **[integrations/serviceware-knowledge.md](integrations/serviceware-knowledge.md)** —
+  Texte aus Serviceware Knowledge (sabio) als API-Quelle importieren: API-Schlüssel
+  und Rechte, Vorlage, Filter, Anhänge, Änderungserkennung und offene Punkte.
 - **[integrations/vscode-mcp-sso.md](integrations/vscode-mcp-sso.md)** — VS Code
   und Claude Code per SSO (Entra ID oder Keycloak, OAuth mit PKCE) mit Weave-MCP verbinden.
 - **[plan-skalierung-datenbank.md](plan-skalierung-datenbank.md)** — wie Weave

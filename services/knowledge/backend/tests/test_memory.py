@@ -85,6 +85,15 @@ def test_extractive_summary_uses_title_type_first_paragraph_and_headings():
     assert summary.generator == 'extractive'
 
 
+@pytest.mark.parametrize(('source_kind', 'expected'), [
+    ('confluence', 'Wiki-Seite'), ('mail', 'E-Mail'), ('website', 'Webseite'), ('api', 'Datensatz'),
+    ('upload', 'Dokument'),
+])
+def test_document_type_follows_the_source_kind_before_the_file_name(source_kind, expected):
+    document = Document(original_filename='datensatz-42', frontmatter={'source_kind': source_kind})
+    assert memory._document_type(document) == expected
+
+
 # --- triggers and debounce ---------------------------------------------------
 
 

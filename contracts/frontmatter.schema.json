@@ -95,13 +95,14 @@
         "upload",
         "confluence",
         "website",
+        "api",
         "mail"
       ],
       "description": "Herkunft des Dokuments; von Weave-Ingest aus den eigenen Datensätzen gesetzt, nicht aus dem editierbaren YAML"
     },
     "source_url": {
       "type": "string",
-      "description": "Exakter Link auf die Quelle (bei Confluence die Seite, bei Website-Importen die abgerufene Seite); nur http(s)"
+      "description": "Exakter Link auf die Quelle (bei Confluence die Seite, bei Website-Importen die abgerufene Seite, bei API-Quellen der konfigurierte Link auf den Datensatz, falls vorhanden); nur http(s)"
     },
     "team": {
       "type": "string",
@@ -163,11 +164,23 @@
     "fetched_at": {
       "type": "string",
       "format": "date-time",
-      "description": "Abrufstand: Zeitpunkt des Seitenabrufs im Format ISO-8601 (UTC); von Weave-Ingest aus den Importdaten gesetzt (Website-Import)"
+      "description": "Abrufstand: Zeitpunkt des Seiten- bzw. Datensatzabrufs im Format ISO-8601 (UTC); von Weave-Ingest aus den Importdaten gesetzt (Website-Import, API-Quelle)"
+    },
+    "api_source": {
+      "type": "string",
+      "description": "Name der API-Verbindung, aus der der Datensatz stammt (API-Quelle)"
+    },
+    "external_id": {
+      "type": "string",
+      "description": "Kennung des Datensatzes im Quellsystem (API-Quelle)"
+    },
+    "external_version": {
+      "type": "string",
+      "description": "Versions- bzw. Änderungsstand des Datensatzes im Quellsystem, wie von der API geliefert (API-Quelle, optional)"
     },
     "content_hash": {
       "type": "integer",
-      "description": "Hash des extrahierten Seiteninhalts, dient der Änderungserkennung bei der Aktualisierung (Website-Import)"
+      "description": "Hash des extrahierten Seiten- bzw. Datensatzinhalts, dient der Änderungserkennung bei der Aktualisierung (Website-Import, API-Quelle)"
     },
     "review_due": {
       "type": "string",

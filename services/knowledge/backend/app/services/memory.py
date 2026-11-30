@@ -286,7 +286,7 @@ _EXTENSION_TYPES = {
     '.eml': 'E-Mail', '.msg': 'E-Mail', '.md': 'Textdokument', '.txt': 'Textdokument',
     '.html': 'Webseite', '.htm': 'Webseite',
 }
-_SOURCE_KIND_TYPES = {'mail': 'E-Mail', 'confluence': 'Wiki-Seite'}
+_SOURCE_KIND_TYPES = {'mail': 'E-Mail', 'confluence': 'Wiki-Seite', 'website': 'Webseite', 'api': 'Datensatz'}
 
 
 def _body(document: Document) -> str:

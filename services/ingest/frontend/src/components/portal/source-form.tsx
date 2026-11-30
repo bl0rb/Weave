@@ -2,30 +2,35 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { ArrowRight, BookOpenText, CheckCheck, Clock3, FileUp, Globe, Link2, Plus } from 'lucide-react';
+import { ArrowRight, BookOpenText, Braces, CheckCheck, Clock3, FileUp, Globe, Link2, Plus } from 'lucide-react';
 import { apiJson } from '@/lib/api';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { jsonBody, loadWritableSpaces, portalError, type KnowledgeSpace } from '@/lib/portal';
 import { accessSummary } from '@/lib/access-summary';
-import { hostOf, originOf, refreshIntervalOptions, sourceKind, type CrawlScope, type ImportSource, type ImportRun, type ImportSourceTestResponse } from '@/lib/imports';
+import { hostOf, originOf, refreshIntervalOptions, sourceKind, type ApiEndpointConfig, type ApiPreset, type CrawlScope, type ImportSource, type ImportRun, type ImportSourceTestResponse } from '@/lib/imports';
+import { attachmentsProblem, initialEndpointConfig, loadApiPresets } from '@/lib/api-sources';
 import { loadSourceCatalog, type SourceCatalogEntry } from '@/lib/source-catalog';
 import { useImportSourceTest } from '@/lib/use-import-source-test';
 import { portalProfiles, type PortalProfile, type ProcessingProfile } from '@/lib/portal-profiles';
 import { ConfluenceSetupDialog } from '@/components/connections/confluence-setup-dialog';
 import { WebsiteSetupDialog } from '@/components/connections/website-setup-dialog';
+import { ApiSetupDialog } from '@/components/connections/api-setup-dialog';
 import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { EmptyState, Notice, PortalPage, RequiredMark } from './shared';
+import { ApiEndpointEditor, ApiPreview } from './api-endpoint-editor';
 
 type UploadResult = { name: string; id?: string; ok: boolean; message: string };
 
-/** files: upload · confluence: Confluence page/space · website: a website / intranet start page · catalog: a curated catalog entry. */
-export type SourceFormKind = 'files' | 'confluence' | 'website' | 'catalog';
+/** files: upload · confluence: Confluence page/space · website: a website / intranet start page · catalog: a curated catalog entry · api: records of a REST/JSON API. */
+export type SourceFormKind = 'files' | 'confluence' | 'website' | 'catalog' | 'api';
 
 const SOURCE_DRAFT_KEY = 'weave-source-form-draft';
 type SourceDraft = {
   collectionId: string; kind: SourceFormKind; sourceId: string; scopeType?: 'page' | 'space'; pageUrl: string; automatic: boolean; confirmedAccess: boolean; profileId: string;
   startUrl?: string; crawlScope?: CrawlScope; linkedDocuments?: boolean; legalSource?: boolean; refreshInterval?: number; catalogEntryId?: string;
+  // API: the edited endpoint config and the connection it was edited for.
+  apiConfig?: ApiEndpointConfig | null; apiConfigFor?: string; ocrAttachments?: boolean;
 };
 const CRAWL_SCOPES: CrawlScope[] = ['page', 'prefix', 'host'];
 
@@ -62,9 +67,18 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const [catalogError, setCatalogError] = useState('');
   const [catalogEntryId, setCatalogEntryId] = useState(() => initialCatalogEntryId || readDraft()?.catalogEntryId || '');
   const [websiteSetupOpen, setWebsiteSetupOpen] = useState(false);
+  // --- API state: the endpoint config starts from the connection's preset and is kept per connection ---
+  const [apiSetupOpen, setApiSetupOpen] = useState(false);
+  const [apiPresets, setApiPresets] = useState<ApiPreset[] | null>(null);
+  const [apiPresetError, setApiPresetError] = useState('');
+  const [apiConfig, setApiConfig] = useState<ApiEndpointConfig | null>(() => readDraft()?.apiConfig ?? null);
+  const [apiConfigFor, setApiConfigFor] = useState(() => readDraft()?.apiConfigFor || '');
+  const [apiValid, setApiValid] = useState(true);
+  const [ocrAttachments, setOcrAttachments] = useState(() => readDraft()?.ocrAttachments ?? true);
   const catalogEntry = catalogEntries?.find(entry => entry.id === catalogEntryId);
   const websiteSources = sources.filter(source => sourceKind(source) === 'website');
   const confluenceSources = sources.filter(source => sourceKind(source) === 'confluence');
+  const apiSources = sources.filter(source => sourceKind(source) === 'api');
   // The catalog entry's origin (scheme, host, port -- what the backend binds a run to) decides the
   // connection; one is created on the fly when none exists yet.
   const catalogSource = catalogEntry ? websiteSources.find(source => originOf(source.base_url) === originOf(catalogEntry.start_url)) : undefined;
@@ -117,7 +131,14 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const { test: testSource, testingId, cooldownSecondsFor } = useImportSourceTest();
   const [testMessage, setTestMessage] = useState('');
   // Only a connection of the chosen kind counts: sourceId survives switching between Confluence and Website.
-  const selectedSource = (kind === 'website' ? websiteSources : confluenceSources).find(source => source.id === sourceId);
+  const selectedSource = (kind === 'website' ? websiteSources : kind === 'api' ? apiSources : confluenceSources).find(source => source.id === sourceId);
+  // The edited config while it belongs to the selected connection, otherwise that connection's preset default.
+  const apiEndpoint = kind !== 'api' || !selectedSource ? null
+    : apiConfig && apiConfigFor === selectedSource.id ? apiConfig
+      : apiPresets ? initialEndpointConfig(selectedSource, apiPresets) : null;
+  const apiAttachments = Boolean(apiEndpoint?.attachments?.enabled);
+  // Checked on the current config, so a restored draft is caught as well.
+  const apiUsable = apiValid && !attachmentsProblem(apiEndpoint);
   // The backend refuses import runs until the connection has been tested once.
   const untested = Boolean(selectedSource) && !selectedSource?.server_kind;
   const testCooldown = selectedSource ? cooldownSecondsFor(selectedSource.id) : 0;
@@ -139,8 +160,8 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const completed = !saving && (results.length > 0 || run !== null);
   const completedHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
-    sessionStorage.setItem(SOURCE_DRAFT_KEY, JSON.stringify({ collectionId, kind, sourceId, scopeType, pageUrl, automatic, confirmedAccess, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId } satisfies SourceDraft));
-  }, [collectionId, kind, sourceId, scopeType, pageUrl, automatic, confirmedAccess, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId]);
+    sessionStorage.setItem(SOURCE_DRAFT_KEY, JSON.stringify({ collectionId, kind, sourceId, scopeType, pageUrl, automatic, confirmedAccess, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId, apiConfig, apiConfigFor, ocrAttachments } satisfies SourceDraft));
+  }, [collectionId, kind, sourceId, scopeType, pageUrl, automatic, confirmedAccess, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId, apiConfig, apiConfigFor, ocrAttachments]);
   // A chosen catalog entry prefills scope and options once; the person may still change them, and
   // neither reloading the catalog nor a restored catalog draft overwrites those changes.
   const [prefilledEntryId, setPrefilledEntryId] = useState(() => {
@@ -166,7 +187,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
       setSpaces(await loadWritableSpaces());
     } catch (err) { setError(portalError(err, locale)); }
   }, [locale]);
-  const loadSources = useCallback(async (offerSetupFor: 'confluence' | 'website' | null = 'confluence') => {
+  const loadSources = useCallback(async (offerSetupFor: 'confluence' | 'website' | 'api' | null = 'confluence') => {
     setSourceError('');
     try {
       const data = await apiJson<{ items: ImportSource[] }>('/api/v1/import/sources');
@@ -174,10 +195,16 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
       const ofKind = data.items.filter(source => sourceKind(source) === offerSetupFor);
       if (offerSetupFor && !ofKind.length && !setupOffered.current) {
         setupOffered.current = true;
-        if (offerSetupFor === 'confluence') setSetupOpen(true); else setWebsiteSetupOpen(true);
+        if (offerSetupFor === 'confluence') setSetupOpen(true); else if (offerSetupFor === 'api') setApiSetupOpen(true); else setWebsiteSetupOpen(true);
       }
     }
     catch (err) { setSourceError(portalError(err, locale)); }
+  }, [locale]);
+  // Without presets the generic default applies; the failure is shown, not hidden.
+  const loadPresets = useCallback(async () => {
+    setApiPresetError('');
+    try { setApiPresets(await loadApiPresets()); }
+    catch (err) { setApiPresets([]); setApiPresetError(portalError(err, locale)); }
   }, [locale]);
   const loadCatalog = useCallback(async () => {
     setCatalogError('');
@@ -203,7 +230,8 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     if (kind === 'confluence') void loadSources('confluence');
     else if (kind === 'website') void loadSources('website');
     else if (kind === 'catalog') { void loadSources(null); void loadCatalog(); }
-  }, [kind, loadSources, loadCatalog]);
+    else if (kind === 'api') { void loadSources('api'); void loadPresets(); }
+  }, [kind, loadSources, loadCatalog, loadPresets]);
   const selected = spaces?.find(space => space.collection_id === collectionId);
   const websiteKind = kind === 'website' || kind === 'catalog';
 
@@ -260,6 +288,20 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
           sync: { enabled: automatic, interval_seconds: 86400 },
         }));
         setRun(created);
+      } else if (kind === 'api') {
+        const source = apiSources.find(entry => entry.id === sourceId);
+        if (!source || !apiEndpoint) throw new Error(t('portal.sourceForm.chooseConnection'));
+        const created = await apiJson<ImportRun>('/api/v1/import/runs', jsonBody({
+          source_id: source.id,
+          // The server derives the stored scope from the full list request; this label only has to name it.
+          scope: { type: 'api', value: `${apiEndpoint.list.request.method} ${apiEndpoint.list.request.path}` },
+          options: {
+            collection_id: collectionId, api: apiEndpoint, include_attachments: apiAttachments, ocr_attachments: apiAttachments && ocrAttachments,
+            ocr_profile_id: selectedProfile.value, auto_release: autoRelease,
+          },
+          sync: { enabled: refreshInterval > 0, interval_seconds: refreshInterval > 0 ? refreshInterval : null },
+        }));
+        setRun(created);
       } else {
         // Website / catalog: the page scope, linked documents, legal-status extraction and the
         // refresh cadence are saved with the import as one configuration (ImportSync).
@@ -282,6 +324,22 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     } catch (err) { setError(portalError(err, locale)); }
     finally { setSaving(false); setProgress(''); }
   }
+  const apiFields = <div className="portal-form">
+    {sourceError && <Notice error action={() => loadSources('api')}>{sourceError}</Notice>}
+    {sourcesLoaded && !apiSources.length && <p className="portal-field-hint">{t('portal.sourceForm.noApiConnectionHint')}</p>}
+    <label>{t('portal.sourceForm.apiConnectionLabel')}<RequiredMark /><select required value={sourceId} onChange={event => { setSourceId(event.target.value); setTestMessage(''); setApiValid(true); }}><option value="">{t('portal.sourceForm.chooseConnection')}</option>{apiSources.map(source => <option key={source.id} value={source.id}>{source.name} · {hostOf(source.base_url)}</option>)}</select></label>
+    {untested && <p className="portal-field-hint" role="status">{t('portal.sourceForm.untestedHint')} <button type="button" className="portal-inline-link" disabled={testingId !== null || testCooldown > 0} onClick={() => void testSelected()}>{testingId !== null ? t('portal.connections.confluence.testing') : testCooldown > 0 ? t('portal.connections.confluence.testWithCooldown', { seconds: testCooldown }) : t('portal.connections.confluence.test')}</button>{testMessage && <> {testMessage}</>}</p>}
+    <div className="flex flex-wrap gap-x-6"><button type="button" className="portal-inline-link" onClick={() => setApiSetupOpen(true)}><Plus size={14} />{t('portal.sourceForm.setupApiConnectionButton')}</button><Link className="portal-inline-link" href="/connections?tab=apis">{t('portal.sourceForm.setupConnectionLink')} <ArrowRight size={14} /></Link></div>
+    {apiPresetError && <p className="portal-field-hint" role="status">{t('portal.sourceForm.apiPresetsFailed', { detail: apiPresetError })}</p>}
+    {selectedSource && (apiEndpoint ? <>
+      <ApiEndpointEditor key={selectedSource.id} value={apiEndpoint} onChange={next => { setApiConfig(next); setApiConfigFor(selectedSource.id); }} onValidityChange={setApiValid} />
+      <ApiPreview key={`preview-${selectedSource.id}`} sourceId={selectedSource.id} config={apiEndpoint} disabled={!apiUsable} />
+    </> : <p className="portal-field-hint" role="status">{t('portal.sourceForm.apiPresetsLoading')}</p>)}
+    {apiAttachments && <label className="portal-choice"><input type="checkbox" checked={ocrAttachments} onChange={event => setOcrAttachments(event.target.checked)} />{t('portal.sourceForm.apiOcrAttachmentsLabel')}</label>}
+    <label>{t('portal.sourceForm.refreshLabel')}<select value={refreshInterval} onChange={event => setRefreshInterval(Number(event.target.value))}><option value={0}>{t('portal.sourceForm.refreshManual')}</option>{intervalOptions.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select></label><p className="portal-field-hint">{t('portal.sourceForm.apiRefreshHint')}</p>
+    <label className="portal-choice"><input type="checkbox" checked={autoRelease} onChange={event => setAutoRelease(event.target.checked)} />{t('portal.sourceForm.autoReleaseLabel')}</label><p className="portal-field-hint">{t('portal.sourceForm.autoReleaseHint')}</p>
+    <label className="portal-choice portal-access-confirm"><input required type="checkbox" checked={confirmedAccess} onChange={event => setConfirmedAccess(event.target.checked)} />{t('portal.sourceForm.confirmAccessApiLabel')}</label>
+  </div>;
   return <PortalPage title={t('portal.sourceForm.title')} description={t('portal.sourceForm.description')} eyebrow={null}>
     {error && <Notice error>{error}</Notice>}
     {spaces === null && !error && <Notice>{t('portal.spaces.loading')}</Notice>}
@@ -290,9 +348,9 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
       <fieldset disabled={saving || Boolean(run)}><legend><span className="portal-step">01</span> {t('portal.sourceForm.step1Legend')}</legend><label>{t('portal.sourceForm.spaceSelectLabel')}<RequiredMark /><select required value={collectionId} onChange={event => setCollectionId(event.target.value)}><option value="">{t('portal.sourceForm.pleaseSelect')}</option>{spaces?.map(space => <option key={space.collection_id} value={space.collection_id}>{space.name}</option>)}</select></label><Link className="portal-inline-link" href="/knowledge/new"><Plus size={14} />{t('portal.sourceForm.newSpaceLink')}</Link>
         {selected && <p className="portal-field-hint">{t('portal.spaces.authorizedLabel')} {accessSummary(selected, locale)}.</p>}
       </fieldset>
-      <fieldset disabled={saving || Boolean(run)}><legend><span className="portal-step">02</span> {t('portal.sourceForm.step2Legend')}</legend><div className="portal-source-types"><label className={kind === 'files' ? 'selected' : ''}><input type="radio" name="kind" value="files" checked={kind === 'files'} onChange={() => setKind('files')} /><FileUp size={23} /><span><strong>{t('portal.sourceForm.filesOption')}</strong><small>{t('portal.sourceForm.filesHint')}</small></span></label><label className={kind === 'confluence' ? 'selected' : ''}><input type="radio" name="kind" value="confluence" checked={kind === 'confluence'} onChange={() => setKind('confluence')} /><Globe size={23} /><span><strong>{t('portal.sourceForm.confluenceOption')}</strong><small>{t('portal.sourceForm.confluenceHint')}</small></span></label><label className={kind === 'website' ? 'selected' : ''}><input type="radio" name="kind" value="website" checked={kind === 'website'} onChange={() => setKind('website')} /><Link2 size={23} /><span><strong>{t('portal.sourceForm.websiteOption')}</strong><small>{t('portal.sourceForm.websiteHint')}</small></span></label><label className={kind === 'catalog' ? 'selected' : ''}><input type="radio" name="kind" value="catalog" checked={kind === 'catalog'} onChange={() => setKind('catalog')} /><BookOpenText size={23} /><span><strong>{t('portal.sourceForm.catalogOption')}</strong><small>{t('portal.sourceForm.catalogHint')}</small></span></label></div>
+      <fieldset disabled={saving || Boolean(run)}><legend><span className="portal-step">02</span> {t('portal.sourceForm.step2Legend')}</legend><div className="portal-source-types"><label className={kind === 'files' ? 'selected' : ''}><input type="radio" name="kind" value="files" checked={kind === 'files'} onChange={() => setKind('files')} /><FileUp size={23} /><span><strong>{t('portal.sourceForm.filesOption')}</strong><small>{t('portal.sourceForm.filesHint')}</small></span></label><label className={kind === 'confluence' ? 'selected' : ''}><input type="radio" name="kind" value="confluence" checked={kind === 'confluence'} onChange={() => setKind('confluence')} /><Globe size={23} /><span><strong>{t('portal.sourceForm.confluenceOption')}</strong><small>{t('portal.sourceForm.confluenceHint')}</small></span></label><label className={kind === 'website' ? 'selected' : ''}><input type="radio" name="kind" value="website" checked={kind === 'website'} onChange={() => setKind('website')} /><Link2 size={23} /><span><strong>{t('portal.sourceForm.websiteOption')}</strong><small>{t('portal.sourceForm.websiteHint')}</small></span></label><label className={kind === 'catalog' ? 'selected' : ''}><input type="radio" name="kind" value="catalog" checked={kind === 'catalog'} onChange={() => setKind('catalog')} /><BookOpenText size={23} /><span><strong>{t('portal.sourceForm.catalogOption')}</strong><small>{t('portal.sourceForm.catalogHint')}</small></span></label><label className={kind === 'api' ? 'selected' : ''}><input type="radio" name="kind" value="api" checked={kind === 'api'} onChange={() => setKind('api')} /><Braces size={23} /><span><strong>{t('portal.sourceForm.apiOption')}</strong><small>{t('portal.sourceForm.apiHint')}</small></span></label></div>
         {kind === 'files' ? <><label className="portal-upload">{t('portal.sourceForm.chooseFiles')}<RequiredMark /><input type="file" multiple required accept=".pdf,.docx,.pptx,.xlsx,.xls,.png,.jpg,.jpeg,.eml,.md,.xml,.vtt" onChange={event => setFiles(Array.from(event.target.files || []))} /><span>{files.length ? t('portal.sourceForm.filesSelectedCount', { count: files.length }) : t('portal.sourceForm.filesPlaceholder')}</span><span>{t('portal.sourceForm.emailAttachmentsHint')}</span></label>
-          {hasTranscripts && <div className="portal-form"><label>{t('portal.sourceForm.transcriptInstructionsLabel')}<textarea rows={4} maxLength={4000} value={transcriptInstructions} placeholder={t('portal.sourceForm.transcriptInstructionsPlaceholder')} onChange={event => setTranscriptInstructions(event.target.value)} /></label><p className="portal-field-hint">{t('portal.sourceForm.transcriptInstructionsHint')}</p></div>}</> : websiteKind ? <div className="portal-form">
+          {hasTranscripts && <div className="portal-form"><label>{t('portal.sourceForm.transcriptInstructionsLabel')}<textarea rows={4} maxLength={4000} value={transcriptInstructions} placeholder={t('portal.sourceForm.transcriptInstructionsPlaceholder')} onChange={event => setTranscriptInstructions(event.target.value)} /></label><p className="portal-field-hint">{t('portal.sourceForm.transcriptInstructionsHint')}</p></div>}</> : kind === 'api' ? apiFields : websiteKind ? <div className="portal-form">
           {sourceError && <Notice error action={() => loadSources(kind === 'website' ? 'website' : null)}>{sourceError}</Notice>}
           {kind === 'catalog' ? <>
             {catalogError && <Notice error action={loadCatalog}>{catalogError}</Notice>}
@@ -350,10 +408,10 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
             </select>
           </label>
           <p id="profile-description" className="portal-field-hint">{selectedProfile?.description}</p>
-          <p id="profile-scope" className="portal-field-hint">{kind === 'confluence' ? t('portal.sourceForm.profileScopeConfluence') : websiteKind ? t('portal.sourceForm.profileScopeWebsite') : t('portal.sourceForm.profileScopeFiles')}</p>
+          <p id="profile-scope" className="portal-field-hint">{kind === 'confluence' ? t('portal.sourceForm.profileScopeConfluence') : kind === 'api' ? t('portal.sourceForm.profileScopeApi') : websiteKind ? t('portal.sourceForm.profileScopeWebsite') : t('portal.sourceForm.profileScopeFiles')}</p>
         </details>}
       </fieldset>
-      <div className="portal-source-summary"><ShieldNotice /><div className="portal-form-actions"><Button type="submit" disabled={saving || !selected || !selectedProfile || Boolean(run) || (kind === 'files' ? files.length === 0 : kind === 'catalog' ? !catalogEntry || !confirmedAccess : kind === 'website' ? !selectedSource || untested || !startUrl.trim() || !confirmedAccess : !selectedSource || untested || !pageUrl.trim() || !confirmedAccess)}>{saving ? t('common.starting') : kind === 'files' ? t('portal.sourceForm.uploadSubmit') : t('portal.sourceForm.importSubmit')}</Button><Link href={initialCollection ? `/knowledge/${encodeURIComponent(initialCollection)}` : '/knowledge'} className={buttonVariants({ variant: 'ghost' })}>{t('common.cancel')}</Link></div></div>
+      <div className="portal-source-summary"><ShieldNotice /><div className="portal-form-actions"><Button type="submit" disabled={saving || !selected || !selectedProfile || Boolean(run) || (kind === 'files' ? files.length === 0 : kind === 'catalog' ? !catalogEntry || !confirmedAccess : kind === 'api' ? !selectedSource || untested || !apiEndpoint || !apiUsable || !confirmedAccess : kind === 'website' ? !selectedSource || untested || !startUrl.trim() || !confirmedAccess : !selectedSource || untested || !pageUrl.trim() || !confirmedAccess)}>{saving ? t('common.starting') : kind === 'files' ? t('portal.sourceForm.uploadSubmit') : t('portal.sourceForm.importSubmit')}</Button><Link href={initialCollection ? `/knowledge/${encodeURIComponent(initialCollection)}` : '/knowledge'} className={buttonVariants({ variant: 'ghost' })}>{t('common.cancel')}</Link></div></div>
     </form>}
     {/* Outside the form above: the dialog has a form of its own. */}
     {setupOpen && <ConfluenceSetupDialog onClose={() => setSetupOpen(false)} onCreated={source => {
@@ -364,11 +422,15 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
       setSources(current => [...current, source]); setSourcesLoaded(true);
       setSourceId(source.id); setWebsiteSetupOpen(false);
     }} />}
+    {apiSetupOpen && <ApiSetupDialog onClose={() => setApiSetupOpen(false)} onCreated={source => {
+      setSources(current => [...current, source]); setSourcesLoaded(true);
+      setSourceId(source.id); setApiValid(true); setApiSetupOpen(false);
+    }} />}
     {progress && <Notice>{progress}</Notice>}
     {completed && <section className="portal-panel portal-form-panel max-w-[900px]" aria-labelledby="source-completed-title">
       <CheckCheck size={28} className="mb-4 text-emerald-700" aria-hidden="true" />
       <h2 id="source-completed-title" tabIndex={-1} ref={completedHeading}>
-        {run ? (websiteKind ? t('portal.sourceForm.websiteImportStartedHeading') : t('portal.sourceForm.importStartedHeading')) : results.every(result => result.ok) ? t('portal.sourceForm.uploadCompleteHeading') : results.some(result => result.ok) ? t('portal.sourceForm.uploadPartialHeading') : t('portal.sourceForm.uploadFailedHeading')}
+        {run ? (kind === 'api' ? t('portal.sourceForm.apiImportStartedHeading') : websiteKind ? t('portal.sourceForm.websiteImportStartedHeading') : t('portal.sourceForm.importStartedHeading')) : results.every(result => result.ok) ? t('portal.sourceForm.uploadCompleteHeading') : results.some(result => result.ok) ? t('portal.sourceForm.uploadPartialHeading') : t('portal.sourceForm.uploadFailedHeading')}
       </h2>
       {(run || results.some(result => result.ok)) && <>
         <p className="mt-3 text-sm leading-7 text-slate-600">{run ? t('portal.sourceForm.pagesInBackground') : t('portal.sourceForm.filesHandedOff', { count: results.filter(result => result.ok).length })}</p>

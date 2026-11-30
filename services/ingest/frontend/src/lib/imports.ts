@@ -7,10 +7,12 @@ import { DEFAULT_LOCALE, type Locale } from '@/i18n/config';
 import { translate } from '@/i18n/messages';
 
 /** Confluence: cloud_basic | pat_bearer. Website / intranet: none | http_basic | bearer
- * (form logins, SSO/OAuth and Kerberos/NTLM are not supported by the backend). */
-export type ImportAuthType = 'cloud_basic' | 'pat_bearer' | 'none' | 'http_basic' | 'bearer';
+ * (form logins, SSO/OAuth and Kerberos/NTLM are not supported by the backend).
+ * API sources: additionally api_key | token_login (username/password → session token) |
+ * oauth2_client (client-credentials grant; the username is the client id). */
+export type ImportAuthType = 'cloud_basic' | 'pat_bearer' | 'none' | 'http_basic' | 'bearer' | 'api_key' | 'token_login' | 'oauth2_client';
 
-export type ImportSourceKind = 'confluence' | 'website';
+export type ImportSourceKind = 'confluence' | 'website' | 'api';
 
 /** Website crawl scope: the start page only, its section (sub-path) or the whole host. */
 export type CrawlScope = 'page' | 'prefix' | 'host';
@@ -29,8 +31,10 @@ export type ImportSource = {
   auth_type: ImportAuthType;
   auth_username: string;
   has_credential: boolean;
-  // Website connections an admin released for an internal (private-network) host.
+  // Website / API connections an admin released for an internal (private-network) host.
   allow_private_target?: boolean;
+  // API connections only: non-secret auth details, test request and preset id.
+  api_config?: ApiConnectionConfig | null;
   last_validated_at: string | null;
   created_at: string;
   // Number of configured imports (syncs) on this connection.
@@ -87,6 +91,8 @@ export type ImportRunOptions = {
   crawl_scope?: CrawlScope;
   legal_source?: boolean;
   catalog_entry_id?: string | null;
+  // API sources only: which records to import and how to map them.
+  api?: ApiEndpointConfig;
 };
 
 export type ImportSyncListResponse = { items: ImportSync[] };
@@ -102,10 +108,182 @@ export type ImportSourceUpdateRequest = {
   auth_username?: string;
   credential?: string;
   allow_private_target?: boolean;
+  api_config?: ApiConnectionConfig;
 };
 
+/** The connection's kind; only a missing kind (older backends) means Confluence, so a kind
+ * this client does not know never shows up as a Confluence connection. */
 export function sourceKind(source: Pick<ImportSource, 'kind'>): ImportSourceKind {
-  return source.kind === 'website' ? 'website' : 'confluence';
+  return source.kind ?? 'confluence';
+}
+
+// --- API sources (backend schemas/import_.py: ApiEndpointConfig, ApiConnectionConfig) ---
+// Paths are dotted JSON paths over the decoded response: `data.result`, `items[0]`,
+// `fragments[*].content`, `data["x-y"]`, `$` for the root. Request paths are relative to the
+// connection's base URL and may contain the placeholder `{id}`.
+
+export type ApiHttpMethod = 'GET' | 'POST';
+
+/** One HTTP call template. Never holds secrets: header names and query keys that look like
+ * credentials are rejected by the backend; the secret lives only in the encrypted credential. */
+export type ApiRequest = {
+  method: ApiHttpMethod;
+  path: string;
+  query?: Record<string, string>;
+  body?: unknown;
+  headers?: Record<string, string>;
+};
+
+export type ApiPaginationType = 'none' | 'offset' | 'page' | 'cursor' | 'next_url';
+
+export type ApiPagination = {
+  type: ApiPaginationType;
+  location?: 'query' | 'body';
+  offset_param?: string;
+  page_param?: string;
+  first_page?: number;
+  size_param?: string | null;
+  page_size?: number;
+  total_path?: string | null;
+  cursor_param?: string;
+  cursor_path?: string | null;
+  next_url_path?: string | null;
+  next_url_source?: 'body' | 'link_header';
+};
+
+export type ApiListConfig = {
+  request: ApiRequest;
+  pagination?: ApiPagination;
+  items_path?: string;
+  id_path?: string;
+  title_path?: string | null;
+  version_path?: string | null;
+};
+
+export type ApiDetailConfig = {
+  request: ApiRequest;
+  // Detail statuses that mark a record unavailable (skipped, not failed); default [404, 410].
+  skip_statuses?: number[];
+};
+
+export type ApiMetadataField = { key: string; path: string };
+
+export type ApiItemFilter = { path: string; values: string[] };
+
+/** Per-record attachment lookup, e.g. the relations of each fragment. */
+export type ApiAttachmentLookup = {
+  ids_path: string;
+  request: ApiRequest;
+  items_path: string;
+  filters?: ApiItemFilter[];
+  max_requests?: number;
+};
+
+export type ApiAttachmentsConfig = {
+  enabled: boolean;
+  items_path?: string | null;
+  id_path?: string;
+  filename_path?: string | null;
+  media_type_path?: string | null;
+  size_path?: string | null;
+  url_path?: string | null;
+  html_attribute?: string | null;
+  lookup?: ApiAttachmentLookup | null;
+  metadata?: ApiRequest | null;
+  metadata_filename_path?: string | null;
+  metadata_media_type_path?: string | null;
+  metadata_size_path?: string | null;
+  download?: ApiRequest | null;
+  download_url_path?: string | null;
+  download_url_base?: 'base_url' | 'origin';
+  max_per_record?: number;
+};
+
+/** options.api of an API source: which records to import and how to map them. */
+export type ApiEndpointConfig = {
+  preset?: string | null;
+  list: ApiListConfig;
+  // Required by the backend (one detail call per record).
+  detail: ApiDetailConfig;
+  record_path?: string;
+  title_path?: string | null;
+  content_paths: string[];
+  content_format?: 'html' | 'markdown' | 'text';
+  updated_path?: string | null;
+  tags_path?: string | null;
+  metadata?: ApiMetadataField[];
+  link_template?: string | null;
+  success_path?: string | null;
+  attachments?: ApiAttachmentsConfig;
+  max_items?: number | null;
+};
+
+export type ApiKeyAuthConfig = { location: 'header' | 'query'; name: string; prefix?: string };
+
+/** Username/password login that returns a session token; `{username}`/`{password}` in the
+ * request body or query are filled in by the server at run time. */
+export type TokenLoginAuthConfig = {
+  request: ApiRequest;
+  token_path: string;
+  header_name?: string;
+  header_prefix?: string;
+};
+
+export type OAuth2ClientConfig = { token_url: string; scope?: string | null };
+
+/** import_sources.api_config: non-secret connection details (owner-only). */
+export type ApiConnectionConfig = {
+  preset?: string | null;
+  api_key?: ApiKeyAuthConfig | null;
+  token_login?: TokenLoginAuthConfig | null;
+  oauth2?: OAuth2ClientConfig | null;
+  test_request?: ApiRequest | null;
+};
+
+/** GET /api/v1/import/api-presets entry. */
+export type ApiPreset = {
+  id: string;
+  label: string;
+  description: string | null;
+  docs_url: string | null;
+  base_url_hint: string | null;
+  auth_types: ImportAuthType[];
+  default_auth_type: ImportAuthType;
+  connection: ApiConnectionConfig;
+  endpoint: ApiEndpointConfig;
+};
+
+export type ApiPreviewSample = {
+  id: string;
+  title: string;
+  version: string | null;
+  source_url: string | null;
+  markdown: string;
+  metadata: Record<string, unknown>;
+  tags: string[];
+  attachments: { id: string; filename: string | null; media_type: string | null }[];
+  error: string | null;
+};
+
+/** POST /api/v1/import/sources/{id}/api-preview response (failures come back as ok=false). */
+export type ApiPreviewResponse = {
+  ok: boolean;
+  detail: string | null;
+  total: number | null;
+  items_on_first_page: number | null;
+  samples: ApiPreviewSample[];
+};
+
+/** The list endpoint an API scope stands for: the stored scope value is
+ * "METHOD /path #hash"; the hash only tells different list queries apart. */
+export function apiEndpointLabel(scopeValue: string): string {
+  return scopeValue.replace(/\s+#[0-9a-f]{6,64}$/i, '');
+}
+
+/** "METHOD /path?query" of a request template, for labels. */
+export function apiRequestLabel(request: Pick<ApiRequest, 'method' | 'path' | 'query'>): string {
+  const query = new URLSearchParams(request.query ?? {}).toString();
+  return `${request.method} ${request.path}${query ? `${request.path.includes('?') ? '&' : '?'}${query}` : ''}`;
 }
 
 /** Host of an http(s) URL, lower-cased; '' when unparsable. */
@@ -268,6 +446,7 @@ export const importJobStatusChip: Record<ImportJobStatus, string> = {
 
 export function runScopeLabel(run: Pick<ImportRun, 'scope_type' | 'scope_value'>, locale: Locale = DEFAULT_LOCALE): string {
   if (run.scope_type === 'url') return translate(locale, 'portal.imports.scopeUrl', { value: run.scope_value });
+  if (run.scope_type === 'api') return translate(locale, 'portal.imports.scopeApi', { value: apiEndpointLabel(run.scope_value) });
   return run.scope_type === 'space'
     ? translate(locale, 'portal.imports.scopeSpace', { value: run.scope_value })
     : translate(locale, 'portal.imports.scopePage', { value: run.scope_value });

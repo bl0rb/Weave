@@ -94,6 +94,8 @@ function cssVar(color: string): CSSProperties {
 
 function fileTypeLabel(document: PortalDocument): string {
   if (document.source?.kind === 'confluence') return 'WIKI';
+  if (document.source?.kind === 'website') return 'WEB';
+  if (document.source?.kind === 'api') return 'API';
   if (document.source?.kind === 'mail') return 'MAIL';
   const name = document.original_filename;
   const dot = name.lastIndexOf('.');

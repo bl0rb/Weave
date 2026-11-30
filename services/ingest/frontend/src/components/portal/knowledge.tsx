@@ -12,7 +12,7 @@ import { ownerSummary } from '@/lib/access-summary';
 import { spaceColorVar, spaceMark } from '@/lib/space-color';
 import { useIndexingStatus } from '@/lib/use-indexing-status';
 import { collectionDownloadName, downloadPortalFile, jsonBody, loadDirectoryTeams, loadDocuments, loadImportScopes, pipelineStage, portalDownloadError, portalError, reindexKnowledgeSpace, type DirectoryTeam, type ImportScope, type ImportScopesResponse, type KnowledgeSpace, type PortalDocument } from '@/lib/portal';
-import { type ImportRun, type ImportSyncListResponse, type ImportSync } from '@/lib/imports';
+import { apiEndpointLabel, type ImportRun, type ImportSyncListResponse, type ImportSync } from '@/lib/imports';
 import { useI18n } from '@/i18n/provider';
 import { EmptyState, Notice, PortalPage, RequiredMark } from './shared';
 import { ImportSyncSummary } from './import-sync';
@@ -183,9 +183,13 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
   </Modal>;
 }
 
-/** Readable label of an import scope ("Handbuch · DOCS", or the start URL of a website import). */
+/** Readable label of an import scope ("Handbuch · DOCS", the start URL of a website import, or an API's list endpoint). */
 function scopeLabel(scope: ImportScope): string {
   if (scope.scope_type === 'url') return scope.label !== scope.scope_value ? `${scope.label} · ${scope.scope_value}` : scope.label;
+  if (scope.scope_type === 'api') {
+    const endpoint = apiEndpointLabel(scope.scope_value);
+    return scope.label !== scope.scope_value && scope.label !== endpoint ? `${scope.label} · ${endpoint}` : endpoint;
+  }
   return scope.scope_type === 'space' && scope.label !== scope.scope_value ? `${scope.label} · ${scope.scope_value}` : scope.label;
 }
 

@@ -111,13 +111,15 @@ export interface Source {
   notice?: string | null;
   /** Provenance (Weave-Runtime's Source, contracts/internal-chat.md): where
    * the document came from, the exact wiki link (http(s) only), who
-   * uploaded it and when. Missing for documents released before. */
-  source_kind?: 'upload' | 'confluence' | 'website' | 'mail' | string | null;
+   * uploaded it and when. Missing for documents released before. 'api' =
+   * a record imported from a REST API source; its source_url is only set
+   * when the source has a link template. */
+  source_kind?: 'upload' | 'confluence' | 'website' | 'api' | 'mail' | string | null;
   source_url?: string | null;
   uploaded_by?: string | null;
   uploaded_at?: string | null;
-  /** Website imports: when the page was fetched (ISO 8601) and, for legal
-   * sources, the 'Rechtsstand' the page stated. */
+  /** Website and API imports: when the page or record was fetched (ISO
+   * 8601) and, for legal sources, the 'Rechtsstand' the page stated. */
   fetched_at?: string | null;
   legal_status?: string | null;
   /** Set for a knowledge-memory source (ADR-0009): 'document' = a document

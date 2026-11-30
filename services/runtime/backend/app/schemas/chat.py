@@ -129,15 +129,17 @@ class Source(BaseModel):
     # a chunk with no images, deduplicated, capped at 8.
     images: list[str] = Field(default_factory=list)
     # Provenance (Weave-Ingest frontmatter via Knowledge/Retrieval): 'upload'
-    # | 'confluence' | 'mail', the exact wiki page link (http(s) only), who
-    # uploaded the document and when (ISO 8601). None for documents released
-    # before provenance existed, and for n8n sources that do not report it.
+    # | 'confluence' | 'website' | 'api' | 'mail', the exact wiki page link
+    # (http(s) only), who uploaded the document and when (ISO 8601). None for
+    # documents released before provenance existed, and for n8n sources that
+    # do not report it.
     source_kind: str | None = None
     source_url: str | None = None
     uploaded_by: str | None = None
     uploaded_at: str | None = None
-    # Website imports ('website' source_kind): when the page was fetched
-    # (ISO 8601) and, for legal sources, the 'Rechtsstand' the page stated.
+    # Website and API imports ('website' / 'api' source_kind): when the page
+    # or record was fetched (ISO 8601) and, for legal sources, the
+    # 'Rechtsstand' the page stated.
     fetched_at: str | None = None
     legal_status: str | None = None
     # ADR-0009: set when this source is a knowledge-memory entry rather than

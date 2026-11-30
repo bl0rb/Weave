@@ -15,6 +15,7 @@ import { type PaddleCapabilities } from '@/components/dashboard/shared';
 import {
   formatRefreshInterval,
   refreshIntervalOptions,
+  sourceKind,
   type ImportAuthType,
   type ImportRun,
   type ImportRunDetail,
@@ -164,21 +165,23 @@ function NewImportPageInner() {
             ? await apiJson<ImportSync>(`/api/v1/import/syncs/${prefillRun.sync_id}`, { cache: 'no-store' }).catch(() => null)
             : null);
         if (cancelled) return;
-        setSources(sourcesPayload.items);
+        // This wizard only imports from Confluence; website and API sources are set up in "add source".
+        const confluenceSources = sourcesPayload.items.filter((entry) => sourceKind(entry) === 'confluence');
+        setSources(confluenceSources);
         setSpaces(spacesPayload);
 
         const prefillSourceStillExists =
-          prefillRun?.source_id != null && sourcesPayload.items.some((entry) => entry.id === prefillRun.source_id);
+          prefillRun?.source_id != null && confluenceSources.some((entry) => entry.id === prefillRun.source_id);
 
         if (syncToEdit) {
           setSelectedSourceId(syncToEdit.source_id);
         } else if (prefillRun && prefillSourceStillExists) {
           setSelectedSourceId(prefillRun.source_id as string);
-        } else if (presetSourceId && sourcesPayload.items.some((entry) => entry.id === presetSourceId)) {
+        } else if (presetSourceId && confluenceSources.some((entry) => entry.id === presetSourceId)) {
           setSelectedSourceId(presetSourceId);
           setWizardStep(2);
-        } else if (sourcesPayload.items.length > 0) {
-          setSelectedSourceId(sourcesPayload.items[0].id);
+        } else if (confluenceSources.length > 0) {
+          setSelectedSourceId(confluenceSources[0].id);
         } else {
           setCreatingSource(true);
         }

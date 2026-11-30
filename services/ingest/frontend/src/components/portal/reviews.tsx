@@ -101,7 +101,7 @@ function provenance(preview: DocumentPreview, t: (key: MessageKey, vars?: Record
   const name = source.uploaded_by;
   if (source.kind === 'mail') {
     if (date) lines.push(t('portal.reviews.receivedOn', { date }));
-  } else if (source.kind === 'confluence') {
+  } else if (source.kind === 'confluence' || source.kind === 'website' || source.kind === 'api') {
     if (name && date) lines.push(t('portal.reviews.importedByOn', { name, date }));
     else if (date) lines.push(t('portal.reviews.importedOn', { date }));
   } else if (name && date) {

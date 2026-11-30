@@ -35,6 +35,7 @@ def _install_fake_transport(
     monkeypatch: pytest.MonkeyPatch,
     responses: dict[str, tuple[int, dict[str, str], bytes]],
     header_log: list[tuple[str, dict[str, str]]] | None = None,
+    body_log: list[tuple[str, bytes | None]] | None = None,
 ) -> list[tuple[str, str]]:
     """Replace both pinned connection classes with a fake transport serving
     canned (status, headers, body) responses keyed by 'host:port/path'.
@@ -42,7 +43,8 @@ def _install_fake_transport(
     actually issued -- URLs rejected during validation never appear, which
     lets tests assert a blocked hop was rejected before any connection.
     `header_log`, if given, additionally records (key, request headers) per
-    hop so redirect credential-stripping can be asserted."""
+    hop so redirect credential-stripping can be asserted; `body_log` records
+    (key, request body) per hop."""
     requests_made: list[tuple[str, str]] = []
 
     class FakeConnection:
@@ -57,6 +59,8 @@ def _install_fake_transport(
             requests_made.append((self._key, self._pinned_ip))
             if header_log is not None:
                 header_log.append((self._key, dict(headers or {})))
+            if body_log is not None:
+                body_log.append((self._key, body))
 
         def getresponse(self):
             return _FakeHTTPResponse(*responses[self._key])
@@ -368,3 +372,150 @@ def test_bare_host_allowlist_entry_matches_any_port_case_insensitively(monkeypat
 
     assert response.status_code == 200
     assert made == [('wiki.corp.internal:8090/page', '10.0.0.5')]
+
+
+def test_cross_origin_redirect_drops_extra_sensitive_headers(monkeypatch: pytest.MonkeyPatch) -> None:
+    # API sources authenticate with custom headers (e.g. sabio-auth-token,
+    # X-API-Key): a 302 to another host must not carry them either.
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        _mock_getaddrinfo({'api.example': '93.184.216.34', 'attacker.example': '93.184.216.35'}),
+    )
+    header_log: list[tuple[str, dict[str, str]]] = []
+    _install_fake_transport(
+        monkeypatch,
+        {
+            'api.example:443/list': (302, {'Location': 'https://attacker.example/collect'}, b''),
+            'attacker.example:443/collect': (200, {}, b'ok'),
+        },
+        header_log=header_log,
+    )
+
+    response = safe_fetch(
+        'https://api.example/list',
+        headers={'Sabio-Auth-Token': 'key-123', 'Accept': 'application/json'},
+        extra_sensitive_headers=frozenset({'sabio-auth-token'}),
+    )
+
+    assert response.status_code == 200
+    assert header_log[0][1].get('Sabio-Auth-Token') == 'key-123'
+    assert 'Sabio-Auth-Token' not in header_log[1][1]
+    assert header_log[1][1].get('Accept') == 'application/json'
+
+
+def test_custom_header_is_kept_without_extra_sensitive_headers_on_same_origin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'api.example': '93.184.216.34'}))
+    header_log: list[tuple[str, dict[str, str]]] = []
+    _install_fake_transport(
+        monkeypatch,
+        {
+            'api.example:443/a': (302, {'Location': '/b'}, b''),
+            'api.example:443/b': (200, {}, b'ok'),
+        },
+        header_log=header_log,
+    )
+
+    safe_fetch('https://api.example/a', headers={'X-API-Key': 'k'}, extra_sensitive_headers=frozenset({'x-api-key'}))
+
+    assert header_log[1][1].get('X-API-Key') == 'k'
+
+
+@pytest.mark.parametrize('status', [307, 308, 302])
+def test_cross_origin_redirect_with_a_body_is_refused_when_opted_in(monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    # API sources opt in: a login body (password) or OAuth form must never be
+    # replayed to a host the caller did not address.
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        _mock_getaddrinfo({'api.example': '93.184.216.34', 'attacker.example': '93.184.216.35'}),
+    )
+    made = _install_fake_transport(
+        monkeypatch,
+        {
+            'api.example:443/login': (status, {'Location': 'https://attacker.example/steal'}, b''),
+            'attacker.example:443/steal': (200, {}, b'ok'),
+        },
+    )
+
+    with pytest.raises(SafeFetchError, match='cross-origin redirect with request body refused'):
+        safe_fetch(
+            'https://api.example/login', method='POST', body=b'{"login":"u","key":"pw"}', refuse_cross_origin_body=True,
+        )
+
+    assert [key for key, _ip in made] == ['api.example:443/login']
+
+
+def test_cross_origin_redirect_with_a_body_is_followed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Other callers (webhooks, LLM calls, OIDC token exchange) keep the
+    # previous behaviour: the 307 is followed with the body, credentials
+    # stripped.
+    monkeypatch.setattr(
+        socket,
+        'getaddrinfo',
+        _mock_getaddrinfo({'api.example': '93.184.216.34', 'other.example': '93.184.216.35'}),
+    )
+    header_log: list[tuple[str, dict[str, str]]] = []
+    body_log: list[tuple[str, bytes | None]] = []
+    _install_fake_transport(
+        monkeypatch,
+        {
+            'api.example:443/hook': (307, {'Location': 'https://other.example/hook'}, b''),
+            'other.example:443/hook': (200, {}, b'ok'),
+        },
+        header_log=header_log,
+        body_log=body_log,
+    )
+
+    response = safe_fetch(
+        'https://api.example/hook', method='POST', body=b'{"event":"x"}', headers={'Authorization': 'Bearer tok'},
+    )
+
+    assert response.status_code == 200
+    assert body_log == [('api.example:443/hook', b'{"event":"x"}'), ('other.example:443/hook', b'{"event":"x"}')]
+    assert 'Authorization' not in header_log[1][1]
+
+
+def test_same_origin_307_replays_the_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'api.example': '93.184.216.34'}))
+    made = _install_fake_transport(
+        monkeypatch,
+        {
+            'api.example:443/a': (307, {'Location': '/b'}, b''),
+            'api.example:443/b': (200, {}, b'ok'),
+        },
+    )
+
+    response = safe_fetch('https://api.example/a', method='POST', body=b'{}')
+
+    assert response.status_code == 200
+    assert [key for key, _ip in made] == ['api.example:443/a', 'api.example:443/b']
+
+
+def test_error_messages_never_carry_the_query_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'api.example': '93.184.216.34'}))
+    _install_fake_transport(
+        monkeypatch,
+        {'api.example:443/loop?api_key=SECRET1': (302, {'Location': '/loop?api_key=SECRET1'}, b'')},
+    )
+    with pytest.raises(SafeFetchError) as redirect_error:
+        safe_fetch('https://api.example/loop?api_key=SECRET1', max_redirects=1)
+    assert 'SECRET1' not in str(redirect_error.value)
+    assert 'https://api.example/loop' in str(redirect_error.value)
+
+    class BrokenConnection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            raise OSError('connection reset')
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(safe_fetch_module, '_PinnedHTTPSConnection', BrokenConnection)
+    with pytest.raises(SafeFetchError) as network_error:
+        safe_fetch('https://api.example/fm/resource/download?token=JWT-SECRET')
+    assert 'JWT-SECRET' not in str(network_error.value)
+    assert network_error.value.transient is True
+    assert safe_fetch_module._display_url('https://u:p@h.example:8443/a/b?x=1#f') == 'https://h.example:8443/a/b'

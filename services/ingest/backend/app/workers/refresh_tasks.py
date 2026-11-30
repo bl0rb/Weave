@@ -169,11 +169,12 @@ def effective_interval_seconds(sync: ImportSync) -> int:
     # Same clamp-never-lower-than-the-floor discipline as the API write path
     # (PATCH /import/syncs/{id}), applied again here defensively -- NULL
     # (never configured) falls back to the floor rather than being treated
-    # as "due immediately"/"never due".
-    return max(
-        sync.interval_seconds or settings.confluence_refresh_min_interval_seconds,
-        settings.confluence_refresh_min_interval_seconds,
-    )
+    # as "due immediately"/"never due". API sources have a higher floor: each
+    # run enumerates the whole list endpoint.
+    floor = settings.confluence_refresh_min_interval_seconds
+    if sync.source is not None and sync.source.kind == 'api':
+        floor = max(floor, settings.import_api_min_interval_seconds)
+    return max(sync.interval_seconds or floor, floor)
 
 
 def next_refresh_at(sync: ImportSync) -> datetime | None:
@@ -307,6 +308,8 @@ def start_sync_run(db, sync: ImportSync, extra_options: dict | None = None) -> I
     if extra_options:
         options.update(extra_options)
 
+    # Space and API scopes start empty: the worker resolves the space root
+    # or enumerates the API list endpoint.
     frontier = [[sync.scope_value, 0]] if sync.scope_type in ('page', 'url') else []
     run = ImportRun(
         source_id=source.id,

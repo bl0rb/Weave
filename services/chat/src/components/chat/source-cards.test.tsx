@@ -73,6 +73,24 @@ describe('SourceCards', () => {
     expect(screen.queryByText('Quelle: 3f2a.pdf')).toBeNull();
   });
 
+  it('labels an API record without a link by its fetch date and links one with a link template', () => {
+    render(<SourceCards sources={[
+      makeSource({ chunk_id: 1, source: 'Serviceware Knowledge', source_kind: 'api', fetched_at: '2026-11-03T12:00:00Z' }),
+      makeSource({ chunk_id: 2, source: 'Serviceware Knowledge', source_kind: 'api' }),
+      makeSource({ chunk_id: 3, source: 'https://kb.example/text/7', source_kind: 'api', source_url: 'https://kb.example/text/7', fetched_at: '2026-11-04T12:00:00Z' }),
+    ]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Belege (3)' }));
+    expect(screen.getByText('API-Quelle · abgerufen am 3.11.2026')).toBeTruthy();
+    expect(screen.getByText('API-Quelle')).toBeTruthy();
+    // The connection name is no reader-facing locator.
+    expect(screen.queryByText('Quelle: Serviceware Knowledge')).toBeNull();
+    // With a URL the generic link path applies, with the fetch date next to it.
+    const link = screen.getByRole('link', { name: 'Quelle öffnen' });
+    expect(link.getAttribute('href')).toBe('https://kb.example/text/7');
+    expect(screen.getByText(/Abgerufen am 4\.11\.2026/)).toBeTruthy();
+    expect(screen.getAllByRole('link')).toHaveLength(1);
+  });
+
   it('renders no image strip when no source carries images', () => {
     render(<SourceCards sources={[makeSource({})]} />);
     expect(screen.queryByText('Bilder aus den Quellen')).toBeNull();

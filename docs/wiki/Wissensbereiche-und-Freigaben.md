@@ -48,12 +48,17 @@ gefilterte Dokumentliste unter **Dokumente**.
 
 Als Quellen kommen in Frage: hochgeladene Dateien (auch `.eml`-E-Mails und
 `.vtt`-Meeting-Transkripte), Confluence-Seiten samt Unterseiten, Websites und
-Intranetseiten sowie Einträge aus dem Quellenkatalog — kuratierte Vorlagen wie
-einzelne Gesetze, die man in einen eigenen Bereich übernimmt. Für Websites
+Intranetseiten, Datensätze aus REST-Schnittstellen (API-Quellen, etwa Texte aus
+Serviceware Knowledge) sowie Einträge aus dem Quellenkatalog — kuratierte
+Vorlagen wie einzelne Gesetze, die man in einen eigenen Bereich übernimmt. Für Websites
 gelten zwei Grenzen, die man kennen sollte: Links auf andere Hosts werden nie
 verfolgt, und Adressen im privaten Netz bleiben gesperrt, bis ein Administrator
 sie an genau dieser Verbindung freigibt. Alles Weitere steht in
 [wissensportal.md, „Websites, Intranet und Quellenkatalog“](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#websites-intranet-und-quellenkatalog).
+API-Quellen sind in
+[wissensportal.md, „API-Quellen (REST-Schnittstellen)“](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#api-quellen-rest-schnittstellen)
+beschrieben, die Anbindung von Serviceware Knowledge Schritt für Schritt in
+[docs/integrations/serviceware-knowledge.md](https://github.com/bl0rb/Weave/blob/main/docs/integrations/serviceware-knowledge.md).
 
 Ein Wissensbereich wird angelegt, *bevor* die Quelle hinzugefügt wird. Für
 Dokumente, die ohne Wissensbereich verarbeitet wurden, sieht diese Ausbaustufe

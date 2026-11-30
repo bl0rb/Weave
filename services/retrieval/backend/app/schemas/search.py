@@ -119,14 +119,16 @@ class SearchResult(BaseModel):
     source: str | None = None
     original_filename: str | None = None
     # Provenance from the chunk's denormalized frontmatter (Weave-Ingest):
-    # 'upload' | 'confluence' | 'mail', the exact wiki page link, the
-    # uploader and the upload time. None for documents released before.
+    # 'upload' | 'confluence' | 'website' | 'api' | 'mail', the exact wiki
+    # page link, the uploader and the upload time. None for documents
+    # released before.
     source_kind: str | None = None
     source_url: str | None = None
     uploaded_by: str | None = None
     uploaded_at: str | None = None
-    # Website imports: fetch time of the page and, for legal sources, the
-    # stated 'Rechtsstand' (both from the chunk's frontmatter).
+    # Website and API imports: fetch time of the page or record and, for
+    # legal sources, the stated 'Rechtsstand' (both from the chunk's
+    # frontmatter).
     fetched_at: str | None = None
     legal_status: str | None = None
     team: str | None = None

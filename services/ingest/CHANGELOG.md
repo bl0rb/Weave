@@ -11,6 +11,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **REST APIs as sources** ([docs/wissensportal.md](../../docs/wissensportal.md#api-quellen-rest-schnittstellen)):
+  an API connection (`kind: api`, Verbindungen › APIs) holds a base URL, the auth (none, HTTP
+  Basic, bearer, plus the new `api_key` in a header or query parameter, `token_login` for a
+  username/password → session token flow and `oauth2_client` for the client-credentials grant)
+  and a test request; the secret stays in the encrypted credential and never in any config.
+  A source (Quelle hinzufügen › API / Schnittstelle, scope `api`) is one list request with
+  pagination (offset, page, cursor, next link from the body or the `Link` header), a required
+  per-record detail request, a JSON-path mapping of title, content (HTML, Markdown or text),
+  tags and metadata, an optional link template, skip statuses and attachments (ids from an HTML
+  attribute, the record or a per-record lookup; metadata call; one- or two-step download,
+  `download_url_base` for root-relative download URLs).
+  Distinct list requests (filters) are distinct sources; changing the list request of a source
+  is rejected. `POST /api/v1/import/sources/{id}/api-preview` shows up to 3 converted records
+  without writing anything (capped at 6 requests and 45 s, sharing the test cooldown);
+  `GET /api/v1/import/api-presets` lists the presets. Records become documents with
+  `api_source`, `external_id`, `external_version`, `fetched_at` and `content_hash` frontmatter;
+  refreshes detect changes by list version, record version or a hash over the raw content,
+  title, tags and mapped metadata; a complete enumeration reports missing records for manual
+  withdrawal, a previously imported record whose detail call returns 404/410 is reported missing
+  on every refresh (other skip statuses such as 403 keep the last import; a run whose every detail
+  call hit a skip status reports nothing missing and notes why), and ids an incomplete or
+  non-refresh run could not confirm carry over to the next run. API sources of one connection in
+  one knowledge space must share detail request, mapping, list version field and attachment settings (409 otherwise). Releases carry `source_kind: api`
+  and the chat shows "API-Quelle · abgerufen am …" for a record without a link
+  ([contracts/internal-chat.md](../../contracts/internal-chat.md), frontmatter schema).
+  Migration `0065_api_sources` (adds `import_sources.api_config`, widens `auth_type` to 32; its
+  downgrade refuses while any API connection exists).
+- **Serviceware Knowledge (sabio) preset** ([docs/integrations/serviceware-knowledge.md](../../docs/integrations/serviceware-knowledge.md)):
+  API key in the `sabio-auth-token` header (token login, Keycloak client credentials and bearer
+  as alternatives), enumeration via `POST /text/search`, approved texts via
+  `GET /text/{id}?mode=view`, content views, language, tree path, validity and author as
+  metadata, and attachments from `data-sabio-file-id` plus the fragments' attached-file
+  relations with the two-step `/fm/resource` download. Change detection hashes the raw content,
+  title, tags and mapped metadata, because approvals and tag or tree changes do not move
+  `lastModified`; every refresh therefore makes one detail call per text, plus, with attachments,
+  one relation lookup per fragment and one `/fm/{id}` metadata call per file. The connection test
+  checks HTTP 2xx and a JSON answer only.
+- **New settings:** `IMPORT_API_MAX_ITEMS` (default 5000 records per API run; `IMPORT_MAX_PAGES`
+  does not cap API runs) and `IMPORT_API_MIN_INTERVAL_SECONDS` (default 3600, the minimum
+  refresh interval of an API source).
+
+### Fixed
+- **Attachment child jobs carry the source's provenance:** OCR'd attachments of a website or API
+  import copy `source_kind`, `source_url` (http(s) only) and `fetched_at` from their parent, so a
+  released attachment is no longer labelled as a Confluence page.
+- **Portal origin labels:** documents from website and API imports show their real origin in the
+  portal instead of "Confluence".
+
+### Security
+- **`safe_fetch` hardening:** custom auth headers (an API key or session token header) are
+  stripped on cross-origin redirects like `Authorization` and cookies; a cross-origin 307/308
+  redirect that would replay the request body is refused; error messages carry the URL without
+  its query string. This benefits Confluence and website imports too.
+
 ## [0.7.32] - 2026-11-25
 
 ### Fixed
