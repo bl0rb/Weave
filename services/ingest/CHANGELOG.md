@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.34] - 2026-11-30
+
 ### Added
 - **Rebuild the knowledge memory of one space** (*Administration › KI › Wissensgedächtnis*, Kennzahlen):
   each knowledge space has its own *Neu aufbauen* with two scopes. *Fehlgeschlagenes nachholen*
