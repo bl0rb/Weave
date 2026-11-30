@@ -553,6 +553,9 @@ services:
       # (90) or this service gives up before that 503 arrives.
       EMBEDDING_REQUEST_TIMEOUT_SECONDS: ${EMBEDDING_REQUEST_TIMEOUT_SECONDS:-180}
       EMBEDDING_MAX_ATTEMPTS: ${EMBEDDING_MAX_ATTEMPTS:-6}
+      # Re-embedding run lock (guided embedding change): orphaned after this
+      # long without a heartbeat. API and worker must agree.
+      REINDEX_STALE_SECONDS: ${REINDEX_STALE_SECONDS:-300}
       # --- Embedding provider: pulled in from the `x-embedding-env` anchor
       # at the top of this file (see that block's own comment), NOT
       # repeated here as six separate lines -- this is what makes it
@@ -625,6 +628,9 @@ services:
       # indexing, so it needs the identical values.
       EMBEDDING_REQUEST_TIMEOUT_SECONDS: ${EMBEDDING_REQUEST_TIMEOUT_SECONDS:-180}
       EMBEDDING_MAX_ATTEMPTS: ${EMBEDDING_MAX_ATTEMPTS:-6}
+      # Re-embedding run lock (guided embedding change): orphaned after this
+      # long without a heartbeat. API and worker must agree.
+      REINDEX_STALE_SECONDS: ${REINDEX_STALE_SECONDS:-300}
       # ADR-0009 knowledge memory, built by this worker ('off' | 'extractive' | 'llm').
       KNOWLEDGE_MEMORY_MODE: ${KNOWLEDGE_MEMORY_MODE:-off}
       # Same shared `x-embedding-env` anchor as weave-knowledge above --

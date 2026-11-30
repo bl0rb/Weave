@@ -25,6 +25,9 @@ class RetrievalProviderAdminResponse(BaseModel):
     search_final_k: int | None = None
     updated_at: datetime | None
     reindex_started: bool = False
+    # Saved, but the re-embedding did not start (Knowledge unreachable, or a
+    # run already in progress): the guided flow offers to start it.
+    reindex_error: str | None = None
 
 
 class RetrievalProviderUpdateRequest(BaseModel):
@@ -68,15 +71,50 @@ class RetrievalProviderUpdateRequest(BaseModel):
         return self
 
 
+class ReindexStartRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    # Only documents whose chunks or cards are not on the configured model yet.
+    only_stale: bool = False
+
+
 class ReindexStartResponse(BaseModel):
     started: bool
     task_id: str | None = None
+
+
+class ReindexRun(BaseModel):
+    # idle (never run), queued, running, stalled (orphaned, may be restarted) or done.
+    phase: str = 'idle'
+    only_stale: bool = False
+    model: str | None = None
+    requested_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    total: int = 0
+    processed: int = 0
+    failed: int = 0
+    # What aborted the run, e.g. an unusable embedding provider.
+    error: str | None = None
 
 
 class ReindexStatusResponse(BaseModel):
     total: int
     by_status: dict[str, int]
     newest_updated_at: datetime | None = None
+    # Counted by Weave-Knowledge from the data; None from an older Knowledge.
+    model: str | None = None
+    documents_stale: int | None = None
+    chunks_total: int | None = None
+    chunks_current: int | None = None
+    cards_total: int | None = None
+    cards_current: int | None = None
+    cards_stale_by_collection: dict[str, int] = Field(default_factory=dict)
+    # Whether the last complete full run used the configured provider,
+    # endpoint and model; None = no such run recorded. Catches a provider
+    # change under an unchanged model name, which the counts cannot see.
+    full_run_current: bool | None = None
+    run: ReindexRun | None = None
 
 
 class RetrievalProviderInternalResponse(BaseModel):

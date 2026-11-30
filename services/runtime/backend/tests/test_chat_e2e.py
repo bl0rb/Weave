@@ -401,6 +401,9 @@ def test_knowledge_turn_keeps_every_source_when_the_answer_cites_none(monkeypatc
 @pytest.mark.parametrize(('answer', 'expected'), [
     ('A [1] und B [3].', [1, 3]),
     ('Siehe [source 2] sowie [1, 3].', [1, 2, 3]),
+    ('Laut [Quelle 2] und [Quelle 1, Quelle 3].', [1, 2, 3]),
+    ('Vollbreit【3】.', [3]),
+    ('Vollbreite Ziffer【１】.', [None, None, None]),
     ('Nur [9] ausserhalb.', [None, None, None]),
     ('Gar keine Angabe.', [None, None, None]),
 ])

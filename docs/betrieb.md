@@ -582,8 +582,55 @@ Trace steht `rerank_error`.
 
 Ein **Modellwechsel bei Embeddings** macht den bestehenden Index unbrauchbar,
 weil die alten Vektoren in einem anderen Raum liegen. Danach gehört ein
-vollständiger Reindex dazu: `python -m app.cli reindex` in Weave-Knowledge.
-Ändert sich die Dimension, braucht es vorher eine Migration.
+vollständiger Reindex dazu. In der Oberfläche führt *Administration › KI ›
+Suche und Modelle* durch die Reihenfolge (Abschnitt „Embedding-Wechsel“):
+
+1. **Modell speichern.** Nach Bestätigung startet die Neuberechnung sofort.
+   Kann der Wissensdienst sie nicht annehmen, bleibt die Konfiguration
+   trotzdem gespeichert und Schritt 2 bietet den Start an.
+2. **Neuberechnung.** Weave-Knowledge zählt Textabschnitte und Wissenskarten
+   indizierter Dokumente, die schon einen Vektor des konfigurierten Modells
+   tragen. Bis alles umgestellt ist, findet die Suche den Rest nur über die
+   Volltextsuche, und Karten ohne neuen Vektor fehlen. Es läuft immer nur eine
+   Neuberechnung (Sperre in Knowledge, `409` für einen zweiten Start); ein Lauf,
+   der noch mit einem inzwischen ersetzten Modell rechnet, wird vom nächsten
+   Start abgelöst. Dokumente, deren Abschnitte oder Karten dabei scheitern,
+   merkt sich der Lauf; „Fehlgeschlagene erneut versuchen“ rechnet nur sie und
+   alles noch nicht Umgestellte nach. Ändert sich nur Provider oder Endpoint
+   bei gleichem Modellnamen, sehen die Zähler das nicht; die Anzeige vergleicht
+   deshalb zusätzlich mit der Konfiguration des letzten vollständigen Laufs und
+   bietet „Neuberechnung starten“ an. Bricht ein Lauf ab (etwa ein unbrauchbarer
+   Provider), steht der Grund in der Anzeige.
+3. **Wissensgedächtnis.** Zusammenfassungen und Bereichsübersichten haben keine
+   Vektoren und bleiben gültig, ein Neuaufbau ist nicht nötig. Die Karten
+   bettet Schritt 2 mit ein; scheitert das, behalten sie ihre alten Vektoren
+   und zählen als nicht umgestellt, bis Schritt 2 sie nachholt (ohne neuen
+   LLM-Aufruf). Baut das Gedächtnis gerade Bereiche nach, verweist die Anzeige
+   auf den Tab *Wissensgedächtnis*; im Modus `off` spielt es keine Rolle.
+4. **Fertig,** sobald kein Abschnitt und keine Karte mehr auf einem anderen
+   Modell steht, der letzte Lauf ohne Fehler endete und das Gedächtnis nichts
+   mehr nachbaut.
+
+Die Anzeige fragt alle 10 s nach, nur solange ein Lauf aktiv ist oder das
+Gedächtnis nachbaut (die Abfragen zählen gegen die gemeinsame Ratenbegrenzung
+von Ingest). Stirbt der Worker mitten im Lauf, gilt der Lauf nach
+`REINDEX_STALE_SECONDS` (Standard 300 s, für Knowledge-API und -Worker gleich
+setzen) ohne Herzschlag als verwaist: die erneut zugestellte Aufgabe übernimmt
+ihn dann von vorn, und die Anzeige erlaubt einen neuen Start.
+
+Knowledge-API und Knowledge-Worker dürfen in beliebiger Reihenfolge
+ausgerollt werden (Compose ersetzt erst die API, dann den Worker; Helm beide
+parallel). Die API übergibt den Lauf in Nachrichten-Headern statt als
+Argumente: Ein noch alter Worker rechnet dann wie bisher alles neu, nur ohne
+Sperre und Laufzustand (die Zähler stimmen trotzdem, der Lauf erscheint nach
+`REINDEX_STALE_SECONDS` als „hängt“). Ein neuer Worker mit einer noch alten
+API rechnet ebenfalls wie bisher. Die Tabelle `reindex_state` legt die
+Migration `0009_reindex_state` beim Start der Knowledge-API an.
+
+Ohne Oberfläche: `python -m app.cli reindex` in Weave-Knowledge (ohne Sperre,
+also nicht parallel zu einem Lauf aus der Oberfläche starten). Ändert sich die
+Dimension, braucht es vorher eine Migration; das Feld ist in der Oberfläche
+deshalb gesperrt.
 
 Der Stack startet deshalb bewusst **immer** mit `fake`/`none` — auch nach
 einem `git pull`, der diese beiden Modelldienste neu hinzufügt. Ein
@@ -1507,12 +1554,13 @@ blockiert danach keine neuen Läufe mehr.
 7. Der Wissensindex baut sich anschließend automatisch neu auf, sobald ein
    Ingest-Worker läuft (kein manueller Schritt nötig) — siehe oben. Bleiben
    danach einzelne Veröffentlichungen unerwartet unausgeliefert, lässt sich
-   derselbe Neuaufbau manuell über Admin → „Suche & Modelle" →
+   derselbe Neuaufbau manuell über Admin → „Betrieb" → „Werkzeuge" →
    „Index-Wartung" → „Index aus Freigaben neu aufbauen" erneut anstoßen. Steht
    stattdessen der bestehende Bestand in Zweifel (z. B. nach einem
-   Embedding-Wechsel während der Wiederherstellung), berechnet „Vektoren neu
-   berechnen" im selben Abschnitt alle Chunks neu, statt nur ausstehende
-   Freigaben erneut einzureihen.
+   Embedding-Wechsel während der Wiederherstellung), berechnet „Alles neu
+   berechnen" unter Admin → „KI" → „Suche und Modelle" → „Embedding-Wechsel"
+   alle Chunks und Wissenskarten neu, statt nur ausstehende Freigaben erneut
+   einzureihen.
 
 ### Was im Notfall sonst nötig ist
 

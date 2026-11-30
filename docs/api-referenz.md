@@ -1055,9 +1055,11 @@ Alle drei Dienste folgen demselben Grundmuster: Standard-HTTP-Statuscodes, Fehle
 
 | Dienst | Limit (Default) | Fenster | Schlüssel | Antwort bei Überschreitung |
 |---|---|---|---|---|
-| Weave-API | 30 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | rollierend, 60 s, pro Prozess | pro angemeldetem Nutzer | `429` mit Header `Retry-After: <Sekunden>` |
-| Weave-Ingest | 60 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | rollierend, 60 s, über Redis (mehrere Instanzen teilen sich das Limit) | pro Client (i. d. R. IP) | `429 "Rate limit exceeded"` |
+| Weave-API | 30 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster (an der Uhrzeit ausgerichtet), gezählt in der Datenbank von Weave-API (alle Instanzen teilen sich das Limit, ebenso alle `/v1/*`-Routen) | pro angemeldetem Nutzer | `429` mit Header `Retry-After: <Sekunden>` |
+| Weave-Ingest | 60 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster, über Redis (mehrere Instanzen teilen sich das Limit) | pro Client (i. d. R. IP) | `429 "Rate limit exceeded"` |
 | Weave-Tools | kein eigenes Rate-Limit | — | — | — (Begrenzung liegt beim `X-Tools-Service-Token`-Ausgeber bzw. den vorgelagerten Diensten) |
+
+> **Hinweis:** Ein festes Fenster erlaubt an der Fenstergrenze kurzzeitig bis zum Doppelten des Limits (Ende des einen, Anfang des nächsten Fensters).
 
 > **Hinweis:** Der Datei-Upload (`POST /api/v1/collections/{id}/upload`) ist in Weave-Ingest bewusst von der Rate-Begrenzung ausgenommen, damit ein Batch mit vielen Dateien nicht mittendrin blockiert wird.
 

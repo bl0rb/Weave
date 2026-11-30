@@ -55,7 +55,10 @@ def test_admin_override_wins_over_env_in_internal_projection(monkeypatch):
     _clear()
     admin, _ = _admin('retrieval-config-override-admin')
     monkeypatch.setattr(settings, 'embedding_provider', 'openai')
-    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_provider': 'fake', 'rerank_provider': 'none'})
+    # From the effective 'openai' to 'fake' is an embedding change: it needs the confirmation.
+    unconfirmed = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_provider': 'fake', 'rerank_provider': 'none'})
+    assert unconfirmed.status_code == 409
+    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_provider': 'fake', 'rerank_provider': 'none', 'confirm_reindex': True})
     assert saved.status_code == 200, saved.text
 
     monkeypatch.setattr(settings, 'chat_config_service_token', 'knowledge-secret')
@@ -128,8 +131,8 @@ def test_reindex_vectors_starts_knowledge_reindex(monkeypatch):
 
     calls = []
 
-    def fake_post(url, headers=None, timeout=None):
-        calls.append((url, headers))
+    def fake_post(url, headers=None, json=None, timeout=None):
+        calls.append((url, headers, json))
         return _FakeResponse({'status': 'started', 'task_id': 'task-123'})
 
     _mock_httpx(monkeypatch, post=fake_post)
@@ -138,7 +141,87 @@ def test_reindex_vectors_starts_knowledge_reindex(monkeypatch):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body == {'started': True, 'task_id': 'task-123'}
-    assert calls == [('https://knowledge.example/api/v1/internal/reindex', {'X-Weave-Reindex-Token': 'reindex-secret'})]
+    assert calls == [('https://knowledge.example/api/v1/internal/reindex', {'X-Weave-Reindex-Token': 'reindex-secret'}, {'only_stale': False})]
+
+    # "Fehlgeschlagene erneut versuchen": only what is not on the model yet.
+    assert admin.post('/api/v1/admin/retrieval-provider/reindex', json={'only_stale': True}).status_code == 200
+    assert calls[-1][2] == {'only_stale': True}
+
+
+def test_reindex_vectors_409_while_knowledge_runs_one(monkeypatch):
+    admin, _ = _admin('reindex-vectors-running-admin')
+    monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
+    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None: _FakeResponse({'detail': 'reindex already running'}, 409))
+
+    response = admin.post('/api/v1/admin/retrieval-provider/reindex')
+    assert response.status_code == 409
+    assert 'läuft bereits' in response.json()['detail']
+
+
+def test_embedding_save_with_knowledge_down_is_saved_and_says_so(monkeypatch):
+    """The config is committed before Knowledge is asked; a 503 used to hide
+    that, and the retry then saw no change and started nothing."""
+    _clear()
+    admin, _ = _admin('reindex-save-down-admin')
+    monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
+    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        raise httpx.ConnectError('connection refused')
+
+    _mock_httpx(monkeypatch, post=fake_post)
+    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_model': 'neues-modell', 'confirm_reindex': True})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['embedding_model'] == 'neues-modell'
+    assert saved.json()['reindex_started'] is False
+    assert 'nicht gestartet' in saved.json()['reindex_error']
+
+
+def test_embedding_save_during_a_running_reindex_is_saved_and_says_so(monkeypatch):
+    _clear()
+    admin, _ = _admin('reindex-save-running-admin')
+    monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
+    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None: _FakeResponse({'detail': 'reindex already running'}, 409))
+
+    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_model': 'neues-modell', 'confirm_reindex': True})
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['embedding_model'] == 'neues-modell'
+    assert saved.json()['reindex_started'] is False
+    assert 'läuft bereits' in saved.json()['reindex_error']
+
+
+def test_save_compares_against_the_effective_environment_values(monkeypatch):
+    """Never saved through the UI: the row holds column defaults (dimension
+    1536) while the environment says 1024. The UI sends the effective 1024;
+    that is not a dimension change."""
+    _clear()
+    admin, _ = _admin('reindex-save-env-admin')
+    monkeypatch.setattr(settings, 'embedding_dimension', 1024)
+    monkeypatch.setattr(settings, 'embedding_model', 'bge-m3')
+    shown = admin.get('/api/v1/auth/admin/retrieval-provider').json()
+    assert (shown['embedding_dimension'], shown['embedding_model']) == (1024, 'bge-m3')
+
+    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={
+        'embedding_model': 'bge-m3', 'embedding_dimension': 1024, 'semantic_weight': 0.7, 'lexical_weight': 0.3,
+    })
+    assert saved.status_code == 200, saved.text
+    assert saved.json()['reindex_started'] is False and saved.json()['semantic_weight'] == 0.7
+    assert admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_model': 'bge-m3', 'embedding_dimension': 1536}).status_code == 409
+
+
+def test_embedding_save_starts_the_reindex(monkeypatch):
+    _clear()
+    admin, _ = _admin('reindex-save-admin')
+    monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
+    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    calls = []
+    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None: calls.append(json) or _FakeResponse({'task_id': 't'}))
+
+    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_model': 'neues-modell', 'confirm_reindex': True})
+    assert saved.status_code == 200, saved.text
+    assert (saved.json()['reindex_started'], saved.json()['reindex_error']) == (True, None)
+    assert calls == [{'only_stale': False}]
 
 
 def test_reindex_vectors_503_when_knowledge_unreachable(monkeypatch):
@@ -146,7 +229,7 @@ def test_reindex_vectors_503_when_knowledge_unreachable(monkeypatch):
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
     monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
 
-    def fake_post(url, headers=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None):
         raise httpx.ConnectError('connection refused')
 
     _mock_httpx(monkeypatch, post=fake_post)
@@ -172,20 +255,40 @@ def test_reindex_vectors_denies_non_admin():
 
 
 def test_reindex_vectors_status_proxies_knowledge(monkeypatch):
+    _clear()
     admin, _ = _admin('reindex-status-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
     monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(url, headers=None, params=None, timeout=None):
         assert url == 'https://knowledge.example/api/v1/internal/reindex/status'
         assert headers == {'X-Weave-Reindex-Token': 'reindex-secret'}
-        return _FakeResponse({'total': 5, 'by_status': {'indexed': 5}, 'newest_updated_at': None})
+        assert params == {'provider': 'fake', 'base_url': '', 'model': 'fake-embed'}  # Ingest's config in effect
+        return _FakeResponse({
+            'total': 5, 'by_status': {'indexed': 5}, 'newest_updated_at': None, 'model': 'neu', 'documents_stale': 1,
+            'chunks_total': 10, 'chunks_current': 8, 'cards_total': 3, 'cards_current': 2,
+            'cards_stale_by_collection': {'raum': 1}, 'full_run_current': False,
+            'run': {'phase': 'running', 'only_stale': False, 'model': 'neu', 'total': 5, 'processed': 4, 'failed': 0, 'error': None},
+        })
 
     _mock_httpx(monkeypatch, get=fake_get)
 
     response = admin.get('/api/v1/admin/retrieval-provider/reindex-status')
     assert response.status_code == 200, response.text
-    assert response.json() == {'total': 5, 'by_status': {'indexed': 5}, 'newest_updated_at': None}
+    body = response.json()
+    assert (body['chunks_total'], body['chunks_current'], body['documents_stale']) == (10, 8, 1)
+    assert body['cards_stale_by_collection'] == {'raum': 1}
+    assert body['run']['phase'] == 'running' and body['run']['processed'] == 4
+    assert body['full_run_current'] is False
+
+
+def test_reindex_vectors_status_from_an_older_knowledge(monkeypatch):
+    admin, _ = _admin('reindex-status-old-admin')
+    monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
+    _mock_httpx(monkeypatch, get=lambda url, headers=None, params=None, timeout=None: _FakeResponse({'total': 5, 'by_status': {'indexed': 5}}))
+
+    body = admin.get('/api/v1/admin/retrieval-provider/reindex-status').json()
+    assert body['total'] == 5 and body['chunks_total'] is None and body['run'] is None
 
 
 def test_reindex_vectors_status_503_when_knowledge_down(monkeypatch):
@@ -193,7 +296,7 @@ def test_reindex_vectors_status_503_when_knowledge_down(monkeypatch):
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
     monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
 
-    def fake_get(url, headers=None, timeout=None):
+    def fake_get(url, headers=None, params=None, timeout=None):
         raise httpx.ConnectError('connection refused')
 
     _mock_httpx(monkeypatch, get=fake_get)

@@ -17,7 +17,7 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - GET `/v1/branding`, GET `/v1/branding/assets/{kind}`: das Erscheinungsbild der Instanz (Farben, Logo, Lade-Animation) aus Weave-Ingest, öffentlich und nur lesend, für den Chat und die Desktop-App
 - POST `/internal/tokens/introspect`: service-zu-service Token-Introspection für andere Weave-Dienste (z. B. einen künftigen MCP-Dienst)
 - OIDC + API-Token Authentifizierung (nach Weave-Ingest-Muster)
-- Rate-Limiting pro User und Bot
+- Rate-Limiting pro User
 - Konversations-State-Verwaltung (Users, Bots, Conversations, Messages)
 - Session-Handling und Audit-Logging
 
@@ -289,10 +289,11 @@ cd backend
 `GET /health` prüft dabei per `SELECT 1` aktiv die Datenbankverbindung.
 Jede `/v1/*`-Route außer `/v1/branding` (siehe unten) verlangt
 `Authorization: Bearer <Token>` (siehe `app/core/auth.py`) und läuft
-zusätzlich durch das In-Process-Rate-Limiting aus `app/core/ratelimit.py`
-(`RATE_LIMIT_PER_MINUTE`, Default 30 Requests
-pro Nutzer und rollierender Minute; single-instance, siehe Modul-Docstring
-für die Redis-Variante bei mehreren Replicas).
+zusätzlich durch das Rate-Limiting aus `app/core/ratelimit.py`
+(`RATE_LIMIT_PER_MINUTE`, Default 30 Requests pro Nutzer und festem
+60-Sekunden-Fenster). Gezählt wird in der eigenen Datenbank (Tabelle
+`rate_limit_windows`), sodass sich alle Replicas und alle `/v1/*`-Routen ein
+Budget pro Nutzer teilen.
 
 ### Beispiel: POST /v1/chat
 
@@ -533,7 +534,7 @@ Weave-Ingests `deploy/docker-compose.weave.yml`.
 ## Status
 
 **In Arbeit (Phase 4)** — Service-Skeleton (Config, Models, Alembic-
-Migration, Bearer-Token-Auth, In-Process-Rate-Limiting, Verwaltungs-CLI,
+Migration, Bearer-Token-Auth, Rate-Limiting, Verwaltungs-CLI,
 FastAPI-Health/Conversations/Bots-Proxy-Endpunkte, Tests, Docker/CI) steht.
 `POST /v1/chat` ist implementiert: Konversation auflösen/anlegen,
 User-Nachricht persistieren, History aufbauen, `Weave-Runtime`s

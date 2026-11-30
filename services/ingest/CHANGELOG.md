@@ -11,6 +11,69 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Rebuild the knowledge memory of one space** (*Administration › KI › Wissensgedächtnis*, Kennzahlen):
+  each knowledge space has its own *Neu aufbauen* with two scopes. *Fehlgeschlagenes nachholen*
+  (LLM mode only) redoes only what is not LLM-built yet (summaries whose model call failed or that
+  are still extractive, the overview, missing knowledge cards) and keeps the summaries that
+  succeeded; *Komplett neu aufbauen* recreates every summary of that space, e.g. after switching to
+  extractive or to another model. `POST /api/v1/admin/knowledge-memory/rebuild` takes
+  `full: false` for the first (default `true`, as before); Weave-Knowledge's internal route too.
+  A complete rebuild skips a space whose build is running and reports it as `busy` (the running
+  build used to overwrite the reset, so the rebuild was lost).
+- **Guided embedding change** (*Administration › KI › Suche und Modelle*, new section
+  *Embedding-Wechsel*): the steps after a provider/model change in order — save, re-embedding
+  with progress counted by Weave-Knowledge (chunks and knowledge cards on the configured model,
+  run phase, failures), knowledge memory (summaries need no rebuild; cards are re-embedded with
+  the chunks), done. *Fehlende nachholen* / *Fehlgeschlagene erneut versuchen* re-embed only what
+  is not on the model yet (`POST /api/v1/admin/retrieval-provider/reindex` with
+  `only_stale: true`), *Alles neu berechnen* everything. The confirmation is a dialog instead of
+  the browser prompt, and the dimension field is read-only (it needs a migration). *Betrieb ›
+  Werkzeuge › Index-Wartung* links there instead of its own *Vektoren neu berechnen*.
+
+### Fixed
+- **Re-embedding runs no longer overlap:** Weave-Knowledge locks the run (new table
+  `reindex_state`, migration `0009_reindex_state`, `REINDEX_STALE_SECONDS`), so a config save plus
+  a click or a double click no longer re-embed in parallel; a second start gets `409`, unless the
+  running one still embeds with a model that has since been replaced (it is superseded). A worker
+  heartbeat thread keeps a slow run alive; a run whose worker died is taken over by its Celery
+  redelivery once orphaned. Failed documents (including card-only failures) are retried by
+  *Fehlgeschlagene erneut versuchen* even when they carry the model name, an aborted run shows its
+  reason, and a provider/endpoint change under the same model name is detected. Progress used to
+  stop after 120 s without knowing whether the run had finished. The run travels in Celery
+  message headers, so the knowledge API and worker can be rolled out in any order (an older worker
+  re-embeds everything as before, just without the lock).
+- **Saving the search settings of an install never saved through the UI** compared against column
+  defaults instead of the environment in effect, so e.g. `EMBEDDING_DIMENSION=1024` rejected every
+  save with 409 and an unchanged model counted as an embedding change.
+- **A link to another section of the same admin page** (`?bereich=...`) now switches the section.
+- **Saving a new embedding model while Weave-Knowledge is unreachable** used to answer 503 although
+  the model was already saved; a second save then saw no change and started nothing. The save now
+  succeeds with `reindex_error`, and the guided flow offers to start the re-embedding.
+- **"Neu indizieren" re-embeds the document's knowledge cards** too; after a model change they
+  kept the old model and Retrieval stopped serving them. A card embedding failure no longer
+  triggers an LLM rebuild of the document's cards (which extractive mode could not do and which
+  left shared cards on the old vectors); the cards keep their vectors and are retried with the
+  re-embedding.
+- **Knowledge memory budget:** a document summary whose model call keeps failing no longer takes
+  every run's budget, which kept the space rebuilding on every tick (one paid failing call each)
+  and never built its knowledge cards. Cards now come before such retries, retries go
+  least-recently-attempted first and continue only while they make progress.
+- **Citation highlighting on hover** (Weave-Runtime, Weave-Chat): answers citing as `[Quelle N]` or
+  `【N】` now keep only their cited sources with their number, as `[N]` and `[source N]` already did;
+  before, every source lost its number and hovering a source marked nothing. The chat also marks
+  citations the model wrote as Markdown links (`[1](url)`, or `[1]` with a `[1]: url` definition),
+  ends a passage at a marker inside bold text instead of crediting that text to the next source,
+  marks only the badges in a source list the model wrote (no file names as passages), and numbers
+  only cited sources in the sources panel. Answers stored earlier keep their sources as they were;
+  no re-indexing is needed.
+
+### Changed
+- Documentation: Weave-API's rate limit is a fixed 60-second window counted in its own database and
+  shared by all replicas and `/v1/*` routes (not per process); new integration guide
+  [docs/integrations/live-gespraech.md](../../docs/integrations/live-gespraech.md) for answering
+  questions from a live transcribed call.
+
 ## [0.7.33] - 2026-11-30
 
 ### Added

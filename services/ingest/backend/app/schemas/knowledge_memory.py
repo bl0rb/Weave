@@ -33,7 +33,13 @@ class KnowledgeMemoryRebuildRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     collection: str | None = Field(default=None, max_length=255)
+    # False: only retry what is not LLM-built yet (failed model calls,
+    # extractive leftovers) instead of recomputing every summary.
+    full: bool = True
 
 
 class KnowledgeMemoryRebuildResponse(BaseModel):
     queued: int
+    # Spaces a full rebuild skipped because their build is running; the
+    # running build would overwrite the reset. Ask again once it is done.
+    busy: list[str] = []

@@ -395,3 +395,35 @@ class KnowledgeCard(Base):
     generator: Mapped[str | None] = mapped_column(String(32), nullable=True)
     model: Mapped[str | None] = mapped_column(String(255), nullable=True)
     built_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ReindexState(Base):
+    """The bulk re-embedding run (app/cli.py reindex, started through
+    POST /api/v1/internal/reindex): one row, id=1. Doubles as the lock --
+    app/services/reindex_runs.py claims it with a conditional UPDATE, so a
+    config save and a button click never re-embed in parallel -- and as the
+    run state the admin UI polls. Internal to Weave-Knowledge; not part of
+    the shared read model."""
+
+    __tablename__ = 'reindex_state'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # True = only documents still on another embedding model ("retry the failed ones").
+    only_stale: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    model: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    total: Mapped[int] = mapped_column(Integer, default=0, server_default=text('0'), nullable=False)
+    processed: Mapped[int] = mapped_column(Integer, default=0, server_default=text('0'), nullable=False)
+    failed: Mapped[int] = mapped_column(Integer, default=0, server_default=text('0'), nullable=False)
+    # Ids of the documents the run failed; an only-stale run retries them
+    # even when they still carry the configured model name.
+    failed_ids: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    # What aborted the run (e.g. an unusable provider), shown in the admin UI.
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Provider, endpoint and model of the last full run that went through
+    # every document (app/services/reindex_runs.py fingerprint).
+    full_fingerprint: Mapped[str | None] = mapped_column(String(1024), nullable=True)

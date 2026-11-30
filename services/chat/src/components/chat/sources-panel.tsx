@@ -90,7 +90,7 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
         </p>
       ) : (
         <ol className="flex flex-col gap-2">
-          {sources.map((source, index) => {
+          {sources.map((source) => {
             const scoreText = formatScore(source, t);
             const link = getSourceLink(source, t);
             // The locator is what a reader needs to find the passage again:
@@ -117,9 +117,14 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
                 {...highlightHandlers(highlight, messageId, source.ref)}
               >
                 <div className="flex items-start gap-2">
-                  <span className="source-ref mt-0.5 inline-grid h-5 w-5 flex-none place-items-center rounded-[var(--radius-control)] border border-[var(--line)] text-[11px] font-bold text-[var(--accent)]">
-                    {source.ref ?? index + 1}
-                  </span>
+                  {/* Only a cited source has a number the answer text uses;
+                      a position number would look like a citation that
+                      hovering cannot mark. */}
+                  {typeof source.ref === 'number' ? (
+                    <span className="source-ref mt-0.5 inline-grid h-5 w-5 flex-none place-items-center rounded-[var(--radius-control)] border border-[var(--line)] text-[11px] font-bold text-[var(--accent)]">
+                      {source.ref}
+                    </span>
+                  ) : null}
                   <div className="min-w-0 flex-1">
                     <strong className="block truncate text-[13px] font-semibold text-[var(--ink)]">
                       {source.original_filename ?? t('chat.sources.documentFallback', { id: source.document_id })}

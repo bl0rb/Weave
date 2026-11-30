@@ -310,7 +310,7 @@ def _recorders_installed() -> Iterator[None]:
 
 # --- text helpers ------------------------------------------------------------------
 
-_CITATION_MARKER_RE = _CITATION_RE  # chat.py's own `[N]`/`[source N]`/`[1, 2]` syntax
+_CITATION_MARKER_RE = _CITATION_RE  # chat.py's own `[N]`/`[source N]`/`[Quelle N]`/`[1, 2]`/`【N】` syntax
 # Citations written after the sentence's punctuation ("... gilt. [1]") are
 # moved in front of it so they stay with their sentence when splitting.
 _TRAILING_CITATIONS_RE = re.compile(r'([.!?])((?:\s*' + _CITATION_RE.pattern + r')+)', re.IGNORECASE)

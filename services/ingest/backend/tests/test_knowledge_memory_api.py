@@ -96,8 +96,17 @@ def test_metrics_and_rebuild_are_proxied_to_knowledge(monkeypatch):
     queued = MagicMock(status_code=200)
     queued.json.return_value = {'queued': 4}
     with patch('app.api.knowledge_memory.httpx.request', return_value=queued) as request:
-        assert admin.post('/api/v1/admin/knowledge-memory/rebuild', json={'collection': 'personal'}).json() == {'queued': 4}
-    assert request.call_args.kwargs['json'] == {'collection': 'personal'}
+        assert admin.post('/api/v1/admin/knowledge-memory/rebuild', json={'collection': 'personal'}).json() == {'queued': 4, 'busy': []}
+    assert request.call_args.kwargs['json'] == {'collection': 'personal', 'full': True}
+
+    with patch('app.api.knowledge_memory.httpx.request', return_value=queued) as request:
+        admin.post('/api/v1/admin/knowledge-memory/rebuild', json={'collection': 'personal', 'full': False})
+    assert request.call_args.kwargs['json'] == {'collection': 'personal', 'full': False}
+
+    busy = MagicMock(status_code=200)
+    busy.json.return_value = {'queued': 0, 'busy': ['personal']}
+    with patch('app.api.knowledge_memory.httpx.request', return_value=busy):
+        assert admin.post('/api/v1/admin/knowledge-memory/rebuild', json={}).json() == {'queued': 0, 'busy': ['personal']}
 
     with patch('app.api.knowledge_memory.httpx.request', side_effect=httpx.ConnectError('down')):
         assert admin.post('/api/v1/admin/knowledge-memory/rebuild', json={}).status_code == 503

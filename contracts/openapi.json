@@ -6533,6 +6533,11 @@
               }
             ],
             "title": "Collection"
+          },
+          "full": {
+            "default": true,
+            "title": "Full",
+            "type": "boolean"
           }
         },
         "title": "KnowledgeMemoryRebuildRequest",
@@ -6540,6 +6545,14 @@
       },
       "KnowledgeMemoryRebuildResponse": {
         "properties": {
+          "busy": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Busy",
+            "type": "array"
+          },
           "queued": {
             "title": "Queued",
             "type": "integer"
@@ -11256,6 +11269,107 @@
         "title": "QualityTaskCounts",
         "type": "object"
       },
+      "ReindexRun": {
+        "properties": {
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "failed": {
+            "default": 0,
+            "title": "Failed",
+            "type": "integer"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "only_stale": {
+            "default": false,
+            "title": "Only Stale",
+            "type": "boolean"
+          },
+          "phase": {
+            "default": "idle",
+            "title": "Phase",
+            "type": "string"
+          },
+          "processed": {
+            "default": 0,
+            "title": "Processed",
+            "type": "integer"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "total": {
+            "default": 0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "title": "ReindexRun",
+        "type": "object"
+      },
+      "ReindexStartRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "only_stale": {
+            "default": false,
+            "title": "Only Stale",
+            "type": "boolean"
+          }
+        },
+        "title": "ReindexStartRequest",
+        "type": "object"
+      },
       "ReindexStartResponse": {
         "properties": {
           "started": {
@@ -11289,6 +11403,90 @@
             "title": "By Status",
             "type": "object"
           },
+          "cards_current": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cards Current"
+          },
+          "cards_stale_by_collection": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Cards Stale By Collection",
+            "type": "object"
+          },
+          "cards_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cards Total"
+          },
+          "chunks_current": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chunks Current"
+          },
+          "chunks_total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chunks Total"
+          },
+          "documents_stale": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Documents Stale"
+          },
+          "full_run_current": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Full Run Current"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
           "newest_updated_at": {
             "anyOf": [
               {
@@ -11300,6 +11498,16 @@
               }
             ],
             "title": "Newest Updated At"
+          },
+          "run": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReindexRun"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "total": {
             "title": "Total",
@@ -11805,6 +12013,17 @@
           "lexical_weight": {
             "title": "Lexical Weight",
             "type": "number"
+          },
+          "reindex_error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reindex Error"
           },
           "reindex_started": {
             "default": false,
@@ -15936,8 +16155,25 @@
     },
     "/api/v1/admin/retrieval-provider/reindex": {
       "post": {
-        "description": "'Vektoren neu berechnen' -- explicit admin action, see\nretrieval-provider-tab.tsx's 'Index-Wartung' section. Same Knowledge\ncall `update_retrieval_provider` already makes on an embedding change,\njust triggerable on demand without also editing the config.",
+        "description": "'Neuberechnung starten' / 'Fehlgeschlagene erneut versuchen' in the\nguided embedding change (retrieval-provider-tab.tsx). Same Knowledge\ncall `update_retrieval_provider` makes on an embedding change, just\ntriggerable on demand; 409 while a run is in progress.",
         "operationId": "reindex_vectors_api_v1_admin_retrieval_provider_reindex_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReindexStartRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -15948,6 +16184,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Reindex Vectors"
@@ -15955,7 +16201,7 @@
     },
     "/api/v1/admin/retrieval-provider/reindex-status": {
       "get": {
-        "description": "Proxies Knowledge's GET /api/v1/internal/reindex/status so the admin\nUI can poll progress of the 'Vektoren neu berechnen' action without a\ndirect network path from the browser to Knowledge.",
+        "description": "Proxies Knowledge's GET /api/v1/internal/reindex/status so the guided\nembedding change in the admin UI can poll re-embedding progress without\na direct network path from the browser to Knowledge. Passes the\nembedding configuration in effect, so Knowledge counts against it\nwithout asking this service back.",
         "operationId": "reindex_vectors_status_api_v1_admin_retrieval_provider_reindex_status_get",
         "responses": {
           "200": {

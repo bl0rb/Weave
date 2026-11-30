@@ -23,6 +23,12 @@ Schema in weave_knowledge gehoert dem Dienst, und zwei Migrationslaeufe
 nebeneinander sind ein Problem, kein doppelter Schutz. Der Worker
 verbindet sich lazy und wartet notfalls in seinen Retries.
 
+REIHENFOLGE BEIM UPGRADE: egal. Die Neuberechnung der Vektoren
+(Embedding-Wechsel) bekommt ihren Lauf von der API in Celery-Headern; ein
+alter Worker neben einer neuen API rechnet wie frueher alles neu, ein
+neuer neben einer alten ebenso. REINDEX_STALE_SECONDS (config.knowledge)
+muss bei API und Worker gleich sein -- beide bekommen dieselbe Umgebung.
+
 WARUM KEIN SERVICE: der Worker lauscht auf keinem Port. Aus demselben
 Grund sind seine Proben in values.yaml aus -- eine HTTP-Probe haette hier
 nichts zum Abfragen.

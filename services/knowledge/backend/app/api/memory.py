@@ -24,8 +24,11 @@ def memory_status(
 @router.post('/rebuild')
 def memory_rebuild(
     collection: str | None = Body(default=None, embed=True),
+    full: bool = Body(default=True, embed=True),
     x_weave_reindex_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict:
     _require_reindex_token(x_weave_reindex_token)
-    return {'queued': memory.request_rebuild(db, collection)}
+    busy: list[str] = []
+    queued = memory.request_rebuild(db, collection, full=full, busy=busy)
+    return {'queued': queued, 'busy': busy}

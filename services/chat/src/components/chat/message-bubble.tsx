@@ -30,11 +30,11 @@ function AnswerImage({ src, alt }: ImgHTMLAttributes<HTMLImageElement>) {
   return <img src={toProxiedImageUrl(src)} alt={alt ?? ''} className="max-w-full rounded-lg" />;
 }
 
-function AnswerMarkdown({ content, citedRefs }: { content: string; citedRefs: Set<number> }) {
+function AnswerMarkdown({ content, citedRefs, passages = true }: { content: string; citedRefs: Set<number>; passages?: boolean }) {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm, remarkChatBreaks]}
-      rehypePlugins={[rehypeSanitize, [rehypeCitations, { refs: citedRefs }]]}
+      rehypePlugins={[rehypeSanitize, [rehypeCitations, { refs: citedRefs, passages }]]}
       components={{ img: AnswerImage, span: CitationSpan }}
     >
       {content}
@@ -155,7 +155,8 @@ export function MessageBubble({
                     {answer.sourcesLabel}
                   </summary>
                   <div className="mt-2 text-[13px] text-[var(--muted)]">
-                    <AnswerMarkdown content={answer.sources} citedRefs={citedRefs} />
+                    {/* Badges only: "[1] Vertrag.pdf" names a source, it is no passage. */}
+                    <AnswerMarkdown content={answer.sources} citedRefs={citedRefs} passages={false} />
                   </div>
                 </details>
               ) : null}

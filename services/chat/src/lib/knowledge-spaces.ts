@@ -53,8 +53,11 @@ export function citedSourcesByRef(sources: Source[] | null | undefined): Map<num
   return byRef;
 }
 
-/** Weave-Runtime's own citation pattern (`_CITATION_RE` in app/services/chat.py). */
-export const CITATION_RE = /\[(?:source\s*)?(\d+(?:\s*[,;]\s*(?:source\s*)?\d+)*)\]/gi;
+/**
+ * Weave-Runtime's own citation pattern (`_CITATION_RE` in app/services/chat.py),
+ * including `[Quelle N]` and full-width `【N】` — keep both identical.
+ */
+export const CITATION_RE = /[\[【](?:(?:source|quelle)\s*)?([0-9]+(?:\s*[,;]\s*(?:(?:source|quelle)\s*)?[0-9]+)*)[\]】]/gi;
 
 export function citationNumbers(group: string): number[] {
   return (group.match(/\d+/g) ?? []).map(Number);

@@ -66,3 +66,59 @@ it('shows metrics per knowledge space and starts a confirmed rebuild', async () 
   expect(await screen.findByText(/Neuaufbau für 1 Wissensbereich/)).toBeTruthy();
   expect(json).toHaveBeenCalledWith('/api/v1/admin/knowledge-memory/rebuild', expect.objectContaining({ method: 'POST' }));
 });
+
+it('retries the failed summaries of one knowledge space', async () => {
+  render(<KnowledgeMemoryTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Wissensgedächtnis von „Personal“ neu aufbauen' }));
+  expect((screen.getByLabelText(/Fehlgeschlagenes nachholen/) as HTMLInputElement).checked).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Nachholen' }));
+  expect(await screen.findByText('Nachholen für „Personal“ eingeplant.')).toBeTruthy();
+  const post = json.mock.calls.find(([path, init]) => path === '/api/v1/admin/knowledge-memory/rebuild' && init?.method === 'POST');
+  expect(JSON.parse(String(post?.[1]?.body))).toEqual({ collection: 'personal', full: false });
+});
+
+it('rebuilds one knowledge space completely, and only completely outside the LLM mode', async () => {
+  json.mockImplementation(async (path: string) => {
+    if (path === '/api/v1/auth/admin/knowledge-memory') return config;
+    if (path === '/api/v1/auth/admin/chat-provider/endpoints') return { items: [] };
+    if (path === '/api/v1/admin/knowledge-memory/status') return { ...status, mode: 'extractive' };
+    if (path === '/api/v1/admin/knowledge-memory/rebuild') return { queued: 1 };
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<KnowledgeMemoryTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Wissensgedächtnis von „Personal“ neu aufbauen' }));
+  expect((screen.getByLabelText(/Fehlgeschlagenes nachholen/) as HTMLInputElement).disabled).toBe(true);
+  expect((screen.getByLabelText(/Komplett neu aufbauen/) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByText(/alle 4 Zusammenfassungen/)).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Neu aufbauen' }));
+  expect(await screen.findByText('Neuaufbau für „Personal“ eingeplant.')).toBeTruthy();
+  const post = json.mock.calls.find(([path, init]) => path === '/api/v1/admin/knowledge-memory/rebuild' && init?.method === 'POST');
+  expect(JSON.parse(String(post?.[1]?.body))).toEqual({ collection: 'personal', full: true });
+});
+
+it('cannot rebuild a knowledge space while it is being built', async () => {
+  json.mockImplementation(async (path: string) => {
+    if (path === '/api/v1/auth/admin/knowledge-memory') return config;
+    if (path === '/api/v1/auth/admin/chat-provider/endpoints') return { items: [] };
+    if (path === '/api/v1/admin/knowledge-memory/status') return { ...status, collections: [{ ...status.collections[0], building: true }] };
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<KnowledgeMemoryTab />);
+  const button = await screen.findByRole('button', { name: 'Wissensgedächtnis von „Personal“ neu aufbauen' });
+  expect((button as HTMLButtonElement).disabled).toBe(true);
+});
+
+it('says when a complete rebuild has to wait for a running build', async () => {
+  json.mockImplementation(async (path: string) => {
+    if (path === '/api/v1/auth/admin/knowledge-memory') return config;
+    if (path === '/api/v1/auth/admin/chat-provider/endpoints') return { items: [] };
+    if (path === '/api/v1/admin/knowledge-memory/status') return status;
+    if (path === '/api/v1/admin/knowledge-memory/rebuild') return { queued: 0, busy: ['personal'] };
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<KnowledgeMemoryTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Wissensgedächtnis von „Personal“ neu aufbauen' }));
+  fireEvent.click(screen.getByLabelText(/Komplett neu aufbauen/));
+  fireEvent.click(screen.getByRole('button', { name: 'Neu aufbauen' }));
+  expect(await screen.findByText(/Für „Personal“ läuft gerade ein Aufbau/)).toBeTruthy();
+});

@@ -94,12 +94,32 @@ def _document_lock(document_id: str) -> threading.Lock:
         return lock
 
 
-@celery_app.task(name=REINDEX_TASK_NAME)
-def reindex_all() -> int:
-    """Re-embed all indexed documents with the current provider settings."""
-    from app.cli import reindex
+# The run arrives in message headers, not arguments: a worker from before
+# the run lock has `reindex_all()` without parameters and would fail on
+# kwargs. With headers it simply re-embeds everything as it always did, so
+# the knowledge API and worker can be rolled out in any order.
+RUN_ID_HEADER = 'weave_run_id'
+ONLY_STALE_HEADER = 'weave_only_stale'
 
-    return reindex()
+
+@celery_app.task(name=REINDEX_TASK_NAME, bind=True)
+def reindex_all(self, run_id: str | None = None, only_stale: bool = False) -> int:
+    """Re-embed all indexed documents with the current provider settings
+    (`only_stale`: only those not on the current model yet). The run claimed
+    by POST /api/v1/internal/reindex comes in the RUN_ID_HEADER /
+    ONLY_STALE_HEADER headers (arguments still work), see
+    app/services/reindex_runs.py. A redelivery (acks_late) while the run's
+    heartbeat is fresh retries after the stale window -- the retry keeps the
+    headers -- and then finds the run finished, or orphaned and takes it over."""
+    from app.cli import reindex
+    from app.services.reindex_runs import RunBusy
+
+    run_id = run_id or getattr(self.request, RUN_ID_HEADER, None)
+    only_stale = only_stale or bool(getattr(self.request, ONLY_STALE_HEADER, False))
+    try:
+        return reindex(run_id=run_id, only_stale=only_stale)
+    except RunBusy as exc:
+        raise self.retry(exc=exc, countdown=settings.reindex_stale_seconds, max_retries=None) from exc
 
 
 def _release_metadata(document: Document) -> tuple[str, str] | None:
@@ -357,6 +377,11 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
                 'will be re-driven by the periodic stalled-retry sweep', document_id, attempts, max_attempts,
             )
         return
+
+    if reindex:
+        # "Neu indizieren" re-embeds with the current model; the document's
+        # cards must follow, or Retrieval (filtering on the model) drops them.
+        memory.reembed_document_cards(db, document, provider)
 
     document.chunk_count = len(chunk_rows)
     document.indexed_at = datetime.now(timezone.utc)

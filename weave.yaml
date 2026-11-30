@@ -942,6 +942,17 @@ services:
           ~15s pod restart). Backoff beyond the first quick retries is
           scheduled via Celery's countdown retry path (30s, 2m, 10m, 30m,
           60m), not in-process sleeps.
+      REINDEX_STALE_SECONDS:
+        secret: false
+        value: 300
+        type: int
+        required: false
+        comment: >
+          A re-embedding run (the guided embedding change in the admin UI)
+          whose heartbeat -- written every 30s by the worker -- is older than
+          this counts as orphaned and may be started again; a redelivered
+          run with a fresh heartbeat retries after this long. Read by
+          weave-knowledge AND weave-knowledge-worker.
       CELERY_WORKER_CONCURRENCY:
         secret: false
         value: 2

@@ -303,7 +303,7 @@ Common endpoints:
 - `GET /api/v1/internal/bots` — enabled bot projection for Weave Runtime (service token; `Cache-Control: no-store`)
 - `GET /api/v1/auth/admin/worker-logs` — worker logs (admin)
 - `GET` / `PUT /api/v1/auth/admin/retrieval-provider` — embedding, hybrid-search, and reranker configuration (admin; API keys are write-only)
-- `POST /api/v1/admin/retrieval-provider/reindex`, `GET .../reindex-status` — admin index maintenance: recompute vectors for every chunk, and poll progress
+- `POST /api/v1/admin/retrieval-provider/reindex`, `GET .../reindex-status` — guided embedding change: re-embed every chunk and knowledge card (`only_stale: true`: only those not on the configured model yet; `409` while a run is in progress), and poll progress counted by Knowledge (chunks and cards on the configured model, run phase, failures)
 - `POST /api/v1/admin/knowledge/rebuild`, `GET .../rebuild-status` — admin index maintenance: rebuild the whole index from stored releases, and poll progress
 - `POST /api/v1/admin/knowledge/orphans` — admin index maintenance: dry-run, then withdraw Knowledge documents whose job or space no longer exists (see `docs/betrieb.md` §3.3)
 - `POST /api/v1/portal/documents/{job_id}/park` — set a review-portal document aside to decide later (clear it with the unskip endpoint)

@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
-import { BrainCircuit, LoaderCircle, RefreshCw, Save } from 'lucide-react';
+import { BrainCircuit, LoaderCircle, RefreshCw, RotateCcw, Save } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
@@ -134,6 +134,15 @@ export function KnowledgeMemoryMetricsCard() {
   const [loading, setLoading] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Rebuild of one knowledge space: `retry` redoes only what is not
+  // LLM-built yet (failed calls, extractive leftovers), `full` everything.
+  const [spaceTarget, setSpaceTarget] = useState<CollectionMetrics | null>(null);
+  const [spaceScope, setSpaceScope] = useState<'retry' | 'full'>('retry');
+  const llmMode = status?.mode === 'llm';
+  const openSpaceRebuild = (item: CollectionMetrics) => {
+    setSpaceScope(llmMode ? 'retry' : 'full');
+    setSpaceTarget(item);
+  };
 
   const fetchStatus = useCallback(
     () => apiJson<MemoryStatus>(STATUS_PATH).then(setStatus).catch(err => setError(errorMessage(err))),
@@ -173,6 +182,7 @@ export function KnowledgeMemoryMetricsCard() {
                 <th className="py-2 pr-4">{t('admin.memory.metrics.col.overview')}</th>
                 <th className="py-2 pr-4">{t('admin.memory.metrics.col.lastRun')}</th>
                 <th className="py-2 pr-4">{t('admin.memory.metrics.col.calls')}</th>
+                <th className="py-2"><span className="sr-only">{t('admin.memory.metrics.col.actions')}</span></th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -191,6 +201,18 @@ export function KnowledgeMemoryMetricsCard() {
                     {item.last_error && <span className="mt-0.5 block text-xs text-red-600">{item.last_error}</span>}
                   </td>
                   <td className="py-2 pr-4">{t('admin.memory.metrics.callsCell', { calls: item.llm_calls, failures: item.llm_failures })}</td>
+                  <td className="py-2 text-right">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => openSpaceRebuild(item)}
+                      disabled={item.building}
+                      aria-label={t('admin.memory.rebuildSpace.aria', { name: item.name })}
+                      title={item.building ? t('admin.memory.rebuildSpace.busy') : undefined}
+                    >
+                      <RotateCcw className="h-4 w-4" />{t('admin.memory.rebuildSpace.button')}
+                    </Button>
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -198,6 +220,49 @@ export function KnowledgeMemoryMetricsCard() {
         </div>
       )}
     </div>}
+    {spaceTarget && (
+      <ConfirmDialog
+        title={t('admin.memory.rebuildSpace.title', { name: spaceTarget.name })}
+        body={<fieldset className="space-y-3">
+          <legend className="sr-only">{t('admin.memory.rebuildSpace.scopeLabel')}</legend>
+          {(['retry', 'full'] as const).map(scope => (
+            <label key={scope} className={`block rounded-lg border p-3 ${spaceScope === scope ? 'border-emerald-600 bg-emerald-50/50' : 'border-slate-200'} ${scope === 'retry' && !llmMode ? 'opacity-60' : 'cursor-pointer'}`}>
+              <span className="flex items-center gap-2 font-semibold text-slate-950">
+                <input
+                  type="radio"
+                  name="memory-space-scope"
+                  value={scope}
+                  checked={spaceScope === scope}
+                  disabled={scope === 'retry' && !llmMode}
+                  onChange={() => setSpaceScope(scope)}
+                />
+                {t(`admin.memory.rebuildSpace.${scope}.title`)}
+              </span>
+              <span className="mt-1 block text-sm text-slate-500">
+                {scope === 'retry'
+                  ? t(llmMode ? 'admin.memory.rebuildSpace.retry.description' : 'admin.memory.rebuildSpace.retry.needsLlm')
+                  : t('admin.memory.rebuildSpace.full.description', { documents: spaceTarget.documents })}
+              </span>
+            </label>
+          ))}
+        </fieldset>}
+        confirmLabel={t(`admin.memory.rebuildSpace.${spaceScope}.confirmLabel`)}
+        onClose={() => setSpaceTarget(null)}
+        onConfirm={async () => {
+          const result = await apiJson<{ queued: number; busy?: string[] }>(REBUILD_PATH, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ collection: spaceTarget.collection, full: spaceScope === 'full' }),
+          });
+          setNotice(result.busy?.includes(spaceTarget.collection)
+            ? t('admin.memory.rebuildSpace.busyNotice', { name: spaceTarget.name })
+            : result.queued > 0
+              ? t(`admin.memory.rebuildSpace.${spaceScope}.started`, { name: spaceTarget.name })
+              : t('admin.memory.rebuildSpace.nothing', { name: spaceTarget.name }));
+          setSpaceTarget(null);
+          load();
+        }}
+      />
+    )}
     {confirming && (
       <ConfirmDialog
         title={t('admin.memory.rebuild.title')}
@@ -205,8 +270,9 @@ export function KnowledgeMemoryMetricsCard() {
         confirmLabel={t('admin.memory.rebuild.confirmLabel')}
         onClose={() => setConfirming(false)}
         onConfirm={async () => {
-          const result = await apiJson<{ queued: number }>(REBUILD_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-          setNotice(t('admin.memory.rebuild.started', { count: result.queued }));
+          const result = await apiJson<{ queued: number; busy?: string[] }>(REBUILD_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          const started = t('admin.memory.rebuild.started', { count: result.queued });
+          setNotice(result.busy?.length ? `${started} ${t('admin.memory.rebuild.busy', { count: result.busy.length })}` : started);
           setConfirming(false);
           load();
         }}

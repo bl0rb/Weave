@@ -107,6 +107,14 @@ class Settings(BaseSettings):
     # app/services/embeddings.py's _DEFAULT_MAX_ATTEMPTS).
     embedding_request_timeout_seconds: float = 180.0
     embedding_max_attempts: int = 6
+    # A bulk re-embedding run (app/services/reindex_runs.py) whose heartbeat
+    # -- written by a thread of the worker every reindex_heartbeat_seconds,
+    # independent of how long a document takes -- is older than this counts
+    # as orphaned (worker killed, message lost) and may be started again; a
+    # redelivery of a run with a fresh heartbeat retries after this long.
+    # Both the knowledge API and its worker read it, so set it on both.
+    reindex_stale_seconds: int = 300
+    reindex_heartbeat_seconds: int = 30
     chat_config_base_url: str = ''
     chat_config_service_token: str = ''
 

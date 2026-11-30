@@ -170,6 +170,14 @@ export function useBereich<T extends string>(validIds: readonly T[], fallback: T
   const raw = searchParams.get('bereich');
   const initial = raw !== null && (validIds as readonly string[]).includes(raw) ? (raw as T) : fallback;
   const [active, setActive] = useState<T>(initial);
+  // A link to another section of the same page (e.g. ?bereich=wissensgedaechtnis
+  // from inside a section) only changes the query string, without a remount:
+  // follow it (state adjusted during render, React's pattern for derived state).
+  const [seenRaw, setSeenRaw] = useState(raw);
+  if (raw !== seenRaw) {
+    setSeenRaw(raw);
+    if (raw !== null && (validIds as readonly string[]).includes(raw)) setActive(raw as T);
+  }
 
   const onChange = (id: T) => {
     setActive(id);

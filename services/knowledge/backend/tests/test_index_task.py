@@ -21,7 +21,7 @@ import pytest
 import yaml
 
 from app.core.config import settings
-from app.models.models import Chunk, Document, DocumentStatus
+from app.models.models import Chunk, Document, DocumentStatus, KnowledgeCard
 from app.services import embeddings as embeddings_module
 from app.services import ingest_client
 from app.services.embeddings import FakeEmbeddingProvider
@@ -777,6 +777,42 @@ def test_reindex_flag_reprocesses_an_already_indexed_document():
         assert len(chunks) == 3
         assert all(chunk.text != 'stale chunk' for chunk in chunks)
     finally:
+        db.close()
+
+
+def test_reindex_flag_re_embeds_the_documents_cards():
+    """"Neu indizieren" after a model change: the cards follow the chunks to
+    the current model, or Retrieval (filtering on it) stops serving them."""
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.INDEXED,
+            chunk_count=1, indexed_at=datetime.now(timezone.utc),
+        )
+        db.add(KnowledgeCard(
+            collection_slug='raum', document_id=document.id, source_document_ids=[str(document.id)],
+            card_sha256='d' * 64, question='F?', answer='A.', keywords=[], embedding_model='alt-modell',
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    markdown = _sample_markdown(SAMPLE_FRONTMATTER)
+    try:
+        with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown):
+            index_document(str(document.id), reindex=True)
+
+        db = TestingSessionLocal()
+        try:
+            [card] = db.query(KnowledgeCard).filter_by(document_id=document.id).all()
+            assert card.embedding_model == FakeEmbeddingProvider().model_name
+            assert card.embedding is not None
+        finally:
+            db.close()
+    finally:
+        db = TestingSessionLocal()
+        db.query(KnowledgeCard).delete()
+        db.commit()
         db.close()
 
 

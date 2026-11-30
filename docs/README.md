@@ -79,6 +79,10 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
 - **[integrations/n8n-rag-openai.md](integrations/n8n-rag-openai.md)** —
   importierbarer n8n-Beispielflow: Weave-RAG über Weave-Tools abfragen und mit
   einem externen OpenAI-kompatiblen LLM beantworten.
+- **[integrations/live-gespraech.md](integrations/live-gespraech.md)** — Fragen
+  aus einem live transkribierten Kundengespräch mit Weave beantworten: Weg A
+  (Passagen über Weave-Tools) und Weg B (Bot-Antwort über `/v1/chat`), je mit
+  Minimal-Loop.
 
 Die Datenverträge zwischen den Diensten liegen nicht hier, sondern zentral in
 [../contracts/](../contracts/).

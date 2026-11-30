@@ -34,6 +34,13 @@ describe('SourcesPanel', () => {
     expect(screen.queryByRole('link')).toBeNull();
   });
 
+  it('numbers only the sources the answer cites', () => {
+    const { container } = render(
+      <SourcesPanel sources={[makeSource({ ref: 3 }), makeSource({ document_id: 'doc-2', ref: null })]} />
+    );
+    expect([...container.querySelectorAll('.source-ref')].map((badge) => badge.textContent)).toEqual(['3']);
+  });
+
   it('shows the wiki page as an external link for a Confluence source', () => {
     render(<SourcesPanel sources={[makeSource({ page_start: null, page_end: null, source_kind: 'confluence', source_url: 'https://wiki.example/pages/42' })]} />);
     const link = screen.getByRole('link', { name: 'Wiki-Seite öffnen' });

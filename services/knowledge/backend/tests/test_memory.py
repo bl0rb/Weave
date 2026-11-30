@@ -608,7 +608,10 @@ def test_reindex_re_embeds_the_cards():
 
 
 
-def test_a_card_embedding_failure_does_not_fail_the_reindex():
+def test_a_card_embedding_failure_keeps_the_cards_for_a_retry():
+    """No LLM rebuild for a transient embedding error (extractive mode could
+    not rebuild at all): the cards keep their old vectors, the reindex
+    reports the failure, and the re-embedding status counts them as stale."""
     from app.cli import _reindex_one
     from app.services.embeddings import FakeEmbeddingProvider
 
@@ -630,10 +633,13 @@ def test_a_card_embedding_failure_does_not_fail_the_reindex():
         state = _rows(db, 'collection')[0]
         state.dirty_since = None
         db.commit()
-        _reindex_one(db, document, _CardsFail(model_name='neu'))  # does not raise
+        assert _reindex_one(db, document, _CardsFail(model_name='neu')) is False  # does not raise
         db.commit()
-        assert [r.cards_sha256 for r in _rows(db, 'document')] == [None]
-        assert _rows(db, 'collection')[0].dirty_since is not None
+        assert [r.cards_sha256 for r in _rows(db, 'document')] == ['b' * 64]
+        assert _rows(db, 'collection')[0].dirty_since is None
+        [card] = _cards(db)
+        assert card.embedding_model == 'alt'
+
 
 # --- admin: central settings, metrics, rebuild ---------------------------------
 
@@ -691,6 +697,135 @@ def test_rebuild_resummarizes_everything_on_the_next_tick():
         assert memory.claim_due_collections(db) == [SLUG]
 
 
+def test_retry_rebuild_queues_one_space_without_forgetting_its_summaries():
+    with TestingSessionLocal() as db:
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        built = _rows(db, 'document')[0].source_sha256
+        assert built is not None and memory.claim_due_collections(db) == []
+
+        assert memory.request_rebuild(db, 'andere', full=False) == 0
+        assert memory.request_rebuild(db, SLUG, full=False) == 1
+        assert _rows(db, 'document')[0].source_sha256 == built
+        assert _rows(db, 'collection')[0].source_sha256 is not None
+        assert memory.claim_due_collections(db) == [SLUG]
+
+
+def test_retry_rebuild_resummarizes_only_the_failed_documents(_llm_mode):
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+            patch('app.services.memory.httpx.post', side_effect=_model()):
+        _doc(db, name='a.pdf')
+        _doc(db, name='b.pdf', sha='c' * 64)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        failed = _rows(db, 'document')[0]
+        failed.generator, failed.model = 'extractive', None  # as if its model call had failed
+        db.commit()
+
+    model, summaries = _model(), []
+
+    def counting(url, **kwargs):
+        if kwargs['json']['messages'][0]['content'] == memory._DOCUMENT_SYSTEM:
+            summaries.append(url)
+        return model(url, **kwargs)
+
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+            patch('app.services.memory.httpx.post', side_effect=counting):
+        assert memory.request_rebuild(db, SLUG, full=False) == 1
+        memory.build_collection_memory(db, SLUG)
+        assert len(summaries) == 1
+        assert [row.generator for row in _rows(db, 'document')] == ['llm', 'llm']
+
+        summaries.clear()
+        assert memory.request_rebuild(db, SLUG) == 1
+        memory.build_collection_memory(db, SLUG)
+        assert len(summaries) == 2
+
+
+def _model_failing_summaries_for(*names):
+    """_model(), except that the summary call for documents named `names` fails."""
+    base, summaries = _model([_card()]), []
+
+    def answer(url, **kwargs):
+        system, user = (message['content'] for message in kwargs['json']['messages'])
+        if system == memory._DOCUMENT_SYSTEM:
+            summaries.append(user)
+            if any(name in user for name in names):
+                return _llm_answer('kein json')
+        return base(url, **kwargs)
+
+    answer.card_calls, answer.summaries = base.card_calls, summaries
+    return answer
+
+
+def _build_until_idle(db, limit=12):
+    runs = 0
+    while _rows(db, 'collection')[0].dirty_since is not None:
+        memory.build_collection_memory(db, SLUG)
+        runs += 1
+        assert runs <= limit, 'the memory keeps rebuilding'
+    return runs
+
+
+def test_retry_upgrades_every_failed_summary_across_runs(_llm_mode, monkeypatch):
+    monkeypatch.setattr(settings, 'memory_max_documents_per_run', 2)
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+            patch('app.services.memory.httpx.post', side_effect=_model_failing_summaries_for('.pdf')):
+        for index in range(5):
+            _doc(db, name=f'd{index}.pdf', sha=f'{index}' * 64)
+        memory.touch(db, SLUG)
+        _build_until_idle(db)
+        assert {row.generator for row in _rows(db, 'document')} == {'extractive'}
+
+    model = _model([_card()])
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+            patch('app.services.memory.httpx.post', side_effect=model):
+        assert memory.request_rebuild(db, SLUG, full=False) == 1
+        _build_until_idle(db)
+        assert [row.generator for row in _rows(db, 'document')] == ['llm'] * 5
+        assert _rows(db, 'collection')[0].generator == 'llm'
+
+
+def test_a_summary_that_keeps_failing_neither_loops_nor_starves_the_cards(_llm_mode, monkeypatch):
+    monkeypatch.setattr(settings, 'memory_max_documents_per_run', 1)
+    model = _model_failing_summaries_for('a.pdf')
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+            patch('app.services.memory.httpx.post', side_effect=model):
+        _space(db)
+        _doc(db, name='a.pdf')
+        _doc(db, name='b.pdf', sha='c' * 64)
+        memory.touch(db, SLUG)
+        _build_until_idle(db)
+        assert [row.cards_sha256 for row in _rows(db, 'document')] == ['b' * 64, 'c' * 64]
+        failed_calls = sum('a.pdf' in user for user in model.summaries)
+
+        assert memory.request_rebuild(db, SLUG, full=False) == 1
+        _build_until_idle(db)
+        # One more attempt for the failing summary per retry, not one per tick.
+        assert sum('a.pdf' in user for user in model.summaries) == failed_calls + 1
+
+
+def test_full_rebuild_waits_for_a_running_build():
+    with TestingSessionLocal() as db:
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        state = _rows(db, 'collection')[0]
+        state.building_since = datetime.now(timezone.utc)
+        db.commit()
+
+        busy: list[str] = []
+        assert memory.request_rebuild(db, SLUG, busy=busy) == 0
+        assert busy == [SLUG] and _rows(db, 'document')[0].source_sha256 is not None
+        assert memory.request_rebuild(db, SLUG, full=False) == 1  # retry keeps the hashes: safe meanwhile
+
+        state.building_since = datetime.now(timezone.utc) - timedelta(days=1)  # a crashed run
+        db.commit()
+        assert memory.request_rebuild(db, SLUG) == 1
+        assert _rows(db, 'document')[0].source_sha256 is None
+
+
 def test_admin_routes_require_the_shared_secret(monkeypatch):
     from tests.conftest import client
 
@@ -698,4 +833,7 @@ def test_admin_routes_require_the_shared_secret(monkeypatch):
     assert client.get('/api/v1/internal/memory/status').status_code == 401
     headers = {'X-Weave-Reindex-Token': 'memory-secret'}
     assert client.get('/api/v1/internal/memory/status', headers=headers).json()['mode'] == 'extractive'
-    assert client.post('/api/v1/internal/memory/rebuild', headers=headers, json={}).json() == {'queued': 0}
+    assert client.post('/api/v1/internal/memory/rebuild', headers=headers, json={}).json() == {'queued': 0, 'busy': []}
+    assert client.post(
+        '/api/v1/internal/memory/rebuild', headers=headers, json={'collection': 'personal', 'full': False},
+    ).json() == {'queued': 0, 'busy': []}

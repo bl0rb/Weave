@@ -861,7 +861,14 @@ def _router_llm_call(provider: llm_service.LLMProvider) -> router_service.LLMCal
 # `cited_sources` can report only those. Never starts a line with
 # '[source' (see `_context_block`'s note on FakeLLM's marker).
 _CITE_INSTRUCTION = 'Cite each numbered source you actually use inline by its number in square brackets, e.g. [1] or [2][3].'
-_CITATION_RE = re.compile(r'\[(?:source\s*)?(\d+(?:\s*[,;]\s*(?:source\s*)?\d+)*)\]', re.IGNORECASE)
+# Also accepts the German '[Quelle N]' and full-width '【N】' some models
+# write. Keep identical to the chat UI's CITATION_RE (services/chat/src/lib/
+# knowledge-spaces.ts), which marks the same numbers in the answer text --
+# hence ASCII `[0-9]`, not `\d`: Python's `\d` also matches '１', which
+# JavaScript's does not, so the UI would show no marker for a cited source.
+_CITATION_RE = re.compile(
+    r'[\[【](?:(?:source|quelle)\s*)?([0-9]+(?:\s*[,;]\s*(?:(?:source|quelle)\s*)?[0-9]+)*)[\]】]', re.IGNORECASE
+)
 
 
 def cited_sources(answer: str, sources: list[Source]) -> list[Source]:

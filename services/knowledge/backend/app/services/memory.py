@@ -518,9 +518,18 @@ def build_collection_memory(db: Session, slug: str) -> None:
         snapshots = {d.id: _snapshot_sha(db, d) for d in documents}
         must = [d for d in documents if d.id not in existing or existing[d.id].source_sha256 != snapshots[d.id]]
         must_ids = {d.id for d in must}
-        upgrade = [d for d in documents if llm is not None and d.id not in must_ids and existing[d.id].generator != 'llm']
-        batch = (must + upgrade)[:settings.memory_max_documents_per_run]
-        for document in batch:
+        # Summaries that fell back to extractive (a failed model call, or
+        # built before the LLM mode), least recently attempted first: one
+        # whose call keeps failing moves to the back instead of taking every
+        # run's budget.
+        upgrade = sorted(
+            (d for d in documents if llm is not None and d.id not in must_ids and existing[d.id].generator != 'llm'),
+            key=lambda d: existing[d.id].built_at.timestamp() if existing[d.id].built_at else 0.0,
+        )
+        budget = settings.memory_max_documents_per_run
+
+        def summarize(document: Document) -> None:
+            nonlocal calls, failures, error
             try:
                 summary = summarize_document(document, llm)
                 if llm is not None:
@@ -547,17 +556,32 @@ def build_collection_memory(db: Session, slug: str) -> None:
             finally:
                 db.expire(document, ['markdown_body'])
 
+        # Order of the run's budget: changed documents, then their cards,
+        # then upgrades -- so a failing upgrade never starves the cards.
+        batch = must[:budget]
+        for document in batch:
+            summarize(document)
+
         card_calls, card_failures, cards_left, card_error = _build_cards(
-            db, slug, documents, snapshots, existing, llm,
-            budget=max(0, settings.memory_max_documents_per_run - len(batch)),
+            db, slug, documents, snapshots, existing, llm, budget=max(0, budget - len(batch)),
         )
         calls += card_calls
         failures += card_failures
         error = error or card_error
-        if len(must) > settings.memory_max_documents_per_run or cards_left:
+
+        upgrade_batch = upgrade[:max(0, budget - len(batch) - card_calls)]
+        for document in upgrade_batch:
+            summarize(document)
+        # Upgrades continue only while they make progress (or did not get a
+        # turn yet), so a model that keeps failing ends the run instead of
+        # paying for the same failing call on every tick.
+        upgraded = sum(1 for d in upgrade_batch if existing[d.id].generator == 'llm')
+        upgrades_left = len(upgrade) > len(upgrade_batch) and (upgraded > 0 or not upgrade_batch)
+
+        if len(must) > budget or cards_left or upgrades_left:
             # Continue on the very next tick rather than after a full debounce.
             state.dirty_since = now - timedelta(seconds=settings.memory_debounce_seconds)
-        if len(must) <= settings.memory_max_documents_per_run:
+        if len(must) <= budget and not upgrades_left:
             overview_calls, overview_failures = _build_overview(
                 db, state, slug, [d for d in documents if d.id in existing], existing, llm
             )
@@ -672,6 +696,26 @@ def embed_cards(cards: list[KnowledgeCard], provider) -> None:
     for card, vector in zip(cards, vectors):
         card.embedding = vector
         card.embedding_model = provider.model_name
+
+
+def reembed_document_cards(db: Session, document: Document, provider) -> bool:
+    """Re-embed the cards whose primary source is `document` with
+    `provider`, inside a re-embedding of its chunks (bulk reindex and "Neu
+    indizieren"): cards share the chunks' model and Retrieval filters on it.
+    Optional: a failure must not fail the chunks' re-embedding. The cards
+    then keep their old vectors and count as not on the model in the
+    re-embedding status, whose "Fehlende nachholen" embeds them again -- no
+    LLM regeneration (a transient embedding error is no reason to rebuild
+    facts, and extractive mode could not). Returns False on a failure. Does
+    not commit."""
+    cards = list(db.scalars(select(KnowledgeCard).where(KnowledgeCard.document_id == document.id)).all())
+    try:
+        embed_cards(cards, provider)  # assigns only once every vector is back
+    except Exception:  # noqa: BLE001 - see docstring
+        logger.warning('re-embedding the knowledge cards of %s failed; they keep their old vectors', document.id,
+                       exc_info=True)
+        return False
+    return True
 
 
 def drop_cards(db: Session, slug: str) -> None:
@@ -807,10 +851,20 @@ def _build_cards(
 # --- Admin: metrics and manual rebuild (via Weave-Ingest) ----------------------
 
 
-def request_rebuild(db: Session, slug: str | None = None) -> int:
+def request_rebuild(db: Session, slug: str | None = None, *, full: bool = True, busy: list[str] | None = None) -> int:
     """Rebuild every summary (of one collection, or all) from scratch on the
     next tick -- e.g. after switching mode or model. Returns the number of
-    collections queued."""
+    collections queued.
+
+    `full=False` only queues the run without forgetting anything: in LLM
+    mode it redoes just what is not LLM-built yet -- document summaries that
+    fell back to extractive (`upgrade` in build_collection_memory), an
+    extractive overview and documents without cards -- so retrying failed
+    model calls does not pay again for every summary that succeeded.
+
+    A full rebuild skips a collection whose build is running (or claimed):
+    that build would write its hashes over the reset, losing the request.
+    Skipped slugs are appended to `busy`; ask again once it is done."""
     slugs = set(db.scalars(
         select(Document.collection_slug).distinct().where(
             Document.status == DocumentStatus.INDEXED, Document.collection_slug.is_not(None),
@@ -820,19 +874,35 @@ def request_rebuild(db: Session, slug: str | None = None) -> int:
     if slug is not None:
         slugs &= {slug}
     due = _now() - timedelta(seconds=settings.memory_debounce_seconds)
-    for name in slugs:
+    running_since = _now() - timedelta(seconds=_build_stale_seconds())
+    queued = 0
+    for name in sorted(slugs):
         state = _collection_state(db, name)
+        if full and state is not None and state.building_since is not None and _aware(state.building_since) > running_since:
+            if busy is not None:
+                busy.append(name)
+            continue
+        queued += 1
         if state is None:
             db.add(KnowledgeMemory(kind=KIND_COLLECTION, collection_slug=name, dirty_since=due))
         else:
-            state.dirty_since, state.source_sha256 = due, None
+            state.dirty_since = due
+            if full:
+                state.source_sha256 = None
+        if not full:
+            continue
         for row in db.scalars(
             select(KnowledgeMemory).where(KnowledgeMemory.kind == KIND_DOCUMENT, KnowledgeMemory.collection_slug == name)
         ).all():
             row.source_sha256 = None
             row.cards_sha256 = None
     db.commit()
-    return len(slugs)
+    return queued
+
+
+def _aware(value: datetime) -> datetime:
+    """SQLite returns naive timestamps; they are stored as UTC."""
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def _iso(value: datetime | None) -> str | None:

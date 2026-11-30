@@ -224,6 +224,52 @@ describe('MessageBubble knowledge spaces and citations', () => {
     fireEvent.mouseLeave(card);
     expect(container.querySelector('.cite-passage[data-active="true"]')).toBeNull();
   });
+
+  const passageTexts = (container: HTMLElement) => [...container.querySelectorAll('.cite-passage')].map((passage) => passage.textContent);
+  const markerTexts = (container: HTMLElement) => [...container.querySelectorAll('.cite-marker')].map((marker) => marker.textContent);
+
+  it.each([
+    ['German "[Quelle N]"', 'Erstens A [Quelle 1]. Zweitens B [Quelle 2].'],
+    ['full-width brackets', 'Erstens A 【1】. Zweitens B 【2】.'],
+    ['markdown links', 'Erstens A [1](https://x.example/a). Zweitens B [2](https://x.example/b).'],
+    ['link reference definitions', 'Erstens A [1]. Zweitens B [2].\n\n[1]: https://x.example/a\n[2]: https://x.example/b'],
+  ])('marks citations written as %s', (_label, content) => {
+    const { container } = render(<MessageBubble message={answer(content, [cited('a', 'hr', 1), cited('b', 'it', 2)])} />);
+    expect(passageTexts(container)).toEqual(['Erstens A ', '. Zweitens B ']);
+    expect(markerTexts(container)).toEqual(['1', '2']);
+    expect(container.querySelector('.prose-chat a')).toBeNull();
+  });
+
+  it('keeps footnotes and mail links as links', () => {
+    const { container } = render(
+      <MessageBubble message={answer('A gilt[^2] und B [1]. Mail [2](mailto:a@example.org).\n\n[^2]: Fußnote', [cited('a', 'hr', 1), cited('b', 'it', 2)])} />
+    );
+    expect(markerTexts(container)).toEqual(['1']);
+    expect(container.querySelector('a[data-footnote-ref]')?.textContent).toBe('1');
+    expect(container.querySelector('a[href="mailto:a@example.org"]')?.textContent).toBe('2');
+  });
+
+  it('ends a passage at a marker inside bold text and marks it on hover', () => {
+    const { container } = render(
+      <MessageBubble message={answer('Vorab **wichtig ist A [1]** und dann B [2].', [cited('a', 'hr', 1), cited('b', 'it', 2)])} />
+    );
+    expect(passageTexts(container)).toEqual(['Vorab wichtig ist A ', ' und dann B ']);
+    expect(container.querySelector('.cite-passage strong')?.textContent).toBe('wichtig ist A ');
+    fireEvent.click(screen.getByRole('button', { expanded: false }));
+    fireEvent.mouseEnter(container.querySelectorAll('.source-card')[0]);
+    const passages = [...container.querySelectorAll('.cite-passage')];
+    expect(passages.map((passage) => passage.getAttribute('data-active'))).toEqual(['true', 'false']);
+  });
+
+  it('marks only the badges in a source list the model wrote', () => {
+    const { container } = render(
+      <MessageBubble message={answer('Antwort A [1].\n\n**Quellen:**\n\n[1] a.pdf\n[2] b.pdf', [cited('a', 'hr', 1), cited('b', 'it', 2)])} />
+    );
+    const details = container.querySelector('details.chat-answer-sources')!;
+    expect(details.querySelector('.cite-passage')).toBeNull();
+    expect(markerTexts(details as HTMLElement)).toEqual(['1', '2']);
+    expect(passageTexts(container)).toEqual(['Antwort A ']);
+  });
 });
 
 describe('MessageBubble answer formatting', () => {

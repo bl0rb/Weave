@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import RetrievalProviderConfig, User
 from app.schemas.retrieval_provider import (
+    ReindexStartRequest,
     ReindexStartResponse,
     ReindexStatusResponse,
     RetrievalProviderAdminResponse,
@@ -37,6 +38,18 @@ def _row(db: Session) -> RetrievalProviderConfig:
         db.add(row)
         db.flush()
     return row
+
+
+_EMBEDDING_FIELDS = ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size')
+
+
+def _effective_embedding(row: RetrievalProviderConfig) -> dict[str, object]:
+    """The embedding values in effect: the admin override, or the environment
+    while nobody has saved one -- what the admin UI shows and sends back,
+    so a save compares against the same values (a raw row of an install
+    never saved through the UI holds column defaults, e.g. dimension 1536)."""
+    override = row.updated_by_id is not None
+    return {field: getattr(row, field) if override else getattr(settings, field) for field in _EMBEDDING_FIELDS}
 
 
 def _effective(row: RetrievalProviderConfig) -> dict[str, object]:
@@ -75,20 +88,26 @@ def _admin(row: RetrievalProviderConfig) -> RetrievalProviderAdminResponse:
     )
 
 
-def _trigger_knowledge_reindex(error_detail: str) -> dict:
-    """POST Knowledge's internal full-reindex endpoint -- same header/token/
-    timeout `update_retrieval_provider` has always used, factored out so the
-    explicit 'Vektoren neu berechnen' admin action (reindex_vectors below)
-    calls it exactly the same way. Raises HTTPException(503, error_detail)
-    when Knowledge is unreachable or unconfigured; returns its JSON body
-    (e.g. {'task_id': ...}) on success."""
+REINDEX_RUNNING_DETAIL = 'Eine Neuberechnung der Vektoren läuft bereits. Fehlende Dokumente lassen sich danach erneut anstoßen.'
+
+
+def _trigger_knowledge_reindex(error_detail: str, *, only_stale: bool = False) -> dict:
+    """POST Knowledge's internal reindex endpoint -- shared by the config
+    save (`update_retrieval_provider`) and the explicit 'Neuberechnung
+    starten' action (reindex_vectors below). Raises HTTPException(409) when
+    Knowledge already runs one (its lock, app/services/reindex_runs.py),
+    HTTPException(503, error_detail) when it is unreachable or unconfigured;
+    returns its JSON body (e.g. {'task_id': ...}) on success."""
     if not settings.portal_knowledge_base_url:
         raise HTTPException(status_code=503, detail=error_detail)
     try:
         result = httpx.post(
             f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/reindex',
-            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret}, timeout=5,
+            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret},
+            json={'only_stale': only_stale}, timeout=5,
         )
+        if result.status_code == 409:
+            raise HTTPException(status_code=409, detail=REINDEX_RUNNING_DETAIL)
         result.raise_for_status()
     except (httpx.HTTPError, ValueError) as exc:
         raise HTTPException(status_code=503, detail=error_detail) from exc
@@ -117,15 +136,16 @@ def get_retrieval_provider(request: Request, db: Session = Depends(get_db)) -> R
 def update_retrieval_provider(payload: RetrievalProviderUpdateRequest, request: Request, admin: User = Depends(require_admin), db: Session = Depends(get_db)) -> RetrievalProviderAdminResponse:
     enforce_rate_limit(request)
     row = _row(db)
-    if row.embedding_dimension != payload.embedding_dimension:
+    current = _effective_embedding(row)
+    if current['embedding_dimension'] != payload.embedding_dimension:
         raise HTTPException(
             status_code=409,
             detail='Eine Änderung der Embedding-Dimension benötigt eine separate Datenbankmigration und ist derzeit nicht über die UI möglich.',
         )
-    embedding_changed = any(getattr(row, field) != getattr(payload, field) for field in ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size'))
+    embedding_changed = any(current[field] != getattr(payload, field) for field in _EMBEDDING_FIELDS)
     if embedding_changed and not payload.confirm_reindex:
         raise HTTPException(status_code=409, detail='Embedding-Änderungen benötigen eine bestätigte Voll-Reindizierung.')
-    for field in ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size', 'rerank_provider', 'rerank_base_url', 'rerank_model', 'rerank_max_documents', 'rerank_batch_size', 'rerank_threads', 'semantic_weight', 'lexical_weight'):
+    for field in (*_EMBEDDING_FIELDS, 'rerank_provider', 'rerank_base_url', 'rerank_model', 'rerank_max_documents', 'rerank_batch_size', 'rerank_threads', 'semantic_weight', 'lexical_weight'):
         setattr(row, field, getattr(payload, field))
     # Older clients (stale admin bundle) don't send the hit counts at all; keep
     # the stored pair then. Treated as one unit so final_k <= top_k, validated
@@ -146,34 +166,53 @@ def update_retrieval_provider(payload: RetrievalProviderUpdateRequest, request: 
     db.refresh(row)
     response = _admin(row)
     if embedding_changed:
-        _trigger_knowledge_reindex('Embedding gespeichert, Reindex konnte nicht gestartet werden.')
-        response.reindex_started = True
+        # The config is already committed (Knowledge's run reads it back from
+        # here), so a failed start must not look like a failed save: a retry
+        # would see no change and start nothing. The admin UI starts the run
+        # from the guided flow instead, which counts what is still on the old model.
+        try:
+            _trigger_knowledge_reindex('Gespeichert, aber die Neuberechnung der Vektoren konnte nicht gestartet werden. Der Wissensdienst ist nicht erreichbar oder nicht konfiguriert.')
+            response.reindex_started = True
+        except HTTPException as exc:
+            response.reindex_error = exc.detail
     return response
 
 
 @router_maintenance.post('/reindex', response_model=ReindexStartResponse)
-def reindex_vectors(request: Request) -> ReindexStartResponse:
-    """'Vektoren neu berechnen' -- explicit admin action, see
-    retrieval-provider-tab.tsx's 'Index-Wartung' section. Same Knowledge
-    call `update_retrieval_provider` already makes on an embedding change,
-    just triggerable on demand without also editing the config."""
+def reindex_vectors(request: Request, payload: ReindexStartRequest | None = None) -> ReindexStartResponse:
+    """'Neuberechnung starten' / 'Fehlgeschlagene erneut versuchen' in the
+    guided embedding change (retrieval-provider-tab.tsx). Same Knowledge
+    call `update_retrieval_provider` makes on an embedding change, just
+    triggerable on demand; 409 while a run is in progress."""
     enforce_rate_limit(request)
-    data = _trigger_knowledge_reindex('Neuberechnung der Vektoren konnte nicht gestartet werden. Der Wissensdienst ist nicht erreichbar oder nicht konfiguriert.')
+    data = _trigger_knowledge_reindex(
+        'Neuberechnung der Vektoren konnte nicht gestartet werden. Der Wissensdienst ist nicht erreichbar oder nicht konfiguriert.',
+        only_stale=payload.only_stale if payload else False,
+    )
     return ReindexStartResponse(started=True, task_id=data.get('task_id'))
 
 
 @router_maintenance.get('/reindex-status', response_model=ReindexStatusResponse)
-def reindex_vectors_status(request: Request) -> ReindexStatusResponse:
-    """Proxies Knowledge's GET /api/v1/internal/reindex/status so the admin
-    UI can poll progress of the 'Vektoren neu berechnen' action without a
-    direct network path from the browser to Knowledge."""
+def reindex_vectors_status(request: Request, db: Session = Depends(get_db)) -> ReindexStatusResponse:
+    """Proxies Knowledge's GET /api/v1/internal/reindex/status so the guided
+    embedding change in the admin UI can poll re-embedding progress without
+    a direct network path from the browser to Knowledge. Passes the
+    embedding configuration in effect, so Knowledge counts against it
+    without asking this service back."""
     enforce_rate_limit(request)
+    embedding = _effective_embedding(_row(db))
     if not settings.portal_knowledge_base_url:
         raise HTTPException(status_code=503, detail='Der Status der Neuberechnung konnte nicht abgerufen werden. Der Wissensdienst ist nicht konfiguriert.')
     try:
         result = httpx.get(
             f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/reindex/status',
-            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret}, timeout=5,
+            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret},
+            params={
+                'provider': embedding['embedding_provider'], 'base_url': embedding['embedding_base_url'],
+                'model': embedding['embedding_model'],
+            },
+            # Counting every chunk of a large corpus mid-re-embed takes a while.
+            timeout=15,
         )
         result.raise_for_status()
     except (httpx.HTTPError, ValueError) as exc:

@@ -36,19 +36,19 @@ failure.
 """
 
 import argparse
+import contextlib
 import logging
 import sys
 import uuid
-from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.db import SessionLocal
-from app.models.models import Chunk, Document, DocumentStatus, KnowledgeCard, KnowledgeMemory
+from app.models.models import Chunk, Document, DocumentStatus
 from app.services.collection_sync import CollectionSyncError, fetch_job_collections
-from app.services import memory, vector_index
+from app.services import memory, reindex_runs, vector_index
 from app.services.embeddings import EmbeddingProvider, embed_chunks, get_provider
 
 logger = logging.getLogger(__name__)
@@ -59,14 +59,32 @@ _PROGRESS_LOG_EVERY = 10
 _RECONCILE_BATCH_SIZE = 100
 
 
-def _target_documents(db: Session, *, document_id: uuid.UUID | None, only_model: str | None) -> list[Document]:
+def _uuid_or_none(value) -> uuid.UUID | None:
+    try:
+        return uuid.UUID(str(value))
+    except ValueError:
+        return None
+
+
+def _target_documents(
+    db: Session, *, document_id: uuid.UUID | None, only_model: str | None, stale_for: str | None = None,
+    retry_ids: list[str] | None = None,
+) -> list[Document]:
     """Documents eligible for reindexing: status=indexed (a pending/failed/
     blocked/superseded document has no committed chunks worth re-embedding,
     or shouldn't be surfaced by search in the first place), optionally
     narrowed to one document id and/or one previously-recorded
     embedding_model -- the latter is how a partial rollout ("only migrate
-    what's still on the old model") is expressed."""
+    what's still on the old model") is expressed. `stale_for` keeps only
+    documents whose chunks or cards are not (all) on that model yet: the
+    "retry the failed ones" run after a model change -- plus `retry_ids`, the
+    documents the previous run failed (they may carry the model name but
+    still the vectors of a previous provider)."""
     query = select(Document).where(Document.status == DocumentStatus.INDEXED)
+    if stale_for is not None:
+        retry = [value for value in map(_uuid_or_none, retry_ids or []) if value is not None]
+        stale = reindex_runs.stale_document(stale_for)
+        query = query.where(or_(stale, Document.id.in_(retry)) if retry else stale)
     if document_id is not None:
         query = query.where(Document.id == document_id)
     if only_model is not None:
@@ -74,41 +92,25 @@ def _target_documents(db: Session, *, document_id: uuid.UUID | None, only_model:
     return list(db.execute(query.order_by(Document.created_at)).scalars().all())
 
 
-def _reindex_one(db: Session, document: Document, provider: EmbeddingProvider) -> None:
+def _reindex_one(db: Session, document: Document, provider: EmbeddingProvider) -> bool:
+    """Re-embed the document's chunks and cards (not committed). False when
+    only the cards failed: the chunks still stand, the document counts as
+    failed so a retry picks the cards up."""
     chunks = list(
         db.execute(
             select(Chunk).where(Chunk.document_id == document.id).order_by(Chunk.chunk_index)
         ).scalars().all()
     )
     embed_chunks(db, document, chunks, provider)
-    # Knowledge cards share the chunks' embedding model (Retrieval filters on
-    # it). They are optional: a failure here must not fail the chunks' own
-    # re-embedding -- the document's cards are rebuilt by the memory instead.
-    cards = list(db.execute(select(KnowledgeCard).where(KnowledgeCard.document_id == document.id)).scalars().all())
-    try:
-        memory.embed_cards(cards, provider)
-    except Exception:  # noqa: BLE001 - see comment above
-        logger.warning('reindex: re-embedding the knowledge cards of %s failed, rebuilding them', document.id,
-                       exc_info=True)
-        db.execute(
-            update(KnowledgeMemory).where(KnowledgeMemory.document_id == document.id).values(cards_sha256=None)
-        )
-        # Committed with the chunks by the caller (memory.touch would commit itself).
-        db.execute(
-            update(KnowledgeMemory)
-            .where(
-                KnowledgeMemory.kind == memory.KIND_COLLECTION,
-                KnowledgeMemory.collection_slug == document.collection_slug,
-                KnowledgeMemory.dirty_since.is_(None),
-            )
-            .values(dirty_since=datetime.now(timezone.utc))
-        )
+    return memory.reembed_document_cards(db, document, provider)
 
 
 def reindex(
     *,
     document_id: uuid.UUID | None = None,
     only_model: str | None = None,
+    only_stale: bool = False,
+    run_id: str | None = None,
     progress_every: int = _PROGRESS_LOG_EVERY,
 ) -> int:
     """Re-embed every matching document's existing chunks with the
@@ -117,33 +119,90 @@ def reindex(
     abort the run; it's logged and counted, and the next document is still
     attempted, same as app/workers/import_tasks.py treats a single page
     failure as non-fatal to the rest of a crawl.
+
+    `only_stale` limits the run to documents whose chunks or cards are not
+    on the current model yet, plus those the previous run failed. `run_id`
+    is a run claimed through app/services/reindex_runs.py (the API path):
+    the run takes it, keeps it alive from a heartbeat thread, reports
+    progress per document and stops when it was taken over. A finished or
+    superseded run id makes this a no-op; one that is started with a fresh
+    heartbeat raises reindex_runs.RunBusy (the task retries later). The CLI
+    runs without one, and without the lock.
     """
-    provider = get_provider()
     db = SessionLocal()
     processed = 0
     failed = 0
+    failed_ids: list[str] = []
+    owns = False
+    error: str | None = None
     try:
-        documents = _target_documents(db, document_id=document_id, only_model=only_model)
+        try:
+            provider = get_provider()
+            retry_ids = None
+            if run_id is not None and only_stale:
+                retry_ids = reindex_runs.state(db).failed_ids
+            documents = _target_documents(
+                db, document_id=document_id, only_model=only_model,
+                stale_for=provider.model_name if only_stale else None, retry_ids=retry_ids,
+            )
+        except Exception as exc:
+            # Close a claimed run with the reason instead of leaving it
+            # "queued" until it is orphaned.
+            db.rollback()
+            if run_id is not None and reindex_runs.start(db, run_id, model=settings.embedding_model, total=0):
+                reindex_runs.finish(db, run_id, processed=0, failed=0, error=f'{type(exc).__name__}: {exc}')
+            raise
         total = len(documents)
+        fingerprint = reindex_runs.current_fingerprint()
+        if run_id is not None:
+            owns = reindex_runs.start(db, run_id, model=provider.model_name, total=total)
+            if not owns:
+                logger.info('reindex: run %s is finished or superseded; skipping', run_id)
+                return 0
         logger.info(
             'reindex: %d document(s) matched (provider=%s, model=%s)',
             total, type(provider).__name__, provider.model_name,
         )
-        for document in documents:
-            try:
-                _reindex_one(db, document, provider)
-                db.commit()
-                # Same chunk ids, new embeddings: overwrite the optional S3
-                # Vectors copies (no-op with pgvector; best effort).
-                vector_index.mirror_document(db, document)
-            except Exception:
-                db.rollback()
-                failed += 1
-                logger.exception('reindex: failed to re-embed document %s', document.id)
-            processed += 1
-            if processed % progress_every == 0 or processed == total:
-                logger.info('reindex: processed %d/%d document(s), %d failed so far', processed, total, failed)
+        heartbeat = reindex_runs.Heartbeat(SessionLocal, run_id) if owns else contextlib.nullcontext()
+        with heartbeat:
+            for document in documents:
+                if owns and heartbeat.taken_over:
+                    break
+                try:
+                    cards_ok = _reindex_one(db, document, provider)
+                    db.commit()
+                    # Same chunk ids, new embeddings: overwrite the optional S3
+                    # Vectors copies (no-op with pgvector; best effort).
+                    vector_index.mirror_document(db, document)
+                    if not cards_ok:
+                        failed += 1
+                        failed_ids.append(str(document.id))
+                except Exception:
+                    db.rollback()
+                    failed += 1
+                    failed_ids.append(str(document.id))
+                    logger.exception('reindex: failed to re-embed document %s', document.id)
+                processed += 1
+                if processed % progress_every == 0 or processed == total:
+                    logger.info('reindex: processed %d/%d document(s), %d failed so far', processed, total, failed)
+                if owns and not reindex_runs.beat(
+                    db, run_id, processed=processed, failed=failed, failed_ids=failed_ids if failed else None,
+                ):
+                    break
+        if owns and (heartbeat.taken_over or processed < total):
+            owns = False
+            logger.warning('reindex: run %s was taken over by a newer run; stopping', run_id)
+    except Exception as exc:
+        error = f'{type(exc).__name__}: {exc}'
+        raise
     finally:
+        if owns:
+            db.rollback()  # an unexpected error may have left the session failed
+            complete = error is None and not only_stale and document_id is None and only_model is None
+            reindex_runs.finish(
+                db, run_id, processed=processed, failed=failed, failed_ids=failed_ids, error=error,
+                full_fingerprint=fingerprint if complete else None,
+            )
         db.close()
 
     if failed:

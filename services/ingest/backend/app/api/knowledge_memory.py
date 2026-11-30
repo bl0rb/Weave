@@ -107,9 +107,13 @@ def knowledge_memory_rebuild(payload: KnowledgeMemoryRebuildRequest, request: Re
     enforce_rate_limit(request)
     data = _knowledge(
         'POST', 'rebuild', 'Der Neuaufbau konnte nicht gestartet werden. Der Wissensdienst ist nicht erreichbar.',
-        json={'collection': payload.collection},
+        json={'collection': payload.collection, 'full': payload.full},
     )
-    return KnowledgeMemoryRebuildResponse(queued=int(data.get('queued', 0)))
+    busy = data.get('busy')
+    return KnowledgeMemoryRebuildResponse(
+        queued=int(data.get('queued', 0)),
+        busy=[slug for slug in busy if isinstance(slug, str)] if isinstance(busy, list) else [],
+    )
 
 
 @router_internal.get('', response_model=KnowledgeMemoryInternalResponse, dependencies=[Depends(_require_internal)])

@@ -92,15 +92,75 @@ function splitMarkers(value: string, refs: ReadonlySet<number>): Array<string | 
   return pieces;
 }
 
+/** A single known marker group in `value` and nothing else (but whitespace). */
+function soleMarkers(value: string, refs: ReadonlySet<number>): number[] | null {
+  const pieces = splitMarkers(value, refs).filter((piece) => typeof piece !== 'string' || piece.trim());
+  return pieces.length === 1 && Array.isArray(pieces[0]) ? pieces[0] : null;
+}
+
+/**
+ * The refs of a link that is really a citation: `[1](url)`, or `[1]` turned
+ * into a link by a `[1]: url` definition the model added — remark drops the
+ * brackets, so the link text is just "1" (or "Quelle 1", "[1]"). Never a
+ * footnote (`[^1]`, numbered by GFM in its own order), an in-page anchor or
+ * a mail/phone link.
+ */
+function linkMarkers(node: HastNode, refs: ReadonlySet<number>): number[] | null {
+  if (node.type !== 'element' || node.tagName !== 'a' || node.children?.length !== 1 || node.children[0].type !== 'text') return null;
+  const href = String(node.properties?.href ?? '');
+  if (node.properties?.dataFootnoteRef !== undefined || /^(?:#|mailto:|tel:)/i.test(href)) return null;
+  const text = (node.children[0].value ?? '').trim();
+  return soleMarkers(text, refs) ?? soleMarkers(`[${text}]`, refs);
+}
+
 function markersOnly(node: HastNode, refs: ReadonlySet<number>) {
   if (!node.children || node.tagName === 'code' || node.tagName === 'pre') return;
   node.children = node.children.flatMap((child) => {
     if (child.type !== 'text') {
+      const linked = linkMarkers(child, refs);
+      if (linked) return linked.map(markerNode);
       markersOnly(child, refs);
       return [child];
     }
     return splitMarkers(child.value ?? '', refs).flatMap((piece) => (typeof piece === 'string' ? [textNode(piece)] : piece.map(markerNode)));
   });
+}
+
+/**
+ * Splits an inline element at the known markers inside it: `**A [1] B**`
+ * becomes `<strong>A</strong>`, marker group [1], `<strong>B</strong>`, so
+ * the marker can end the passage its text belongs to. An element without a
+ * known marker comes back unchanged.
+ */
+function splitInline(node: HastNode, refs: ReadonlySet<number>): Array<HastNode | number[]> {
+  const linked = linkMarkers(node, refs);
+  if (linked) return [linked];
+  if (!node.children || node.tagName === 'code') return [node];
+  const pieces: Array<HastNode | number[]> = [];
+  let current: HastNode[] = [];
+  let split = false;
+  const close = () => {
+    if (current.length) pieces.push({ ...node, properties: { ...node.properties }, children: current });
+    current = [];
+  };
+  for (const child of node.children) {
+    const parts: Array<HastNode | number[]> =
+      child.type === 'text'
+        ? splitMarkers(child.value ?? '', refs).map((piece) => (typeof piece === 'string' ? textNode(piece) : piece))
+        : child.type === 'element' && INLINE_TAGS.has(child.tagName ?? '')
+          ? splitInline(child, refs)
+          : [child];
+    for (const part of parts) {
+      if (Array.isArray(part)) {
+        split = true;
+        close();
+        pieces.push(part);
+      } else current.push(part);
+    }
+  }
+  if (!split) return [node];
+  close();
+  return pieces;
 }
 
 /**
@@ -139,8 +199,13 @@ function segment(parent: HastNode, refs: ReadonlySet<number>) {
         }
       }
     } else if (child.type === 'element' && INLINE_TAGS.has(child.tagName ?? '')) {
-      markersOnly(child, refs);
-      run.push(child);
+      // A marker inside bold text or a link ends its passage like any other.
+      for (const piece of splitInline(child, refs)) {
+        if (Array.isArray(piece)) {
+          flush(piece);
+          out.push(...piece.map(markerNode));
+        } else run.push(piece);
+      }
     } else {
       flush();
       lastPassage = null;
@@ -152,10 +217,17 @@ function segment(parent: HastNode, refs: ReadonlySet<number>) {
   parent.children = out;
 }
 
-/** Rehype plugin (after rehype-sanitize): marks the answer's known `[N]` citations. */
-export function rehypeCitations(options: { refs: ReadonlySet<number> }) {
+/**
+ * Rehype plugin (after rehype-sanitize): marks the answer's known `[N]`
+ * citations. `passages: false` marks the badges only — for a source list
+ * the model wrote, where the text before a marker is a file name, not a
+ * passage the source backs.
+ */
+export function rehypeCitations(options: { refs: ReadonlySet<number>; passages?: boolean }) {
   return (tree: HastNode) => {
-    if (options.refs.size > 0) segment(tree, options.refs);
+    if (options.refs.size === 0) return;
+    if (options.passages === false) markersOnly(tree, options.refs);
+    else segment(tree, options.refs);
   };
 }
 
