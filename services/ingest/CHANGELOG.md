@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.35] - 2026-12-01
+
 ### Added
 - **Document passwords as a header:** every password-capable job endpoint accepts the password in
   `X-Document-Password` (percent-encoded), and the portal no longer puts it into a URL, where it
