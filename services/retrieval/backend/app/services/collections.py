@@ -19,7 +19,7 @@ back as `SearchRequest.allowed_collections` on the actual search call.
 """
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, undefer
 
 from app.models.models import Collection, Document
 
@@ -35,6 +35,7 @@ def readable_collections(
     teams: list[str] | None = None,
     user: str | None = None,
     explicit: bool = False,
+    include_chat_only: bool = False,
 ) -> list[Collection]:
     """Every `Collection` row the caller is allowed to read, per the
     contract's three-part rule: a collection is readable when it is PUBLIC
@@ -59,6 +60,12 @@ def readable_collections(
     non-admins who hold no grant at all -- a public space alone does not
     count as access there.
 
+    Spaces flagged `chat_only` ("Nur im Chat") are left out unless
+    `include_chat_only=True` -- fail closed, so only the callers that serve
+    the Weave chat itself (Weave-Runtime's chat turn, Weave-API's chat
+    routes, delegated agents) ask for them, never the search API, MCP or
+    tool REST.
+
     `read_teams`/`read_users` are JSON columns (see app/models/models.py's
     Collection), so "does it list `team`/`user`" can't be expressed as a
     single portable SQL predicate across both dialects the way
@@ -70,13 +77,16 @@ def readable_collections(
     high-cardinality path that would need to push the check down into SQL.
     """
     memberships = set(teams if teams is not None else ([team] if team else []))
-    collections = db.execute(select(Collection)).scalars().all()
+    collections = db.execute(select(Collection).options(undefer(Collection.chat_only))).scalars().all()
     return [
         collection
         for collection in collections
-        if (not explicit and collection.visibility == 'public')
-        or memberships.intersection(collection.read_teams or [])
-        or (user is not None and user in (collection.read_users or []))
+        if (include_chat_only or not collection.chat_only)
+        and (
+            (not explicit and collection.visibility == 'public')
+            or memberships.intersection(collection.read_teams or [])
+            or (user is not None and user in (collection.read_users or []))
+        )
     ]
 
 

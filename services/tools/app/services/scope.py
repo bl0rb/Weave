@@ -431,7 +431,9 @@ def _currently_delegated_collections(payload: dict[str, Any]) -> list[str]:
     """
     teams = payload.get('teams')
     readable = set(
-        _fetch_readable_collection_slugs(teams if teams is not None else payload.get('team'), user=payload.get('subject'))
+        _fetch_readable_collection_slugs(
+            teams if teams is not None else payload.get('team'), user=payload.get('subject'), include_chat_only=True
+        )
     )
     return [slug for slug in payload['collections'] if slug == _NO_COLLECTION_SENTINEL or slug in readable]
 
@@ -462,7 +464,9 @@ def _validated_teams(value: object) -> list[str]:
     return list(dict.fromkeys(value))
 
 
-def _fetch_readable_collection_slugs(team: str | list[str] | None, *, user: str | None = None) -> list[str]:
+def _fetch_readable_collection_slugs(
+    team: str | list[str] | None, *, user: str | None = None, include_chat_only: bool = False
+) -> list[str]:
     """GET {RETRIEVAL_BASE_URL}/api/v1/collections?team=<team> and return
     just the slugs -- the Personal-Token path's answer to "which collections
     may this team read", per the Collections contract's read-authority split
@@ -471,10 +475,17 @@ def _fetch_readable_collection_slugs(team: str | list[str] | None, *, user: str 
     endpoint's own docstring: omitting it entirely, not merely passing an
     empty string, is what selects "public collections only"). `user` (the
     caller's Weave-Ingest id) adds the spaces granted to that person.
+
+    "Nur im Chat" spaces are left out unless `include_chat_only=True`, which
+    only the Delegations-Token re-check passes: such a token is loaned by a
+    chat turn and may carry them, while a Personal-Token or MCP-OAuth caller
+    is an external API client and never may.
     """
     params: dict[str, Any] = {'teams': team} if isinstance(team, list) else ({'team': team} if team is not None else {})
     if user is not None:
         params['user'] = user
+    if include_chat_only:
+        params['include_chat_only'] = 'true'
     response = httpx.get(
         f'{settings.retrieval_base_url}/api/v1/collections',
         params=params,

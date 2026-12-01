@@ -18,7 +18,7 @@ from app.database.session import get_db
 from app.models.models import ApiToken
 from app.models.models import Session as SessionModel
 from app.models.models import User, UserRole
-from app.services.collection_access import has_explicit_grant
+from app.services.collection_access import has_explicit_grant, mark_api_token_request
 from app.services.security import hash_session_token
 
 SESSION_COOKIE_NAME = 'weave_ingest_session'
@@ -79,6 +79,9 @@ def _authenticate_api_token(db: Session, raw_token: str) -> User:
         api_token.last_used_at = now
         db.commit()
 
+    # Marked after the commit above: closes "Nur im Chat" spaces to this
+    # request (app/services/collection_access.py's collection_role()).
+    mark_api_token_request(user)
     return user
 
 

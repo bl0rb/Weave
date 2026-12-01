@@ -355,6 +355,16 @@ def test_list_collections_sends_the_user_query_param_alone_when_team_is_none():
     assert mock_get.call_args.kwargs['params'] == {'user': 'ingest-user-123'}
 
 
+def test_list_collections_asks_for_chat_only_spaces_only_when_told():
+    with patch('app.services.retrieval_client.httpx.get', return_value=_FakeResponse(200, [])) as mock_get:
+        list_collections('legal', include_chat_only=True)
+    assert mock_get.call_args.kwargs['params'] == {'team': 'legal', 'include_chat_only': 'true'}
+
+    with patch('app.services.retrieval_client.httpx.get', return_value=_FakeResponse(200, [])) as mock_get:
+        list_collections(None, include_chat_only=True)
+    assert mock_get.call_args.kwargs['params'] == {'include_chat_only': 'true'}
+
+
 def test_list_collections_omits_the_user_param_entirely_when_user_is_none():
     with patch('app.services.retrieval_client.httpx.get', return_value=_FakeResponse(200, [])) as mock_get:
         list_collections('legal')

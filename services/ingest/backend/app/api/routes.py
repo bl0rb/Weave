@@ -514,6 +514,7 @@ def _collection_to_response(
         job_ids=job_ids or [],
         review_interval_days=collection.review_interval_days,
         memory_cards_enabled=collection.memory_cards_enabled,
+        chat_only=collection.chat_only,
     )
 
 
@@ -1106,6 +1107,7 @@ def create_collection(
         password_hash=password_hash,
         review_interval_days=payload.review_interval_days,
         memory_cards_enabled=payload.memory_cards_enabled,
+        chat_only=payload.chat_only,
     )
     # The creator is always an owner (ADR 0008).
     collection.grants.append(CollectionGrant(user_id=user.id, role=CollectionRole.OWNER))
@@ -1167,7 +1169,8 @@ def get_collections_registry(
     (CollectionRegistryEntry): slug/name/description plus `visibility` (the
     single authoritative public/restricted flag) and the two additive ACLs,
     `read_teams`/`read_users`, computed from the grants (ADR 0008), plus
-    `memory_cards_enabled`, the per-space switch for Knowledge's cards.
+    `memory_cards_enabled`, the per-space switch for Knowledge's cards,
+    and `chat_only` ("Nur im Chat").
     """
     collections = db.scalars(select(Collection).order_by(Collection.slug)).all()
     items = []
@@ -1181,6 +1184,7 @@ def get_collections_registry(
             read_teams=read_teams,
             read_users=read_users,
             memory_cards_enabled=collection.memory_cards_enabled,
+            chat_only=collection.chat_only,
         ))
     return CollectionRegistryResponse(items=items)
 
@@ -1277,6 +1281,8 @@ def update_collection(
         collection.review_interval_days = payload.review_interval_days
     if payload.memory_cards_enabled is not None:
         collection.memory_cards_enabled = payload.memory_cards_enabled
+    if payload.chat_only is not None:
+        collection.chat_only = payload.chat_only
 
     db.commit()
     try:

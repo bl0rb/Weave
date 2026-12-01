@@ -422,7 +422,8 @@ def test_delegated_scope_drops_a_grant_revoked_after_minting(monkeypatch):
     assert scope.allowed_collections == ['handbuch', '__none__']
     assert scope.subject == 'ingest-7'
     _, get_kwargs = mock_get.call_args
-    assert get_kwargs['params'] == {'teams': ['support'], 'user': 'ingest-7'}
+    # A chat turn's loan may carry "Nur im Chat" spaces, so the re-check asks for them.
+    assert get_kwargs['params'] == {'teams': ['support'], 'user': 'ingest-7', 'include_chat_only': 'true'}
 
 
 def test_delegated_scope_recheck_failure_fails_closed(monkeypatch):

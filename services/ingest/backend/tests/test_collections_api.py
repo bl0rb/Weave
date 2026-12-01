@@ -358,15 +358,110 @@ def test_collections_registry_lists_every_collection_unfiltered_by_visibility():
         'read_users': [owner.id],
         # Per-space Knowledge cards switch, off unless the owner turns it on.
         'memory_cards_enabled': False,
+        # "Nur im Chat", off unless the owner turns it on.
+        'chat_only': False,
     }
     assert set(entry.keys()) == {
-        'slug', 'name', 'description', 'visibility', 'read_teams', 'read_users', 'memory_cards_enabled',
+        'slug', 'name', 'description', 'visibility', 'read_teams', 'read_users', 'memory_cards_enabled', 'chat_only',
     }
 
     collection_id = create_resp.json()['collection_id']
     assert owner_client.patch(f'/api/v1/collections/{collection_id}', json={'memory_cards_enabled': True}).status_code == 200
     items = admin_client.get('/api/v1/collections/registry').json()['items']
     assert next(item for item in items if item['slug'] == slug)['memory_cards_enabled'] is True
+
+    assert owner_client.patch(f'/api/v1/collections/{collection_id}', json={'chat_only': True}).status_code == 200
+    items = admin_client.get('/api/v1/collections/registry').json()['items']
+    assert next(item for item in items if item['slug'] == slug)['chat_only'] is True
+
+
+def test_collection_chat_only_switch_is_owner_only_and_defaults_off():
+    """`chat_only` ("Nur im Chat"): off by default, settable on create,
+    PATCH only applies it when sent and only for owners/admins."""
+    team_id = _make_team('chatonly-team')
+    owner = _user('chatonly-owner', team_id=team_id)
+    member = _user('chatonly-member', team_id=team_id)
+    owner_client = login_as(owner.username)
+
+    created = _create(owner_client, f'Intern {uuid.uuid4().hex[:6]}', team_id=team_id)
+    assert created.status_code == 200, created.text
+    assert created.json()['chat_only'] is False
+    url = f"/api/v1/collections/{created.json()['collection_id']}"
+
+    response = owner_client.patch(url, json={'chat_only': True})
+    assert response.status_code == 200, response.text
+    assert response.json()['chat_only'] is True
+    assert owner_client.patch(url, json={'name': 'Intern neu'}).json()['chat_only'] is True
+    assert owner_client.patch(url, json={'chat_only': None}).json()['chat_only'] is True
+
+    member_client = login_as(member.username)
+    assert member_client.patch(url, json={'chat_only': False}).status_code == 403
+    assert owner_client.get(url).json()['chat_only'] is True
+
+    enabled = _create(owner_client, f'Intern an {uuid.uuid4().hex[:6]}', chat_only=True)
+    assert enabled.status_code == 200, enabled.text
+    listed = {item['collection_id']: item for item in owner_client.get('/api/v1/collections').json()['items']}
+    assert listed[enabled.json()['collection_id']]['chat_only'] is True
+
+
+def test_api_tokens_never_reach_chat_only_spaces():
+    """"Nur im Chat" also closes the Ingest portal API: the same owner who
+    sees the space and its document in the browser gets neither through a
+    personal API token (an external service provider holding it included)
+    -- no listing, no space, no document, no download. An admin token keeps
+    full control (admins can switch the flag anyway)."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    owner = _user('chatonly-api-owner')
+    admin = _user('chatonly-api-admin', role=UserRole.ADMIN)
+    owner_client = login_as(owner.username)
+    internal = _create(owner_client, f'Intern {uuid.uuid4().hex[:6]}', chat_only=True).json()
+    handbook = _create(owner_client, f'Handbuch {uuid.uuid4().hex[:6]}').json()
+    db = TestingSessionLocal()
+    try:
+        jobs = {}
+        for name, space in (('intern', internal), ('handbuch', handbook)):
+            job = Job(
+                original_filename=f'{name}.pdf', upload_path=f'/tmp/{name}.pdf', owner_id=owner.id,
+                status=JobStatus.FINISHED, result_markdown=f'# {name}',
+                processing_info={'settings': {'collection_id': space['collection_id']}},
+            )
+            db.add(job)
+            db.flush()
+            jobs[name] = job.id
+        db.commit()
+    finally:
+        db.close()
+
+    def bearer(client):
+        token = client.post('/api/v1/auth/tokens', json={'name': 'dienstleister'}).json()['token']
+        return TestClient(app), {'Authorization': f'Bearer {token}'}
+
+    # Browser session: everything, as before.
+    listed = {item['collection_id'] for item in owner_client.get('/api/v1/collections').json()['items']}
+    assert {internal['collection_id'], handbook['collection_id']} <= listed
+    assert owner_client.get(f"/api/v1/jobs/{jobs['intern']}").status_code == 200
+
+    api, headers = bearer(owner_client)
+    listed = {item['collection_id'] for item in api.get('/api/v1/collections', headers=headers).json()['items']}
+    assert handbook['collection_id'] in listed
+    assert internal['collection_id'] not in listed
+    assert api.get(f"/api/v1/collections/{internal['collection_id']}", headers=headers).status_code in (403, 404)
+    job_ids = {item['id'] for item in api.get('/api/v1/jobs', headers=headers).json()['items']}
+    assert jobs['handbuch'] in job_ids and jobs['intern'] not in job_ids
+    assert api.get(f"/api/v1/jobs/{jobs['intern']}", headers=headers).status_code == 404
+    assert api.get(f"/api/v1/jobs/{jobs['intern']}/download", headers=headers).status_code == 404
+    assert api.get(f"/api/v1/portal/documents/{jobs['intern']}", headers=headers).status_code == 404
+    portal_ids = {item['id'] for item in api.get('/api/v1/portal/documents', headers=headers).json()['items']}
+    assert jobs['intern'] not in portal_ids
+    assert api.get(
+        f"/api/v1/portal/collections/{internal['collection_id']}/markdown.zip", headers=headers
+    ).status_code in (403, 404)
+    assert api.get(f"/api/v1/jobs/{jobs['handbuch']}", headers=headers).status_code == 200
+
+    admin_api, admin_headers = bearer(login_as(admin.username))
+    assert admin_api.get(f"/api/v1/jobs/{jobs['intern']}", headers=admin_headers).status_code == 200
 
 
 def test_collection_memory_cards_switch_is_owner_only_and_defaults_off():

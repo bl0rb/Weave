@@ -190,7 +190,7 @@ def test_resolve_collection_scope_intersects_bot_collections_with_readable_colle
     with patch('app.services.chat.retrieval_client.list_collections', return_value=readable) as mock_list:
         scope = resolve_collection_scope(bot, ChatUser(team='legal'))
 
-    mock_list.assert_called_once_with('legal', user=None)
+    mock_list.assert_called_once_with('legal', user=None, include_chat_only=False)
     # 'handbuch' is on the bot's own list but not readable by 'legal';
     # 'personal' is readable but not on the bot's own list -- neither
     # belongs in the intersection, only 'vertraege' does. The sentinel is
@@ -258,7 +258,7 @@ def test_resolve_collection_scope_forwards_the_users_team_to_list_collections():
     bot = _bot_with_collections([])
     with patch('app.services.chat.retrieval_client.list_collections', return_value=[]) as mock_list:
         resolve_collection_scope(bot, ChatUser(team=None))
-    mock_list.assert_called_once_with(None, user=None)
+    mock_list.assert_called_once_with(None, user=None, include_chat_only=False)
 
 
 def test_resolve_collection_scope_forwards_the_users_subject_to_list_collections():
@@ -268,7 +268,18 @@ def test_resolve_collection_scope_forwards_the_users_subject_to_list_collections
     bot = _bot_with_collections([])
     with patch('app.services.chat.retrieval_client.list_collections', return_value=[]) as mock_list:
         resolve_collection_scope(bot, ChatUser(team='legal', subject='ingest-user-123'))
-    mock_list.assert_called_once_with('legal', user='ingest-user-123')
+    mock_list.assert_called_once_with('legal', user='ingest-user-123', include_chat_only=False)
+
+
+def test_resolve_collection_scope_asks_for_chat_only_spaces_only_for_the_chat_channel():
+    # "Nur im Chat": only a turn the Weave chat itself sends (Weave-API's
+    # /v1/chat sets ChatUser.chat_channel) may read chat-only spaces; the
+    # OpenAI-compatible API and every other caller default to False.
+    bot = _bot_with_collections([])
+    with patch('app.services.chat.retrieval_client.list_collections', return_value=[]) as mock_list:
+        resolve_collection_scope(bot, ChatUser(team='legal', chat_channel=True))
+    mock_list.assert_called_once_with('legal', user=None, include_chat_only=True)
+    assert ChatUser(team='legal').chat_channel is False
 
 
 # --- resolve_collection_scope: include_uncollected -----------------------------

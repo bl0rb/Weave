@@ -53,7 +53,7 @@ def test_collections_without_team_returns_only_public():
         resp = client.get('/api/v1/collections', headers=AUTH_HEADERS)
         assert resp.status_code == 200
         body = resp.json()
-        assert body == [{'slug': 'public-docs', 'name': 'Public Docs', 'description': None, 'public': True}]
+        assert body == [{'slug': 'public-docs', 'name': 'Public Docs', 'description': None, 'public': True, 'chat_only': False}]
     finally:
         _cleanup()
 
@@ -137,7 +137,7 @@ def test_collections_public_field_reflects_visibility_not_empty_read_teams():
         resp = client.get('/api/v1/collections', params={'user': 'user-123'}, headers=AUTH_HEADERS)
         assert resp.status_code == 200
         body = resp.json()
-        assert body == [{'slug': 'shared-with-me', 'name': 'Shared With Me', 'description': None, 'public': False}]
+        assert body == [{'slug': 'shared-with-me', 'name': 'Shared With Me', 'description': None, 'public': False, 'chat_only': False}]
     finally:
         _cleanup()
 
@@ -191,5 +191,38 @@ def test_collections_explicit_returns_only_spaces_naming_the_caller():
 
         resp = client.get('/api/v1/collections', params={'team': 'Nobody', 'explicit': 'true'}, headers=AUTH_HEADERS)
         assert resp.json() == []
+    finally:
+        _cleanup()
+
+
+def test_collections_leave_chat_only_spaces_out_unless_asked():
+    """"Nur im Chat": a chat-only space is never listed for the search API,
+    MCP or tool REST (no `include_chat_only`), even to a caller holding a
+    grant on it -- only the chat's own callers ask for it explicitly."""
+    _seed(
+        make_collection(slug='handbook', name='Handbook', visibility='restricted', read_teams=['Engineering']),
+        make_collection(
+            slug='internal', name='Internal', visibility='restricted', read_teams=['Engineering'], chat_only=True
+        ),
+        make_collection(slug='public-internal', name='Public Internal', chat_only=True),
+    )
+    try:
+        resp = client.get('/api/v1/collections', params={'team': 'Engineering'}, headers=AUTH_HEADERS)
+        assert resp.status_code == 200
+        assert {c['slug'] for c in resp.json()} == {'handbook'}
+
+        resp = client.get(
+            '/api/v1/collections', params={'team': 'Engineering', 'include_chat_only': 'true'}, headers=AUTH_HEADERS
+        )
+        rows = {c['slug']: c for c in resp.json()}
+        assert set(rows) == {'handbook', 'internal', 'public-internal'}
+        assert rows['internal']['chat_only'] is True
+        assert rows['handbook']['chat_only'] is False
+
+        # The grant still decides: include_chat_only never widens access.
+        resp = client.get(
+            '/api/v1/collections', params={'team': 'Nobody', 'include_chat_only': 'true'}, headers=AUTH_HEADERS
+        )
+        assert {c['slug'] for c in resp.json()} == {'public-internal'}
     finally:
         _cleanup()

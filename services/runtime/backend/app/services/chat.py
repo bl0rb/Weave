@@ -460,8 +460,11 @@ def _allowed_teams(bot: BotConfig, user: ChatUser) -> list[str] | None:
 
 def _readable_collections(user: ChatUser) -> list[retrieval_client.Collection]:
     """Every Collection `user` may read, per Weave-Retrieval (the one
-    `list_collections()` call a turn makes -- see `_prepare_context`)."""
-    return retrieval_client.list_collections(user.teams if user.teams is not None else user.team, user=user.subject)
+    `list_collections()` call a turn makes -- see `_prepare_context`).
+    "Nur im Chat" spaces only for a turn from the Weave chat itself."""
+    return retrieval_client.list_collections(
+        user.teams if user.teams is not None else user.team, user=user.subject, include_chat_only=user.chat_channel
+    )
 
 
 def _knowledge_overview_block(

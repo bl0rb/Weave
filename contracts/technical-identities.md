@@ -76,6 +76,8 @@ Scope(
 )
 ```
 
+**„Nur im Chat“:** Wissensbereiche mit `chat_only` (siehe `contracts/chunk-store.md`, Tabelle `collections`) entfernt Weave-Ingest bei der Introspektion aus `allowed_collections` — auch wenn ein Administrator sie zugewiesen hat oder der Bereich erst nach der Zuweisung markiert wurde. Eine technische Identität ist immer ein externer Aufrufer und erhält solche Inhalte nie. Durch den Cache oben wirkt eine Änderung des Schalters hier nach spätestens `TECHNICAL_IDENTITY_CACHE_SECONDS`.
+
 `scope.kind == 'technical'` dient ausschließlich Logging/Audit — keine Zugriffsentscheidung in Weave-Tools verzweigt jemals darauf; die Durchsetzung ist exakt dieselbe generische Schnittmenge wie bei jedem anderen Scope (`app/services/tools.py`s `list_collections_for_scope`/`search_for_scope`): eine angefragte Collection außerhalb von `allowed_collections` ergibt ein leeres Ergebnis, nie einen Fehler, nie einen Hinweis auf deren Existenz.
 
 **Die eine dokumentierte Ausnahme von "nie cachen":** dieser Pfad hält einen In-Prozess-Cache mit TTL `TECHNICAL_IDENTITY_CACHE_SECONDS` (Default 45s, Bereich 30–60s), keyed auf `sha256(token)`. Ein widerrufenes/geändertes technisches Identität kann dadurch bis zu dieser TTL nachwirken — ein bewusster, begründeter Kompromiss (siehe `scope.py`s Modul-Docstring), NICHT auf Personal- oder Delegations-Token übertragen, wo Widerruf weiterhin sofort wirkt.

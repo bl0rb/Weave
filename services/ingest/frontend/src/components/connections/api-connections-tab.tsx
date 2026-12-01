@@ -5,7 +5,7 @@ import { Cable, CircleCheck, CircleX, LoaderCircle, Pencil, PlugZap, Plus, Trash
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
-import { Badge, ConfirmDialog, ErrorNotice, errorMessage, inputClass, LoadingState, SectionCard, apiSend } from '@/components/admin/admin-shared';
+import { Badge, ConfirmDialog, ErrorNotice, errorMessage, LoadingState, SectionCard, apiSend } from '@/components/admin/admin-shared';
 import { sourceKind, type ApiPreset, type ImportAuthType, type ImportSource, type ImportSourceListResponse, type ImportSourceTestResponse, type ImportSync, type ImportSyncListResponse } from '@/lib/imports';
 import { loadApiPresets } from '@/lib/api-sources';
 import { useImportSourceTest } from '@/lib/use-import-source-test';
@@ -38,10 +38,7 @@ export function ApiConnectionsTab() {
   const [listError, setListError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<ImportSource | null>(null);
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState('');
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [editing, setEditing] = useState<ImportSource | null>(null);
   const [testResults, setTestResults] = useState<Record<string, ImportSourceTestResponse>>({});
   const { test, testingId, cooldownSecondsFor } = useImportSourceTest();
 
@@ -96,20 +93,12 @@ export function ApiConnectionsTab() {
     }
   };
 
-  const saveRename = async (source: ImportSource) => {
-    const name = renameValue.trim();
-    if (!name) { setActionError(t('portal.connections.confluence.nameEmpty')); return; }
-    setBusyId(source.id);
-    try {
-      const updated = await apiJson<ImportSource>(`/api/v1/import/sources/${source.id}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
-      setSources(current => current.map(entry => (entry.id === source.id ? updated : entry)));
-      setRenamingId(null);
-      setActionError(null);
-    } catch (err) {
-      setActionError(errorMessage(err));
-    } finally {
-      setBusyId(null);
-    }
+  /** The edit dialog saved (and tested) the connection: the old test result no longer applies. */
+  const finishEdit = async (source: ImportSource) => {
+    // A late test result of an already closed dialog must not close another connection's dialog.
+    setEditing(current => (current?.id === source.id ? null : current));
+    setTestResults(prev => { const next = { ...prev }; delete next[source.id]; return next; });
+    await reload();
   };
 
   const authBadge = (source: ImportSource) => { const key = AUTH_BADGE[source.auth_type]; return key ? t(key) : source.auth_type; };
@@ -123,7 +112,6 @@ export function ApiConnectionsTab() {
       <SectionCard title={t('portal.connections.api.title')} description={t('portal.connections.api.description')}
         actions={<Button size="sm" onClick={() => setCreating(true)}><Plus className="h-4 w-4" />{t('portal.connections.api.add')}</Button>}>
         <ErrorNotice message={listError} />
-        {actionError && <ErrorNotice message={actionError} />}
         {loading ? <LoadingState label={t('portal.connections.confluence.loading')} /> : sources.length === 0 ? (
           <div className="flex flex-col items-center gap-3 py-10 text-center">
             <Cable className="h-8 w-8 text-slate-300" />
@@ -136,23 +124,14 @@ export function ApiConnectionsTab() {
               <li key={source.id} className="rounded-xl border border-slate-200 p-4">
                 <div className="flex flex-wrap items-start justify-between gap-3">
                   <div className="min-w-0 flex-1">
-                    {renamingId === source.id ? (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input value={renameValue} onChange={event => setRenameValue(event.target.value)} aria-label={t('portal.connections.confluence.nameAria')}
-                          onKeyDown={event => { if (event.key === 'Enter') void saveRename(source); if (event.key === 'Escape') setRenamingId(null); }} className={inputClass} autoFocus />
-                        <Button size="sm" onClick={() => void saveRename(source)} disabled={busyId === source.id}>{t('portal.connections.confluence.save')}</Button>
-                        <Button size="sm" variant="outline" onClick={() => setRenamingId(null)}>{t('portal.connections.confluence.cancel')}</Button>
-                      </div>
-                    ) : (
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-semibold text-slate-950">{source.name}</span>
-                        <span className={`rounded px-2 py-0.5 text-xs ${source.server_kind ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>
-                          {source.server_kind ? t('portal.connections.website.badgeReachable') : t('portal.connections.confluence.badgeUntested')}
-                        </span>
-                        <Badge tone="slate">{authBadge(source)}</Badge>
-                        {source.allow_private_target && <Badge tone="amber">{t('portal.connections.website.badgePrivate')}</Badge>}
-                      </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-slate-950">{source.name}</span>
+                      <span className={`rounded px-2 py-0.5 text-xs ${source.server_kind ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>
+                        {source.server_kind ? t('portal.connections.website.badgeReachable') : t('portal.connections.confluence.badgeUntested')}
+                      </span>
+                      <Badge tone="slate">{authBadge(source)}</Badge>
+                      {source.allow_private_target && <Badge tone="amber">{t('portal.connections.website.badgePrivate')}</Badge>}
+                    </div>
                     <dl className="mt-2 space-y-1 text-xs text-slate-500">
                       <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.baseUrlLabel')}</dt><dd className="break-all">{source.base_url}</dd></div>
                       <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.api.presetLabel')}</dt><dd>{presetLabel(source)}</dd></div>
@@ -164,9 +143,9 @@ export function ApiConnectionsTab() {
                       {testingId === source.id ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
                       {cooldownSecondsFor(source.id) > 0 ? t('portal.connections.confluence.testWithCooldown', { seconds: cooldownSecondsFor(source.id) }) : t('portal.connections.confluence.test')}
                     </Button>
-                    <button onClick={() => { setRenamingId(source.id); setRenameValue(source.name); setActionError(null); }} aria-label={t('portal.connections.confluence.renameAria', { name: source.name })} title={t('portal.connections.confluence.rename')} disabled={busyId === source.id}
+                    <button onClick={() => setEditing(source)} aria-label={t('portal.connections.api.editAria', { name: source.name })} title={t('portal.connections.api.edit')}
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-50 hover:text-slate-700 disabled:pointer-events-none disabled:opacity-50"><Pencil className="h-4 w-4" /></button>
-                    <button onClick={() => setDeleting(source)} aria-label={t('portal.connections.confluence.deleteAria', { name: source.name })} title={t('portal.connections.confluence.delete')} disabled={busyId === source.id}
+                    <button onClick={() => setDeleting(source)} aria-label={t('portal.connections.confluence.deleteAria', { name: source.name })} title={t('portal.connections.confluence.delete')}
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-red-50 hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"><Trash2 className="h-4 w-4" /></button>
                   </div>
                 </div>
@@ -186,6 +165,7 @@ export function ApiConnectionsTab() {
         )}
       </SectionCard>
       {creating && <ApiSetupDialog onClose={() => setCreating(false)} onCreated={async () => { setCreating(false); await reload(); }} />}
+      {editing && <ApiSetupDialog source={editing} onClose={() => setEditing(null)} onCreated={finishEdit} />}
       {deleting && (
         <ConfirmDialog title={t('portal.connections.api.deleteDialogTitle')}
           body={<p><span className="font-semibold text-slate-950">{deleting.name}</span>{t('portal.connections.confluence.deleteDialogSuffix')}</p>}

@@ -23,7 +23,7 @@ def _configure(monkeypatch):
     monkeypatch.setattr(settings, 'ingest_api_url', 'http://ingest.internal')
     monkeypatch.setattr(settings, 'ingest_service_token', 'ingest-service-token')
     monkeypatch.setattr('app.api.portal_artifacts.release_collection', lambda release_id: 'handbuch')
-    monkeypatch.setattr('app.api.portal_artifacts.list_collections', lambda *, team, user=None: [{'slug': 'handbuch'}])
+    monkeypatch.setattr('app.api.portal_artifacts.list_collections', lambda *, team, user=None, include_chat_only=False: [{'slug': 'handbuch'}])
 
 
 def _serve(monkeypatch, content_type: str, disposition: str | None = None, seen: list | None = None) -> None:

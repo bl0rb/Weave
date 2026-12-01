@@ -339,7 +339,9 @@ def _parse_search_hits(data, url: str) -> SearchHits:
     return hits
 
 
-def list_collections(team: str | list[str] | None = None, *, user: str | None = None) -> list[Collection]:
+def list_collections(
+    team: str | list[str] | None = None, *, user: str | None = None, include_chat_only: bool = False
+) -> list[Collection]:
     """GET `{settings.retrieval_base_url}/api/v1/collections` with
     `Authorization: Bearer {settings.retrieval_api_token}` and, when `team`
     is given, `?team=<team>` -- Weave-Retrieval's own Collections
@@ -361,6 +363,10 @@ def list_collections(team: str | list[str] | None = None, *, user: str | None = 
     is forwarded as "no `user` query param at all", matching `team=None`
     above -- only the public + team parts of readability apply.
 
+    `include_chat_only=True` (sent as `?include_chat_only=true`, omitted
+    otherwise) also returns "Nur im Chat" spaces -- only for a turn from the
+    Weave chat itself (`ChatUser.chat_channel`).
+
     Never retries -- same reasoning as `search()` above: this is on the hot
     path of an interactive chat turn just as much as the search call it
     precedes. Raises RetrievalUnavailable for a network-level
@@ -374,6 +380,8 @@ def list_collections(team: str | list[str] | None = None, *, user: str | None = 
     params = {'teams': team} if isinstance(team, list) else ({'team': team} if team is not None else None)
     if user is not None:
         params = {**params, 'user': user} if params is not None else {'user': user}
+    if include_chat_only:
+        params = {**params, 'include_chat_only': 'true'} if params is not None else {'include_chat_only': 'true'}
 
     try:
         response = httpx.get(url, headers=headers, params=params, timeout=settings.retrieval_timeout_seconds)

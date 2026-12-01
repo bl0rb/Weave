@@ -52,7 +52,7 @@ class CollectionSyncError(Exception):
     """Raised for any failure fetching or parsing the registry response --
     a transport error, a non-2xx status, or a response shaped unlike the
     contract's `{'items': [{slug, name, description, visibility, read_teams,
-    read_users, memory_cards_enabled}, ...]}` (see `_extract_registry_items` below for why a bare
+    read_users, memory_cards_enabled, chat_only}, ...]}` (see `_extract_registry_items` below for why a bare
     list is still tolerated defensively).
 
     Deliberately a single flat exception type (unlike ingest_client's
@@ -105,6 +105,7 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
     contract), and `read_users` falls back to `[]`. A missing
     `memory_cards_enabled` means OFF (fail closed); switching it off deletes
     the space's knowledge cards, switching it on marks the space for a build.
+    `chat_only` ("Nur im Chat") is mirrored as given; missing means off.
 
     Returns the number of collections in the upstream response (post-sync
     row count of `collections`). Raises CollectionSyncError on any failure;
@@ -157,6 +158,7 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
         if cards_enabled != bool(collection.memory_cards_enabled):
             (cards_on if cards_enabled else cards_off).append(slug)
         collection.memory_cards_enabled = cards_enabled
+        collection.chat_only = entry.get('chat_only') is True
         collection.synced_at = now
 
     # Full-mirror semantics: drop any local row the upstream response no

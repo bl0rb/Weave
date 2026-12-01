@@ -142,6 +142,15 @@ class Collection(Base):
     memory_cards_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False, deferred=True
     )
+    # "Nur im Chat": readable only through the Weave chat (and agents the
+    # chat delegates to), never through the search API, MCP or tool REST.
+    # Mirrored from the registry by Weave-Knowledge; readable_collections()
+    # leaves such spaces out unless the caller asks with include_chat_only.
+    # Deferred for the same reason as memory_cards_enabled; that query
+    # undefers it, so an unmigrated database fails closed there.
+    chat_only: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False, deferred=True
+    )
     synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
     )

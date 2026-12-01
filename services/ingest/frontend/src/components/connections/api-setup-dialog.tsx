@@ -42,29 +42,37 @@ const NEEDS_USERNAME: ImportAuthType[] = ['http_basic', 'token_login', 'oauth2_c
  * ever sent as the write-only credential, never inside api_config. Only
  * admins may release an internal (private-network) target. The new
  * connection is tested right away, same as the website dialog.
+ *
+ * With `source` the dialog edits that connection instead (PATCH
+ * /api/v1/import/sources/{id}): it starts from the stored settings, an empty
+ * credential keeps the stored one (a changed auth type needs a new one), and
+ * the saved connection is tested the same way. `onCreated` then gets the
+ * updated connection.
  */
-export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initialName = '' }: {
-  onClose: () => void; onCreated: (source: ImportSource) => void | Promise<void>; initialBaseUrl?: string; initialName?: string;
+export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initialName = '', source }: {
+  onClose: () => void; onCreated: (source: ImportSource) => void | Promise<void>; initialBaseUrl?: string; initialName?: string; source?: ImportSource;
 }) {
   const { t } = useI18n();
   const { user } = useAuth();
   const isAdmin = user?.role === 'admin';
   const [presets, setPresets] = useState<ApiPreset[]>([]);
   const [presetError, setPresetError] = useState<string | null>(null);
-  const [presetId, setPresetId] = useState(GENERIC_PRESET_ID);
-  const [name, setName] = useState(initialName || 'API');
-  const [baseUrl, setBaseUrl] = useState(initialBaseUrl);
-  const [authType, setAuthType] = useState<ImportAuthType>('api_key');
-  const [config, setConfig] = useState<ApiConnectionConfig>({});
-  const [username, setUsername] = useState('');
+  const [presetId, setPresetId] = useState(source?.api_config?.preset || GENERIC_PRESET_ID);
+  const [name, setName] = useState(source?.name ?? (initialName || 'API'));
+  const [baseUrl, setBaseUrl] = useState(source?.base_url ?? initialBaseUrl);
+  const [authType, setAuthType] = useState<ImportAuthType>(source?.auth_type ?? 'api_key');
+  const [config, setConfig] = useState<ApiConnectionConfig>(() => (source?.api_config ? cloneJson(source.api_config) : {}));
+  const [username, setUsername] = useState(source?.auth_username ?? '');
   const [credential, setCredential] = useState('');
-  const [allowPrivate, setAllowPrivate] = useState(false);
+  const [allowPrivate, setAllowPrivate] = useState(Boolean(source?.allow_private_target));
   // null: the JSON box shows the current config; otherwise the text being edited.
   const [jsonDraft, setJsonDraft] = useState<string | null>(null);
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<ImportSource | null>(null);
+  // Editing: the backend dropped the admin's private-target release (a non-admin retargeted the connection).
+  const [privateDropped, setPrivateDropped] = useState(false);
   const { test, testingId, cooldownSecondsFor } = useImportSourceTest();
   const testing = testingId !== null;
   const cooldownSeconds = created ? cooldownSecondsFor(created.id) : 0;
@@ -74,12 +82,24 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
     (async () => {
       try {
         const items = await loadApiPresets();
-        if (!cancelled) setPresets(items);
+        if (cancelled) return;
+        setPresets(items);
+        // Editing: the stored config only holds the chosen auth type's details. The preset's
+        // details of the other types are filled in, so switching over starts from them.
+        const stored = source?.api_config?.preset ? items.find(entry => entry.id === source.api_config?.preset)?.connection : undefined;
+        if (stored) setConfig(current => ({
+          ...current,
+          api_key: current.api_key ?? stored.api_key ?? null,
+          token_login: current.token_login ?? stored.token_login ?? null,
+          oauth2: current.oauth2 ?? stored.oauth2 ?? null,
+        }));
       } catch (err) {
         if (!cancelled) setPresetError(errorMessage(err));
       }
     })();
     return () => { cancelled = true; };
+    // Runs once on open; `source` is the connection the dialog was opened for.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const preset = presets.find(entry => entry.id === presetId);
@@ -89,6 +109,8 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
   const apiKey = effectiveConfig.api_key ?? DEFAULT_API_KEY_AUTH;
   const tokenLogin = effectiveConfig.token_login ?? DEFAULT_TOKEN_LOGIN_AUTH;
   const oauth2 = effectiveConfig.oauth2 ?? DEFAULT_OAUTH2_AUTH;
+  // Editing keeps the stored credential when the field stays empty -- unless the auth type changed.
+  const keepsStoredCredential = Boolean(source?.has_credential && source.auth_type === authType);
 
   const updateConfig = (next: ApiConnectionConfig) => { setConfig(next); setJsonDraft(null); setJsonError(null); };
 
@@ -163,21 +185,30 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
     if (secret.length >= 4 && JSON.stringify(effectiveConfig).includes(secret)) { setError(t('portal.connections.api.secretInConfig')); return; }
     setBusy(true);
     setError(null);
+    const common = {
+      name: name.trim(), base_url: baseUrl.trim(), auth_type: authType,
+      auth_username: NEEDS_USERNAME.includes(authType) ? username.trim() : '',
+      api_config: effectiveConfig,
+    };
     try {
-      const source = await apiJson<ImportSource>('/api/v1/import/sources', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name: name.trim(), kind: 'api', base_url: baseUrl.trim(), auth_type: authType,
-          auth_username: NEEDS_USERNAME.includes(authType) ? username.trim() : '',
-          credential: secret,
-          allow_private_target: isAdmin && allowPrivate,
-          api_config: effectiveConfig,
-        }),
-      });
-      setCreated(source);
+      const saved = source
+        ? await apiJson<ImportSource>(`/api/v1/import/sources/${source.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          // Write-only: an omitted credential keeps the stored one. Only an admin may change the
+          // private-target release, so anyone else leaves it out.
+          body: JSON.stringify({ ...common, ...(secret ? { credential: secret } : {}), ...(isAdmin ? { allow_private_target: allowPrivate } : {}) }),
+        })
+        : await apiJson<ImportSource>('/api/v1/import/sources', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...common, kind: 'api', credential: secret, allow_private_target: isAdmin && allowPrivate }),
+        });
+      setCreated(saved);
+      setAllowPrivate(Boolean(saved.allow_private_target));
+      setPrivateDropped(Boolean(source?.allow_private_target && !saved.allow_private_target));
       setBusy(false);
-      await testCreated(source);
+      await testCreated(saved);
     } catch (err) {
       setError(errorMessage(err));
       setBusy(false);
@@ -191,9 +222,10 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
       {AUTH_LABEL[value] && <p className="mt-1 text-xs text-slate-600">{t(AUTH_LABEL[value].hint)}</p>}
     </button>
   );
-  const credentialInput = (label: string, placeholder?: string) => (
+  const credentialInput = (label: string) => (
     <Field label={label} hint={t('portal.connections.confluence.credentialHint')}>
-      <input value={credential} onChange={(e) => setCredential(e.target.value)} type="password" className={inputClass} required placeholder={placeholder} autoComplete="new-password" data-1p-ignore data-lpignore="true" />
+      <input value={credential} onChange={(e) => setCredential(e.target.value)} type="password" className={inputClass} required={!keepsStoredCredential}
+        placeholder={keepsStoredCredential ? t('portal.connections.api.credentialKeepPlaceholder') : undefined} autoComplete="new-password" data-1p-ignore data-lpignore="true" />
     </Field>
   );
   const usernameInput = (label: string) => (
@@ -203,7 +235,7 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
   );
 
   return (
-    <Modal title={t('portal.connections.api.modalTitle')} onClose={created ? () => void onCreated(created) : onClose}>
+    <Modal title={t(source ? 'portal.connections.api.editTitle' : 'portal.connections.api.modalTitle')} onClose={busy ? () => {} : created ? () => void onCreated(created) : onClose}>
       <form onSubmit={submit} className="space-y-4">
         <fieldset disabled={created !== null} className="min-w-0 space-y-4 border-0 p-0">
           <Field label={t('portal.connections.api.presetLabel')} hint={preset?.description ?? t('portal.connections.api.presetCustomHint')}>
@@ -308,6 +340,7 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
             <input type="checkbox" className="mt-1" checked={allowPrivate} disabled={!isAdmin} onChange={(e) => setAllowPrivate(e.target.checked)} />
             <span>{t('portal.connections.website.privateTargetLabel')}<span className="block text-xs text-slate-500">{isAdmin ? t('portal.connections.website.privateTargetHint') : t('portal.connections.website.privateTargetAdminOnly')}</span></span>
           </label>
+          {privateDropped && <p role="status" className="text-xs text-amber-800">{t('portal.connections.api.privateTargetDropped')}</p>}
         </fieldset>
         <ErrorNotice message={error} />
         {testing && (
@@ -324,7 +357,7 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
         ) : (
           <div className="flex justify-end gap-2 pt-1">
             <Button type="button" variant="outline" size="sm" onClick={onClose} disabled={busy}>{t('portal.connections.confluence.cancel')}</Button>
-            <Button type="submit" size="sm" disabled={busy}>{busy && <LoaderCircle className="h-4 w-4 animate-spin" />}{t('portal.connections.website.add')}</Button>
+            <Button type="submit" size="sm" disabled={busy}>{busy && <LoaderCircle className="h-4 w-4 animate-spin" />}{t(source ? 'portal.connections.confluence.save' : 'portal.connections.website.add')}</Button>
           </div>
         )}
       </form>

@@ -74,7 +74,8 @@ def test_list_collections_omits_team_param_when_scope_has_no_team():
         list_collections_for_scope(scope)
 
     _, kwargs = mock_get.call_args
-    assert kwargs['params'] == {}
+    # Delegated: the loan may name "Nur im Chat" spaces, listed by name too.
+    assert kwargs['params'] == {'include_chat_only': 'true'}
 
 
 def test_list_collections_never_returns_no_collection_sentinel_as_a_row():

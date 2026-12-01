@@ -81,6 +81,10 @@ def list_collections_for_scope(scope: Scope) -> list[CollectionOut]:
         # Person grants (`read_users`) -- without it, a space granted to
         # this person alone would be in scope but missing from the listing.
         params['user'] = scope.subject
+    if scope.kind == 'delegated':
+        # A chat turn's loan may carry "Nur im Chat" spaces (see scope.py);
+        # every other kind never has one in `allowed_collections` anyway.
+        params['include_chat_only'] = 'true'
     response = httpx.get(
         f'{settings.retrieval_base_url}/api/v1/collections',
         params=params,

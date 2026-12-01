@@ -25,6 +25,8 @@ export type KnowledgeSpace = {
   review_interval_days?: number | null;
   /** Knowledge question/answer cards ("Wissenskarten") for this space; off by default. Only owners and admins may change it. */
   memory_cards_enabled?: boolean;
+  /** "Nur im Chat": content is answered only in the Weave chat, never via search API, OpenAI API, MCP or tool REST. Off by default; only owners and admins may change it. */
+  chat_only?: boolean;
 };
 export type Publication = { id: string; created_at: string; status: 'pending' | 'sent' | 'failed'; error_message: string | null; released_by: string | null };
 export type PortalSource = {

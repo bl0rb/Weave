@@ -282,6 +282,8 @@ def test_chat_completions_openai_round_trip_with_no_conversation_persisted(db_se
         {'role': 'user', 'content': 'Wie war das Wetter gestern?'},
         {'role': 'assistant', 'content': 'Gestern war es sonnig.'},
     ]
+    # No `chat_channel`: the OpenAI-compatible API is not the chat, so
+    # Weave-Runtime never reads "Nur im Chat" spaces for this turn.
     assert sent['user'] == {'id': str(user.id), 'team': 'legal', 'teams': ['legal'], 'is_admin': False}
 
     # Nothing was ever persisted -- no Conversation, no Message row, for

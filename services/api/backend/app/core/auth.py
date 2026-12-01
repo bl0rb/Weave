@@ -220,6 +220,17 @@ def _authenticate_session_cookie(request: Request, db: Session) -> User:
     return user
 
 
+def authenticated_by_session(request: Request) -> bool:
+    """Whether this (already authenticated) request used the browser
+    session cookie rather than an API token -- the same credential order as
+    `get_credential_user` below: a Bearer header always wins. Only such a
+    request is the Weave chat in the sense of "Nur im Chat" spaces; a
+    personal API token is an integration (possibly an external service
+    provider) and never reads them, not even through POST /v1/chat."""
+    authorization = request.headers.get('authorization')
+    return not (authorization and authorization.startswith(_BEARER_PREFIX))
+
+
 def get_credential_user(
     request: Request,
     authorization: str | None = Header(default=None),

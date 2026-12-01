@@ -205,3 +205,32 @@ def test_search_final_k_rejected_by_retrieval_is_422_not_502(retrieval, caller, 
     response = client.post('/v1/search', json={'query': 'x', 'final_k': 30}, headers=caller)
     assert response.status_code == 422
     assert response.json()['detail'] == 'final_k (30) must not exceed top_k (20)'
+
+
+def test_search_never_reaches_chat_only_spaces(monkeypatch, caller):
+    """"Nur im Chat": POST /v1/search never asks Weave-Retrieval for chat-only
+    spaces, so their content cannot reach the search API even for a caller
+    whose grants include such a space."""
+    gets: list[dict] = []
+
+    class _Retrieval(_FakeRetrieval):
+        def get(self, path, params=None):
+            gets.append(dict(params or {}))
+            rows = [{'slug': 'hr', 'chat_only': False}]
+            if (params or {}).get('include_chat_only') == 'true':
+                rows.append({'slug': 'intern', 'chat_only': True})
+            return _FakeResponse(200, rows)
+
+    fake = _Retrieval(None, [_HIT])
+    monkeypatch.setattr('app.services.retrieval_client._client', lambda: fake)
+
+    response = client.post('/v1/search', json={'query': 'Urlaub'}, headers=caller)
+    assert response.status_code == 200
+    assert 'include_chat_only' not in gets[0]
+    assert fake.posts[0]['allowed_collections'] == ['hr']
+
+    # Naming the chat-only space explicitly does not widen the scope either.
+    response = client.post('/v1/search', json={'query': 'Urlaub', 'collection': 'intern'}, headers=caller)
+    assert response.status_code == 200
+    assert response.json()['results'] == []
+    assert len(fake.posts) == 1

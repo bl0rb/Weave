@@ -8,7 +8,7 @@ grants the highest wins.
 """
 
 from sqlalchemy import and_, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from app.models.models import (
     Collection,
@@ -22,6 +22,23 @@ from app.models.models import (
 )
 
 _RANK = {CollectionRole.READER: 1, CollectionRole.MEMBER: 2, CollectionRole.OWNER: 3}
+
+# Set on the request's User instance by app/api/deps.py when the caller
+# authenticated with a personal API token (`Authorization: Bearer pd_...`)
+# rather than a browser session. Never a mapped column: it lives only as
+# long as that request's database session.
+_API_TOKEN_REQUEST = '_weave_api_token_request'
+
+
+def mark_api_token_request(user: User) -> None:
+    setattr(user, _API_TOKEN_REQUEST, True)
+
+
+def is_api_token_request(user: User) -> bool:
+    """Whether ``user`` is acting through a personal API token. Such a
+    caller is treated like an external integration: "Nur im Chat" spaces
+    (`Collection.chat_only`) are closed to it, see collection_role()."""
+    return getattr(user, _API_TOKEN_REQUEST, False) is True
 
 
 def role_at_least(role: CollectionRole | None, minimum: CollectionRole) -> bool:
@@ -56,6 +73,12 @@ def collection_role(
     Pass ``team_roles`` when evaluating many collections for one user."""
     if user.role == UserRole.ADMIN:
         return CollectionRole.OWNER
+    # "Nur im Chat": an API token (an integration, possibly an external
+    # service provider) gets no role at all on such a space -- no listing,
+    # no documents, no uploads. Admin tokens keep full control: admins can
+    # switch the flag anyway, and Knowledge's sync account is an admin.
+    if collection.chat_only and is_api_token_request(user):
+        return None
     if team_roles is None:
         team_roles = user_team_roles(db, user)
     best: CollectionRole | None = None
@@ -88,7 +111,13 @@ def member_collection_filter(db: Session, user: User):
             condition,
             and_(CollectionGrant.team_id.in_(member_team_ids), CollectionGrant.role == CollectionRole.MEMBER),
         )
-    return Collection.id.in_(select(CollectionGrant.collection_id).where(condition))
+    granted = select(CollectionGrant.collection_id).where(condition)
+    if is_api_token_request(user):
+        # Same "Nur im Chat" rule as collection_role(). Aliased so the
+        # subquery never correlates with a `collections` the caller joined.
+        space = aliased(Collection)
+        granted = granted.join(space, space.id == CollectionGrant.collection_id).where(space.chat_only.is_(False))
+    return Collection.id.in_(granted)
 
 
 def owns_any_collection(db: Session, user: User) -> bool:

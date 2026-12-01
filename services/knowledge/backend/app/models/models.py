@@ -121,6 +121,10 @@ class Collection(Base):
     memory_cards_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False
     )
+    # "Nur im Chat", mirrored from the registry; a registry entry without it
+    # means OFF. Never interpreted here -- Weave-Retrieval leaves such
+    # spaces out of every collections lookup but the chat's own.
+    chat_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
     # Set to "now" on every upsert by sync_collections(), regardless of
     # whether any other field actually changed -- lets an operator (or a
     # future staleness check) tell a collection that is still being synced

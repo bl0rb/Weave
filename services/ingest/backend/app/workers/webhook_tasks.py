@@ -93,6 +93,9 @@ def _recipient_allowed(db, owner_id: str | None, job: Job | None) -> bool:
     settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
     collection_id = settings_info.get('collection_id')
     collection = db.get(Collection, collection_id) if isinstance(collection_id, str) and collection_id else None
+    if collection is not None and collection.chat_only:
+        # "Nur im Chat": a webhook always goes to an outside system.
+        return False
     return collection is None or role_at_least(collection_role(db, collection, owner), CollectionRole.MEMBER)
 
 
@@ -381,7 +384,8 @@ def dispatch_review_due_event(db, job: Job, collection: Collection) -> int:
     processing task; the per-user pending cap still applies, and
     deliver_webhook re-checks the owner's access at send time
     (_recipient_allowed). Commits; returns the number of deliveries."""
-    if not settings.webhooks_enabled:
+    if not settings.webhooks_enabled or collection.chat_only:
+        # "Nur im Chat": no outside system hears about such a space.
         return 0
     deliveries: list[WebhookDelivery] = []
     pending: dict[str, int] = {}
