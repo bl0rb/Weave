@@ -200,10 +200,13 @@ function DeleteUserDialog({
   const { t } = useI18n();
   const [owned, setOwned] = useState<{ collections: OwnedItem[]; bots: OwnedItem[] } | null>(null);
   const [successor, setSuccessor] = useState('');
+  const [ownedError, setOwnedError] = useState<string | null>(null);
   useEffect(() => {
+    // On failure `owned` stays null, which keeps Confirm disabled: an
+    // unknown ownership must not look like "owns nothing".
     apiJson<{ collections: OwnedItem[]; bots: OwnedItem[] }>(`/api/v1/auth/admin/users/${user.id}/ownership`)
       .then(setOwned)
-      .catch(() => setOwned({ collections: [], bots: [] }));
+      .catch((err) => setOwnedError(errorMessage(err)));
   }, [user.id]);
   const items = owned ? [...owned.collections, ...owned.bots] : [];
   const needsSuccessor = items.some((item) => item.sole_owner);
@@ -218,6 +221,7 @@ function DeleteUserDialog({
             {t('admin.users.deleteBodyPrefix')} <span className="font-semibold text-slate-950">{user.username}</span>
             {t('admin.users.deleteBodySuffix')}
           </p>
+          <ErrorNotice message={ownedError} />
           {items.length > 0 && (
             <div className="mt-3 space-y-2 text-sm">
               <p>{t('admin.users.ownedIntro')}</p>
@@ -368,7 +372,7 @@ function CreateUserModal({
           />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label={t('admin.users.column.role')}>
+          <Field label={t('admin.users.column.role')} hint={role === 'bot_admin' ? t('admin.users.botAdminKnowledgeHint') : undefined}>
             <select
               value={role}
               onChange={(e) => setRole(e.target.value as UserRole)}
@@ -468,7 +472,7 @@ function EditUserModal({
           />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field label={t('admin.users.column.role')}>
+          <Field label={t('admin.users.column.role')} hint={role === 'bot_admin' ? t('admin.users.botAdminKnowledgeHint') : undefined}>
             <select
               value={role}
               onChange={(e) => setRole(e.target.value as UserRole)}

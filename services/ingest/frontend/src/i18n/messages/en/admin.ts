@@ -188,11 +188,12 @@ export const admin: Record<keyof typeof de, string> = {
   'users.role.user': 'User',
   'users.role.admin': 'Admin',
   'users.role.bot_admin': 'Bot admin',
+  'users.botAdminKnowledgeHint': 'Bot admins also need access to at least one knowledge space; otherwise they only see “No access to knowledge spaces” after signing in.',
   'users.roleFromOidc': 'from login group',
   'users.roleFromOidcHint': 'The role follows the group at the login provider. Setting it here by hand pins it.',
   'users.passwordHintCreate': 'Leave empty for an SSO-only account.',
   'users.newPassword': 'New Password',
-  'users.passwordHintEdit': 'Leave empty to keep the current password.',
+  'users.passwordHintEdit': 'Leave empty to keep the current password. Setting a new password signs this person out everywhere and revokes their API tokens.',
   'users.saveChanges': 'Save Changes',
   'users.deleteTitle': 'Delete User',
   'users.deleteBodyPrefix': 'Delete user',
@@ -931,6 +932,8 @@ export const admin: Record<keyof typeof de, string> = {
 
   // --- running configuration (config-tab.tsx) and S3 backups ---
   'backup.targetDownload': 'Download as file',
+  'backup.targetDownloadMemoryHint': 'The browser holds the whole archive in memory while downloading. Large instances should use the S3 target instead.',
+  'backup.targetDownloadMemoryHintNoS3': 'The browser holds the whole archive in memory while downloading. Large instances should configure S3 (S3_BUCKET) and use the S3 target.',
   'backup.targetS3': 'Store in S3',
   'backup.s3Title': 'Backups in S3',
   'backup.s3Location': 'Location: {location}',

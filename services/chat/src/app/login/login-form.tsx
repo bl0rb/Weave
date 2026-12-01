@@ -10,6 +10,7 @@ import { useI18n } from '@/i18n/provider';
 import { LanguageSwitch } from '@/i18n/language-switch';
 import type { MessageKey } from '@/i18n/messages';
 import type { MappedError } from '@/lib/errors';
+import { chatPath } from '@/lib/conversation-link';
 
 // Keyed by the `error` query param /api/auth/sso/callback redirects here
 // with — see that route's own docstring for exactly when each fires.
@@ -44,6 +45,8 @@ interface LoginFormProps {
   /** The `error` query param from a failed /api/auth/sso/callback
    * redirect, or `null` on a plain, error-free page load. */
   ssoError: string | null;
+  /** Validated `?conversation=<id>` to reopen after a token login, or `null`. */
+  conversationId?: string | null;
 }
 
 /**
@@ -63,7 +66,7 @@ interface LoginFormProps {
  * top-level navigation to Weave-API's own origin — never a `fetch()` —
  * since it has to carry the browser through a real OIDC redirect dance.
  */
-export function LoginForm({ weaveLoginUrl, ssoLoginUrl, ssoError }: LoginFormProps) {
+export function LoginForm({ weaveLoginUrl, ssoLoginUrl, ssoError, conversationId = null }: LoginFormProps) {
   const router = useRouter();
   const { t } = useI18n();
   const [token, setToken] = useState('');
@@ -89,7 +92,7 @@ export function LoginForm({ weaveLoginUrl, ssoLoginUrl, ssoError }: LoginFormPro
       });
 
       if (res.ok) {
-        router.replace('/');
+        router.replace(chatPath(conversationId));
         router.refresh();
         return;
       }

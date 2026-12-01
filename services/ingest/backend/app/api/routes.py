@@ -5,8 +5,9 @@ from datetime import date, datetime, time, timezone
 import io
 from pathlib import Path
 import zipfile
+from urllib.parse import unquote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from redis import Redis
 from sqlalchemy import and_, func, or_, select, text
@@ -599,6 +600,22 @@ def _job_count(
     return db.scalar(query) or 0
 
 
+DOCUMENT_PASSWORD_HEADER = 'X-Document-Password'
+
+
+def document_password(
+    password: str | None = None,
+    header_password: str | None = Header(default=None, alias=DOCUMENT_PASSWORD_HEADER),
+) -> str | None:
+    """The document password of a request: the `X-Document-Password` header
+    (percent-encoded UTF-8, since header values cannot carry arbitrary
+    text) wins over the legacy `?password=` query parameter, which keeps
+    working for existing API clients but lands in access logs."""
+    if header_password is not None:
+        return unquote(header_password)
+    return password
+
+
 def _check_job_password(job: Job, password: str | None) -> None:
     """Verify a job password, if the job is protected.
 
@@ -702,7 +719,13 @@ def _storage_folder(
 
 
 def _job_folder_path(job: Job) -> str:
-    info = job.processing_info if isinstance(job.processing_info, dict) else {}
+    return _folder_path_from_info(job.processing_info)
+
+
+def _folder_path_from_info(processing_info: object) -> str:
+    """`_job_folder_path` on a bare `processing_info` value, so folder
+    actions can match folders without loading whole Job rows."""
+    info = processing_info if isinstance(processing_info, dict) else {}
     settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
     folder = settings_info.get('folder') if isinstance(settings_info.get('folder'), str) else ''
     subfolder = settings_info.get('subfolder') if isinstance(settings_info.get('subfolder'), str) else ''
@@ -717,6 +740,27 @@ def _job_folder_path(job: Job) -> str:
     if len(parts) <= 1:
         return 'inbox'
     return '/'.join(parts[:-1])
+
+
+_FOLDER_JOB_LOAD_CHUNK = 1000
+
+
+def _load_folder_jobs(db: Session, candidates, normalized: str, options: tuple) -> list[Job]:
+    """Jobs of folder `normalized` (and its subfolders) in two passes:
+    `candidates` selects only `(Job.id, Job.processing_info)` with the
+    caller's filters, the folder is matched in Python exactly as
+    `_job_folder_path` does, and only the matching rows are then loaded as
+    full Jobs with `options` (chunked to stay under bind-parameter limits)."""
+    ids = [
+        job_id
+        for job_id, info in db.execute(candidates).all()
+        if (fp := _folder_path_from_info(info)) == normalized or fp.startswith(f'{normalized}/')
+    ]
+    jobs: list[Job] = []
+    for start in range(0, len(ids), _FOLDER_JOB_LOAD_CHUNK):
+        chunk = ids[start:start + _FOLDER_JOB_LOAD_CHUNK]
+        jobs.extend(db.scalars(select(Job).where(Job.id.in_(chunk)).options(*options)).all())
+    return jobs
 
 
 def _delete_job_outputs(job: Job) -> None:
@@ -2074,12 +2118,9 @@ def restart_folder(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Folder path required')
 
     active_job_ids = _active_process_job_ids(db)
-    jobs = db.scalars(_apply_visible_filter(select(Job).options(*_JOB_BLOB_DEFER_OPTIONS), user, db=db)).all()
-    folder_jobs = [
-        job
-        for job in jobs
-        if (fp := _job_folder_path(job)) == normalized or fp.startswith(f'{normalized}/')
-    ]
+    folder_jobs = _load_folder_jobs(
+        db, _apply_visible_filter(select(Job.id, Job.processing_info), user, db=db), normalized, _JOB_BLOB_DEFER_OPTIONS
+    )
 
     # A released version is immutable (see restart_job): those are skipped
     # and reported like imported pages.
@@ -2167,7 +2208,7 @@ def dashboard_stats(db: Session = Depends(get_db), user: User = Depends(get_curr
 def download_markdown(
     job_id: str,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
@@ -2206,7 +2247,7 @@ def _resolve_markdown_content(job: Job) -> str | None:
 def preview_markdown(
     job_id: str,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> PlainTextResponse:
@@ -2229,7 +2270,7 @@ def preview_markdown(
 def export_job_json(
     job_id: str,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
@@ -2308,7 +2349,7 @@ def export_job_json(
 def list_job_artifacts(
     job_id: str,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> JobArtifactListResponse:
@@ -2336,7 +2377,7 @@ def get_job_artifact_content(
     job_id: str,
     artifact_id: str,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> Response:
@@ -2375,7 +2416,7 @@ def save_markdown(
     job_id: str,
     payload: JobSaveRequest,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> JobSaveResponse:
@@ -2416,7 +2457,7 @@ def save_markdown(
 def delete_job(
     job_id: str,
     request: Request,
-    password: str | None = None,
+    password: str | None = Depends(document_password),
     withdraw: bool = False,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -2583,16 +2624,14 @@ def download_folder_markdown(
     if not normalized:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Folder path required')
 
-    jobs = db.scalars(
-        _apply_visible_filter(
-            select(Job).where(Job.status == JobStatus.FINISHED), user, db=db
-        )
-    ).all()
-    folder_jobs = [
-        job
-        for job in jobs
-        if (fp := _job_folder_path(job)) == normalized or fp.startswith(f'{normalized}/')
-    ]
+    # The markdown is needed here, so pass 2 does not defer it -- but only
+    # for the jobs of this folder.
+    folder_jobs = _load_folder_jobs(
+        db,
+        _apply_visible_filter(select(Job.id, Job.processing_info).where(Job.status == JobStatus.FINISHED), user, db=db),
+        normalized,
+        (),
+    )
     if not folder_jobs:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='No finished jobs found in this folder')
 
@@ -2623,7 +2662,7 @@ def download_folder_markdown(
     archive_buffer.seek(0)
     filename = f"{normalized.replace('/', '_')}-markdown.zip"
     headers = {
-        'Content-Disposition': f'attachment; filename="{filename}"',
+        'Content-Disposition': _content_disposition('attachment', filename),
     }
     return StreamingResponse(archive_buffer, media_type='application/zip', headers=headers)
 
@@ -2636,12 +2675,9 @@ def delete_folder(
     if not normalized:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Folder path required')
 
-    jobs = db.scalars(_apply_visible_filter(select(Job).options(*_JOB_BLOB_DEFER_OPTIONS), user, db=db)).all()
-    folder_jobs = [
-        job
-        for job in jobs
-        if (fp := _job_folder_path(job)) == normalized or fp.startswith(f'{normalized}/')
-    ]
+    folder_jobs = _load_folder_jobs(
+        db, _apply_visible_filter(select(Job.id, Job.processing_info), user, db=db), normalized, _JOB_BLOB_DEFER_OPTIONS
+    )
 
     release_job_ids = (
         db.scalars(

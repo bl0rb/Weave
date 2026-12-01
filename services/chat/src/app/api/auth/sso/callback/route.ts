@@ -2,7 +2,15 @@ import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { setSessionCookie } from '@/lib/session';
 import { resolveAppBaseUrl } from '@/lib/sso';
-import { SSO_PKCE_COOKIE_NAME, clearPkceCookie, readPkceCookie } from '@/lib/sso-pkce';
+import { chatPath } from '@/lib/conversation-link';
+import {
+  SSO_CONVERSATION_COOKIE_NAME,
+  SSO_PKCE_COOKIE_NAME,
+  clearPkceCookie,
+  readPkceCookie,
+  readSsoConversationCookie,
+  setSsoConversationCookie,
+} from '@/lib/sso-pkce';
 import { GatewayError, exchangeSessionCode } from '@/lib/weave-api-server';
 
 // Always dynamic: this handler reads a one-time query param and sets a
@@ -56,6 +64,9 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   if (request.cookies.has(SSO_PKCE_COOKIE_NAME)) {
     clearPkceCookie(request, response);
   }
+  if (request.cookies.has(SSO_CONVERSATION_COOKIE_NAME)) {
+    setSsoConversationCookie(request, response, null);
+  }
   return response;
 }
 
@@ -81,7 +92,8 @@ async function handleCallback(request: NextRequest): Promise<NextResponse> {
 
     // Behind a reverse proxy `request.url` carries this container's own
     // internal origin, so the browser-facing target comes from config.
-    const redirectResponse = NextResponse.redirect(new URL('/', resolveAppBaseUrl()));
+    // A login started from a `?conversation=<id>` deep link reopens it.
+    const redirectResponse = NextResponse.redirect(new URL(chatPath(readSsoConversationCookie(request)), resolveAppBaseUrl()));
     setSessionCookie(request, redirectResponse, sessionToken, {
       kind: 'session',
       maxAgeSeconds,

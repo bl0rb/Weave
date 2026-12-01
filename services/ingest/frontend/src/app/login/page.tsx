@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
 import { ApiError, apiJson } from '@/lib/api';
 import { resolveApiBaseUrl } from '@/lib/api-base';
+import { safeReturnTo } from '@/lib/return-to';
 import type { ListResponse, PublicProvider, SetupStatusResponse } from '@/lib/auth-types';
 import { Button } from '@/components/ui/button';
 import { AuthField, AuthPageSpinner, AuthShell, FormError } from '@/components/auth/auth-card';
@@ -24,10 +25,6 @@ function handoffStartUrl(state: string | null): string {
 
 interface Handoff {
   state: string | null;
-}
-
-function safeReturnTo(value: string | null): string | null {
-  return value?.startsWith('/') && !value.startsWith('//') ? value : null;
 }
 
 export default function LoginPage() {
@@ -155,6 +152,9 @@ export default function LoginPage() {
     if (handoff) {
       params.set('handoff', '1');
       if (handoff.state) params.set('handoff_state', handoff.state);
+    } else if (returnTo) {
+      // Already sanitised by safeReturnTo; the backend validates it again.
+      params.set('return_to', returnTo);
     }
     const query = params.toString();
     window.location.assign(

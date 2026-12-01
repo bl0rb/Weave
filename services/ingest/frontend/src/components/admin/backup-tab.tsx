@@ -437,6 +437,11 @@ function ExportForm({
           {t('admin.backup.targetS3')}
         </label>
       </div>
+      {target === 'download' && (
+        <p className="text-xs text-slate-500">
+          {s3Configured ? t('admin.backup.targetDownloadMemoryHint') : t('admin.backup.targetDownloadMemoryHintNoS3')}
+        </p>
+      )}
       <Button type="submit" disabled={!canStart}>
         {target === 's3' ? <CloudUpload size={15} /> : <HardDriveDownload size={15} />}
         {starting ? t('admin.backup.starting') : disabled ? t('admin.backup.runActive') : t('admin.backup.createTitle')}

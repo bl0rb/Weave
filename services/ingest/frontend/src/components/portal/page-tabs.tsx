@@ -48,7 +48,7 @@ export function KnowledgeTabs() {
   );
 }
 
-/** Dokumente: portal list and the advanced job management. */
+/** Dokumente: portal list, the advanced job management and the processing activity. */
 export function DocumentTabs() {
   const { t } = useI18n();
   return (
@@ -57,6 +57,7 @@ export function DocumentTabs() {
       tabs={[
         { href: '/documents', label: t('portal.tabs.overview') },
         { href: '/jobs', label: t('portal.tabs.advanced') },
+        { href: '/processing', label: t('portal.chrome.breadcrumb.processing') },
       ]}
     />
   );

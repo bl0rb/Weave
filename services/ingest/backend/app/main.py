@@ -30,6 +30,7 @@ from app.api.reingest import router as reingest_admin_router
 from app.api.admin_statistics import router as admin_statistics_router
 from app.api.review_tasks import router as review_tasks_router
 from app.api.document_freshness import router as document_freshness_router
+from app.api.sidebar_summary import router as sidebar_summary_router
 from app.api.review_tasks import router_service as quality_service_router
 from app.api.knowledge_memory import router_admin as knowledge_memory_admin_router
 from app.api.knowledge_memory import router_internal as knowledge_memory_internal_router
@@ -192,3 +193,6 @@ app.include_router(review_tasks_router, dependencies=[Depends(require_knowledge_
 # Aktualität & Änderungen: review dates, version diff, topic subscriptions
 # and the change feed (app/api/document_freshness.py).
 app.include_router(document_freshness_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
+# Sidebar badges + activity in one request (app/api/sidebar_summary.py):
+# same gates as the routers whose counts it reuses.
+app.include_router(sidebar_summary_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])

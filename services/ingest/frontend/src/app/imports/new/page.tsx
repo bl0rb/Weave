@@ -202,7 +202,15 @@ function NewImportPageInner() {
           setScopeType(prefill.scope_type === 'page' ? 'page' : 'space');
           setScopeValue(prefill.scope_value);
           const options = prefillOptions;
-          setCollectionId(options.collection_id ?? null);
+          // A sync's space is fixed (shown as text). A reused run's space must
+          // still be one of the writable spaces, or the select shows nothing
+          // while the stale id would still be submitted.
+          const prefillCollectionId = options.collection_id ?? null;
+          setCollectionId(
+            syncToEdit || spacesPayload.some((space) => space.collection_id === prefillCollectionId)
+              ? prefillCollectionId
+              : null,
+          );
           setMaxPages(options.max_pages != null ? String(options.max_pages) : '');
           setMaxDepth(options.max_depth != null ? String(options.max_depth) : '');
           setIncludeAttachments(options.include_attachments);
@@ -414,6 +422,8 @@ function NewImportPageInner() {
 
     setStartBusy(true);
     setStartError(null);
+    // replace, not push: browser Back skips the finished wizard (its steps
+    // are not in the URL, so going back would show an empty wizard).
     try {
       if (editingSync) {
         await apiJson<ImportSync>(`/api/v1/import/syncs/${editingSync.id}`, {
@@ -423,9 +433,9 @@ function NewImportPageInner() {
         });
         if (runAfterSave) {
           const run = await apiJson<ImportRun>(`/api/v1/import/syncs/${editingSync.id}/run`, { method: 'POST' });
-          router.push(`/imports/${run.id}`);
+          router.replace(`/imports/${run.id}`);
         } else {
-          router.push('/connections?tab=confluence');
+          router.replace('/connections?tab=confluence');
         }
         return;
       }
@@ -439,7 +449,7 @@ function NewImportPageInner() {
           sync: schedule,
         }),
       });
-      router.push(`/imports/${run.id}`);
+      router.replace(`/imports/${run.id}`);
     } catch (error) {
       if (error instanceof ApiError) {
         // 409: untested source or an already-active run; 422: bad scope

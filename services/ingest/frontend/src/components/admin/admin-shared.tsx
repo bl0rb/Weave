@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { ApiError, apiFetch, apiJson, type ApiFetchInit } from '@/lib/api';
 import type { ListResponse } from '@/lib/auth-types';
 import { translate } from '@/i18n/messages';
-import { DEFAULT_LOCALE } from '@/i18n/config';
+import { activeLocale } from '@/i18n/config';
 import { useI18n } from '@/i18n/provider';
 
 /** Shared input styling (matches the app's form fields) — see `.ui-control` in globals.css for the actual sizing/radius/focus tokens. */
@@ -17,12 +17,12 @@ export const inputClass = 'ui-control mt-1.5';
  * Normalize any thrown value into a user-facing message (backend detail
  * verbatim). Used outside React render (event handlers, hooks) where the
  * `useI18n()` hook isn't available, so the fallback text is translated
- * directly against the default locale rather than the active one.
+ * against the active locale read from `<html lang>` (`activeLocale()`).
  */
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiError) return err.detail;
   if (err instanceof Error) return err.message;
-  return translate(DEFAULT_LOCALE, 'admin.shared.unexpectedError');
+  return translate(activeLocale(), 'admin.shared.unexpectedError');
 }
 
 /**
@@ -48,7 +48,7 @@ export async function saveResponseAsFile(response: Response, fallbackName: strin
 export async function apiSend(path: string, init?: ApiFetchInit): Promise<void> {
   const res = await apiFetch(path, init);
   if (!res.ok) {
-    let detail = translate(DEFAULT_LOCALE, 'admin.shared.requestFailed', { status: res.status });
+    let detail = translate(activeLocale(), 'admin.shared.requestFailed', { status: res.status });
     try {
       const body = await res.json();
       if (typeof body?.detail === 'string') detail = body.detail;

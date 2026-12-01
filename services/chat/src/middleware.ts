@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
+import { CONVERSATION_PARAM, safeConversationId } from '@/lib/conversation-link';
 import { SESSION_COOKIE_NAME } from '@/lib/session';
 
 /**
@@ -15,6 +16,9 @@ export function middleware(request: NextRequest): NextResponse {
   const hasSession = request.cookies.has(SESSION_COOKIE_NAME);
   if (!hasSession) {
     const loginUrl = new URL('/login', request.url);
+    // Keep a deep link to one conversation (and nothing else) through login.
+    const conversationId = safeConversationId(request.nextUrl.searchParams.get(CONVERSATION_PARAM));
+    if (conversationId) loginUrl.searchParams.set(CONVERSATION_PARAM, conversationId);
     return NextResponse.redirect(loginUrl);
   }
   return NextResponse.next();

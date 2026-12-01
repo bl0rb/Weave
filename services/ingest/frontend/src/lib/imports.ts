@@ -428,6 +428,14 @@ export function isRunActive(status: ImportRunStatus): boolean {
   return RUN_ACTIVE_STATUSES.includes(status);
 }
 
+/** "Edit & run again" opens the wizard on the run's source and sync, which
+ * are owner-private (non-owners, admins included, get a 404 there and the
+ * wizard would silently start a new import), so only the run's owner sees
+ * it. "Sync now" (`can_sync`) is separate and stays available to admins. */
+export function canEditRun(run: ImportRun, userId: string | null | undefined): boolean {
+  return !isRunActive(run.status) && run.can_edit !== false && Boolean(userId) && run.owner?.id === userId;
+}
+
 /** Status chip classes, matching the job-status badge visual language. */
 export const runStatusChip: Record<ImportRunStatus, string> = {
   pending: 'bg-slate-100 text-slate-700',

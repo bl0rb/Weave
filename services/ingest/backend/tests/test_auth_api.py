@@ -11,7 +11,7 @@ leak into another.
 
 import time
 import uuid
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -386,6 +386,53 @@ def test_admin_can_create_team_and_assign_user(client: TestClient) -> None:
     update_resp = client.patch(f'/api/v1/auth/admin/users/{target.id}', json={'team_id': team_id})
     assert update_resp.status_code == 200
     assert update_resp.json()['team_id'] == team_id
+
+
+def _session_and_token_counts(user_id: str) -> tuple[int, int]:
+    with _db() as db:
+        sessions = db.scalar(select(func.count()).select_from(SessionModel).where(SessionModel.user_id == user_id))
+        tokens = db.scalar(
+            select(func.count()).select_from(auth_module.ApiToken).where(auth_module.ApiToken.user_id == user_id)
+        )
+    return sessions, tokens
+
+
+def test_admin_password_change_revokes_target_sessions_and_api_tokens(client: TestClient) -> None:
+    suffix = uuid.uuid4().hex[:6]
+    _create_user(username=f'pwadmin-{suffix}', email=f'pwadmin-{suffix}@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+    target = _create_user(username=f'pwtarget-{suffix}', email=f'pwtarget-{suffix}@example.com', password='CorrectHorse1')
+    target_client = TestClient(app, headers=BROWSER_HEADERS)
+    assert _login(target_client, target.username, 'CorrectHorse1').status_code == 200
+    assert target_client.post('/api/v1/auth/tokens', json={'name': 'script'}).status_code == 201
+    _login(client, f'pwadmin-{suffix}', 'CorrectHorse1')
+
+    # A PATCH without a password leaves sessions and tokens alone.
+    assert client.patch(f'/api/v1/auth/admin/users/{target.id}', json={'role': 'user'}).status_code == 200
+    assert _session_and_token_counts(target.id) == (1, 1)
+    assert target_client.get('/api/v1/auth/me').status_code == 200
+
+    resp = client.patch(f'/api/v1/auth/admin/users/{target.id}', json={'password': 'BrandNewHorse2'})
+    assert resp.status_code == 200, resp.text
+    assert _session_and_token_counts(target.id) == (0, 0)
+    assert target_client.get('/api/v1/auth/me').status_code == 401
+    # The acting admin is unaffected.
+    assert client.get('/api/v1/auth/me').status_code == 200
+
+
+def test_admin_own_password_change_keeps_current_session_only(client: TestClient) -> None:
+    suffix = uuid.uuid4().hex[:6]
+    admin = _create_user(username=f'pwself-{suffix}', email=f'pwself-{suffix}@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+    other_device = TestClient(app, headers=BROWSER_HEADERS)
+    assert _login(other_device, admin.username, 'CorrectHorse1').status_code == 200
+    _login(client, admin.username, 'CorrectHorse1')
+    assert client.post('/api/v1/auth/tokens', json={'name': 'script'}).status_code == 201
+    assert _session_and_token_counts(admin.id) == (2, 1)
+
+    resp = client.patch(f'/api/v1/auth/admin/users/{admin.id}', json={'password': 'BrandNewHorse2'})
+    assert resp.status_code == 200, resp.text
+    assert _session_and_token_counts(admin.id) == (1, 0)
+    assert client.get('/api/v1/auth/me').status_code == 200
+    assert other_device.get('/api/v1/auth/me').status_code == 401
 
 
 def test_renaming_team_updates_collection_and_bot_permissions(client: TestClient, monkeypatch) -> None:
@@ -1725,6 +1772,49 @@ def test_oidc_access_denial_keeps_the_handoff_context_for_a_retry(client, monkey
     assert response.status_code == 302
     location = response.headers['location']
     assert f'denied={slug}' in location and 'handoff=1' in location and 'handoff_state=abc' in location
+
+
+def test_oidc_return_to_lands_on_the_deep_link(client, monkeypatch) -> None:
+    slug = f'return-to-{uuid.uuid4().hex[:6]}'
+    _make_oidc_provider(slug)
+    target = '/jobs/abc?tab=raw#line-3'
+    response = _oidc_login(
+        client, monkeypatch, slug, sub=f'{slug}-sub', email=f'{slug}@example.com',
+        authorize_query=urlencode({'return_to': target}),
+    )
+    assert response.status_code == 302
+    assert response.headers['location'] == f'{settings.cors_origins[0].rstrip("/")}{target}'
+
+
+@pytest.mark.parametrize(
+    'return_to',
+    ['//evil.com', '/\\evil.com', '/\t/evil.com', 'https://evil.com', '////evil.com', '/' + 'a' * 2048],
+    ids=['protocol-relative', 'backslash', 'control-char', 'absolute', 'slash-run', 'too-long'],
+)
+def test_oidc_return_to_ignores_foreign_targets(client, monkeypatch, return_to) -> None:
+    slug = f'return-bad-{uuid.uuid4().hex[:6]}'
+    _make_oidc_provider(slug)
+    response = _oidc_login(
+        client, monkeypatch, slug, sub=f'{slug}-sub', email=f'{slug}@example.com',
+        authorize_query=urlencode({'return_to': return_to}),
+    )
+    assert response.status_code == 302
+    assert response.headers['location'] == settings.cors_origins[0]
+
+
+def test_oidc_return_to_does_not_change_a_handoff_login(client, monkeypatch) -> None:
+    slug = f'return-handoff-{uuid.uuid4().hex[:6]}'
+    _make_oidc_provider(slug)
+    monkeypatch.setattr(settings, 'handoff_callback_url', HANDOFF_CALLBACK)
+    monkeypatch.setattr(settings, 'handoff_secret', HANDOFF_SECRET)
+    response = _oidc_login(
+        client, monkeypatch, slug, sub=f'{slug}-sub', email=f'{slug}@example.com',
+        authorize_query=urlencode({'handoff': '1', 'handoff_state': 'abc', 'return_to': '/jobs/abc'}),
+    )
+    assert response.status_code == 302
+    location = response.headers['location']
+    assert location.startswith(HANDOFF_CALLBACK)
+    assert parse_qs(urlsplit(location).query)['state'] == ['abc']
 
 
 def test_oidc_access_group_keeps_an_existing_user_out_without_touching_the_account(client, monkeypatch) -> None:

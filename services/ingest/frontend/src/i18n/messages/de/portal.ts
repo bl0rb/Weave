@@ -302,6 +302,8 @@ export const portal = {
   'jobs.browser.sendToWebhook': 'An Webhook senden',
   'jobs.browser.uploadedAt': 'Hochgeladen am {date}',
   'jobs.browser.alert.deleteFailed': 'Auftrag konnte nicht gelöscht werden',
+  'jobs.browser.alert.folderDeleteFailed': 'Ordner konnte nicht gelöscht werden.',
+  'jobs.browser.loadFailed': 'Dokumente konnten nicht geladen werden.',
   'jobs.browser.alert.folderDownloadEmpty': 'Keine herunterladbaren Markdown-Dateien in diesem Ordner gefunden.',
   'jobs.browser.alert.folderRestartFailed': 'Neustart der Ordner-Aufträge fehlgeschlagen.',
   'jobs.browser.alert.folderRestarted': '{count} Auftrag/Aufträge im Ordner neu gestartet.',

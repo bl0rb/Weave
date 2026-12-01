@@ -303,6 +303,8 @@ export const portal: Record<keyof typeof de, string> = {
   'jobs.browser.sendToWebhook': 'Send to webhook',
   'jobs.browser.uploadedAt': 'Uploaded {date}',
   'jobs.browser.alert.deleteFailed': 'Failed to delete job',
+  'jobs.browser.alert.folderDeleteFailed': 'Failed to delete folder.',
+  'jobs.browser.loadFailed': 'Failed to load documents.',
   'jobs.browser.alert.folderDownloadEmpty': 'No downloadable markdown files found in this folder.',
   'jobs.browser.alert.folderRestartFailed': 'Failed to restart folder jobs.',
   'jobs.browser.alert.folderRestarted': 'Restarted {count} job(s) in folder.',

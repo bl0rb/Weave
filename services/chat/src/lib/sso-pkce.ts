@@ -1,6 +1,7 @@
 import 'server-only';
 import { createHash, randomBytes } from 'node:crypto';
 import type { NextRequest, NextResponse } from 'next/server';
+import { safeConversationId } from '@/lib/conversation-link';
 import { isSecureRequest } from '@/lib/session';
 
 /**
@@ -58,6 +59,35 @@ export function setPkceCookie(request: NextRequest, response: NextResponse, veri
 export function readPkceCookie(request: NextRequest): string | null {
   const value = request.cookies.get(SSO_PKCE_COOKIE_NAME)?.value;
   return value && VERIFIER_PATTERN.test(value) ? value : null;
+}
+
+/**
+ * The conversation a login started from `/login?conversation=<id>` should
+ * reopen (conversation-link.ts). Kept next to the verifier with exactly the
+ * same cookie attributes and lifetime; only a validated id is ever stored.
+ */
+export const SSO_CONVERSATION_COOKIE_NAME = 'weave_sso_conversation';
+
+/** Stores `conversationId`, or clears a leftover one from an earlier login. */
+export function setSsoConversationCookie(
+  request: NextRequest,
+  response: NextResponse,
+  conversationId: string | null,
+): void {
+  if (!conversationId && !request.cookies.has(SSO_CONVERSATION_COOKIE_NAME)) return;
+  response.cookies.set({
+    name: SSO_CONVERSATION_COOKIE_NAME,
+    value: conversationId ?? '',
+    httpOnly: true,
+    secure: isSecureRequest(request),
+    sameSite: 'lax',
+    path: SSO_PKCE_COOKIE_PATH,
+    maxAge: conversationId ? SSO_PKCE_MAX_AGE_SECONDS : 0,
+  });
+}
+
+export function readSsoConversationCookie(request: NextRequest): string | null {
+  return safeConversationId(request.cookies.get(SSO_CONVERSATION_COOKIE_NAME)?.value);
 }
 
 export function clearPkceCookie(request: NextRequest, response: NextResponse): void {

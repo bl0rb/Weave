@@ -1,3 +1,4 @@
+import { CONVERSATION_PARAM, safeConversationId } from '@/lib/conversation-link';
 import { isSsoLoginEnabled, isWeaveLoginEnabled, buildSsoStartPath } from '@/lib/sso';
 import { LoginForm } from './login-form';
 
@@ -6,7 +7,7 @@ import { LoginForm } from './login-form';
 export const dynamic = 'force-dynamic';
 
 interface LoginPageProps {
-  searchParams: Promise<{ error?: string | string[] }>;
+  searchParams: Promise<{ error?: string | string[]; [CONVERSATION_PARAM]?: string | string[] }>;
 }
 
 /**
@@ -24,17 +25,21 @@ interface LoginPageProps {
 export default async function LoginPage({ searchParams }: LoginPageProps) {
   const params = await searchParams;
   const rawError = Array.isArray(params.error) ? params.error[0] : params.error;
+  // `?conversation=<id>` from middleware.ts: reopened after either login.
+  const rawConversation = params[CONVERSATION_PARAM];
+  const conversationId = safeConversationId(Array.isArray(rawConversation) ? rawConversation[0] : rawConversation);
 
   // Both buttons go through /api/auth/sso/start, which binds the login to
   // this browser (PKCE cookie) before handing off to Weave-API.
-  const ssoLoginUrl = isSsoLoginEnabled() ? buildSsoStartPath('oidc') : null;
-  const weaveLoginUrl = isWeaveLoginEnabled() ? buildSsoStartPath('ingest') : null;
+  const ssoLoginUrl = isSsoLoginEnabled() ? buildSsoStartPath('oidc', conversationId) : null;
+  const weaveLoginUrl = isWeaveLoginEnabled() ? buildSsoStartPath('ingest', conversationId) : null;
 
   return (
     <LoginForm
       weaveLoginUrl={weaveLoginUrl}
       ssoLoginUrl={ssoLoginUrl}
       ssoError={rawError ?? null}
+      conversationId={conversationId}
     />
   );
 }

@@ -32,11 +32,9 @@ import { LanguageSwitch } from '@/i18n/language-switch';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
 import { resolveChatPublicUrl } from '@/lib/api-base';
-import { loadDocuments, loadWritableSpaces } from '@/lib/portal';
-import { loadReviewTaskCount, REVIEW_TASKS_CHANGED_EVENT } from '@/lib/review-tasks';
-import { CHANGES_CHANGED_EVENT, loadChangeCount } from '@/lib/document-freshness';
+import { loadWritableSpaces } from '@/lib/portal';
 import { listOwnedBots } from '@/lib/bots';
-import { useActiveWork } from '@/lib/activity';
+import { useSidebarSummary } from '@/lib/activity';
 import { SystemStatusIndicator } from '@/components/system-status-indicator';
 
 type NavItem = { href: string; label: string; icon: typeof Home; badge?: number };
@@ -74,6 +72,8 @@ function adminNav(t: T, botAdminOnly: boolean): NavItem[] {
 // Pages shown as tabs under one sidebar entry (see components/portal/page-tabs.tsx).
 const NAV_ALIASES: Record<string, string[]> = {
   '/documents': ['/jobs', '/reviews', '/processing'],
+  // Imports and new sources are started from Verbindungen.
+  '/connections': ['/imports', '/sources/new'],
 };
 
 function isActive(href: string, pathname: string): boolean {
@@ -89,36 +89,28 @@ export function SidebarNav({ open, onOpenChange }: { open: boolean; onOpenChange
   const { t } = useI18n();
   const [helpOpen, setHelpOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [reviewBadge, setReviewBadge] = useState<number | null>(null);
   const [ownsBots, setOwnsBots] = useState(false);
   const [maintainsSpace, setMaintainsSpace] = useState(false);
-  const [taskBadge, setTaskBadge] = useState<number | null>(null);
-  const [changeBadge, setChangeBadge] = useState<number | null>(null);
   // Lazy initializer (not an effect): resolveChatPublicUrl() only ever reads
   // a value injected before hydration (see runtime-env.js) and never
   // changes during the page's lifetime.
   const [chatUrl] = useState<string | null>(() => resolveChatPublicUrl());
   const isAdminArea = pathname.startsWith('/admin');
   const isBotAdmin = user?.role === 'bot_admin';
-  // The mark weaves while any job or import run is in progress (lib/activity.ts).
-  const activeWork = useActiveWork(Boolean(user), pathname);
+  // One summary request (lib/activity.ts) per navigation, 20 s poll and
+  // inbox/feed change event: the badges below, and the mark weaves while any
+  // job or import run is in progress.
+  const { counts, active: activeWork } = useSidebarSummary(Boolean(user), pathname);
   const adminHome = isBotAdmin ? '/admin/ki' : '/admin';
   const seesReviewTasks = user?.role === 'admin' || maintainsSpace;
-  const badges: Record<string, number | null> = { '/documents': reviewBadge, '/pruefaufgaben': taskBadge, '/aenderungen': changeBadge };
+  // Dokumente = documents waiting for review; Prüfaufgaben = active tasks
+  // (only for those who see the inbox); Änderungen = unread notifications.
+  const badges: Record<string, number | null> = {
+    '/documents': counts?.review_documents ?? null,
+    '/pruefaufgaben': seesReviewTasks ? counts?.review_tasks_open ?? null : null,
+    '/aenderungen': counts?.changes_unread ?? null,
+  };
   const navItems: NavItem[] = isAdminArea ? adminNav(t, isBotAdmin) : portalNav(t, ownsBots, seesReviewTasks).map((item) => (item.href in badges ? { ...item, badge: badges[item.href] ?? undefined } : item));
-
-  // Dokumente badge = documents waiting for review. The request is as cheap
-  // as the API allows (limit 1, only `total` is read) and is refreshed on
-  // navigation so finishing a review clears the badge reasonably promptly
-  // without a polling loop.
-  useEffect(() => {
-    if (!user) return;
-    let cancelled = false;
-    loadDocuments(undefined, 0, 'review', undefined, 1)
-      .then((reviews) => { if (!cancelled) setReviewBadge(reviews.total); })
-      .catch(() => { if (!cancelled) setReviewBadge(null); });
-    return () => { cancelled = true; };
-  }, [user, pathname]);
 
   // Whether the caller owns or is a member of any space: only those (and
   // admins) see Prüfaufgaben, so readers get no empty inbox entry.
@@ -130,36 +122,6 @@ export function SidebarNav({ open, onOpenChange }: { open: boolean; onOpenChange
       .catch(() => { if (!cancelled) setMaintainsSpace(false); });
     return () => { cancelled = true; };
   }, [user]);
-
-  // Prüfaufgaben badge = active (open + in progress) tasks; refreshed on
-  // navigation and right after the inbox changes a task.
-  useEffect(() => {
-    if (!user || !seesReviewTasks) return;
-    let cancelled = false;
-    const refresh = () => {
-      loadReviewTaskCount()
-        .then((count) => { if (!cancelled) setTaskBadge(typeof count?.open === 'number' ? count.open : null); })
-        .catch(() => { if (!cancelled) setTaskBadge(null); });
-    };
-    refresh();
-    window.addEventListener(REVIEW_TASKS_CHANGED_EVENT, refresh);
-    return () => { cancelled = true; window.removeEventListener(REVIEW_TASKS_CHANGED_EVENT, refresh); };
-  }, [user, seesReviewTasks, pathname]);
-
-  // Änderungen badge = unread change notifications; refreshed on navigation
-  // and right after the change feed marks notifications read.
-  useEffect(() => {
-    if (!user) return;
-    let cancelled = false;
-    const refresh = () => {
-      loadChangeCount()
-        .then((count) => { if (!cancelled) setChangeBadge(typeof count?.unread === 'number' ? count.unread : null); })
-        .catch(() => { if (!cancelled) setChangeBadge(null); });
-    };
-    refresh();
-    window.addEventListener(CHANGES_CHANGED_EVENT, refresh);
-    return () => { cancelled = true; window.removeEventListener(CHANGES_CHANGED_EVENT, refresh); };
-  }, [user, pathname]);
 
   useEffect(() => {
     if (!user) return;
@@ -193,7 +155,7 @@ export function SidebarNav({ open, onOpenChange }: { open: boolean; onOpenChange
 
       <div
         ref={drawerRef}
-        className={`fixed left-0 top-0 z-40 flex h-full w-64 flex-col gap-3.5 overflow-y-auto border-r border-[var(--line)] bg-[var(--surface)] p-3.5 shadow-2xl transition-transform duration-200 lg:translate-x-0 lg:shadow-none ${open ? 'translate-x-0' : '-translate-x-full'}`}
+        className={`fixed left-0 top-0 z-40 flex h-full w-64 flex-col gap-3.5 overflow-y-auto border-r border-[var(--line)] bg-[var(--surface)] p-3.5 shadow-2xl transition-[transform,translate,visibility] duration-200 lg:visible lg:translate-x-0 lg:shadow-none ${open ? 'visible translate-x-0' : 'invisible -translate-x-full'}`}
       >
         <Link href={isAdminArea ? adminHome : '/'} onClick={() => onOpenChange(false)} className="flex items-center gap-2.5 px-1.5 pb-1.5 pt-0.5 text-[var(--ink)] no-underline">
           <WeaveIngestLogo className="h-8 w-8 flex-shrink-0" animation={activeWork ? 'loop' : undefined} />

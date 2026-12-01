@@ -1,10 +1,10 @@
 'use client';
 
-import { Fragment, Suspense, useRef, useState } from 'react';
+import { Fragment, Suspense, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
-import { useSearchParams } from 'next/navigation';
 import { Braces, Cloud, Globe, ScanEye, Webhook } from 'lucide-react';
 
+import { useBereich } from '@/components/admin/admin-page-shared';
 import { ConfluenceConnectionsTab } from '@/components/connections/confluence-connections-tab';
 import { WebsiteConnectionsTab } from '@/components/connections/website-connections-tab';
 import { ApiConnectionsTab } from '@/components/connections/api-connections-tab';
@@ -38,10 +38,6 @@ function tabGroups(t: (key: MessageKey) => string): { label: string; tabs: TabDe
 
 const TAB_IDS: TabId[] = ['confluence', 'websites', 'apis', 'webhooks', 'vl'];
 
-function isTabId(value: string | null): value is TabId {
-  return value !== null && TAB_IDS.includes(value as TabId);
-}
-
 export default function ConnectionsPage() {
   return (
     <Suspense fallback={<main className="portal-page" />}>
@@ -53,9 +49,8 @@ export default function ConnectionsPage() {
 function ConnectionsPageInner() {
   const { t } = useI18n();
   const TAB_GROUPS = tabGroups(t);
-  const searchParams = useSearchParams();
-  const initialTab = isTabId(searchParams.get('tab')) ? (searchParams.get('tab') as TabId) : 'confluence';
-  const [tab, setTab] = useState<TabId>(initialTab);
+  // `?tab=` stays the parameter name: other pages link to /connections?tab=….
+  const [tab, setTab] = useBereich<TabId>(TAB_IDS, 'confluence', 'tab');
   const tabRefs = useRef<Partial<Record<TabId, HTMLButtonElement | null>>>({});
 
   const focusTab = (id: TabId) => {

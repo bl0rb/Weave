@@ -12968,6 +12968,35 @@
         "title": "SetupStatusResponse",
         "type": "object"
       },
+      "SidebarSummaryResponse": {
+        "description": "GET /api/v1/portal/sidebar-summary: the sidebar's badges and the\nactivity flag in one response; each value equals what its own endpoint\nreports for the same caller (see app/api/sidebar_summary.py).",
+        "properties": {
+          "active_work": {
+            "title": "Active Work",
+            "type": "integer"
+          },
+          "changes_unread": {
+            "title": "Changes Unread",
+            "type": "integer"
+          },
+          "review_documents": {
+            "title": "Review Documents",
+            "type": "integer"
+          },
+          "review_tasks_open": {
+            "title": "Review Tasks Open",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "review_documents",
+          "review_tasks_open",
+          "changes_unread",
+          "active_work"
+        ],
+        "title": "SidebarSummaryResponse",
+        "type": "object"
+      },
       "SourceCatalogEntryCreateRequest": {
         "properties": {
           "category": {
@@ -18559,7 +18588,7 @@
     },
     "/api/v1/auth/oidc/{slug}/authorize": {
       "get": {
-        "description": "`handoff=1` means this login was started from another Weave service\n(the chat UI, via Weave-API): the callback then ends in a one-time code\nfor that service instead of a redirect into this app's own frontend.\nThe flag rides in the SIGNED state cookie rather than in the provider's\n`state` round-trip, so an IdP -- or anyone who can reach the callback\nURL -- cannot turn an ordinary login into a handoff.",
+        "description": "`handoff=1` means this login was started from another Weave service\n(the chat UI, via Weave-API): the callback then ends in a one-time code\nfor that service instead of a redirect into this app's own frontend.\nThe flag rides in the SIGNED state cookie rather than in the provider's\n`state` round-trip, so an IdP -- or anyone who can reach the callback\nURL -- cannot turn an ordinary login into a handoff.\n\n`return_to` (ordinary logins only) is the same-origin frontend path to\nland on afterwards. It rides in the same signed cookie; an invalid value\nis dropped (see `_safe_return_to`) and the login proceeds as usual.",
         "operationId": "oidc_authorize_api_v1_auth_oidc__slug__authorize_get",
         "parameters": [
           {
@@ -18596,6 +18625,22 @@
                 }
               ],
               "title": "Handoff State"
+            }
+          },
+          {
+            "in": "query",
+            "name": "return_to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Return To"
             }
           }
         ],
@@ -19755,6 +19800,18 @@
     "/api/v1/import/runs": {
       "get": {
         "operationId": "list_import_runs_api_v1_import_runs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "active",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Active",
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -19765,6 +19822,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "List Import Runs"
@@ -19993,7 +20060,7 @@
     },
     "/api/v1/import/runs/{run_id}/sync": {
       "post": {
-        "description": "\"Sync now\" from a run: starts a run of that run's import configuration.",
+        "description": "\"Sync now\" from a run: starts a run of that run's import configuration.\n\nThe run owner or an admin may do this. For admins it is the deliberate\nexception to the owner-private rule for sources and syncs: an admin may\nre-run a configuration the owner set up (it exposes no credential and the\nscheduler runs it anyway), but cannot view or edit it (those lookups 404).",
         "operationId": "sync_import_run_api_v1_import_runs__run_id__sync_post",
         "parameters": [
           {
@@ -20868,6 +20935,16 @@
           },
           {
             "in": "query",
+            "name": "withdraw",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Withdraw",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
             "name": "password",
             "required": false,
             "schema": {
@@ -20883,13 +20960,19 @@
             }
           },
           {
-            "in": "query",
-            "name": "withdraw",
+            "in": "header",
+            "name": "X-Document-Password",
             "required": false,
             "schema": {
-              "default": false,
-              "title": "Withdraw",
-              "type": "boolean"
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
             }
           }
         ],
@@ -20987,6 +21070,22 @@
               ],
               "title": "Password"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Document-Password",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
+            }
           }
         ],
         "responses": {
@@ -21051,6 +21150,22 @@
               ],
               "title": "Password"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Document-Password",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
+            }
           }
         ],
         "responses": {
@@ -21103,6 +21218,22 @@
                 }
               ],
               "title": "Password"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Document-Password",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
             }
           }
         ],
@@ -21157,6 +21288,22 @@
               ],
               "title": "Password"
             }
+          },
+          {
+            "in": "header",
+            "name": "X-Document-Password",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
+            }
           }
         ],
         "responses": {
@@ -21209,6 +21356,22 @@
                 }
               ],
               "title": "Password"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Document-Password",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
             }
           }
         ],
@@ -21365,6 +21528,22 @@
                 }
               ],
               "title": "Password"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Document-Password",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Document-Password"
             }
           }
         ],
@@ -23277,6 +23456,24 @@
           }
         },
         "summary": "Update Review Task"
+      }
+    },
+    "/api/v1/portal/sidebar-summary": {
+      "get": {
+        "operationId": "sidebar_summary_api_v1_portal_sidebar_summary_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SidebarSummaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Sidebar Summary"
       }
     },
     "/api/v1/portal/stats": {

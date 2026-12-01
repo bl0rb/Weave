@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/auth/sso/start/route';
 import { SSO_CALLBACK_PATH, buildSsoStartPath } from '@/lib/sso';
-import { SSO_PKCE_COOKIE_NAME } from '@/lib/sso-pkce';
+import { SSO_CONVERSATION_COOKIE_NAME, SSO_PKCE_COOKIE_NAME } from '@/lib/sso-pkce';
 
 function startRequest(provider: string, headers: Record<string, string> = {}): NextRequest {
   return new NextRequest(`http://localhost/api/auth/sso/start?provider=${provider}`, { headers });
@@ -49,6 +49,21 @@ describe('GET /api/auth/sso/start', () => {
     expect(setCookie).toMatch(/Path=\/api\/auth\/sso/);
     expect(setCookie).toMatch(/Max-Age=600/);
     expect(setCookie).not.toMatch(/Secure/i);
+  });
+
+  it('keeps only a valid ?conversation= id, in a cookie next to the verifier and never in the redirect', async () => {
+    vi.stubEnv('WEAVE_API_INGEST_LOGIN_ENABLED', 'true');
+    const valid = await GET(new NextRequest('http://localhost/api/auth/sso/start?provider=ingest&conversation=conv-1'));
+    const setCookie = valid.headers.get('set-cookie') ?? '';
+    expect(setCookie).toMatch(new RegExp(`${SSO_CONVERSATION_COOKIE_NAME}=conv-1;[^,]*Path=/api/auth/sso`, 'i'));
+    expect(valid.headers.get('location')).not.toContain('conv-1');
+
+    const invalid = await GET(new NextRequest('http://localhost/api/auth/sso/start?provider=ingest&conversation=..%2Fevil'));
+    expect(invalid.headers.get('set-cookie') ?? '').not.toContain(SSO_CONVERSATION_COOKIE_NAME);
+  });
+
+  it('buildSsoStartPath carries a conversation id', () => {
+    expect(buildSsoStartPath('ingest', 'conv-1')).toBe('/api/auth/sso/start?provider=ingest&conversation=conv-1');
   });
 
   it('mints a fresh verifier per login', async () => {

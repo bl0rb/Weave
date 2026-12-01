@@ -9,12 +9,14 @@ import { PortalPage } from '@/components/portal/shared';
 import { ImportSyncButton } from '@/components/portal/import-sync';
 import { ApiError, apiJson } from '@/lib/api';
 import { formatBytes } from '@/components/dashboard/shared';
-import { type ImportRun, type ImportRunListResponse, isRunActive, runScopeLabel, runStatusChip, runTitle } from '@/lib/imports';
+import { type ImportRun, type ImportRunListResponse, canEditRun, isRunActive, runScopeLabel, runStatusChip, runTitle } from '@/lib/imports';
 import { WeaveIngestLogo } from '@/components/weave-ingest-logo';
 import { useI18n } from '@/i18n/provider';
+import { useAuth } from '@/lib/auth-context';
 
 export default function ImportsPage() {
   const { t, locale } = useI18n();
+  const { user } = useAuth();
   const [runs, setRuns] = useState<ImportRun[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -118,7 +120,7 @@ export default function ImportsPage() {
                     <td className="hidden py-3 text-slate-700 md:table-cell">{new Date(run.created_at).toLocaleString()}</td>
                     <td className="py-3 text-right">
                       {run.can_sync && <ImportSyncButton runId={run.id} compact />}
-                      {!isRunActive(run.status) && run.can_edit !== false && (
+                      {canEditRun(run, user?.id) && (
                         <Link
                           href={`/imports/new?from=${run.id}`}
                           title={t('portal.importsList.editRerun')}

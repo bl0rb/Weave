@@ -825,6 +825,41 @@ def test_folder_delete_respects_job_passwords(tmp_path):
         db.close()
 
 
+def test_document_password_header_wins_over_query_parameter(tmp_path):
+    """The password travels percent-encoded in `X-Document-Password` (kept
+    out of URLs and access logs); `?password=` still works for old clients."""
+    from urllib.parse import quote
+
+    secret = 'Pässwört-ß€'
+    db = TestingSessionLocal()
+    db.add(
+        Job(
+            id='job-header-pw',
+            original_filename='header.pdf',
+            upload_path=str(tmp_path / 'header.pdf'),
+            status=JobStatus.FINISHED,
+            result_markdown='# header secret',
+            password_hash=security.hash_password(secret),
+        )
+    )
+    db.commit()
+    db.close()
+    url = '/api/v1/jobs/job-header-pw/preview'
+
+    assert client.get(url).status_code == 401
+    ok = client.get(url, headers={'X-Document-Password': quote(secret)})
+    assert ok.status_code == 200
+    assert ok.text == '# header secret'
+    assert client.get(url, headers={'X-Document-Password': quote('wrong')}).status_code == 401
+    assert client.get(url, params={'password': secret}).status_code == 200
+    # Header wins over the query parameter in both directions.
+    assert client.get(url, params={'password': secret}, headers={'X-Document-Password': 'wrong'}).status_code == 401
+    assert client.get(url, params={'password': 'wrong'}, headers={'X-Document-Password': quote(secret)}).status_code == 200
+    # Same helper on a mutating endpoint.
+    assert client.delete('/api/v1/jobs/job-header-pw', headers={'X-Document-Password': quote('wrong')}).status_code == 401
+    assert client.delete('/api/v1/jobs/job-header-pw', headers={'X-Document-Password': quote(secret)}).status_code == 200
+
+
 def test_search_filters_by_name_and_tag(tmp_path):
     db = TestingSessionLocal()
     job_one = Job(
@@ -1355,6 +1390,44 @@ def test_download_folder_markdown_zip_recursive_finished_only(tmp_path):
     assert all('job-c' not in name for name in names)
 
 
+def test_download_folder_markdown_reads_markdown_only_for_that_folder(tmp_path):
+    """Folder matching runs on `processing_info` alone; markdown is read
+    only for the matching jobs, never for the whole instance."""
+    from sqlalchemy import event
+
+    from conftest import engine
+
+    def _job(job_id: str, folder: str) -> Job:
+        return Job(
+            id=job_id,
+            original_filename=f'{job_id}.pdf',
+            result_markdown=f'# {job_id}',
+            upload_path=str(tmp_path / f'{job_id}.pdf'),
+            status=JobStatus.FINISHED,
+            processing_info={'settings': {'folder': folder}},
+        )
+
+    db = TestingSessionLocal()
+    db.add_all([_job('two-pass-in', 'two-pass/a'), _job('two-pass-sub', 'two-pass/a/b'), _job('two-pass-sibling', 'two-pass/ab')])
+    db.commit()
+    db.close()
+
+    statements: list[str] = []
+    listener = lambda conn, cursor, statement, *args: statements.append(statement)  # noqa: E731
+    event.listen(engine, 'before_cursor_execute', listener)
+    try:
+        response = client.get('/api/v1/folders/two-pass/a/download')
+    finally:
+        event.remove(engine, 'before_cursor_execute', listener)
+
+    assert response.status_code == 200
+    names = sorted(zipfile.ZipFile(io.BytesIO(response.content)).namelist())
+    assert names == ['b/two-pass-sub-two-pass-sub.md', 'two-pass-in-two-pass-in.md']
+    markdown_reads = [s for s in statements if 'jobs.result_markdown' in s and s.lstrip().upper().startswith('SELECT')]
+    assert markdown_reads, 'expected the matching jobs to be loaded with their markdown'
+    assert all(' IN (' in s for s in markdown_reads)
+
+
 def test_download_markdown_serves_from_db(tmp_path):
     from app.core.config import settings
 
@@ -1413,6 +1486,31 @@ def test_download_folder_markdown_serves_from_db(tmp_path):
     names = archive.namelist()
     assert len(names) == 1
     assert archive.read(names[0]).decode('utf-8') == '# zip content from db'
+
+
+def test_download_folder_markdown_non_latin1_folder_name(tmp_path):
+    db = TestingSessionLocal()
+    db.add(
+        Job(
+            id='job-zip-euro',
+            original_filename='euro.pdf',
+            upload_path=str(tmp_path / 'euro.pdf'),
+            upload_object_id=stored_upload(b'x'),
+            upload_mime_type='application/pdf',
+            upload_size_bytes=1,
+            status=JobStatus.FINISHED,
+            result_markdown='# euro',
+            processing_info={'settings': {'folder': 'Budget €', 'storage_folder': 'Budget €/job-zip-euro'}},
+        )
+    )
+    db.commit()
+    db.close()
+
+    response = client.get('/api/v1/folders/Budget%20%E2%82%AC/download')
+    assert response.status_code == 200
+    assert response.headers['content-disposition'] == (
+        'attachment; filename="Budget _-markdown.zip"; filename*=UTF-8\'\'Budget%20%E2%82%AC-markdown.zip'
+    )
 
 
 def test_jobs_pagination_limit_offset(tmp_path):

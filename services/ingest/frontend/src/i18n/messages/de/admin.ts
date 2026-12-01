@@ -187,11 +187,12 @@ export const admin = {
   'users.role.user': 'Nutzer',
   'users.role.admin': 'Administrator',
   'users.role.bot_admin': 'Bot-Administrator',
+  'users.botAdminKnowledgeHint': 'Bot-Administratoren brauchen zusätzlich Zugriff auf mindestens einen Wissensbereich, sonst sehen sie nach der Anmeldung nur „Kein Zugriff auf Wissensbereiche“.',
   'users.roleFromOidc': 'aus Login-Gruppe',
   'users.roleFromOidcHint': 'Die Rolle folgt der Gruppe beim Login-Anbieter. Wird sie hier von Hand gesetzt, bleibt sie fest.',
   'users.passwordHintCreate': 'Leer lassen für ein reines SSO-Konto.',
   'users.newPassword': 'Neues Passwort',
-  'users.passwordHintEdit': 'Leer lassen, um das aktuelle Passwort zu behalten.',
+  'users.passwordHintEdit': 'Leer lassen, um das aktuelle Passwort zu behalten. Ein neues Passwort meldet die Person überall ab und widerruft ihre API-Token.',
   'users.saveChanges': 'Änderungen speichern',
   'users.deleteTitle': 'Nutzer löschen',
   'users.deleteBodyPrefix': 'Nutzer',
@@ -930,6 +931,8 @@ export const admin = {
 
   // --- running configuration (config-tab.tsx) and S3 backups ---
   'backup.targetDownload': 'Als Datei herunterladen',
+  'backup.targetDownloadMemoryHint': 'Der Browser hält beim Herunterladen das ganze Archiv im Arbeitsspeicher. Für große Instanzen besser das Ziel S3 verwenden.',
+  'backup.targetDownloadMemoryHintNoS3': 'Der Browser hält beim Herunterladen das ganze Archiv im Arbeitsspeicher. Für große Instanzen S3 konfigurieren (S3_BUCKET) und das Ziel S3 verwenden.',
   'backup.targetS3': 'In S3 speichern',
   'backup.s3Title': 'Sicherungen in S3',
   'backup.s3Location': 'Ablage: {location}',

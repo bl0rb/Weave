@@ -939,6 +939,19 @@ def test_active_run_cap_recheck_rejects_loser_of_concurrent_create(monkeypatch):
 
 # --- Runs: visibility, cancel, delete -----------------------------------------
 
+def test_list_runs_active_filter_returns_only_pending_or_running():
+    owner = _user('imp-run-active')
+    finished = _make_run(owner.id, status=ImportRunStatus.FINISHED)
+    running = _make_run(owner.id, status=ImportRunStatus.RUNNING)
+    client = login_as(owner.username)
+
+    active_ids = {r['id'] for r in client.get('/api/v1/import/runs?active=true').json()['items']}
+    assert running.id in active_ids
+    assert finished.id not in active_ids
+    all_ids = {r['id'] for r in client.get('/api/v1/import/runs').json()['items']}
+    assert {running.id, finished.id} <= all_ids
+
+
 def test_run_visibility_and_control_matrix():
     team_id = _make_team('imp-run-team')
     owner = _user('imp-run-owner', team_id=team_id)

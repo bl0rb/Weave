@@ -7,6 +7,7 @@ import { AdminPageShell, PageHead } from '@/components/admin/admin-page-shared';
 import { Badge, ErrorNotice, LoadingState, SectionCard, errorMessage } from '@/components/admin/admin-shared';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/i18n/provider';
+import { useVisiblePolling } from '@/lib/data-cache';
 import type { MessageKey } from '@/i18n/messages';
 import { loadAdminSystemStatus, type AdminSystemStatus, type SystemArea, type SystemStatusValue } from '@/lib/system-status';
 
@@ -31,9 +32,9 @@ function SystemStatusView() {
 
   useEffect(() => {
     void load(false);
-    const timer = window.setInterval(() => void load(false), POLL_MS);
-    return () => window.clearInterval(timer);
   }, [load]);
+  // Paused while the tab is hidden, refreshed at once when it is shown again.
+  useVisiblePolling(() => void load(false), POLL_MS);
 
   const head = (
     <PageHead

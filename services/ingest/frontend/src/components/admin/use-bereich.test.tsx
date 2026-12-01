@@ -31,3 +31,17 @@ it('follows a link that only changes ?bereich= on the same page', () => {
   expect(result.current[0]).toBe('suche-modelle');
   expect(replace).toHaveBeenLastCalledWith('/admin/ki?bereich=suche-modelle', { scroll: false });
 });
+
+it('reads and writes a custom parameter name, ignoring ?bereich=', () => {
+  query = 'tab=webhooks&bereich=suche-modelle';
+  const TABS = ['confluence', 'webhooks'] as const;
+  const { result, rerender } = renderHook(() => useBereich(TABS, 'confluence', 'tab'));
+  expect(result.current[0]).toBe('webhooks');
+
+  query = 'tab=confluence';
+  rerender();
+  expect(result.current[0]).toBe('confluence');
+
+  act(() => result.current[1]('webhooks'));
+  expect(replace).toHaveBeenLastCalledWith('/admin/ki?tab=webhooks', { scroll: false });
+});

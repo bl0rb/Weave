@@ -4,11 +4,11 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Download, Inbox, LoaderCircle, Mail, Pencil, RefreshCcw, RotateCcw, SearchX, Settings2, Trash2, TrendingDown, Webhook } from 'lucide-react';
 
-import { Field, inputClass, LoadingState, Modal } from '@/components/admin/admin-shared';
+import { ErrorNotice, Field, inputClass, LoadingState, Modal } from '@/components/admin/admin-shared';
 import { Button } from '@/components/ui/button';
 import { WebhookSendDialog } from '@/components/webhook-send-dialog';
 import type { PaddleCapabilities } from '@/components/dashboard/shared';
-import { apiFetch, redirectIfSessionExpired } from '@/lib/api';
+import { apiFetch, documentPasswordHeaders, redirectIfSessionExpired } from '@/lib/api';
 import { API_BASE_URL } from '@/lib/api-base';
 import { peekCached, setCached, useVisiblePolling } from '@/lib/data-cache';
 import { useI18n } from '@/i18n/provider';
@@ -74,6 +74,13 @@ type DocumentBrowserProps = {
 };
 
 const API = API_BASE_URL;
+
+/** `/api/v1/folders/{folder_path:path}` segment: each `/`-separated part is
+ * fully encoded (so `#`, `?` and `%` in a folder name stay part of the path),
+ * the separators are kept. */
+export function encodeFolderPath(folderPath: string): string {
+  return folderPath.split('/').map(encodeURIComponent).join('/');
+}
 
 const statusBadge: Record<JobStatus, string> = {
   PENDING: 'bg-slate-100 text-slate-700',
@@ -301,6 +308,7 @@ export function DocumentBrowser({
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState(false);
   const [restartingPending, setRestartingPending] = useState(false);
   const [selectedFolder, setSelectedFolder] = useState<string>(initialFolder?.trim() || 'all');
   const [typeFilter, setTypeFilter] = useState<JobTypeFilter | null>(() => {
@@ -371,21 +379,30 @@ export function DocumentBrowser({
     }
 
     const hasActiveFilters = params.toString() !== '';
-    const response = await apiFetch(`/api/v1/${endpoint}${hasActiveFilters ? `?${params.toString()}` : ''}`, {
-      cache: 'no-store',
-    });
-    if (response.ok) {
+    try {
+      const response = await apiFetch(`/api/v1/${endpoint}${hasActiveFilters ? `?${params.toString()}` : ''}`, {
+        cache: 'no-store',
+      });
+      if (!response.ok) {
+        setLoadError(true);
+        return;
+      }
       const payload = await response.json();
       const nextItems = (payload.items ?? []) as Job[];
       setItems(nextItems);
+      setLoadError(false);
       if (!hasActiveFilters) {
         // Only the canonical (unfiltered) list is safe to publish to the
         // shared cache — a filtered subset would otherwise leak into other
         // views (e.g. Home's job counts) as if it were the full list.
         setCached(cacheKey, nextItems);
       }
+    } catch (error) {
+      console.error('Failed to load jobs', error);
+      setLoadError(true);
+    } finally {
+      setLoading(false);
     }
-    setLoading(false);
   };
 
   useEffect(() => {
@@ -414,11 +431,11 @@ export function DocumentBrowser({
   useVisiblePolling(() => void loadItems(), pollMs);
 
   const removeJob = async (id: string, password?: string) => {
-    const url = new URL(`${API}/api/v1/jobs/${id}`);
-    if (password) {
-      url.searchParams.set('password', password);
-    }
-    const response = await apiFetch(url.toString(), { method: 'DELETE', skipAuthRedirect: true });
+    const response = await apiFetch(`${API}/api/v1/jobs/${id}`, {
+      method: 'DELETE',
+      headers: documentPasswordHeaders(password),
+      skipAuthRedirect: true,
+    });
     if (response.status === 401) {
       // A 401 here can also mean the session expired — don't show a
       // document-password prompt that can never succeed in that case.
@@ -439,19 +456,27 @@ export function DocumentBrowser({
 
   const removeFolder = async (folderPath: string) => {
     setDeletingFolder(folderPath);
-    const url = new URL(`${API}/api/v1/folders/${encodeURI(folderPath)}`);
-    await apiFetch(url.toString(), { method: 'DELETE' });
-    if (selectedFolder === folderPath || selectedFolder.startsWith(`${folderPath}/`)) {
-      setSelectedFolder('all');
+    try {
+      const url = new URL(`${API}/api/v1/folders/${encodeFolderPath(folderPath)}`);
+      const response = await apiFetch(url.toString(), { method: 'DELETE' });
+      if (!response.ok) {
+        const payload = await response.json().catch(() => ({}));
+        alert(typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.folderDeleteFailed'));
+        return;
+      }
+      if (selectedFolder === folderPath || selectedFolder.startsWith(`${folderPath}/`)) {
+        setSelectedFolder('all');
+      }
+      await loadItems();
+    } finally {
+      setDeletingFolder(null);
     }
-    await loadItems();
-    setDeletingFolder(null);
   };
 
   const downloadFolder = async (folderPath: string) => {
     setDownloadingFolder(folderPath);
     try {
-      const response = await apiFetch(`/api/v1/folders/${encodeURI(folderPath)}/download`);
+      const response = await apiFetch(`/api/v1/folders/${encodeFolderPath(folderPath)}/download`);
       if (!response.ok) {
         alert(t('portal.jobs.browser.alert.folderDownloadEmpty'));
         return;
@@ -477,7 +502,7 @@ export function DocumentBrowser({
     }
     setRestartingFolder(folderPath);
     try {
-      const response = await apiFetch(`/api/v1/folders/${encodeURI(folderPath)}/restart`, { method: 'POST' });
+      const response = await apiFetch(`/api/v1/folders/${encodeFolderPath(folderPath)}/restart`, { method: 'POST' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
         const detail = typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.folderRestartFailed');
@@ -959,6 +984,7 @@ export function DocumentBrowser({
               </button>
             )}
           </div>
+          <ErrorNotice message={loadError ? t('portal.jobs.browser.loadFailed') : null} />
           <div className="overflow-x-auto">
           <table className="w-full table-auto text-left text-xs sm:text-sm">
             <thead className="text-slate-500">
@@ -1177,7 +1203,7 @@ export function DocumentBrowser({
               </div>
             </div>
           )}
-          {sortedItems.length === 0 && !loading && items.length === 0 && (
+          {sortedItems.length === 0 && !loading && !loadError && items.length === 0 && (
             <div className="flex flex-col items-center gap-3 py-12 text-center">
               <Inbox className="h-8 w-8 text-slate-300" />
               <div>

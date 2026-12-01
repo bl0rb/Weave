@@ -7,7 +7,7 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSanitize from 'rehype-sanitize';
 
-import { apiFetch } from '@/lib/api';
+import { apiFetch, documentPasswordHeaders } from '@/lib/api';
 import { useI18n } from '@/i18n/provider';
 
 /** Artifact metadata as returned by GET /api/v1/jobs/{id}/artifacts. */
@@ -48,9 +48,8 @@ function isExternalUrl(url: string): boolean {
   return /^https?:\/\//i.test(url);
 }
 
-function artifactContentPath(jobId: string, artifactId: string, password?: string): string {
-  const passwordQS = password ? `?password=${encodeURIComponent(password)}` : '';
-  return `/api/v1/jobs/${jobId}/artifacts/${artifactId}/content${passwordQS}`;
+function artifactContentPath(jobId: string, artifactId: string): string {
+  return `/api/v1/jobs/${jobId}/artifacts/${artifactId}/content`;
 }
 
 /** Resolve an `artifacts/{filename}` src against the job's artifact list. */
@@ -127,8 +126,9 @@ function ArtifactImage({
 
     const load = async () => {
       try {
-        const response = await apiFetch(artifactContentPath(jobId, artifactId, password), {
+        const response = await apiFetch(artifactContentPath(jobId, artifactId), {
           cache: 'no-store',
+          headers: documentPasswordHeaders(password),
           skipAuthRedirect: true,
         });
         if (cancelled) {
@@ -253,8 +253,9 @@ function ArtifactLink({
     setBusy(true);
     setFailed(false);
     try {
-      const response = await apiFetch(artifactContentPath(jobId, artifact.id, password), {
+      const response = await apiFetch(artifactContentPath(jobId, artifact.id), {
         cache: 'no-store',
+        headers: documentPasswordHeaders(password),
         skipAuthRedirect: true,
       });
       if (!response.ok) {

@@ -154,8 +154,9 @@ export function SectionPanel({ idPrefix, id, children }: { idPrefix: string; id:
 
 /**
  * Reads/writes the active section of a segmented-control page from the
- * `?bereich=` query param, so old-tab redirects and bookmarks land on the
- * right section. Falls back to `fallback` for a missing/invalid value.
+ * `?bereich=` query param (or `param`, e.g. `tab` on /connections), so
+ * old-tab redirects and bookmarks land on the right section. Falls back to
+ * `fallback` for a missing/invalid value.
  *
  * The active id is kept in local state (seeded from the URL on first
  * render) rather than re-derived from `searchParams` on every render —
@@ -163,11 +164,15 @@ export function SectionPanel({ idPrefix, id, children }: { idPrefix: string; id:
  * into local state keeps the segmented control responsive even when a
  * client-side navigation doesn't immediately re-run this hook.
  */
-export function useBereich<T extends string>(validIds: readonly T[], fallback: T): [T, (id: T) => void] {
+export function useBereich<T extends string>(
+  validIds: readonly T[],
+  fallback: T,
+  param = 'bereich',
+): [T, (id: T) => void] {
   const searchParams = useSearchParams();
   const router = useRouter();
   const pathname = usePathname();
-  const raw = searchParams.get('bereich');
+  const raw = searchParams.get(param);
   const initial = raw !== null && (validIds as readonly string[]).includes(raw) ? (raw as T) : fallback;
   const [active, setActive] = useState<T>(initial);
   // A link to another section of the same page (e.g. ?bereich=wissensgedaechtnis
@@ -182,7 +187,7 @@ export function useBereich<T extends string>(validIds: readonly T[], fallback: T
   const onChange = (id: T) => {
     setActive(id);
     const params = new URLSearchParams(searchParams.toString());
-    params.set('bereich', id);
+    params.set(param, id);
     router.replace(`${pathname}?${params.toString()}`, { scroll: false });
   };
 

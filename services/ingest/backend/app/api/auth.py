@@ -19,7 +19,7 @@ import json
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 from uuid import UUID
 
 from authlib.common.security import generate_token
@@ -173,6 +173,31 @@ _LOGIN_LOCKOUT_DURATION = timedelta(minutes=15)
 _OIDC_STATE_COOKIE = 'weave_ingest_oidc_state'
 _OIDC_STATE_TTL = timedelta(minutes=10)
 _OIDC_STATE_COOKIE_PATH = '/api/v1/auth/oidc'
+_RETURN_TO_MAX_LENGTH = 2048
+# Placeholder origin used only to resolve a relative path; never navigated to.
+_RETURN_TO_BASE = 'http://return-to.invalid'
+
+
+def _safe_return_to(value: str | None) -> str | None:
+    """A post-login target as a same-origin `path?query#fragment`, or None.
+
+    Same rule as the frontend's `safeReturnTo` (lib/return-to.ts): it must
+    start with `/` and resolve against a dummy origin without changing that
+    origin. Backslashes and ASCII control characters are rejected outright,
+    because browsers read `/\\evil.com` or `/<tab>/evil.com` as another host
+    while `urlsplit` does not."""
+    if not value or len(value) > _RETURN_TO_MAX_LENGTH or not value.startswith('/') or '\\' in value:
+        return None
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        return None
+    parsed = urlsplit(urljoin(f'{_RETURN_TO_BASE}/', value))
+    # A path that normalises to a leading `//` (`////evil.com`) would be read
+    # as another host wherever it is used without an origin in front.
+    if f'{parsed.scheme}://{parsed.netloc}' != _RETURN_TO_BASE or parsed.path.startswith('//'):
+        return None
+    query = f'?{parsed.query}' if parsed.query else ''
+    fragment = f'#{parsed.fragment}' if parsed.fragment else ''
+    return f'{parsed.path or "/"}{query}{fragment}'
 
 
 # --- shared helpers -----------------------------------------------------------
@@ -655,13 +680,18 @@ def oidc_authorize(
     db: Session = Depends(get_db),
     handoff: bool = False,
     handoff_state: str | None = Query(default=None, max_length=256),
+    return_to: str | None = None,
 ) -> RedirectResponse:
     """`handoff=1` means this login was started from another Weave service
     (the chat UI, via Weave-API): the callback then ends in a one-time code
     for that service instead of a redirect into this app's own frontend.
     The flag rides in the SIGNED state cookie rather than in the provider's
     `state` round-trip, so an IdP -- or anyone who can reach the callback
-    URL -- cannot turn an ordinary login into a handoff."""
+    URL -- cannot turn an ordinary login into a handoff.
+
+    `return_to` (ordinary logins only) is the same-origin frontend path to
+    land on afterwards. It rides in the same signed cookie; an invalid value
+    is dropped (see `_safe_return_to`) and the login proceeds as usual."""
     enforce_rate_limit(request)
 
     provider = db.scalar(select(AuthProvider).where(AuthProvider.slug == slug, AuthProvider.enabled.is_(True)))
@@ -699,14 +729,16 @@ def oidc_authorize(
     )
 
     redirect_response = RedirectResponse(url=f'{authorization_endpoint}?{query}', status_code=status.HTTP_302_FOUND)
+    is_handoff = bool(handoff) and _handoff_enabled()
     state_payload = json.dumps(
         {
             'slug': slug,
             'state': state,
             'nonce': nonce,
             'code_verifier': code_verifier,
-            'handoff': bool(handoff) and _handoff_enabled(),
+            'handoff': is_handoff,
             'handoff_state': handoff_state,
+            'return_to': None if is_handoff else _safe_return_to(return_to),
         }
     )
     redirect_response.set_cookie(
@@ -1228,6 +1260,13 @@ def oidc_callback(
         )
     else:
         redirect_target = settings.cors_origins[0] if settings.cors_origins else '/'
+        # Re-validated although the cookie is signed: cheap, and keeps the
+        # rule in one place.
+        return_to = state_payload.get('return_to')
+        return_to = _safe_return_to(return_to) if isinstance(return_to, str) else None
+        if return_to:
+            origin = settings.cors_origins[0].rstrip('/') if settings.cors_origins else ''
+            redirect_target = f'{origin}{return_to}'
         redirect_response = RedirectResponse(url=redirect_target, status_code=status.HTTP_302_FOUND)
     redirect_response.delete_cookie(key=_OIDC_STATE_COOKIE, path=_OIDC_STATE_COOKIE_PATH)
     # Set in both cases: after a handoff the user is signed in HERE too, so
@@ -1462,7 +1501,13 @@ def admin_create_user(payload: AdminUserCreateRequest, db: Session = Depends(get
 
 
 @router_admin.patch('/users/{user_id}', response_model=UserResponse)
-def admin_update_user(user_id: str, payload: AdminUserUpdateRequest, db: Session = Depends(get_db)) -> UserResponse:
+def admin_update_user(
+    user_id: str,
+    payload: AdminUserUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+) -> UserResponse:
     user = db.get(User, user_id)
     if user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='User not found')
@@ -1483,6 +1528,15 @@ def admin_update_user(user_id: str, payload: AdminUserUpdateRequest, db: Session
         user.email = email
     if payload.password is not None:
         user.password_hash = hash_password(payload.password)
+        # A reset password signs the person out everywhere and revokes their
+        # personal API tokens (same transaction). An admin resetting their
+        # own password keeps the session this request came in on.
+        sessions = delete(SessionModel).where(SessionModel.user_id == user.id)
+        current_token = request.cookies.get(SESSION_COOKIE_NAME)
+        if user.id == admin.id and current_token:
+            sessions = sessions.where(SessionModel.token_hash != hash_session_token(current_token))
+        db.execute(sessions)
+        db.execute(delete(ApiToken).where(ApiToken.user_id == user.id))
     if payload.role is not None:
         user.role = payload.role
         user.role_from_oidc = False

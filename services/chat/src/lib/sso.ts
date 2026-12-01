@@ -1,4 +1,5 @@
 import 'server-only';
+import { CONVERSATION_PARAM } from '@/lib/conversation-link';
 import { resolveWeaveApiBaseUrl } from '@/lib/weave-api-server';
 
 /**
@@ -170,6 +171,10 @@ export const SSO_START_PATH = '/api/auth/sso/start';
 
 export type SsoProvider = 'oidc' | 'ingest';
 
-export function buildSsoStartPath(provider: SsoProvider): string {
-  return `${SSO_START_PATH}?${new URLSearchParams({ provider }).toString()}`;
+/** `conversationId` (already validated, conversation-link.ts) rides along
+ * so the callback can reopen that conversation after the login. */
+export function buildSsoStartPath(provider: SsoProvider, conversationId: string | null = null): string {
+  const params = new URLSearchParams({ provider });
+  if (conversationId) params.set(CONVERSATION_PARAM, conversationId);
+  return `${SSO_START_PATH}?${params.toString()}`;
 }

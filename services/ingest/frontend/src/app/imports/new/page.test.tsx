@@ -2,13 +2,14 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { apiJson } from '@/lib/api';
+import { translate } from '@/i18n/messages';
 import NewImportPage from './page';
 
-const navigation = vi.hoisted(() => ({ push: vi.fn(), query: 'from=old-run' }));
+const navigation = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), query: 'from=old-run' }));
 vi.mock('next/navigation', () => ({ useRouter: () => navigation, useSearchParams: () => new URLSearchParams(navigation.query) }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
 vi.mock('@/lib/webhooks', () => ({ listWebhookConnections: async () => ({ items: [] }) }));
-afterEach(() => { cleanup(); navigation.push.mockReset(); navigation.query = 'from=old-run'; vi.mocked(apiJson).mockReset(); });
+afterEach(() => { cleanup(); navigation.push.mockReset(); navigation.replace.mockReset(); navigation.query = 'from=old-run'; vi.mocked(apiJson).mockReset(); });
 
 const SOURCE = { id: 'source-1', name: 'Confluence', base_url: 'https://wiki.example', server_kind: 'cloud', auth_type: 'cloud_basic', auth_username: 'ada@example.com', has_credential: true };
 const SYNC = {
@@ -26,18 +27,40 @@ it('preserves the knowledge collection when editing and rerunning an old import'
       id: 'old-run', source_id: 'source-1', scope_type: 'page', scope_value: '42',
       options: { collection_id: 'existing-collection', max_pages: 10, max_depth: 2, include_attachments: false, ocr_attachments: false, tags: [], webhook_connection_id: 'foreign-hook' },
     };
+    if (path === '/api/v1/collections') return { items: [{ collection_id: 'existing-collection', name: 'Bestand', can_upload: true }] };
     if (path === '/api/v1/import/runs' && options?.method === 'POST') return { id: 'new-run' };
     return { items: [], profiles: [] };
   });
   render(<NewImportPage />);
   fireEvent.click(await screen.findByRole('button', { name: 'Import starten' }));
-  await waitFor(() => expect(navigation.push).toHaveBeenCalledWith('/imports/new-run'));
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/imports/new-run'));
+  expect(navigation.push).not.toHaveBeenCalled();
   const request = api.mock.calls.find(([path, options]) => path === '/api/v1/import/runs' && options?.method === 'POST');
   const payload = JSON.parse(String(request?.[1]?.body));
   expect(payload.options.collection_id).toBe('existing-collection');
   expect(payload.scope).toEqual({ type: 'page', value: '42' });
   expect(payload.options.webhook_connection_id).toBeNull();
   expect(payload.sync).toEqual({ enabled: false, interval_seconds: 86400 });
+});
+
+it('drops a reused run\'s knowledge space that is no longer writable', async () => {
+  const api = vi.mocked(apiJson);
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: [SOURCE] };
+    if (path === '/api/v1/import/runs/old-run') return {
+      id: 'old-run', source_id: 'source-1', scope_type: 'page', scope_value: '42',
+      options: { collection_id: 'gone-collection', max_pages: 10, max_depth: 2, include_attachments: false, ocr_attachments: false, tags: [], webhook_connection_id: null },
+    };
+    if (path === '/api/v1/collections') return { items: [{ collection_id: 'other-collection', name: 'Andere', can_upload: true }] };
+    if (path === '/api/v1/import/runs' && options?.method === 'POST') return { id: 'new-run' };
+    return { items: [], profiles: [] };
+  });
+  render(<NewImportPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Import starten' }));
+  expect(await screen.findByText(translate('de', 'portal.importWizard.error.chooseSpace'))).toBeTruthy();
+  expect(api.mock.calls.some(([path, options]) => path === '/api/v1/import/runs' && options?.method === 'POST')).toBe(false);
+  expect(navigation.push).not.toHaveBeenCalled();
+  expect(navigation.replace).not.toHaveBeenCalled();
 });
 
 it('edits an import configuration in place and can sync it right away', async () => {
@@ -55,7 +78,8 @@ it('edits an import configuration in place and can sync it right away', async ()
   expect(await screen.findByText('Servicewissen')).toBeTruthy();
   fireEvent.click(screen.getByRole('switch', { name: 'Automatisch synchronisieren' }));
   fireEvent.click(screen.getByRole('button', { name: 'Speichern & jetzt synchronisieren' }));
-  await waitFor(() => expect(navigation.push).toHaveBeenCalledWith('/imports/sync-run'));
+  await waitFor(() => expect(navigation.replace).toHaveBeenCalledWith('/imports/sync-run'));
+  expect(navigation.push).not.toHaveBeenCalled();
   const patch = api.mock.calls.find(([path, options]) => path === '/api/v1/import/syncs/sync-1' && options?.method === 'PATCH');
   const body = JSON.parse(String(patch?.[1]?.body));
   expect(body.enabled).toBe(true);

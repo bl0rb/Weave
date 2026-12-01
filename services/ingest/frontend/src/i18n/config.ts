@@ -23,6 +23,15 @@ export function isLocale(value: unknown): value is Locale {
   return typeof value === 'string' && (LOCALES as readonly string[]).includes(value);
 }
 
+/** The active UI locale for code outside React (no `useI18n()`): the
+ * `<html lang>` the server layout renders and the provider updates on every
+ * switch; `DEFAULT_LOCALE` on the server or for an unknown value. */
+export function activeLocale(): Locale {
+  if (typeof document === 'undefined') return DEFAULT_LOCALE;
+  const lang = document.documentElement.lang.slice(0, 2).toLowerCase();
+  return isLocale(lang) ? lang : DEFAULT_LOCALE;
+}
+
 /** Explicit cookie choice first, then the browser's Accept-Language, else German. */
 export function resolveLocale(cookieValue?: string | null, acceptLanguage?: string | null): Locale {
   if (isLocale(cookieValue)) return cookieValue;

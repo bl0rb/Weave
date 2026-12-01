@@ -1130,9 +1130,13 @@ def create_import_run(
 
 @router.get('/runs', response_model=ImportRunListResponse)
 def list_import_runs(
-    db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    active: bool = False, db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> ImportRunListResponse:
+    # `active=true` limits the list to runs still pending/running (the
+    # sidebar's activity poll); the full history grows without bound.
     query = select(ImportRun).order_by(ImportRun.created_at.desc())
+    if active:
+        query = query.where(ImportRun.status.in_([ImportRunStatus.PENDING, ImportRunStatus.RUNNING]))
     visible_filter = _visible_run_filter(user, db)
     if visible_filter is not None:
         query = query.where(visible_filter)
@@ -1222,7 +1226,13 @@ def _start_sync(db: Session, sync: ImportSync) -> ImportRun:
 def sync_import_run(
     run_id: str, request: Request, db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ) -> ImportRunResponse:
-    """"Sync now" from a run: starts a run of that run's import configuration."""
+    """"Sync now" from a run: starts a run of that run's import configuration.
+
+    The run owner or an admin may do this. For admins it is the deliberate
+    exception to the owner-private rule for sources and syncs: an admin may
+    re-run a configuration the owner set up (it exposes no credential and the
+    scheduler runs it anyway), but cannot view or edit it (those lookups 404).
+    """
     enforce_rate_limit(request)
     template = _get_visible_run(db, run_id, user)
     _require_run_control(db, template, user)

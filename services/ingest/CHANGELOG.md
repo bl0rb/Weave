@@ -11,6 +11,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Document passwords as a header:** every password-capable job endpoint accepts the password in
+  `X-Document-Password` (percent-encoded), and the portal no longer puts it into a URL, where it
+  ended up in access logs and the browser history. The `password` query parameter still works for
+  existing API clients. Downloads of a protected document in *Technische Details* are buttons now
+  (fetch and save) instead of links.
+- **Deep links survive sign-in:** `GET /api/v1/auth/oidc/{slug}/authorize` takes `return_to`, a
+  path on the portal that is validated, kept in the signed state cookie and opened after the SSO
+  round trip. Weave-Chat carries a linked conversation (`/?conversation=<id>`) through password
+  and SSO sign-in. An expired session during an upload returns to the page it happened on.
+- **`GET /api/v1/portal/sidebar-summary`:** the sidebar's three badge counts and its activity
+  count in one response, each computed by the code behind its own endpoint. The portal uses it
+  instead of six requests on every page change; the badges now also refresh every 20 seconds.
+- **`GET /api/v1/import/runs?active=true`** lists only pending and running runs. The sidebar used
+  to load the whole run history every 20 seconds.
+- **Verarbeitung** is a third tab next to *Übersicht* and *Erweitert*; the page had lost its link.
+- Hints in the administration: a bot admin also needs access to a knowledge space (user form),
+  and a backup download is held in the browser's memory, so large instances should use S3.
+
+### Changed
+- **Setting a password for someone signs them out everywhere** and revokes their personal API
+  tokens (*Administration › Konten*). An admin changing the own password keeps the current session.
+- **"Import bearbeiten"** is offered to the run's owner only. Admins got it too, but sources and
+  import configurations are owner-private, so the wizard silently started a new import.
+  *Jetzt synchronisieren* stays available to admins.
+- **Weave-Chat cancels the running answer** when the bot or the conversation is switched.
+- *Verbindungen*: the selected tab is kept in the URL (`?tab=`).
+- Folder restart, download and delete load only the documents of that folder instead of every
+  visible document.
+
+### Fixed
+- **Deleting, downloading or restarting a folder whose name contains `#` or `?`** addressed the
+  folder named by the part before that character, so deleting `Q1#draft` deleted `Q1`. A failed
+  folder delete is reported now.
+- **Folder ZIP download** failed with a 500 for folder names outside Latin-1.
+- **Document list (*Erweitert*):** a failed load looked like an empty list and could stay in the
+  loading state.
+- **Import run page:** polling backs off after errors (up to 30 s) and pauses in a hidden tab;
+  the system status page pauses there too.
+- **Import wizard:** a prefilled knowledge space that is no longer selectable was sent anyway;
+  browser Back after starting an import returned to an empty wizard.
+- **Deleting a user:** a failed ownership lookup looked like "owns nothing".
+- **Backup restore:** the sidebar's background poll redirected to the sign-in page while the
+  restore report was still on screen.
+- **Weave-Chat:** a slow conversation load could replace the conversation selected after it; an
+  error in the conversation list stayed until reload.
+- Portal chrome: breadcrumb on `/bots`, sidebar highlight on import and source pages, the closed
+  mobile menu no longer takes keyboard focus, Back after deleting a document in review, the
+  address of *Administration › KI* for bot admins, fallback error texts in the active language.
+
+### Security
+- **Open redirect after sign-in:** the portal's sign-in page accepted `returnTo` values such as
+  `/\evil.com` or `/.//evil.com` and sent the browser to another site after a successful login.
+  The target must now resolve to a path on the portal itself.
+
+### Upgrade notes
+- After an admin sets a new password for someone, that person's personal API tokens are gone;
+  scripts using them need new tokens.
+
 ## [0.7.34] - 2026-11-30
 
 ### Added

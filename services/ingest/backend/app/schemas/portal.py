@@ -64,6 +64,16 @@ class PortalDocumentListResponse(BaseModel):
     total: int
 
 
+class SidebarSummaryResponse(BaseModel):
+    """GET /api/v1/portal/sidebar-summary: the sidebar's badges and the
+    activity flag in one response; each value equals what its own endpoint
+    reports for the same caller (see app/api/sidebar_summary.py)."""
+    review_documents: int
+    review_tasks_open: int
+    changes_unread: int
+    active_work: int
+
+
 class PortalImportScopeItem(BaseModel):
     """One distinct Confluence import scope among a collection's visible
     documents -- re-runs/refreshes of the same import share scope_type and

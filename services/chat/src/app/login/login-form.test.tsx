@@ -6,15 +6,33 @@
 // must appear if and only if the server-computed `ssoLoginUrl` prop is
 // non-null) that a pure-function unit test can't exercise.
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { LoginForm } from '@/app/login/login-form';
 
+const router = vi.hoisted(() => ({ replace: vi.fn(), refresh: vi.fn() }));
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: vi.fn(), refresh: vi.fn() }),
+  useRouter: () => router,
 }));
 
 describe('LoginForm', () => {
-  afterEach(() => cleanup());
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    router.replace.mockReset();
+  });
+
+  it.each([
+    [null, '/'],
+    ['conv-1', '/?conversation=conv-1'],
+  ])('after a token login with conversationId=%s goes to %s', async (conversationId, target) => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200 })));
+    render(<LoginForm weaveLoginUrl={null} ssoLoginUrl={null} ssoError={null} conversationId={conversationId} />);
+
+    fireEvent.change(screen.getByLabelText('Personal-API-Token'), { target: { value: 'tok' } });
+    fireEvent.submit(screen.getByLabelText('Personal-API-Token').closest('form')!);
+
+    await waitFor(() => expect(router.replace).toHaveBeenCalledWith(target));
+  });
 
   it('does not render an SSO link when ssoLoginUrl is null (OIDC not configured for this deployment)', () => {
     render(<LoginForm weaveLoginUrl={null} ssoLoginUrl={null} ssoError={null} />);

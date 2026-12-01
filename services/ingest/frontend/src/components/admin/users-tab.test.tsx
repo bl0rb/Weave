@@ -42,6 +42,22 @@ it('clears all memberships when unchecking every team', async () => {
   expect(JSON.parse(mutation?.[1]?.body as string)).toEqual(expect.objectContaining({ team_ids: [], team_roles: {} }));
 });
 
+it('warns that a bot admin also needs a knowledge-space grant, when creating and editing', async () => {
+  const hint = /mindestens einen Wissensbereich/;
+  render(<UsersTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'alice bearbeiten' }));
+  expect(screen.queryByText(hint)).toBeNull();
+  fireEvent.change(screen.getByRole('combobox', { name: /^Rolle/ }), { target: { value: 'bot_admin' } });
+  expect(screen.getByText(hint)).toBeTruthy();
+  fireEvent.change(screen.getByRole('combobox', { name: /^Rolle/ }), { target: { value: 'admin' } });
+  expect(screen.queryByText(hint)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
+
+  fireEvent.click(screen.getByRole('button', { name: 'Nutzer anlegen' }));
+  fireEvent.change(screen.getByRole('combobox', { name: /^Rolle/ }), { target: { value: 'bot_admin' } });
+  expect(screen.getByText(hint)).toBeTruthy();
+});
+
 it('requires a successor before deleting the last owner of a knowledge space', async () => {
   const bob = { ...user, id: 'bob', username: 'bob', email: 'bob@example.com' };
   api.mockImplementation(async path => {
@@ -60,4 +76,19 @@ it('requires a successor before deleting the last owner of a knowledge space', a
   expect(confirm.disabled).toBe(false);
   fireEvent.click(confirm);
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/v1/auth/admin/users/alice?successor_id=bob', { method: 'DELETE' }));
+});
+
+it('keeps deletion disabled and shows the error when the ownership lookup fails', async () => {
+  const { ApiError } = await vi.importActual<typeof import('@/lib/api')>('@/lib/api');
+  api.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/users') return { items: [user] };
+    if (path === '/api/v1/auth/admin/teams') return { items: [] };
+    if (path === '/api/v1/auth/admin/users/alice/ownership') throw new ApiError(500, 'Besitz nicht ladbar');
+    return user;
+  });
+  render(<UsersTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'alice löschen' }));
+  expect(await screen.findByText('Besitz nicht ladbar')).toBeTruthy();
+  const confirm = screen.getAllByRole('button', { name: 'Nutzer löschen' }).at(-1) as HTMLButtonElement;
+  expect(confirm.disabled).toBe(true);
 });

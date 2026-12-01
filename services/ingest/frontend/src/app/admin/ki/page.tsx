@@ -1,6 +1,6 @@
 'use client';
 
-import { Suspense } from 'react';
+import { Suspense, useEffect } from 'react';
 import { Bot, BrainCircuit, MessageSquareText, ScanEye } from 'lucide-react';
 
 import {
@@ -41,6 +41,13 @@ function AdminWissenPageInner() {
   const IDS = ALL_TABS.map((tab) => tab.id);
   const [selected, setBereich] = useBereich<Bereich>(IDS, 'bots');
   const bereich = TABS.some((tab) => tab.id === selected) ? selected : 'bots';
+  const selectedHidden = bereich !== selected;
+  // A bot admin on ?bereich=chat-llm sees the bots tab: correct the URL once
+  // (useBereich's setter replaces, so Back is unaffected). Only once the user
+  // is loaded, so an admin's deep link survives the auth round-trip.
+  useEffect(() => {
+    if (user && selectedHidden) setBereich('bots');
+  }, [user, selectedHidden, setBereich]);
 
   return (
     <AdminPageShell allowBotAdmin>

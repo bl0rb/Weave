@@ -43,3 +43,21 @@ it('shows admin sections with an Admin badge for admins', async () => {
   expect(screen.getByRole('link', { name: /JSON/ })).toBeTruthy();
   expect(screen.getAllByText('Admin').length).toBeGreaterThan(0);
 });
+
+it('downloads a protected document with the password in a header, never in the URL', async () => {
+  const saved = vi.fn();
+  vi.spyOn(window.URL, 'createObjectURL').mockImplementation(() => { saved(); return 'blob:x'; });
+  vi.spyOn(window.URL, 'revokeObjectURL').mockImplementation(() => {});
+  fetchMock.mockImplementation(async path => String(path).endsWith('/download')
+    ? ({ ok: true, status: 200, headers: new Headers(), blob: async () => new Blob(['# x']) }) as Response
+    : reply(String(path).endsWith('/versions') ? { items: [] } : job));
+  render(<TechnicalDetailsButton jobId="j1" password="pä ss&/" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Technische Details' }));
+  fireEvent.click(await screen.findByRole('button', { name: 'Markdown herunterladen' }));
+  await vi.waitFor(() => expect(saved).toHaveBeenCalled());
+  const call = fetchMock.mock.calls.find(([path]) => String(path).endsWith('/download'));
+  expect(call?.[0]).toBe('/api/v1/jobs/j1/download');
+  expect(String(call?.[0])).not.toContain('password');
+  expect((call?.[1]?.headers as Record<string, string>)['X-Document-Password']).toBe(encodeURIComponent('pä ss&/'));
+  expect(screen.queryByRole('link', { name: 'Markdown herunterladen' })).toBeNull();
+});

@@ -86,6 +86,16 @@ export async function redirectIfSessionExpired(): Promise<boolean> {
 }
 
 /**
+ * Request headers carrying a job's document password for the
+ * password-capable `/api/v1/jobs/{id}/...` endpoints. Sent as a header, not
+ * `?password=`, so it stays out of URLs, access logs and browser history;
+ * percent-encoded because header values cannot carry arbitrary UTF-8.
+ */
+export function documentPasswordHeaders(password?: string | null): Record<string, string> {
+  return password ? { 'X-Document-Password': encodeURIComponent(password) } : {};
+}
+
+/**
  * Flattens a FastAPI request-validation `detail` array
  * (`[{loc, msg, type}, …]`) into a readable field-prefixed message.
  * Returns null when the shape does not match.

@@ -4,12 +4,18 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Mail, Settings2, Webhook, Wrench } from 'lucide-react';
 
-import { ErrorNotice, Field, inputClass, LoadingState, Modal } from '@/components/admin/admin-shared';
+import { ErrorNotice, Field, inputClass, LoadingState, Modal, saveResponseAsFile } from '@/components/admin/admin-shared';
 import { QualityGradeLegend } from '@/components/portal/shared';
 import { Button, buttonVariants } from '@/components/ui/button';
 import type { PaddleCapabilities } from '@/components/dashboard/shared';
 import { WebhookSendDialog } from '@/components/webhook-send-dialog';
-import { apiFetch, type JobVersionEntry, type JobVersionsResponse } from '@/lib/api';
+import {
+  apiFetch,
+  documentPasswordHeaders,
+  redirectIfSessionExpired,
+  type JobVersionEntry,
+  type JobVersionsResponse,
+} from '@/lib/api';
 import { API_BASE_URL } from '@/lib/api-base';
 import { useAuth } from '@/lib/auth-context';
 import { peekCached, setCached } from '@/lib/data-cache';
@@ -104,6 +110,7 @@ export function TechnicalDetailsButton({ jobId, className, extraActions, onJobCh
   const [failed, setFailed] = useState(false);
   const [webhookOpen, setWebhookOpen] = useState(false);
   const [restartOpen, setRestartOpen] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const load = async () => {
     try {
@@ -164,7 +171,22 @@ export function TechnicalDetailsButton({ jobId, className, extraActions, onJobCh
   const qualityGrade = typeof qualityGate?.grade === 'string' ? qualityGate.grade : null;
   const qualityScore = typeof qualityGate?.score === 'number' ? qualityGate.score : null;
   const qualityRecommendation = typeof qualityGate?.recommendation === 'string' ? qualityGate.recommendation : null;
-  const pwQuery = password ? `?password=${encodeURIComponent(password)}` : '';
+  // A protected document's password goes in a header, never the URL, so its
+  // downloads are fetched and saved instead of being plain links.
+  const downloadProtected = async (path: string, fallbackName: string) => {
+    setDownloadError(null);
+    try {
+      const response = await apiFetch(path, { headers: documentPasswordHeaders(password), skipAuthRedirect: true });
+      if (response.status === 401 && (await redirectIfSessionExpired())) return;
+      if (!response.ok) {
+        setDownloadError(t('portal.error.downloadFailed', { status: response.status }));
+        return;
+      }
+      await saveResponseAsFile(response, fallbackName);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const nestedOpen = webhookOpen || restartOpen;
   return (
@@ -266,16 +288,24 @@ export function TechnicalDetailsButton({ jobId, className, extraActions, onJobCh
               <section className="border-t border-[var(--line)] pt-4">
                 <h3 className="mb-2 font-semibold">{t('portal.jobDetail.actionsHeading')}</h3>
                 <div className="flex flex-wrap gap-2">
-                  {job.status === 'FINISHED' && (
-                    <a className={buttonVariants({ variant: 'outline' })} href={`${API}/api/v1/jobs/${job.id}/download${pwQuery}`}>
+                  {job.status === 'FINISHED' && (password ? (
+                    <Button type="button" variant="outline" onClick={() => void downloadProtected(`/api/v1/jobs/${job.id}/download`, `${job.id}.md`)}>
+                      {t('portal.jobDetail.downloadMarkdown')}
+                    </Button>
+                  ) : (
+                    <a className={buttonVariants({ variant: 'outline' })} href={`${API}/api/v1/jobs/${job.id}/download`}>
                       {t('portal.jobDetail.downloadMarkdown')}
                     </a>
-                  )}
-                  {job.status === 'FINISHED' && isAdmin && (
-                    <a className={buttonVariants({ variant: 'outline' })} href={`${API}/api/v1/jobs/${job.id}/export.json${pwQuery}`}>
+                  ))}
+                  {job.status === 'FINISHED' && isAdmin && (password ? (
+                    <Button type="button" variant="outline" onClick={() => void downloadProtected(`/api/v1/jobs/${job.id}/export.json`, `${job.id}.json`)}>
+                      {t('portal.jobDetail.downloadJson')}<AdminBadge />
+                    </Button>
+                  ) : (
+                    <a className={buttonVariants({ variant: 'outline' })} href={`${API}/api/v1/jobs/${job.id}/export.json`}>
                       {t('portal.jobDetail.downloadJson')}<AdminBadge />
                     </a>
-                  )}
+                  ))}
                   {job.status === 'FINISHED' && isAdmin && (
                     <Button type="button" variant="outline" onClick={() => setWebhookOpen(true)}>
                       <Webhook className="h-4 w-4" aria-hidden="true" />
@@ -290,6 +320,7 @@ export function TechnicalDetailsButton({ jobId, className, extraActions, onJobCh
                   )}
                   {extraActions}
                 </div>
+                <ErrorNotice message={downloadError} />
               </section>
               {isAdmin && (
                 <details>

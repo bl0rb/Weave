@@ -12,7 +12,13 @@ import { Notice, PortalPage } from '@/components/portal/shared';
 import { RestartWithProfileDialog, TechnicalDetailsButton } from '@/components/portal/technical-details';
 import { Button, buttonVariants } from '@/components/ui/button';
 import type { JobArtifact } from '@/components/markdown/markdown-view';
-import { apiFetch, redirectIfSessionExpired, type QualityFinding, type QualityFindingKind } from '@/lib/api';
+import {
+  apiFetch,
+  documentPasswordHeaders,
+  redirectIfSessionExpired,
+  type QualityFinding,
+  type QualityFindingKind,
+} from '@/lib/api';
 import { API_BASE_URL } from '@/lib/api-base';
 import { useAuth } from '@/lib/auth-context';
 import { peekCached, setCached } from '@/lib/data-cache';
@@ -137,13 +143,13 @@ function JobDetails({ jobId, openEditOnLoad }: { jobId: string; openEditOnLoad: 
   // component was left; direct user actions pass the always-true default.
   const loadArtifacts = async (id: string, pw: string, isActive: () => boolean = () => true) => {
     try {
-      const url = new URL(`${API}/api/v1/jobs/${id}/artifacts`);
-      if (pw) {
-        url.searchParams.set('password', pw);
-      }
       // skipAuthRedirect: a 401 here means the document password, same as
       // the sibling /preview fetches -- never bounce to /login for it.
-      const resp = await apiFetch(url.toString(), { cache: 'no-store', skipAuthRedirect: true });
+      const resp = await apiFetch(`${API}/api/v1/jobs/${id}/artifacts`, {
+        cache: 'no-store',
+        headers: documentPasswordHeaders(pw),
+        skipAuthRedirect: true,
+      });
       if (!isActive()) {
         return;
       }
@@ -254,11 +260,11 @@ function JobDetails({ jobId, openEditOnLoad }: { jobId: string; openEditOnLoad: 
   };
 
   const loadMarkdownWithPassword = async () => {
-    const url = new URL(`${API}/api/v1/jobs/${jobId}/preview`);
-    if (password) {
-      url.searchParams.set('password', password);
-    }
-    const previewResp = await apiFetch(url.toString(), { cache: 'no-store', skipAuthRedirect: true });
+    const previewResp = await apiFetch(`${API}/api/v1/jobs/${jobId}/preview`, {
+      cache: 'no-store',
+      headers: documentPasswordHeaders(password),
+      skipAuthRedirect: true,
+    });
     if (previewResp.status === 401) {
       if (await redirectIfSessionExpired()) {
         return;
@@ -394,14 +400,10 @@ function JobDetails({ jobId, openEditOnLoad }: { jobId: string; openEditOnLoad: 
   const saveMarkdown = async () => {
     setIsSaving(true);
     setSaveMessage(null);
-    const url = new URL(`${API}/api/v1/jobs/${job.id}/save`);
-    if (password) {
-      url.searchParams.set('password', password);
-    }
     try {
-      const response = await apiFetch(url.toString(), {
+      const response = await apiFetch(`${API}/api/v1/jobs/${job.id}/save`, {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...documentPasswordHeaders(password) },
         body: JSON.stringify({ markdown: draftMarkdown }),
         skipAuthRedirect: true,
       });

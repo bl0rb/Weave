@@ -115,6 +115,22 @@ export function ChatApp() {
   // Guards against setting state from a turn the user has since abandoned
   // (switched bot / started a new one) while its request was in flight.
   const activeTurnRef = useRef<string | null>(null);
+  // Cancels the in-flight turn's stream request once it is abandoned or the
+  // component unmounts, so the generation does not keep running unseen.
+  const turnAbortRef = useRef<AbortController | null>(null);
+  // Bumped by everything that changes what the conversation view shows
+  // (abandoning a turn, starting a turn); a conversation load only applies
+  // its response if no such change happened while it was in flight.
+  const viewSeqRef = useRef(0);
+
+  function abandonActiveTurn() {
+    activeTurnRef.current = null;
+    turnAbortRef.current?.abort();
+    turnAbortRef.current = null;
+    viewSeqRef.current += 1;
+  }
+
+  useEffect(() => () => turnAbortRef.current?.abort(), []);
 
   // Re-fetches the rail's history list — called on mount and again after
   // anything that can change it (a turn creating/renaming a conversation,
@@ -123,6 +139,7 @@ export function ChatApp() {
     const result = await getJson<ConversationSummary[]>('/api/conversations');
     if (result.ok) {
       setConversations(result.data);
+      setConversationsError(null);
     } else {
       setConversationsError(result.error);
       if (result.error.kind === 'auth_expired') router.replace('/login');
@@ -211,7 +228,7 @@ export function ChatApp() {
   // the case this reset makes safe.
   function handleSelectBot(botId: string) {
     if (botId === selectedBotId) return;
-    activeTurnRef.current = null;
+    abandonActiveTurn();
     setSending(false);
     setSelectedBotId(botId);
     setSelectedEndpointId(null);
@@ -221,7 +238,7 @@ export function ChatApp() {
   }
 
   function handleNewConversation() {
-    activeTurnRef.current = null;
+    abandonActiveTurn();
     setSending(false);
     setConversationId(null);
     setMessages([]);
@@ -266,16 +283,18 @@ export function ChatApp() {
   );
 
   const runTurn = useCallback(
-    async (turnId: string, assistantId: string, body: ChatRequestBody) => {
+    async (turnId: string, assistantId: string, body: ChatRequestBody, signal: AbortSignal) => {
       let response: Response;
       try {
         response = await fetch('/api/chat/stream', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
+          signal,
         });
       } catch {
-        if (activeTurnRef.current !== turnId) return;
+        // Aborted on purpose (turn abandoned or unmounted): nothing to show.
+        if (activeTurnRef.current !== turnId || signal.aborted) return;
         // Could not even reach our own server — try the non-streaming
         // fallback once before giving up on this turn.
         await runFallback(turnId, assistantId, body);
@@ -375,7 +394,7 @@ export function ChatApp() {
         if (slowTimer) clearTimeout(slowTimer);
       }
 
-      if (activeTurnRef.current !== turnId) return;
+      if (activeTurnRef.current !== turnId || signal.aborted) return;
 
       if (outcome.status === 'done') {
         updateMessage(assistantId, (m) => ({ ...m, streaming: false }));
@@ -409,6 +428,9 @@ export function ChatApp() {
 
       const turnId = newId();
       activeTurnRef.current = turnId;
+      const controller = new AbortController();
+      turnAbortRef.current = controller;
+      viewSeqRef.current += 1;
 
       const userMsg = userMessage(trimmed);
       const assistantMsg = pendingAssistantMessage();
@@ -425,9 +447,11 @@ export function ChatApp() {
       });
 
       try {
-        await runTurn(turnId, assistantMsg.id, body);
+        await runTurn(turnId, assistantMsg.id, body, controller.signal);
       } catch (cause) {
-        if (activeTurnRef.current === turnId) {
+        // An abort (turn abandoned or unmounted) ends the stream read with
+        // an AbortError — that is not a failure of the turn.
+        if (activeTurnRef.current === turnId && !controller.signal.aborted) {
           updateMessage(assistantMsg.id, (m) => ({ ...m, streaming: false, error: errorForNetworkFailure(cause) }));
         }
       } finally {
@@ -473,10 +497,14 @@ export function ChatApp() {
   async function handleSelectConversation(id: string) {
     closeRail();
     if (id === conversationId) return;
-    activeTurnRef.current = null;
+    abandonActiveTurn();
     setSending(false);
+    const seq = viewSeqRef.current;
 
-    const result = await getJson<StoredConversation>(`/api/conversations/${id}`);
+    const result = await getJson<StoredConversation>(`/api/conversations/${encodeURIComponent(id)}`);
+    // A newer selection, new conversation, bot switch or turn happened
+    // while this load was in flight — its result is stale.
+    if (seq !== viewSeqRef.current) return;
     if (!result.ok) {
       if (result.error.kind === 'auth_expired') {
         router.replace('/login');
@@ -486,6 +514,7 @@ export function ChatApp() {
       return;
     }
 
+    setConversationsError(null);
     setSelectedBotId(result.data.bot_id);
     setConversationId(result.data.id);
     setMessages(result.data.messages.map(uiMessageFromStored));
@@ -509,9 +538,10 @@ export function ChatApp() {
       return;
     }
 
+    setConversationsError(null);
     setConversations((prev) => prev?.filter((c) => c.id !== id) ?? prev);
     if (id === conversationId) {
-      activeTurnRef.current = null;
+      abandonActiveTurn();
       setSending(false);
       setConversationId(null);
       setMessages([]);
@@ -532,7 +562,8 @@ export function ChatApp() {
       return;
     }
 
-    activeTurnRef.current = null;
+    setConversationsError(null);
+    abandonActiveTurn();
     setSending(false);
     setConversationId(null);
     setMessages([]);

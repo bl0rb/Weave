@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/auth/sso/callback/route';
 import { SESSION_COOKIE_NAME, SESSION_KIND_COOKIE_NAME } from '@/lib/session';
-import { SSO_PKCE_COOKIE_NAME } from '@/lib/sso-pkce';
+import { SSO_CONVERSATION_COOKIE_NAME, SSO_PKCE_COOKIE_NAME } from '@/lib/sso-pkce';
 
 const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 
@@ -82,6 +82,26 @@ describe('GET /api/auth/sso/callback', () => {
       expect(res.headers.get('location')).not.toContain(TOKEN);
     }
   );
+
+  it.each([
+    ['a valid conversation id', 'conv-1_A', 'http://localhost:3000/?conversation=conv-1_A'],
+    ['an invalid conversation id', 'x%2F%2Fevil.com', 'http://localhost:3000/'],
+  ])('after a login started with %s, redirects accordingly and clears that cookie', async (_label, cookieValue, location) => {
+    const expiresAt = new Date(Date.now() + 3600_000).toISOString();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ session_token: 'token', expires_at: expiresAt }), { status: 200 })),
+    );
+
+    const res = await GET(
+      new NextRequest('http://localhost/api/auth/sso/callback?code=some-code', {
+        headers: { cookie: `${SSO_PKCE_COOKIE_NAME}=${VERIFIER}; ${SSO_CONVERSATION_COOKIE_NAME}=${cookieValue}` },
+      }),
+    );
+
+    expect(res.headers.get('location')).toBe(location);
+    expect(res.headers.get('set-cookie') ?? '').toMatch(new RegExp(`${SSO_CONVERSATION_COOKIE_NAME}=;[^,]*Max-Age=0`, 'i'));
+  });
 
   it('redirects to /login?error=invalid_code when Weave-API rejects the code (unknown/expired/already used)', async () => {
     vi.stubGlobal(

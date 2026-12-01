@@ -15,6 +15,7 @@ import { formatBytes } from '@/components/dashboard/shared';
 import {
   type ImportRunCancelResponse,
   type ImportRunDetail,
+  canEditRun,
   importJobStatusChip,
   isRunActive,
   runScopeLabel,
@@ -22,8 +23,10 @@ import {
   runTitle,
 } from '@/lib/imports';
 import { useI18n } from '@/i18n/provider';
+import { useAuth } from '@/lib/auth-context';
 
 const POLL_INTERVAL_MS = 2500;
+const MAX_POLL_BACKOFF_MS = 30_000;
 
 type JobDetailForFolder = {
   processing_info?: {
@@ -36,6 +39,7 @@ type JobDetailForFolder = {
 
 export default function ImportRunPage() {
   const { t, locale } = useI18n();
+  const { user } = useAuth();
   const params = useParams<{ id: string }>();
   const runId = params.id;
 
@@ -49,18 +53,28 @@ export default function ImportRunPage() {
   const withdrawalPending = run?.missing_pages?.some(page => page.withdrawal_status === 'pending') ?? false;
 
   // Poll the run detail every 2.5 s while pending/running; the timeout chain
-  // ends on terminal status and is cleared on unmount.
+  // ends on terminal status and is cleared on unmount. Consecutive failures
+  // back off (doubling, capped at 30 s), and polling pauses while the tab is
+  // hidden and resumes when it becomes visible again.
   useEffect(() => {
     if (!runId) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let failures = 0;
+    let pausedWhileHidden = false;
 
     const tick = async () => {
+      timer = null;
+      if (document.visibilityState !== 'visible') {
+        pausedWhileHidden = true;
+        return;
+      }
       try {
         const detail = await apiJson<ImportRunDetail>(`/api/v1/import/runs/${runId}`, { cache: 'no-store' });
         if (cancelled) return;
         setRun(detail);
         setLoadError(null);
+        failures = 0;
         if (isRunActive(detail.status) || detail.missing_pages?.some(page => page.withdrawal_status === 'pending')) {
           timer = setTimeout(() => void tick(), POLL_INTERVAL_MS);
         }
@@ -71,14 +85,25 @@ export default function ImportRunPage() {
           return;
         }
         setLoadError(error instanceof ApiError ? error.detail : t('portal.importDetail.loadFailed'));
-        // Transient failure: keep polling so a recovering backend resumes updates.
-        timer = setTimeout(() => void tick(), POLL_INTERVAL_MS);
+        // Transient failure: keep polling (with backoff) so a recovering
+        // backend resumes updates.
+        failures += 1;
+        timer = setTimeout(() => void tick(), Math.min(POLL_INTERVAL_MS * 2 ** failures, MAX_POLL_BACKOFF_MS));
       }
     };
 
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible' && pausedWhileHidden && !cancelled) {
+        pausedWhileHidden = false;
+        void tick();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
     void tick();
     return () => {
       cancelled = true;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       if (timer !== null) clearTimeout(timer);
     };
   }, [runId, withdrawalPending, t]);
@@ -163,7 +188,7 @@ export default function ImportRunPage() {
       actions={<>
         {run.can_sync && <ImportSyncButton runId={run.id} />}
         <span className={`rounded px-2 py-1 text-[13px] ${runStatusChip[run.status]}`}>{run.status}</span>
-        {!active && run.can_edit !== false && (
+        {canEditRun(run, user?.id) && (
           <Link href={`/imports/new?from=${run.id}`} className={buttonVariants({ variant: 'outline' })}>
             <RotateCcw className="mr-2 h-4 w-4" /> {t('portal.importDetail.editRerun')}
           </Link>

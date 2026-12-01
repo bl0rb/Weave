@@ -10,6 +10,8 @@ vi.mock('@/lib/api', async importOriginal => ({
   apiJson: vi.fn(),
 }));
 vi.mock('next/navigation', () => ({ useRouter: () => ({ push: vi.fn() }) }));
+const auth = vi.hoisted(() => ({ user: { id: 'u1', role: 'contributor' } as { id: string; role: string } | null }));
+vi.mock('@/lib/auth-context', () => ({ useAuth: () => auth }));
 
 const api = vi.mocked(apiJson);
 const run = {
@@ -20,7 +22,7 @@ const run = {
   started_at: '2026-09-14T08:00:00Z', finished_at: '2026-09-14T08:01:00Z', owner: { id: 'u1', username: 'Ada' },
 };
 
-beforeEach(() => api.mockReset());
+beforeEach(() => { api.mockReset(); auth.user = { id: 'u1', role: 'contributor' }; });
 afterEach(cleanup);
 
 it('lists completed imports and links their editable configuration', async () => {
@@ -36,4 +38,13 @@ it('honors an explicit server denial for editing a completed import', async () =
   render(<ImportsPage />);
   await screen.findByRole('link', { name: 'Servicehandbuch' });
   expect(screen.queryByRole('link', { name: 'Import bearbeiten' })).toBeNull();
+});
+
+it('hides edit-and-rerun from an admin who does not own the run but keeps sync now', async () => {
+  auth.user = { id: 'admin-1', role: 'admin' };
+  api.mockResolvedValue({ items: [run] });
+  render(<ImportsPage />);
+  await screen.findByRole('link', { name: 'Servicehandbuch' });
+  expect(screen.queryByRole('link', { name: 'Import bearbeiten' })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Jetzt synchronisieren' })).toBeTruthy();
 });

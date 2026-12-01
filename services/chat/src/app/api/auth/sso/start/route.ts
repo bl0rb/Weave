@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { buildSsoLoginUrl, buildWeaveLoginUrl, isSsoLoginEnabled, isWeaveLoginEnabled } from '@/lib/sso';
-import { codeChallengeFor, createCodeVerifier, setPkceCookie } from '@/lib/sso-pkce';
+import { CONVERSATION_PARAM, safeConversationId } from '@/lib/conversation-link';
+import { codeChallengeFor, createCodeVerifier, setPkceCookie, setSsoConversationCookie } from '@/lib/sso-pkce';
 
 // A fresh random verifier and cookie on every request — never cacheable.
 export const dynamic = 'force-dynamic';
@@ -38,5 +39,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
   const response = NextResponse.redirect(target);
   setPkceCookie(request, response, verifier);
+  setSsoConversationCookie(
+    request,
+    response,
+    safeConversationId(request.nextUrl.searchParams.get(CONVERSATION_PARAM)),
+  );
   return response;
 }

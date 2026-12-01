@@ -8,7 +8,8 @@ import { useVisiblePolling } from '@/lib/data-cache';
 const auth = vi.hoisted(() => ({ user: { role: 'admin' as 'admin' | 'user' } }));
 const push = vi.fn();
 const refresh = vi.fn();
-vi.mock('next/navigation', () => ({ useRouter: () => ({ push, refresh }), usePathname: () => '/reviews' }));
+const replace = vi.fn();
+vi.mock('next/navigation', () => ({ useRouter: () => ({ push, refresh, replace }), usePathname: () => '/reviews' }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiFetch: vi.fn(), apiJson: vi.fn() }));
 vi.mock('@/lib/data-cache', () => ({ useVisiblePolling: vi.fn() }));
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => auth }));
@@ -37,6 +38,7 @@ beforeEach(() => {
   fetcher.mockReset();
   fetcher.mockResolvedValue({ ok: true, blob: async () => new Blob(['{}'], { type: 'application/json' }) } as Response);
   push.mockReset();
+  replace.mockReset();
   refresh.mockReset();
   vi.mocked(useVisiblePolling).mockClear();
   mockDocument();
@@ -101,7 +103,8 @@ it('deletes an unreleased document only after danger confirmation', async () => 
 
   fireEvent.click(screen.getByRole('button', { name: 'Dokument löschen' }));
   await waitFor(() => expect(fetcher).toHaveBeenCalledWith('/api/v1/jobs/doc', { method: 'DELETE' }));
-  expect(push).toHaveBeenCalledWith('/reviews');
+  expect(replace).toHaveBeenCalledWith('/reviews');
+  expect(push).not.toHaveBeenCalled();
 });
 it('explains the quality grade with its signals and thresholds', async () => {
   render(<ReviewDocument id="doc" />);

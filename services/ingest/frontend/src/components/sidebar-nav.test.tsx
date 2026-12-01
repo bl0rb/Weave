@@ -9,13 +9,15 @@ import { SidebarNav } from './sidebar-nav';
 
 const auth = vi.hoisted(() => ({ user: { username: 'ada', role: 'user' as 'user' | 'admin' }, logout: vi.fn() }));
 const navigation = vi.hoisted(() => ({ push: vi.fn(), refresh: vi.fn() }));
-vi.mock('next/navigation', () => ({ useRouter: () => navigation, usePathname: () => '/' }));
+const route = vi.hoisted(() => ({ pathname: '/' }));
+vi.mock('next/navigation', () => ({ useRouter: () => navigation, usePathname: () => route.pathname }));
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => auth }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn().mockResolvedValue({ items: [], total: 0 }) }));
 
 afterEach(() => {
   cleanup();
   auth.user.role = 'user';
+  route.pathname = '/';
   vi.mocked(apiJson).mockReset();
   vi.mocked(apiJson).mockResolvedValue({ items: [], total: 0 });
 });
@@ -46,10 +48,15 @@ it('renders English labels when the locale is English', async () => {
   expect(screen.getAllByText('Connections')).toHaveLength(1);
 });
 
+const SUMMARY = '/api/v1/portal/sidebar-summary';
+const summary = (values: Partial<Record<'review_documents' | 'review_tasks_open' | 'changes_unread' | 'active_work', number>> = {}) => (
+  { review_documents: 0, review_tasks_open: 0, changes_unread: 0, active_work: 0, ...values }
+);
+
 function mockApi(writableSpaces: number, openTasks: () => number) {
   vi.mocked(apiJson).mockImplementation(async (path) => {
     if (path === '/api/v1/collections') return { items: Array.from({ length: writableSpaces }, (_, i) => ({ collection_id: `c${i}`, can_upload: true, can_manage: false })) };
-    if (path === '/api/v1/portal/review-tasks/count') return { open: openTasks(), by_kind: {} };
+    if (path === SUMMARY) return summary({ review_tasks_open: openTasks() });
     return { items: [], total: 0 };
   });
 }
@@ -84,15 +91,41 @@ it('hides Prüfaufgaben from readers and never loads their count', async () => {
   mockApi(0, () => 5);
   render(<SidebarNav open={false} onOpenChange={() => {}} />);
   await waitFor(() => expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === '/api/v1/collections')).toBe(true));
+  await waitFor(() => expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === SUMMARY)).toBe(true));
   expect(screen.queryByRole('link', { name: /Prüfaufgaben/ })).toBeNull();
+  expect(screen.queryByText('5')).toBeNull();
   expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === '/api/v1/portal/review-tasks/count')).toBe(false);
+});
+
+it('loads every badge and the activity flag with one summary request, without redirecting to login', async () => {
+  window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
+  auth.user.role = 'admin';
+  vi.mocked(apiJson).mockImplementation(async (path) => (path === SUMMARY ? summary({ review_documents: 7, review_tasks_open: 2, changes_unread: 3 }) : { items: [], total: 0 }));
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  await waitFor(() => expect(screen.getByRole('link', { name: /Dokumente/ }).textContent).toContain('7'));
+  expect(screen.getByRole('link', { name: /Prüfaufgaben/ }).textContent).toContain('2');
+  expect(screen.getByRole('link', { name: /Änderungen/ }).textContent).toContain('3');
+  const paths = vi.mocked(apiJson).mock.calls.map(call => String(call[0]));
+  expect(paths.filter(path => path === SUMMARY)).toHaveLength(1);
+  expect(paths.some(path => path.startsWith('/api/v1/portal/documents') || path.startsWith('/api/v1/search') || path.startsWith('/api/v1/import/runs') || path.endsWith('/count'))).toBe(false);
+  expect(vi.mocked(apiJson).mock.calls.find(call => call[0] === SUMMARY)?.[1]).toMatchObject({ skipAuthRedirect: true });
+});
+
+it('highlights Verbindungen on import and new-source pages', async () => {
+  window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
+  for (const pathname of ['/imports/run-1', '/imports/new', '/sources/new']) {
+    route.pathname = pathname;
+    render(<SidebarNav open={false} onOpenChange={() => {}} />);
+    expect((await screen.findByRole('link', { name: 'Verbindungen' })).getAttribute('aria-current')).toBe('page');
+    cleanup();
+  }
 });
 
 it('shows Änderungen to everybody with the unread badge, refreshed when the feed marks notifications read', async () => {
   window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
   let unread = 3;
   vi.mocked(apiJson).mockImplementation(async (path) => {
-    if (path === '/api/v1/portal/changes/count') return { unread };
+    if (path === SUMMARY) return summary({ changes_unread: unread });
     return { items: [], total: 0 };
   });
   render(<SidebarNav open={false} onOpenChange={() => {}} />);
@@ -107,11 +140,11 @@ it('shows Änderungen to everybody with the unread badge, refreshed when the fee
 it('hides the Änderungen badge when the count cannot be loaded', async () => {
   window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
   vi.mocked(apiJson).mockImplementation(async (path) => {
-    if (path === '/api/v1/portal/changes/count') throw new Error('offline');
+    if (path === SUMMARY) throw new Error('offline');
     return { items: [], total: 0 };
   });
   render(<SidebarNav open={false} onOpenChange={() => {}} />);
   const link = await screen.findByRole('link', { name: /Änderungen/ });
-  await waitFor(() => expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === '/api/v1/portal/changes/count')).toBe(true));
+  await waitFor(() => expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === SUMMARY)).toBe(true));
   expect(link.textContent).toBe('Änderungen');
 });

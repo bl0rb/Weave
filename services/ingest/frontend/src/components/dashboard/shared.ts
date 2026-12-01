@@ -1,3 +1,4 @@
+import { loginUrl } from '@/lib/api';
 import { API_BASE_URL } from '@/lib/api-base';
 import { DEFAULT_LOCALE, type Locale } from '@/i18n/config';
 import { translate } from '@/i18n/messages';
@@ -170,7 +171,7 @@ export function sendFormDataWithProgress(
         return;
       }
       if (xhr.status === 401 && typeof window !== 'undefined') {
-        window.location.assign('/login');
+        window.location.assign(loginUrl());
       }
       const detail =
         body && typeof body === 'object' && typeof (body as Record<string, unknown>).detail === 'string'
