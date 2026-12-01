@@ -112,7 +112,7 @@ def test_chat_sends_the_real_internal_chat_request_shape(db_session, runtime):
         'bot_id': 'legal-support',
         'message': 'Hallo!',
         'history': [],
-        'user': {'id': str(user.id), 'team': 'legal', 'teams': ['legal'], 'is_admin': False, 'chat_channel': True},
+        'user': {'id': str(user.id), 'team': 'legal', 'teams': ['legal'], 'is_admin': False},
     }
 
 
@@ -141,7 +141,7 @@ def test_chat_forwards_a_collections_filter_in_the_real_request_body(db_session,
         'bot_id': 'legal-support',
         'message': 'Hallo!',
         'history': [],
-        'user': {'id': str(user.id), 'team': 'legal', 'teams': ['legal'], 'is_admin': False, 'chat_channel': True},
+        'user': {'id': str(user.id), 'team': 'legal', 'teams': ['legal'], 'is_admin': False},
         'collections': ['legal-internal'],
     }
 

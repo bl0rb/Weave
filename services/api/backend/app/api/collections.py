@@ -11,8 +11,9 @@ to ask for a DIFFERENT team's readable collections; this route answers
 "what can I read", never "what can team X read".
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
+from app.core.auth import authenticated_by_session
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import User
 from app.services.ingest_identity import ingest_subject
@@ -22,12 +23,14 @@ router = APIRouter(prefix='/v1', tags=['collections'])
 
 
 @router.get('/collections')
-def get_collections(user: User = Depends(enforce_rate_limit)) -> list:
+def get_collections(request: Request, user: User = Depends(enforce_rate_limit)) -> list:
     try:
         # The chat's own space picker: lists "Nur im Chat" spaces too (names
-        # only; their content stays out of /v1/search, see search.py).
+        # only), but only for the browser session -- never for an API token.
         return list_collections(
-            team=user.effective_teams, user=ingest_subject(user.oidc_subject), include_chat_only=True
+            team=user.effective_teams,
+            user=ingest_subject(user.oidc_subject),
+            include_chat_only=authenticated_by_session(request),
         )
     except RetrievalClientError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc

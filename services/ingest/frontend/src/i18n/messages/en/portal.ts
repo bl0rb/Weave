@@ -1673,6 +1673,6 @@ export const portal: Record<keyof typeof de, string> = {
   'spaces.memoryCardsLabel': 'Knowledge cards',
   'spaces.memoryCardsHint': 'When on, Weave condenses the released documents of this space into short question-and-answer cards. They help the chat find the right documents faster. Requires the knowledge memory to run in LLM mode.',
   'spaces.chatOnlyLabel': 'Chat only',
-  'spaces.chatOnlyHint': 'When on, only the Weave chat answers from this space. The search API, the OpenAI-compatible API, MCP and the tool REST API never see it, not even with the token of a person who has access or a technical identity. Meant for internal content that external service providers must not receive.',
+  'spaces.chatOnlyHint': 'When on, only the Weave chat, signed in through the browser, answers from this space. The search API, the OpenAI-compatible API, MCP, the tool REST API, the Ingest API and webhooks never see it, not even with the API token of a person who has access or a technical identity (admin tokens excepted). Meant for internal content that external service providers must not receive.',
   'spaces.reviewDueLink': 'Due reviews',
 };

@@ -21,8 +21,9 @@ import uuid
 from urllib.parse import quote
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
+from app.core.auth import authenticated_by_session
 from app.core.config import settings
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import User
@@ -78,7 +79,7 @@ def _client() -> httpx.Client:
     return httpx.Client(base_url=settings.ingest_api_url.rstrip('/'), headers=headers, timeout=timeout)
 
 
-def _require_read_access(release_id: str, user: User) -> str:
+def _require_read_access(release_id: str, user: User, *, include_chat_only: bool) -> str:
     """The canonical release id, once the caller may read its space --
     else the same 404 as a missing artifact (no hint the release exists)."""
     not_found = HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Artifact not found')
@@ -90,8 +91,10 @@ def _require_read_access(release_id: str, user: User) -> str:
         slug = release_collection(release_id)
         if slug is None:
             raise not_found
+        # Chat citations may come from a "Nur im Chat" space -- readable
+        # only in the browser chat session, never with an API token.
         readable = list_collections(
-            team=user.effective_teams, user=ingest_subject(user.oidc_subject), include_chat_only=True
+            team=user.effective_teams, user=ingest_subject(user.oidc_subject), include_chat_only=include_chat_only
         )
     except RetrievalClientError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
@@ -101,12 +104,14 @@ def _require_read_access(release_id: str, user: User) -> str:
 
 
 @router.get('/releases/{release_id}/artifacts/{filename}')
-def get_release_artifact(release_id: str, filename: str, user: User = Depends(enforce_rate_limit)) -> Response:
+def get_release_artifact(
+    release_id: str, filename: str, request: Request, user: User = Depends(enforce_rate_limit)
+) -> Response:
     if not settings.ingest_api_url:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Ingest is not configured')
     if not _valid_filename(filename):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Artifact not found')
-    release_id = _require_read_access(release_id, user)
+    release_id = _require_read_access(release_id, user, include_chat_only=authenticated_by_session(request))
 
     path = f'/api/v1/portal/releases/{release_id}/artifacts/{quote(filename, safe="")}'
     try:

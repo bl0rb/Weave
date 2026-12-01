@@ -404,6 +404,66 @@ def test_collection_chat_only_switch_is_owner_only_and_defaults_off():
     assert listed[enabled.json()['collection_id']]['chat_only'] is True
 
 
+def test_api_tokens_never_reach_chat_only_spaces():
+    """"Nur im Chat" also closes the Ingest portal API: the same owner who
+    sees the space and its document in the browser gets neither through a
+    personal API token (an external service provider holding it included)
+    -- no listing, no space, no document, no download. An admin token keeps
+    full control (admins can switch the flag anyway)."""
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    owner = _user('chatonly-api-owner')
+    admin = _user('chatonly-api-admin', role=UserRole.ADMIN)
+    owner_client = login_as(owner.username)
+    internal = _create(owner_client, f'Intern {uuid.uuid4().hex[:6]}', chat_only=True).json()
+    handbook = _create(owner_client, f'Handbuch {uuid.uuid4().hex[:6]}').json()
+    db = TestingSessionLocal()
+    try:
+        jobs = {}
+        for name, space in (('intern', internal), ('handbuch', handbook)):
+            job = Job(
+                original_filename=f'{name}.pdf', upload_path=f'/tmp/{name}.pdf', owner_id=owner.id,
+                status=JobStatus.FINISHED, result_markdown=f'# {name}',
+                processing_info={'settings': {'collection_id': space['collection_id']}},
+            )
+            db.add(job)
+            db.flush()
+            jobs[name] = job.id
+        db.commit()
+    finally:
+        db.close()
+
+    def bearer(client):
+        token = client.post('/api/v1/auth/tokens', json={'name': 'dienstleister'}).json()['token']
+        return TestClient(app), {'Authorization': f'Bearer {token}'}
+
+    # Browser session: everything, as before.
+    listed = {item['collection_id'] for item in owner_client.get('/api/v1/collections').json()['items']}
+    assert {internal['collection_id'], handbook['collection_id']} <= listed
+    assert owner_client.get(f"/api/v1/jobs/{jobs['intern']}").status_code == 200
+
+    api, headers = bearer(owner_client)
+    listed = {item['collection_id'] for item in api.get('/api/v1/collections', headers=headers).json()['items']}
+    assert handbook['collection_id'] in listed
+    assert internal['collection_id'] not in listed
+    assert api.get(f"/api/v1/collections/{internal['collection_id']}", headers=headers).status_code in (403, 404)
+    job_ids = {item['id'] for item in api.get('/api/v1/jobs', headers=headers).json()['items']}
+    assert jobs['handbuch'] in job_ids and jobs['intern'] not in job_ids
+    assert api.get(f"/api/v1/jobs/{jobs['intern']}", headers=headers).status_code == 404
+    assert api.get(f"/api/v1/jobs/{jobs['intern']}/download", headers=headers).status_code == 404
+    assert api.get(f"/api/v1/portal/documents/{jobs['intern']}", headers=headers).status_code == 404
+    portal_ids = {item['id'] for item in api.get('/api/v1/portal/documents', headers=headers).json()['items']}
+    assert jobs['intern'] not in portal_ids
+    assert api.get(
+        f"/api/v1/portal/collections/{internal['collection_id']}/markdown.zip", headers=headers
+    ).status_code in (403, 404)
+    assert api.get(f"/api/v1/jobs/{jobs['handbuch']}", headers=headers).status_code == 200
+
+    admin_api, admin_headers = bearer(login_as(admin.username))
+    assert admin_api.get(f"/api/v1/jobs/{jobs['intern']}", headers=admin_headers).status_code == 200
+
+
 def test_collection_memory_cards_switch_is_owner_only_and_defaults_off():
     """`memory_cards_enabled` (Knowledge's question/answer cards per space):
     off by default, settable on create, PATCH only applies it when sent and

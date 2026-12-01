@@ -18,9 +18,10 @@ whether a document exists. Weave-Retrieval unreachable (or failing) is 502.
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import ValidationError
 
+from app.core.auth import authenticated_by_session
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import User
 from app.schemas.sources import PassageResponse
@@ -39,6 +40,7 @@ _MAX_CHUNK_ID = 2**63 - 1
 def get_passage(
     document_id: str,
     chunk_id: str,
+    request: Request,
     context: int = Query(default=1, ge=0, le=3),
     user: User = Depends(enforce_rate_limit),
 ) -> PassageResponse:
@@ -55,8 +57,11 @@ def get_passage(
     try:
         readable = [
             entry['slug']
-            # A chat citation may come from a "Nur im Chat" space.
-            for entry in list_collections(team=teams, user=ingest_subject(user.oidc_subject), include_chat_only=True)
+            # A chat citation may come from a "Nur im Chat" space -- readable
+            # only in the browser chat session, never with an API token.
+            for entry in list_collections(
+                team=teams, user=ingest_subject(user.oidc_subject), include_chat_only=authenticated_by_session(request)
+            )
             if isinstance(entry, dict) and isinstance(entry.get('slug'), str)
         ]
         body = passage(

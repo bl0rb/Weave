@@ -36,10 +36,11 @@ import json
 import logging
 from collections.abc import Iterator
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.core.auth import authenticated_by_session
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageRole, User
@@ -91,6 +92,7 @@ def _queue_unanswered_signal(
 def chat(
     body: ChatRequest,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> ChatResponse:
@@ -109,7 +111,8 @@ def chat(
 
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
-    runtime_user = runtime_client.runtime_user(user, chat_channel=True)
+    # "Nur im Chat" spaces only for the browser chat session, never for an API token.
+    runtime_user = runtime_client.runtime_user(user, chat_channel=authenticated_by_session(request))
     _release_db_connection(db)
 
     try:
@@ -302,6 +305,7 @@ def _stream_and_persist(
 def chat_stream(
     body: ChatRequest,
     background_tasks: BackgroundTasks,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> StreamingResponse:
@@ -345,7 +349,8 @@ def chat_stream(
     )
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
-    runtime_user = runtime_client.runtime_user(user, chat_channel=True)
+    # "Nur im Chat" spaces only for the browser chat session, never for an API token.
+    runtime_user = runtime_client.runtime_user(user, chat_channel=authenticated_by_session(request))
     # Also covers the whole stream: `_stream_and_persist` touches the
     # session again only once `done` arrives.
     _release_db_connection(db)

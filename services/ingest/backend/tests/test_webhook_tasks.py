@@ -819,6 +819,32 @@ def test_dispatch_job_event_delivers_only_to_configured_connection(db_session) -
     assert deliveries[0].status == 'pending'
 
 
+def test_dispatch_job_event_never_leaves_a_chat_only_space(db_session) -> None:
+    """"Nur im Chat": a webhook always goes to an outside system, so a job in
+    such a space creates no delivery -- even with a configured connection
+    and an owner who is the space's owner. The same check also guards the
+    send step (_recipient_allowed) and the review-due fan-out."""
+    db = db_session
+    user = create_test_user(username='webhook_chat_only', email='webhook_chat_only@example.com')
+    connection = _make_connection(db, user.id, events=('job.finished', 'document.review_due'))
+    space = add_legacy_collection(db, owner_id=user.id, slug='intern-webhook', name='Intern', chat_only=True)
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+    job.processing_info = {'settings': {**job.processing_info['settings'], 'collection_id': space.id}}
+    db.commit()
+
+    with patch.object(webhook_tasks.celery_app, 'send_task') as mock_send_task:
+        webhook_tasks.dispatch_job_event(db, job, 'job.finished')
+        assert webhook_tasks.dispatch_review_due_event(db, job, space) == 0
+
+    mock_send_task.assert_not_called()
+    assert db.query(WebhookDelivery).filter(WebhookDelivery.owner_id == user.id).count() == 0
+    assert webhook_tasks._recipient_allowed(db, user.id, job) is False
+
+    space.chat_only = False
+    db.commit()
+    assert webhook_tasks._recipient_allowed(db, user.id, job) is True
+
+
 def test_dispatch_job_event_document_processed_delivers_when_configured(db_session) -> None:
     """document.processed is dispatched through the exact same
     dispatch_job_event call as job.finished/job.failed (just a different
