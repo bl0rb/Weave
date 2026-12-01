@@ -107,7 +107,7 @@ def test_passage_proxies_with_the_callers_scope_and_passes_the_response_through(
     assert body['chunks'][2]['heading_path'] == []
     assert body['source_url'] == 'https://wiki.example/reisen'
 
-    assert fake.gets == [('/api/v1/collections', {'teams': ['Personal']})]
+    assert fake.gets == [('/api/v1/collections', {'teams': ['Personal'], 'include_chat_only': 'true'})]
     assert fake.posts == [
         (
             '/api/v1/passage',

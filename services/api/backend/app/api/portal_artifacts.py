@@ -90,7 +90,9 @@ def _require_read_access(release_id: str, user: User) -> str:
         slug = release_collection(release_id)
         if slug is None:
             raise not_found
-        readable = list_collections(team=user.effective_teams, user=ingest_subject(user.oidc_subject))
+        readable = list_collections(
+            team=user.effective_teams, user=ingest_subject(user.oidc_subject), include_chat_only=True
+        )
     except RetrievalClientError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
     if slug not in {collection.get('slug') for collection in readable if isinstance(collection, dict)}:

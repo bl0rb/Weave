@@ -39,6 +39,11 @@ class ChatUser(BaseModel):
     # Weave-Ingest administrators may use every bot (ADR 0008), like they
     # may manage every knowledge space. Propagated by the gateway.
     is_admin: bool = False
+    # Whether this turn comes from the Weave chat itself (Weave-API's
+    # /v1/chat routes) -- only then are "Nur im Chat" knowledge spaces
+    # readable. Default False (fail closed): the OpenAI-compatible API and
+    # any other caller never see them.
+    chat_channel: bool = False
 
     @property
     def effective_teams(self) -> list[str]:

@@ -56,6 +56,8 @@ class CollectionCreateRequest(BaseModel):
     review_interval_days: int | None = Field(default=None, ge=1, le=3650)
     # Knowledge question/answer cards for this space (default off).
     memory_cards_enabled: bool = False
+    # "Nur im Chat": hidden from search API, OpenAI API, MCP and tool REST.
+    chat_only: bool = False
 
 
 class CollectionUpdateRequest(BaseModel):
@@ -78,6 +80,7 @@ class CollectionUpdateRequest(BaseModel):
     grants: list[CollectionGrantInput] | None = None
     review_interval_days: int | None = Field(default=None, ge=1, le=3650)
     memory_cards_enabled: bool | None = None
+    chat_only: bool | None = None
 
 
 class CollectionGrantResponse(BaseModel):
@@ -120,6 +123,7 @@ class CollectionResponse(BaseModel):
     job_ids: list[str] = Field(default_factory=list)
     review_interval_days: int | None = None
     memory_cards_enabled: bool = False
+    chat_only: bool = False
 
 
 class CollectionListResponse(BaseModel):
@@ -141,6 +145,9 @@ class CollectionRegistryEntry(BaseModel):
     # Per-space switch for Knowledge's question/answer cards; a consumer
     # treats a missing field as False (fail closed).
     memory_cards_enabled: bool = False
+    # "Nur im Chat"; Weave-Retrieval leaves such spaces out of every
+    # collections lookup except the chat's own (include_chat_only).
+    chat_only: bool = False
 
 
 class CollectionRegistryResponse(BaseModel):

@@ -140,6 +140,9 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
   // Knowledge cards switch; only sent when changed.
   const initialMemoryCards = Boolean(space.memory_cards_enabled);
   const [memoryCards, setMemoryCards] = useState(initialMemoryCards);
+  // "Nur im Chat" switch; only sent when changed.
+  const initialChatOnly = Boolean(space.chat_only);
+  const [chatOnly, setChatOnly] = useState(initialChatOnly);
   const [teams, setTeams] = useState<DirectoryTeam[]>(space.responsible_team ? [{ ...space.responsible_team, member_count: 0 }] : []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -160,6 +163,7 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
           name: name.trim(), description: purpose.trim(), responsible_team_id: responsibleTeam,
           ...(reviewInterval.trim() !== initialInterval ? { review_interval_days: intervalValue } : {}),
           ...(memoryCards !== initialMemoryCards ? { memory_cards_enabled: memoryCards } : {}),
+          ...(chatOnly !== initialChatOnly ? { chat_only: chatOnly } : {}),
         }), method: 'PATCH',
       });
       await onSaved();
@@ -178,6 +182,8 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
       <p id="space-review-interval-hint" className={`-mt-2 text-xs ${intervalValid ? 'text-[var(--muted)]' : 'text-[var(--err)]'}`}>{intervalValid ? t('portal.spaces.reviewIntervalHint') : t('portal.spaces.reviewIntervalInvalid')}</p>
       <label className="flex items-start gap-2 text-sm font-medium text-slate-700"><input type="checkbox" className="mt-1" checked={memoryCards} aria-describedby="space-memory-cards-hint" onChange={event => setMemoryCards(event.target.checked)} />{t('portal.spaces.memoryCardsLabel')}</label>
       <p id="space-memory-cards-hint" className="-mt-2 text-xs text-[var(--muted)]">{t('portal.spaces.memoryCardsHint')}</p>
+      <label className="flex items-start gap-2 text-sm font-medium text-slate-700"><input type="checkbox" className="mt-1" checked={chatOnly} aria-describedby="space-chat-only-hint" onChange={event => setChatOnly(event.target.checked)} />{t('portal.spaces.chatOnlyLabel')}</label>
+      <p id="space-chat-only-hint" className="-mt-2 text-xs text-[var(--muted)]">{t('portal.spaces.chatOnlyHint')}</p>
       <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button><Button type="submit" disabled={saving || !name.trim() || !purpose.trim() || !intervalValid}>{saving ? t('portal.access.dialog.saving') : t('common.save')}</Button></div>
     </form>
   </Modal>;

@@ -109,7 +109,7 @@ def chat(
 
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
-    runtime_user = runtime_client.runtime_user(user)
+    runtime_user = runtime_client.runtime_user(user, chat_channel=True)
     _release_db_connection(db)
 
     try:
@@ -345,7 +345,7 @@ def chat_stream(
     )
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
-    runtime_user = runtime_client.runtime_user(user)
+    runtime_user = runtime_client.runtime_user(user, chat_channel=True)
     # Also covers the whole stream: `_stream_and_persist` touches the
     # session again only once `done` arrives.
     _release_db_connection(db)

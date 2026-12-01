@@ -1015,6 +1015,11 @@ class Collection(Base):
     # Per-space switch for Knowledge's question/answer cards ("Wissenskarten",
     # ADR 0009); default off. Carried to Knowledge via the registry sync.
     memory_cards_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
+    # "Nur im Chat": answered only in the Weave chat (and by agents the chat
+    # delegates to), never via the search API, OpenAI API, MCP or tool REST
+    # -- enforced by Weave-Retrieval's collections lookup and the technical
+    # identity introspection. Carried to Knowledge via the registry sync.
+    chat_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc)

@@ -482,6 +482,35 @@ def test_sync_mirrors_memory_cards_enabled_and_defaults_to_off(monkeypatch):
         db.close()
 
 
+def test_sync_mirrors_chat_only_and_defaults_to_off(monkeypatch):
+    """"Nur im Chat" is copied as given; a missing or non-boolean value is
+    off, and switching it back off in the registry clears it here too."""
+    monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
+    payload = [{'slug': 'intern', 'chat_only': True}, {'slug': 'alt'}, {'slug': 'kaputt', 'chat_only': 'ja'}]
+    with patch('app.services.collection_sync.httpx.get', return_value=_FakeResponse(200, payload)):
+        db = _db()
+        try:
+            sync_collections(db)
+        finally:
+            db.close()
+
+    db = _db()
+    try:
+        assert {c.slug: c.chat_only for c in db.query(Collection).all()} == {
+            'intern': True, 'alt': False, 'kaputt': False,
+        }
+    finally:
+        db.close()
+
+    with patch('app.services.collection_sync.httpx.get', return_value=_FakeResponse(200, [{'slug': 'intern'}])):
+        db = _db()
+        try:
+            sync_collections(db)
+            assert db.get(Collection, 'intern').chat_only is False
+        finally:
+            db.close()
+
+
 def test_sync_switching_cards_off_deletes_them_and_on_marks_the_space(monkeypatch):
     import uuid
 

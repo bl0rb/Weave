@@ -67,7 +67,9 @@ def _client() -> httpx.Client:
     return httpx.Client(base_url=settings.retrieval_base_url, headers=headers, timeout=timeout)
 
 
-def list_collections(*, team: str | list[str] | None, user: str | None = None, explicit: bool = False) -> list:
+def list_collections(
+    *, team: str | list[str] | None, user: str | None = None, explicit: bool = False, include_chat_only: bool = False
+) -> list:
     """GET /api/v1/collections?team=<team>&user=<user> -- the collections
     `team` (and, when given, the individually-shared-with `user`) may read,
     verbatim from Weave-Retrieval (that service's own `CollectionOut`:
@@ -84,7 +86,11 @@ def list_collections(*, team: str | list[str] | None, user: str | None = None, e
 
     `explicit=True` asks for only the collections a grant actually names
     the caller in (public ones without such a grant left out) -- see
-    `has_explicit_collection_access` below."""
+    `has_explicit_collection_access` below.
+
+    "Nur im Chat" spaces come back only with `include_chat_only=True`, which
+    only the chat's own surfaces pass (its space list, cited passages and
+    images, the access gate) -- never POST /v1/search."""
     params = {'teams': team} if isinstance(team, list) else ({'team': team} if team is not None else None)
     if user is not None:
         params = dict(params) if params is not None else {}
@@ -92,6 +98,9 @@ def list_collections(*, team: str | list[str] | None, user: str | None = None, e
     if explicit:
         params = dict(params) if params is not None else {}
         params['explicit'] = 'true'
+    if include_chat_only:
+        params = dict(params) if params is not None else {}
+        params['include_chat_only'] = 'true'
 
     try:
         with _client() as client:
@@ -115,7 +124,7 @@ def has_explicit_collection_access(*, team: str | list[str] | None, user: str | 
     name -- a person grant on `user` or a team grant on one of `team`.
     Public spaces alone do not count. Raises `RetrievalClientError` like
     `list_collections` when Weave-Retrieval cannot answer."""
-    return bool(list_collections(team=team, user=user, explicit=True))
+    return bool(list_collections(team=team, user=user, explicit=True, include_chat_only=True))
 
 
 def release_collection(release_id: str) -> str | None:

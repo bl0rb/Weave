@@ -24,6 +24,10 @@ router = APIRouter(prefix='/v1', tags=['collections'])
 @router.get('/collections')
 def get_collections(user: User = Depends(enforce_rate_limit)) -> list:
     try:
-        return list_collections(team=user.effective_teams, user=ingest_subject(user.oidc_subject))
+        # The chat's own space picker: lists "Nur im Chat" spaces too (names
+        # only; their content stays out of /v1/search, see search.py).
+        return list_collections(
+            team=user.effective_teams, user=ingest_subject(user.oidc_subject), include_chat_only=True
+        )
     except RetrievalClientError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc

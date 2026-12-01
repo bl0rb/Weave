@@ -290,10 +290,18 @@ def introspect_technical_identity(
         identity.last_used_at = now
         db.commit()
 
+    # A technical identity is always an external caller (MCP/REST), so a
+    # "Nur im Chat" space is never part of its scope -- even when an admin
+    # assigned it, or flagged the space only after the assignment.
+    granted = list(identity.allowed_collections or [])
+    chat_only = set(db.scalars(
+        select(Collection.slug).where(Collection.slug.in_(granted), Collection.chat_only.is_(True))
+    ).all()) if granted else set()
+
     return TechnicalIdentityIntrospectionResponse(
         active=True,
         identity_id=identity.id,
         name=identity.name,
-        allowed_collections=list(identity.allowed_collections or []),
+        allowed_collections=[slug for slug in granted if slug not in chat_only],
         expires_at=identity.expires_at,
     )

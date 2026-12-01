@@ -171,10 +171,15 @@ def _post(path: str, json_body: dict, *, read_timeout: float | None = None) -> d
     return _parse_json(response, description=description)
 
 
-def runtime_user(user) -> dict:
+def runtime_user(user, *, chat_channel: bool = False) -> dict:
     """The caller identity Weave-Runtime checks bot permissions and
-    readable collections against (`ChatUser` there)."""
+    readable collections against (`ChatUser` there). `chat_channel=True`
+    only from the chat's own routes (POST /v1/chat, /v1/chat/stream): it
+    lets that turn read "Nur im Chat" spaces, which the OpenAI-compatible
+    API and every other route never may."""
     payload = {'id': str(user.id), 'team': user.team, 'teams': user.effective_teams, 'is_admin': user.is_admin}
+    if chat_channel:
+        payload['chat_channel'] = True
     subject = ingest_subject(user.oidc_subject)
     if subject is not None:
         payload['subject'] = subject

@@ -15,6 +15,9 @@ class CollectionOut(BaseModel):
     # can read for a DIFFERENT reason (team or user membership), only for
     # whether reading it required membership at all.
     public: bool
+    # "Nur im Chat": only ever `True` for a caller that asked with
+    # `include_chat_only=true` -- everyone else never receives such a row.
+    chat_only: bool = False
 
 
 class ReleaseCollectionOut(BaseModel):

@@ -3209,6 +3209,11 @@
       },
       "CollectionCreateRequest": {
         "properties": {
+          "chat_only": {
+            "default": false,
+            "title": "Chat Only",
+            "type": "boolean"
+          },
           "department": {
             "default": "",
             "title": "Department",
@@ -3441,6 +3446,11 @@
       "CollectionRegistryEntry": {
         "description": "One row of the Weave-Knowledge sync payload (GET\n/collections/registry) -- ACL/identity metadata only, deliberately\nnothing document-shaped (no job_ids, no folder/subfolder/email/\ndepartment).",
         "properties": {
+          "chat_only": {
+            "default": false,
+            "title": "Chat Only",
+            "type": "boolean"
+          },
           "description": {
             "anyOf": [
               {
@@ -3514,6 +3524,11 @@
           "can_upload": {
             "default": false,
             "title": "Can Upload",
+            "type": "boolean"
+          },
+          "chat_only": {
+            "default": false,
+            "title": "Chat Only",
             "type": "boolean"
           },
           "collection_id": {
@@ -3722,6 +3737,17 @@
       "CollectionUpdateRequest": {
         "description": "PATCH payload: every field optional and only applied when present\n(None = leave unchanged). `slug` is deliberately not patchable here --\nit is the collection's stable cross-service identity (see Collection's\ndocstring) and already-processed documents carry it in their frontmatter.\n\n`grants` replaces the whole access list and must keep at least one\nowner. `responsible_team_id` is cleared with an empty string.\n`review_interval_days` is the exception to \"None = leave unchanged\":\nsent explicitly as null it switches the periodic review off (only\nomitting it leaves it unchanged).",
         "properties": {
+          "chat_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Only"
+          },
           "description": {
             "anyOf": [
               {
@@ -19249,7 +19275,7 @@
     },
     "/api/v1/collections/registry": {
       "get": {
-        "description": "Sync source for Weave-Knowledge's `collections` registry table (see\nthe Collections contract in README.md) and, transitively, for\nWeave-Retrieval's per-team read authorization -- NOT scoped by the\ncaller's own visibility (unlike GET /collections above): a sync\nconsumer needs the full registry to answer \"which collections can team\nX read\" for every team, not just the collections the syncing token's\nown user happens to own or share a team with.\n\nAdmin-only (`require_admin`, not just `get_current_user`): unlike GET\n/collections/{id} or a single job, this single call hands back every\ncollection's slug + full `read_teams` ACL in one response -- the\ncomplete cross-team access map of the system. Any authenticated user\nbeing able to enumerate that would itself be an information leak (which\nteams can read which collections, system-wide), even though no document\ncontent or job data is ever included. Weave-Knowledge's own sync token\nmust therefore belong to an admin account (see README's Collections\nsection).\n\nDeliberately never returns anything document-shaped: no job_ids, no\nfolder/subfolder/email/department, no document content of any kind --\nonly the ACL/identity fields the contract defines\n(CollectionRegistryEntry): slug/name/description plus `visibility` (the\nsingle authoritative public/restricted flag) and the two additive ACLs,\n`read_teams`/`read_users`, computed from the grants (ADR 0008), plus\n`memory_cards_enabled`, the per-space switch for Knowledge's cards.",
+        "description": "Sync source for Weave-Knowledge's `collections` registry table (see\nthe Collections contract in README.md) and, transitively, for\nWeave-Retrieval's per-team read authorization -- NOT scoped by the\ncaller's own visibility (unlike GET /collections above): a sync\nconsumer needs the full registry to answer \"which collections can team\nX read\" for every team, not just the collections the syncing token's\nown user happens to own or share a team with.\n\nAdmin-only (`require_admin`, not just `get_current_user`): unlike GET\n/collections/{id} or a single job, this single call hands back every\ncollection's slug + full `read_teams` ACL in one response -- the\ncomplete cross-team access map of the system. Any authenticated user\nbeing able to enumerate that would itself be an information leak (which\nteams can read which collections, system-wide), even though no document\ncontent or job data is ever included. Weave-Knowledge's own sync token\nmust therefore belong to an admin account (see README's Collections\nsection).\n\nDeliberately never returns anything document-shaped: no job_ids, no\nfolder/subfolder/email/department, no document content of any kind --\nonly the ACL/identity fields the contract defines\n(CollectionRegistryEntry): slug/name/description plus `visibility` (the\nsingle authoritative public/restricted flag) and the two additive ACLs,\n`read_teams`/`read_users`, computed from the grants (ADR 0008), plus\n`memory_cards_enabled`, the per-space switch for Knowledge's cards,\nand `chat_only` (\"Nur im Chat\").",
         "operationId": "get_collections_registry_api_v1_collections_registry_get",
         "responses": {
           "200": {

@@ -6,7 +6,8 @@ The scope comes from the caller's identity only, exactly like
 GET /v1/collections: the readable collections are asked of Weave-Retrieval
 for `user.effective_teams`, and `collection` can only narrow that set. A
 `collection` outside it returns an empty result -- no error, no hint that it
-exists.
+exists. "Nur im Chat" spaces are never part of it (no `include_chat_only`):
+their content is answered in the chat only.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, status

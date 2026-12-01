@@ -161,6 +161,22 @@ it('toggles the knowledge cards, sending the flag only when changed', async () =
   expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({ name: 'Servicewissen', description: 'Anleitungen für den Service.', responsible_team_id: 't-service', memory_cards_enabled: false });
 });
 
+it('toggles "Nur im Chat", sending the flag only when changed', async () => {
+  json.mockImplementation(async (path, init) => init?.method === 'PATCH'
+    ? area
+    : path === '/api/v1/directory/teams' ? { items: [] } : { items: [{ ...area, chat_only: false }] });
+  render(<KnowledgeSpaces />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Servicewissen umbenennen' }));
+  const chatOnly = screen.getByRole('checkbox', { name: 'Nur im Chat' }) as HTMLInputElement;
+  expect(chatOnly.checked).toBe(false);
+  expect(screen.getByText(/beantwortet nur der Weave-Chat/)).toBeTruthy();
+  fireEvent.click(chatOnly);
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(true));
+  const mutation = json.mock.calls.find(([, init]) => init?.method === 'PATCH');
+  expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({ name: 'Servicewissen', description: 'Anleitungen für den Service.', responsible_team_id: 't-service', chat_only: true });
+});
+
 it('requires a confirmation before deleting an empty knowledge space', async () => {
   render(<KnowledgeSpaces />);
   fireEvent.click(await screen.findByRole('button', { name: 'Servicewissen löschen' }));

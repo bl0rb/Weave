@@ -1670,5 +1670,7 @@ export const portal = {
   'spaces.reviewIntervalNone': 'Keine regelmäßige Prüfung geplant.',
   'spaces.memoryCardsLabel': 'Wissenskarten',
   'spaces.memoryCardsHint': 'Wenn aktiv, verdichtet Weave die freigegebenen Dokumente dieses Bereichs zu kurzen Frage-Antwort-Karten. Sie helfen dem Chat, schneller die passenden Dokumente zu finden. Setzt voraus, dass das Wissensgedächtnis im LLM-Modus läuft.',
+  'spaces.chatOnlyLabel': 'Nur im Chat',
+  'spaces.chatOnlyHint': 'Wenn aktiv, beantwortet nur der Weave-Chat Fragen aus diesem Bereich. Such-API, OpenAI-kompatible API, MCP und Tool-REST sehen ihn nicht, auch nicht mit dem Token einer berechtigten Person oder einer technischen Identität. Für interne Inhalte, die externe Dienstleister nicht erhalten dürfen.',
   'spaces.reviewDueLink': 'Fällige Prüfungen',
 } as const;

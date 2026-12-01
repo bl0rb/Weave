@@ -89,7 +89,7 @@ def test_get_collections_forwards_the_callers_own_team(fake_retrieval, caller):
     response = client.get('/v1/collections', headers=caller)
 
     assert response.status_code == 200
-    assert fake.calls == [('/api/v1/collections', {'teams': ['Legal']})]
+    assert fake.calls == [('/api/v1/collections', {'teams': ['Legal'], 'include_chat_only': 'true'})]
 
 
 def test_get_collections_omits_team_param_for_a_user_with_no_team(fake_retrieval, db_session):
@@ -99,7 +99,7 @@ def test_get_collections_omits_team_param_for_a_user_with_no_team(fake_retrieval
     response = client.get('/v1/collections', headers=auth_headers(raw_token))
 
     assert response.status_code == 200
-    assert fake.calls == [('/api/v1/collections', {'teams': []})]
+    assert fake.calls == [('/api/v1/collections', {'teams': [], 'include_chat_only': 'true'})]
 
 
 def test_get_collections_forwards_the_callers_ingest_subject(fake_retrieval, db_session, monkeypatch):
@@ -117,7 +117,9 @@ def test_get_collections_forwards_the_callers_ingest_subject(fake_retrieval, db_
     response = client.get('/v1/collections', headers=auth_headers(raw_token))
 
     assert response.status_code == 200
-    assert fake.calls == [('/api/v1/collections', {'teams': ['Legal'], 'user': 'ingest-user-id-1'})]
+    assert fake.calls == [
+        ('/api/v1/collections', {'teams': ['Legal'], 'user': 'ingest-user-id-1', 'include_chat_only': 'true'})
+    ]
 
 
 def test_a_foreign_team_query_param_cannot_override_the_callers_own_team(fake_retrieval, caller):
@@ -130,7 +132,7 @@ def test_a_foreign_team_query_param_cannot_override_the_callers_own_team(fake_re
     response = client.get('/v1/collections?team=some-other-team', headers=caller)
 
     assert response.status_code == 200
-    assert fake.calls == [('/api/v1/collections', {'teams': ['Legal']})]
+    assert fake.calls == [('/api/v1/collections', {'teams': ['Legal'], 'include_chat_only': 'true'})]
 
 
 def test_get_collections_returns_502_when_retrieval_is_unreachable(fake_retrieval, caller):

@@ -32,6 +32,7 @@ def list_collections(
     teams: list[str] | None = Query(default=None),
     user: str | None = Query(default=None),
     explicit: bool = Query(default=False),
+    include_chat_only: bool = Query(default=False),
     db: Session = Depends(get_db),
 ) -> list[CollectionOut]:
     # No `team` query param at all -- not merely an empty string -- means
@@ -44,9 +45,15 @@ def list_collections(
     # user id, checked against a restricted collection's `read_users`.
     # `explicit=true` leaves public collections out unless a grant names the
     # caller (Weave-API's "any knowledge access at all" check).
-    collections = readable_collections(db, team, teams=teams, user=user, explicit=explicit)
+    # `include_chat_only=true` is for the chat's own callers only: without
+    # it "Nur im Chat" spaces are left out (see readable_collections()).
+    collections = readable_collections(
+        db, team, teams=teams, user=user, explicit=explicit, include_chat_only=include_chat_only
+    )
     return [
-        CollectionOut(slug=c.slug, name=c.name, description=c.description, public=c.visibility == 'public')
+        CollectionOut(
+            slug=c.slug, name=c.name, description=c.description, public=c.visibility == 'public', chat_only=c.chat_only
+        )
         for c in collections
     ]
 

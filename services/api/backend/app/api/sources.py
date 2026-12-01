@@ -55,7 +55,8 @@ def get_passage(
     try:
         readable = [
             entry['slug']
-            for entry in list_collections(team=teams, user=ingest_subject(user.oidc_subject))
+            # A chat citation may come from a "Nur im Chat" space.
+            for entry in list_collections(team=teams, user=ingest_subject(user.oidc_subject), include_chat_only=True)
             if isinstance(entry, dict) and isinstance(entry.get('slug'), str)
         ]
         body = passage(

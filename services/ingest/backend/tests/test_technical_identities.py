@@ -100,6 +100,26 @@ def test_introspect_active_identity_returns_grants():
     }
 
 
+def test_introspect_never_returns_chat_only_spaces():
+    """"Nur im Chat": a technical identity is always an external MCP/REST
+    caller, so a chat-only space drops out of its scope at introspection --
+    also when the space is flagged after it was assigned."""
+    client = admin_client('introspect-chat-only')
+    created = client.post('/api/v1/auth/admin/technical-identities', json={
+        'name': 'dienstleister', 'allowed_collections': ['handbuch', 'faq'],
+    }).json()
+    with TestingSessionLocal() as db:
+        db.query(Collection).filter_by(slug='handbuch').one().chat_only = True
+        db.commit()
+    try:
+        assert introspect(client, created['token'])['allowed_collections'] == ['faq']
+    finally:
+        with TestingSessionLocal() as db:
+            db.query(Collection).filter_by(slug='handbuch').one().chat_only = False
+            db.commit()
+    assert introspect(client, created['token'])['allowed_collections'] == ['handbuch', 'faq']
+
+
 def test_introspect_unknown_token_is_inactive_not_an_error():
     client = admin_client('introspect-unknown')
     assert introspect(client, 'wti_this-was-never-issued') == {

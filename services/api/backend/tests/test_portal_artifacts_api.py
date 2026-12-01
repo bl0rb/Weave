@@ -56,8 +56,8 @@ def readable(monkeypatch):
     list_collections call."""
     state = {'slug': 'handbuch', 'readable': [{'slug': 'handbuch'}], 'calls': []}
 
-    def _list_collections(*, team, user=None):
-        state['calls'].append({'team': team, 'user': user})
+    def _list_collections(*, team, user=None, include_chat_only=False):
+        state['calls'].append({'team': team, 'user': user, 'include_chat_only': include_chat_only})
         return state['readable']
 
     monkeypatch.setattr('app.api.portal_artifacts.release_collection', lambda release_id: state['slug'])
@@ -145,7 +145,8 @@ def test_read_check_uses_the_callers_teams_and_person_grants(monkeypatch, db_ses
 
     response = client.get(f'/v1/portal/releases/{_RELEASE}/artifacts/diagram.png', headers=auth_headers(raw_token))
     assert response.status_code == 200
-    assert readable['calls'] == [{'team': ['Technik'], 'user': '42'}]
+    # A chat citation may come from a "Nur im Chat" space.
+    assert readable['calls'] == [{'team': ['Technik'], 'user': '42', 'include_chat_only': True}]
 
 
 def test_returns_502_when_retrieval_is_unreachable(monkeypatch, caller):

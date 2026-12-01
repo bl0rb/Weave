@@ -205,3 +205,60 @@ def test_any_replica_answers_a_call_from_a_session_it_never_saw():
     response = asyncio.run(_run())
     assert response.status_code == 200, response.text
     assert {tool['name'] for tool in response.json()['result']['tools']} == {'list_collections', 'search'}
+
+
+# --- "Nur im Chat": external callers never reach chat-only spaces -------------
+
+
+class _FakeUpstreams:
+    """Weave-API introspection + Weave-Retrieval, honouring
+    `include_chat_only` exactly like the real GET /api/v1/collections: the
+    caller's team may read 'handbuch' and the chat-only space 'intern'."""
+
+    def __init__(self) -> None:
+        self.collection_params: list[dict] = []
+        self.searches: list[dict] = []
+
+    def get(self, url, **kwargs):
+        params = dict(kwargs.get('params') or {})
+        self.collection_params.append(params)
+        rows = [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None, 'public': False, 'chat_only': False}]
+        if params.get('include_chat_only') == 'true':
+            rows.append({'slug': 'intern', 'name': 'Intern', 'description': None, 'public': False, 'chat_only': True})
+        return fake_response(200, rows)
+
+    def post(self, url, **kwargs):
+        if url.endswith('/internal/tokens/introspect'):
+            return fake_response(200, {'active': True, 'user_id': 'u-1', 'username': 'mitarbeiter', 'team': 'support'}, method='POST')
+        self.searches.append(kwargs['json'])
+        hits = [
+            {'chunk_id': 1, 'document_id': f'doc-{slug}', 'text': f'aus {slug}', 'collection': slug}
+            for slug in kwargs['json']['allowed_collections']
+        ]
+        return fake_response(200, {'results': hits}, method='POST')
+
+
+def test_personal_token_over_mcp_and_rest_never_returns_chat_only_content():
+    """An external service using an employee's Personal-Token (or MCP-OAuth,
+    same lookup) gets neither listing nor search hits from a "Nur im Chat"
+    space, not even when naming it -- over MCP and over the REST mirror."""
+    from tests.conftest import TOOLS_SERVICE_HEADERS, client
+
+    upstream = _FakeUpstreams()
+    with patch('httpx.get', side_effect=upstream.get), patch('httpx.post', side_effect=upstream.post):
+        ctx = _ctx('personal-token-of-an-employee')
+        listed = asyncio.run(list_collections(ctx=ctx))
+        everything = asyncio.run(search(query='intern', collection=None, top_k=None, ctx=ctx))
+        named = asyncio.run(search(query='intern', collection='intern', top_k=None, ctx=ctx))
+        rest = client.post(
+            '/api/v1/tools/search',
+            json={'query': 'intern', 'collection': 'intern'},
+            headers={**TOOLS_SERVICE_HEADERS, 'Authorization': 'Bearer personal-token-of-an-employee'},
+        )
+
+    assert [row['slug'] for row in listed] == ['handbuch']
+    assert {hit['source']['collection'] for hit in everything['results']} == {'handbuch'}
+    assert named['results'] == []
+    assert rest.status_code == 200 and rest.json()['results'] == []
+    assert all(search_body['allowed_collections'] == ['handbuch'] for search_body in upstream.searches)
+    assert all('include_chat_only' not in params for params in upstream.collection_params)
