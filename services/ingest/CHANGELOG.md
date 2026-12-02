@@ -11,6 +11,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.36] - 2026-12-02
+
+### Added
+- **Edit API connections:** the pencil on an API connection (*Verbindungen › APIs*) opens the setup
+  dialog with the stored settings: preset, name, base URL, authentication, username and the
+  connection configuration can be changed, and the connection is tested again right after saving.
+  An empty credential field keeps the stored credential; a changed authentication type needs a new
+  one. Before, a misconfigured connection could only be renamed, or deleted and set up again.
+- **"Nur im Chat" knowledge spaces:** a space owner can mark a knowledge space as chat-only. Its
+  content is answered in the Weave chat after signing in with the browser, and by the agents a chat
+  turn delegates to, but never returned by the search API, the OpenAI-compatible API, MCP, the tool
+  REST API, the Ingest API with a personal token or webhooks. For internal content that external
+  service providers must not receive, without a separate space per audience.
+
+### Changed
+- Dependency updates across the services, among them **pypdf 7** in Weave-Ingest, and the Python
+  and npm minor/patch groups.
+
+### Security
+- Chat-only spaces are left out wherever a caller is not the browser chat: retrieval's
+  `GET /collections` returns them only with `include_chat_only=true` (sent by the chat paths only),
+  technical identities lose them at introspection even when assigned, personal API tokens of
+  non-admins get no role on them in the Ingest API, and jobs in them create no webhook deliveries.
+- Development dependencies: `cross-spawn` 7.1.2 (GHSA-ghv9-86vm-4v8m), `minimatch` 11.0.10
+  (GHSA-g3hv-75wg-m249, via typescript-eslint 8.74) and `zod` 4.6.7 in the ingest frontend and the
+  chat. They do not ship in the images.
+
+### Upgrade notes
+- New database migrations: Weave-Ingest `0066_collection_chat_only`, Weave-Knowledge
+  `0010_collection_chat_only` (a `chat_only` column, default `false`; nothing changes until a space
+  is marked).
+- Chat users who sign in to Weave-Chat with a personal API token instead of the browser session do
+  not see chat-only spaces.
+- A space marked chat-only disappears for technical identities after at most
+  `TECHNICAL_IDENTITY_CACHE_SECONDS`.
+
 ## [0.7.35] - 2026-12-01
 
 ### Added
