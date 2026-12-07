@@ -632,16 +632,19 @@ def test_technical_scope_cache_survives_concurrent_store_and_lookup(monkeypatch)
                 key = scope_module._technical_cache_key(token)
                 scope_module._store_technical_scope(key, (expired, None))
                 scope_module._store_technical_scope(f'filler-{index}-{round_}', (expired, None))
-                with patch('app.services.scope.httpx.post', return_value=active_resp):
-                    scope_module._resolve_technical_scope(token)
+                scope_module._resolve_technical_scope(token)
         except BaseException as exc:  # noqa: BLE001 -- collected for the assertion below
             errors.append(exc)
 
     threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    # One patch for all workers: patch() is not thread-safe, and entering or
+    # leaving it concurrently can restore the real httpx.post while another
+    # worker still resolves, which then makes a real network call.
+    with patch('app.services.scope.httpx.post', return_value=active_resp):
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
     assert errors == []
     assert len(scope_module._technical_scope_cache) <= 8
 
