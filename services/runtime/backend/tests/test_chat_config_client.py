@@ -158,7 +158,7 @@ def test_user_endpoint_choice_is_limited_to_the_bots_offer(monkeypatch):
         assert post.call_args.kwargs['json']['model'] == 'tools-llm-model'
         # legal-support offers no choice beyond its own endpoint.
         refused = client.post('/internal/chat', headers=AUTH_HEADERS, json={
-            'bot_id': 'legal-support', 'message': 'Hallo', 'llm_endpoint': 'tools-llm', 'user': {'team': 'legal'},
+            'bot_id': 'legal-support', 'message': 'Hallo', 'llm_endpoint': 'tools-llm', 'user': {'team': 'PLATZHALTER-team-id-legal'},
         })
     assert refused.status_code == 403
     assert 'LLM-Endpunkt' in refused.json()['detail']

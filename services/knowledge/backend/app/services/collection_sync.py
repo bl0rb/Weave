@@ -14,7 +14,7 @@ callers control the transaction: the periodic tick uses its own short-lived
 session, while the lazy-reload path can be handed a fresh one too without
 this module needing to care which.
 
-SSRF note: unlike app/services/ingest_client.py's fetch_markdown, the URL
+SSRF note: unlike app/services/ingest_client.py's fetch_released_markdown, the URL
 built here (`_registry_url()`) never incorporates ANY value from an inbound
 event or other foreign data -- it is the fixed `/api/v1/collections/registry`
 path appended to this service's own configured `weave_ingest_base_url`, the
@@ -31,11 +31,11 @@ import logging
 from datetime import datetime, timezone
 
 import httpx
-from sqlalchemy import delete, select
+from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import Collection, KnowledgeCard, KnowledgeMemory
+from app.models.models import Collection, KnowledgeCard, KnowledgeMemory, RegistrySyncState
 from app.services import memory
 
 logger = logging.getLogger(__name__)
@@ -91,6 +91,35 @@ def _extract_registry_items(payload: object, url: str) -> list:
     )
 
 
+def _database_now(db: Session) -> datetime:
+    """The database clock (one clock for every API and worker replica);
+    SQLite, single-process in tests and development, uses the local one."""
+    if db.bind.dialect.name == 'postgresql':
+        return db.scalar(text('SELECT clock_timestamp()'))
+    return datetime.now(timezone.utc)
+
+
+def _claim_newest(db: Session, started_at: datetime) -> bool:
+    """Compare-and-set on `registry_sync_state`: True when no
+    sync that started later has been applied, and from then on this
+    transaction holds the row, so a concurrent sync waits for our commit
+    and then sees that we are newer. The first statement that writes in
+    the sync's transaction -- nothing is applied before it."""
+    if db.get(RegistrySyncState, 1) is None:
+        # Only a schema built without the migrations (SQLite tests) lacks it.
+        db.add(RegistrySyncState(id=1))
+        db.flush()
+    claimed = db.execute(
+        update(RegistrySyncState)
+        .where(
+            RegistrySyncState.id == 1,
+            or_(RegistrySyncState.started_at.is_(None), RegistrySyncState.started_at < started_at),
+        )
+        .values(started_at=started_at)
+    ).rowcount
+    return claimed == 1
+
+
 def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) -> int:
     """Fetch Weave-Ingest's collection registry and upsert this service's
     own `collections` mirror to match it exactly -- including deleting a
@@ -99,10 +128,9 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
     Weave-Ingest must stop being resolvable here too).
 
     Each entry's `visibility`/`read_users` are persisted verbatim when
-    present. An older Weave-Ingest's registry response may omit them
-    entirely: `visibility` then falls back to 'public' if the entry's
-    `read_teams` is empty, else 'restricted' (the pre-`visibility`
-    contract), and `read_users` falls back to `[]`. A missing
+    present. A missing `visibility` means 'restricted' (fail closed;
+    no fallback for registries without the field) and a missing
+    `read_users` means `[]`. A missing
     `memory_cards_enabled` means OFF (fail closed); switching it off deletes
     the space's knowledge cards, switching it on marks the space for a build.
     `chat_only` ("Nur im Chat") is mirrored as given; missing means off.
@@ -115,8 +143,12 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
     """
     url = _registry_url()
     headers = {'Authorization': f'Bearer {settings.weave_ingest_api_token}'}
+    # Taken before the fetch: the registry this call reads reflects every
+    # change made before this moment. Ordering syncs by it means the newest
+    # applied state always includes the latest revocation.
+    started_at = _database_now(db)
     try:
-        response = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=False)
+        response = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=False, trust_env=False)
     except httpx.HTTPError as exc:
         raise CollectionSyncError(f'fetching {url!r} failed: {exc}') from exc
 
@@ -128,15 +160,22 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
     except ValueError as exc:
         raise CollectionSyncError(f'{url!r} returned a non-JSON body: {exc}') from exc
     items = _extract_registry_items(payload, url)
+    for entry in items:
+        if not isinstance(entry, dict) or 'slug' not in entry:
+            raise CollectionSyncError(f'{url!r} returned a malformed entry: {entry!r}')
 
-    now = datetime.now(timezone.utc)
+    if not _claim_newest(db, started_at):
+        # A sync that started later already applied a newer registry.
+        db.rollback()
+        logger.info('collection sync: result discarded, a newer sync was already applied')
+        return len(items)
+
+    now = started_at
     seen_slugs: set[str] = set()
     renamed: list[str] = []
     cards_on: list[str] = []
     cards_off: list[str] = []
     for entry in items:
-        if not isinstance(entry, dict) or 'slug' not in entry:
-            raise CollectionSyncError(f'{url!r} returned a malformed entry: {entry!r}')
         slug = entry['slug']
         seen_slugs.add(slug)
         collection = db.get(Collection, slug)
@@ -148,11 +187,8 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
         collection.name = entry.get('name', slug)
         collection.description = entry.get('description')
         collection.read_teams = entry.get('read_teams') or []
-        # `visibility`/`read_users` are absent from an older Weave-Ingest's
-        # registry response -- fall back to the pre-`visibility` contract
-        # ('public' iff `read_teams` is empty) using the JUST-ASSIGNED
-        # `read_teams` above, not any stale previous value.
-        collection.visibility = entry.get('visibility') or ('public' if not collection.read_teams else 'restricted')
+        # Only an explicit 'public' opens a space to everyone.
+        collection.visibility = 'public' if entry.get('visibility') == 'public' else 'restricted'
         collection.read_users = entry.get('read_users') or []
         cards_enabled = entry.get('memory_cards_enabled') is True
         if cards_enabled != bool(collection.memory_cards_enabled):
@@ -200,7 +236,7 @@ def fetch_job_collections(job_ids: list[str], *, timeout: float = _DEFAULT_TIMEO
     url = f"{settings.weave_ingest_base_url.rstrip('/')}{_JOB_COLLECTIONS_PATH}"
     headers = {'Authorization': f'Bearer {settings.weave_ingest_api_token}'}
     try:
-        response = httpx.get(url, params={'job_id': job_ids}, headers=headers, timeout=timeout, follow_redirects=False)
+        response = httpx.get(url, params={'job_id': job_ids}, headers=headers, timeout=timeout, follow_redirects=False, trust_env=False)
     except httpx.HTTPError as exc:
         raise CollectionSyncError(f'fetching {url!r} failed: {exc}') from exc
     if response.status_code != 200:

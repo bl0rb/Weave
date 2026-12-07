@@ -21,7 +21,7 @@ import pytest
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 
 from app.core import ratelimit
-from app.core.auth import SESSION_COOKIE_NAME
+from app.core.auth import session_cookie_name
 from app.core.config import settings
 from app.core.ratelimit import FixedWindowRateLimiter
 from app.core.security import sign_value
@@ -98,7 +98,7 @@ def test_cross_origin_ingest_login_sets_no_gateway_session(ingest_configured, mo
 
     assert resp.status_code == 302
     assert resp.headers['location'].startswith(f'{CHAT_RETURN_TO}?code=')
-    assert SESSION_COOKIE_NAME not in resp.cookies
+    assert session_cookie_name() not in resp.cookies
     with _db() as db:
         # The only session that will ever exist is the one the chat
         # exchanges the code for -- and that one its logout revokes.
@@ -118,7 +118,7 @@ def test_native_loopback_ingest_login_sets_no_gateway_session(ingest_configured,
 
     assert resp.status_code == 302
     assert resp.headers['location'].startswith('http://127.0.0.1:49152/callback?code=')
-    assert SESSION_COOKIE_NAME not in resp.cookies
+    assert session_cookie_name() not in resp.cookies
 
 
 def test_same_origin_ingest_login_still_gets_its_cookie(ingest_configured, monkeypatch):
@@ -126,7 +126,7 @@ def test_same_origin_ingest_login_still_gets_its_cookie(ingest_configured, monke
     resp = _ingest_callback(_ingest_login({}))
 
     assert resp.status_code == 302
-    assert SESSION_COOKIE_NAME in resp.cookies
+    assert session_cookie_name() in resp.cookies
     assert client.get(PROTECTED_URL).status_code == 404
 
 
@@ -168,7 +168,7 @@ def test_ingest_callback_rejects_a_return_to_the_allowlist_dropped_mid_login(ing
     resp = _ingest_callback(state)
 
     assert resp.status_code == 400
-    assert SESSION_COOKIE_NAME not in resp.cookies
+    assert session_cookie_name() not in resp.cookies
 
 
 def test_oidc_callback_rejects_a_forged_return_to(monkeypatch):

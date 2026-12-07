@@ -26,9 +26,11 @@ from app.services.scope import (
 from app.services import scope as scope_module
 from tests.conftest import (
     REAL_CURRENTLY_DELEGATED_COLLECTIONS,
+    current_delegation_payload,
     fake_response,
     forge_delegation_token_with_empty_secret_key,
     make_delegation_token,
+    sign_delegation_payload,
     tamper_payload,
 )
 
@@ -138,31 +140,15 @@ def test_delegation_token_with_tampered_payload_raises_generic_error():
     assert str(excinfo.value) == _GENERIC_AUTH_ERROR
 
 
-def test_delegation_token_with_wrong_version_raises_generic_error():
-    # A properly-signed token for a future/foreign wire-format version (2,
-    # not the DELEGATION_TOKEN_VERSION this service verifies against) --
-    # built directly against the private signing helpers so the signature
-    # is genuinely valid FOR v=2, proving the `v == 1` check itself (not
-    # just the signature check) rejects it.
-    from app.services.scope import _b64url_encode, _canonical_json, _sign
-
-    now = int(time.time())
-    payload = {
-        'v': 2,
-        'sub': 'u',
-        'username': 'u',
-        'team': None,
-        'collections': [],
-        'bot': None,
-        'iat': now,
-        'exp': now + 300,
-    }
-    part1 = _b64url_encode(_canonical_json(payload))
-    part2 = _b64url_encode(_sign(part1))
-    token = f'{part1}.{part2}'
+def test_delegation_token_in_the_old_v1_format_raises_generic_error():
+    # Hard cut: a properly signed token in the pre-v3 format (v=1,
+    # no typ/iss/aud) is rejected like any other invalid token.
+    payload = current_delegation_payload(v=1)
+    for claim in ('typ', 'iss', 'aud'):
+        del payload[claim]
 
     with pytest.raises(ScopeError) as excinfo:
-        resolve_scope(f'Bearer {token}')
+        resolve_scope(f'Bearer {sign_delegation_payload(payload)}')
     assert str(excinfo.value) == _GENERIC_AUTH_ERROR
 
 
@@ -343,7 +329,7 @@ def test_valid_personal_token_resolves_scope_via_introspection_and_collections()
     with patch('app.services.scope.httpx.post', return_value=introspect_resp) as mock_post, patch(
         'app.services.scope.httpx.get', return_value=collections_resp
     ) as mock_get:
-        scope = resolve_scope('Bearer some-personal-token-abc123')
+        scope = resolve_scope('Bearer some-personal-token-abc123-00000')
 
     assert scope == Scope(
         kind='personal',
@@ -357,7 +343,7 @@ def test_valid_personal_token_resolves_scope_via_introspection_and_collections()
     # end-user token, as its own Authorization header.
     _, post_kwargs = mock_post.call_args
     assert post_kwargs['headers']['Authorization'] == 'Bearer test-introspection-service-token'
-    assert post_kwargs['json'] == {'token': 'some-personal-token-abc123'}
+    assert post_kwargs['json'] == {'token': 'some-personal-token-abc123-00000'}
 
     _, get_kwargs = mock_get.call_args
     assert get_kwargs['params'] == {'team': 'support'}
@@ -372,7 +358,7 @@ def test_personal_token_with_no_team_omits_team_query_param():
     with patch('app.services.scope.httpx.post', return_value=introspect_resp), patch(
         'app.services.scope.httpx.get', return_value=collections_resp
     ) as mock_get:
-        scope = resolve_scope('Bearer some-token')
+        scope = resolve_scope('Bearer some-token-000000000000000000000')
 
     assert scope.team is None
     _, get_kwargs = mock_get.call_args
@@ -392,7 +378,7 @@ def test_personal_token_forwards_ingest_subject_so_person_grants_count():
     with patch('app.services.scope.httpx.post', return_value=introspect_resp), patch(
         'app.services.scope.httpx.get', return_value=collections_resp
     ) as mock_get:
-        scope = resolve_scope('Bearer some-token')
+        scope = resolve_scope('Bearer some-token-000000000000000000000')
 
     assert scope.allowed_collections == ['hr-richtlinien']
     assert scope.subject == 'ingest-42'
@@ -457,7 +443,7 @@ def test_inactive_personal_token_raises_generic_error():
 def test_introspection_transport_failure_raises_generic_error():
     with patch('app.services.scope.httpx.post', side_effect=httpx.ConnectError('boom')):
         with pytest.raises(ScopeError) as excinfo:
-            resolve_scope('Bearer some-token')
+            resolve_scope('Bearer some-token-000000000000000000000')
     assert str(excinfo.value) == _GENERIC_AUTH_ERROR
 
 
@@ -529,7 +515,7 @@ def test_valid_technical_identity_token_resolves_scope_via_ingest():
         200, {'active': True, 'identity_id': 'ident-1', 'name': 'n8n-integration', 'allowed_collections': ['handbuch']}
     )
     with patch('app.services.scope.httpx.post', return_value=introspect_resp) as mock_post:
-        scope = resolve_scope('Bearer wti_some-technical-identity-token')
+        scope = resolve_scope('Bearer wti_some-technical-identity-token-00')
 
     assert scope == Scope(
         kind='technical', user_id='ident-1', username='n8n-integration', team=None, allowed_collections=['handbuch'],
@@ -537,7 +523,7 @@ def test_valid_technical_identity_token_resolves_scope_via_ingest():
     args, kwargs = mock_post.call_args
     assert args[0] == 'http://weave-ingest.test/api/v1/internal/technical-identities/introspect'
     assert kwargs['headers']['Authorization'] == 'Bearer test-tools-introspection-token'
-    assert kwargs['json'] == {'token': 'wti_some-technical-identity-token'}
+    assert kwargs['json'] == {'token': 'wti_some-technical-identity-token-00'}
 
 
 def test_technical_identity_token_never_falls_through_to_personal_path():
@@ -545,7 +531,7 @@ def test_technical_identity_token_never_falls_through_to_personal_path():
     with patch('app.services.scope.httpx.post', return_value=introspect_resp) as mock_post, patch(
         'app.services.scope.httpx.get'
     ) as mock_get:
-        resolve_scope('Bearer wti_abc')
+        resolve_scope('Bearer wti_abc-0000000000000000000000000000')
     # No collections lookup against Weave-Retrieval for this path -- the
     # identity's own allowed_collections IS the grant.
     mock_get.assert_not_called()
@@ -555,14 +541,14 @@ def test_technical_identity_token_never_falls_through_to_personal_path():
 def test_inactive_technical_identity_token_raises_generic_error():
     with patch('app.services.scope.httpx.post', return_value=fake_response(200, {'active': False})):
         with pytest.raises(ScopeError) as excinfo:
-            resolve_scope('Bearer wti_revoked-or-unknown')
+            resolve_scope('Bearer wti_revoked-or-unknown-0000000000000')
     assert str(excinfo.value) == _GENERIC_AUTH_ERROR
 
 
 def test_technical_identity_introspection_transport_failure_raises_generic_error():
     with patch('app.services.scope.httpx.post', side_effect=httpx.ConnectError('boom')):
         with pytest.raises(ScopeError):
-            resolve_scope('Bearer wti_whatever')
+            resolve_scope('Bearer wti_whatever-00000000000000000000000')
 
 
 def test_technical_identity_scope_is_cached_within_ttl():
@@ -570,8 +556,8 @@ def test_technical_identity_scope_is_cached_within_ttl():
         200, {'active': True, 'identity_id': 'ident-2', 'name': 'agent', 'allowed_collections': ['faq']}
     )
     with patch('app.services.scope.httpx.post', return_value=introspect_resp) as mock_post:
-        first = resolve_scope('Bearer wti_cached-token')
-        second = resolve_scope('Bearer wti_cached-token')
+        first = resolve_scope('Bearer wti_cached-token-0000000000000000000')
+        second = resolve_scope('Bearer wti_cached-token-0000000000000000000')
 
     assert first == second
     mock_post.assert_called_once()  # second call served from cache, no second HTTP round trip
@@ -580,9 +566,9 @@ def test_technical_identity_scope_is_cached_within_ttl():
 def test_technical_identity_negative_result_is_also_cached():
     with patch('app.services.scope.httpx.post', return_value=fake_response(200, {'active': False})) as mock_post:
         with pytest.raises(ScopeError):
-            resolve_scope('Bearer wti_bad-token')
+            resolve_scope('Bearer wti_bad-token-0000000000000000000000')
         with pytest.raises(ScopeError):
-            resolve_scope('Bearer wti_bad-token')
+            resolve_scope('Bearer wti_bad-token-0000000000000000000000')
 
     mock_post.assert_called_once()
 
@@ -596,9 +582,9 @@ def test_technical_identity_cache_expires_after_configured_ttl(monkeypatch):
     with patch('app.services.scope.time.monotonic', side_effect=lambda: fake_time[0]), patch(
         'app.services.scope.httpx.post', return_value=introspect_resp
     ) as mock_post:
-        resolve_scope('Bearer wti_ttl-token')
+        resolve_scope('Bearer wti_ttl-token-0000000000000000000000')
         fake_time[0] += 2  # past the 1s TTL
-        resolve_scope('Bearer wti_ttl-token')
+        resolve_scope('Bearer wti_ttl-token-0000000000000000000000')
 
     assert mock_post.call_count == 2
 
@@ -606,9 +592,9 @@ def test_technical_identity_cache_expires_after_configured_ttl(monkeypatch):
 def test_technical_identity_transport_failure_is_never_cached():
     with patch('app.services.scope.httpx.post', side_effect=httpx.ConnectError('boom')) as mock_post:
         with pytest.raises(ScopeError):
-            resolve_scope('Bearer wti_transient')
+            resolve_scope('Bearer wti_transient-0000000000000000000000')
         with pytest.raises(ScopeError):
-            resolve_scope('Bearer wti_transient')
+            resolve_scope('Bearer wti_transient-0000000000000000000000')
 
     assert mock_post.call_count == 2
 
@@ -624,3 +610,162 @@ def test_technical_scope_cache_is_bounded(monkeypatch):
     for index in range(10):
         scope_module._store_technical_scope(f'key-{index}', (far_future, None))
     assert list(scope_module._technical_scope_cache) == ['key-7', 'key-8', 'key-9']
+
+
+def test_technical_scope_cache_survives_concurrent_store_and_lookup(monkeypatch):
+    """Lookups that expire entries and stores that evict run in
+    parallel worker threads; neither may raise KeyError or corrupt the dict."""
+    import threading
+
+    from app.services import scope as scope_module
+
+    monkeypatch.setattr(scope_module, '_TECHNICAL_SCOPE_CACHE_MAX_ENTRIES', 8)
+    monkeypatch.setattr(scope_module, '_technical_scope_cache', {})
+    errors: list[BaseException] = []
+    expired = scope_module.time.monotonic() - 1
+    active_resp = fake_response(200, _TECHNICAL_ACTIVE)
+
+    def worker(index: int) -> None:
+        token = 'wti_' + f'{index:0>40}'
+        try:
+            for round_ in range(200):
+                key = scope_module._technical_cache_key(token)
+                scope_module._store_technical_scope(key, (expired, None))
+                scope_module._store_technical_scope(f'filler-{index}-{round_}', (expired, None))
+                with patch('app.services.scope.httpx.post', return_value=active_resp):
+                    scope_module._resolve_technical_scope(token)
+        except BaseException as exc:  # noqa: BLE001 -- collected for the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert len(scope_module._technical_scope_cache) <= 8
+
+
+@pytest.mark.parametrize(
+    'introspection',
+    [
+        {'active': True, 'username': 'alice'},  # user_id missing
+        {'active': True, 'user_id': 'u-1'},  # username missing
+        {'active': True, 'user_id': 'u-1', 'username': 'alice', 'team': 7},
+        ['not', 'an', 'object'],
+    ],
+)
+def test_malformed_personal_introspection_is_a_generic_auth_error(introspection):
+    """A malformed answer is the generic 401, never a 500."""
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, introspection)):
+        with pytest.raises(ScopeError) as excinfo:
+            resolve_scope('Bearer some-token-000000000000000000000')
+    assert str(excinfo.value) == _GENERIC_AUTH_ERROR
+
+
+def test_personal_scope_with_malformed_collections_answer_fails_closed():
+    introspect_resp = fake_response(200, {'active': True, 'user_id': 'u-1', 'username': 'alice', 'team': 'support'})
+    with (
+        patch('app.services.scope.httpx.post', return_value=introspect_resp),
+        patch('app.services.scope.httpx.get', return_value=fake_response(200, {'slug': 'not-a-list'})),
+        pytest.raises(ScopeError) as excinfo,
+    ):
+        resolve_scope('Bearer some-token-000000000000000000000')
+    assert str(excinfo.value) == _GENERIC_AUTH_ERROR
+
+
+def test_non_json_introspection_answer_is_a_generic_auth_error():
+    broken = httpx.Response(200, content=b'<html>', request=httpx.Request('POST', 'http://upstream.test/'))
+    with patch('app.services.scope.httpx.post', return_value=broken):
+        with pytest.raises(ScopeError):
+            resolve_scope('Bearer some-token-000000000000000000000')
+    with patch('app.services.scope.httpx.post', return_value=broken):
+        with pytest.raises(ScopeError):
+            resolve_scope('Bearer wti_' + 'b' * 40)
+
+
+# --- introspection guards ---------------------------------------
+
+_TECHNICAL_ACTIVE = {'active': True, 'identity_id': 'ti-1', 'name': 'n8n', 'allowed_collections': ['handbuch']}
+
+
+@pytest.mark.parametrize(
+    'token',
+    [
+        'short',
+        'wti_short',
+        'has spaces but is long enough to pass length',
+        'x' * 257,
+        'wti_' + 'x' * 257,
+        'umlaut-tökens-are-never-issued-by-weave-api-0000',
+    ],
+)
+def test_malformed_token_is_rejected_without_any_upstream_call(token):
+    with (
+        patch('app.services.scope.httpx.post') as mock_post,
+        patch('app.services.scope.httpx.get') as mock_get,
+        pytest.raises(ScopeError) as excinfo,
+    ):
+        resolve_scope(f'Bearer {token}')
+    assert str(excinfo.value) == _GENERIC_AUTH_ERROR
+    mock_post.assert_not_called()
+    mock_get.assert_not_called()
+
+
+def test_malformed_jwt_is_rejected_without_any_upstream_call(monkeypatch):
+    monkeypatch.setattr(settings, 'mcp_oauth_issuer', 'https://idp.example.com')
+    with patch('app.services.scope.httpx.post') as mock_post:
+        for token in ('header..signature', 'a.b.' + 'c' * 9000, 'hdr.pay load.sig'):
+            with pytest.raises(ScopeError):
+                resolve_scope(f'Bearer {token}')
+    mock_post.assert_not_called()
+
+
+@pytest.mark.parametrize('token', ['an-unknown-or-expired-or-disabled-token', 'wti_' + 'u' * 43])
+def test_repeated_rejected_token_is_introspected_only_once(token):
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, {'active': False})) as mock_post:
+        for _ in range(5):
+            with pytest.raises(ScopeError):
+                resolve_scope(f'Bearer {token}')
+    assert mock_post.call_count == 1
+
+
+def test_repeated_rejected_oauth_token_is_introspected_only_once(monkeypatch):
+    monkeypatch.setattr(settings, 'mcp_oauth_issuer', 'https://idp.example.com')
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, {'active': False})) as mock_post:
+        for _ in range(3):
+            with pytest.raises(ScopeError):
+                resolve_scope('Bearer header.payload.signature')
+    assert mock_post.call_count == 1
+
+
+def test_flood_of_rejected_tokens_never_evicts_a_cached_valid_identity(monkeypatch):
+    monkeypatch.setattr(scope_module, '_TECHNICAL_SCOPE_CACHE_MAX_ENTRIES', 3)
+    monkeypatch.setattr(scope_module, '_REJECTED_TOKEN_CACHE_MAX_ENTRIES', 5)
+    valid = 'wti_' + 'v' * 43
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, _TECHNICAL_ACTIVE)):
+        resolve_scope(f'Bearer {valid}')
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, {'active': False})):
+        for index in range(50):
+            with pytest.raises(ScopeError):
+                resolve_scope(f'Bearer wti_{index:043d}')
+
+    assert len(scope_module._rejected_token_cache) <= 5
+    with patch('app.services.scope.httpx.post') as mock_post:
+        assert resolve_scope(f'Bearer {valid}').allowed_collections == ['handbuch']
+    mock_post.assert_not_called()
+
+
+def test_no_free_introspection_slot_fails_closed_and_is_not_cached(monkeypatch):
+    slots = scope_module.threading.BoundedSemaphore(1)
+    monkeypatch.setattr(scope_module, '_introspection_slots', slots)
+    monkeypatch.setattr(scope_module, '_INTROSPECTION_SLOT_WAIT_SECONDS', 0.01)
+    token = 'wti_' + 'b' * 43
+    assert slots.acquire()  # every slot busy with other introspections
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, _TECHNICAL_ACTIVE)) as mock_post:
+        with pytest.raises(ScopeError):
+            resolve_scope(f'Bearer {token}')
+        mock_post.assert_not_called()
+        slots.release()
+        assert resolve_scope(f'Bearer {token}').user_id == 'ti-1'
+    assert mock_post.call_count == 1

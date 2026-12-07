@@ -36,23 +36,67 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 
 
-def refresh_control_plane() -> None:
-    if not settings.chat_config_base_url or not settings.chat_config_service_token:
-        return
+_PROVIDERS = ('fake', 'openai')
+# Whether this process ever applied the control plane's values.
+# Until it has, the environment defaults are not what the admin configured.
+_control_plane_loaded = False
+
+
+def _validated_control_plane(values: object) -> dict[str, object]:
+    """Every embedding value of Ingest's internal retrieval-provider answer,
+    type-checked before any is applied: a partial or malformed answer
+    changes nothing instead of leaving a half-applied mix."""
+    if not isinstance(values, dict):
+        raise ValueError('answer is not an object')
+    provider, model = values.get('embedding_provider'), values.get('embedding_model')
+    base_url, api_key = values.get('embedding_base_url'), values.get('embedding_api_key')
+    if not isinstance(provider, str) or provider.strip().lower() not in _PROVIDERS:
+        raise ValueError('invalid embedding_provider')
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError('invalid embedding_model')
+    if not isinstance(base_url, str):
+        raise ValueError('invalid embedding_base_url')
+    if api_key is not None and not isinstance(api_key, str):
+        raise ValueError('invalid embedding_api_key')
+    numbers = {name: values.get(name) for name in ('embedding_dimension', 'embedding_batch_size')}
+    for name, value in numbers.items():
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f'invalid {name}')
+    return {
+        'embedding_provider': provider, 'embedding_base_url': base_url, 'embedding_model': model,
+        **numbers, 'embedding_api_key': api_key or '',
+    }
+
+
+def refresh_control_plane() -> bool:
+    """Apply the embedding settings an admin saved in Weave-Ingest over the
+    environment defaults. False while a control plane is configured but
+    has never been loaded by this process: callers must not embed (or
+    label anything) with the environment defaults then. A failure after a
+    successful load keeps the last loaded values."""
+    global _control_plane_loaded
+    if not settings.chat_config_base_url or not settings.weave_ingest_api_token:
+        return True
     try:
         response = httpx.get(
             f'{settings.chat_config_base_url.rstrip("/")}/api/v1/internal/retrieval-provider',
-            headers={'Authorization': f'Bearer {settings.chat_config_service_token}'}, timeout=2,
+            headers={'Authorization': f'Bearer {settings.weave_ingest_api_token}'}, timeout=2,
         )
         if response.status_code != 200:
-            return
-        values = response.json()
-        for name in ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size'):
-            if name in values:
-                setattr(settings, name, values[name])
-        settings.embedding_api_key = values.get('embedding_api_key', settings.embedding_api_key)
-    except (httpx.HTTPError, ValueError):
-        return
+            raise ValueError(f'HTTP {response.status_code}')
+        values = _validated_control_plane(response.json())
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning(
+            'embedding settings from the control plane unavailable (%s); %s', exc,
+            'keeping the last loaded values' if _control_plane_loaded else 'none loaded yet',
+        )
+        return _control_plane_loaded
+    for name, value in values.items():
+        setattr(settings, name, value)
+    _control_plane_loaded = True
+    return True
+
+
 from app.models.models import Chunk, Document
 
 logger = logging.getLogger(__name__)
@@ -386,9 +430,13 @@ def get_provider() -> EmbeddingProvider:
 
     Raises ValueError for anything other than 'fake'/'openai' -- fail fast
     at startup/CLI-invocation time rather than silently falling back to a
-    provider nobody asked for.
+    provider nobody asked for -- and a transient EmbeddingProviderError
+    while the control plane's settings were never loaded.
     """
-    refresh_control_plane()
+    if not refresh_control_plane():
+        # Transient: indexing with the environment defaults would embed
+        # with (and label chunks as) a model nobody configured.
+        raise EmbeddingProviderError('embedding settings from the control plane not loaded yet', transient=True)
     provider_name = settings.embedding_provider.strip().lower()
     if provider_name == 'fake':
         return FakeEmbeddingProvider()

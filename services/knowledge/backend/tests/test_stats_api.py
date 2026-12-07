@@ -12,12 +12,12 @@ from tests.conftest import TestingSessionLocal, client
 
 SECRET = 'stats-secret'
 URL = '/api/v1/internal/stats'
-HEADERS = {'X-Weave-Reindex-Token': SECRET}
+HEADERS = {'Authorization': f'Bearer {SECRET}'}
 
 
 @pytest.fixture(autouse=True)
 def _use_secret(monkeypatch):
-    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', SECRET)
+    monkeypatch.setattr(settings, 'knowledge_admin_token', SECRET)
     monkeypatch.setattr(settings, 'knowledge_memory_mode', 'off')
 
 
@@ -34,7 +34,7 @@ def _cleanup_tables():
 
 def _document(db, status=DocumentStatus.INDEXED, slug: str | None = 'hr') -> Document:
     document = Document(
-        source_job_id=str(uuid.uuid4()), content_sha256='e' * 64, engine='paddleocr', frontmatter={}, tags=[],
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()), content_sha256='e' * 64, engine='paddleocr', frontmatter={}, tags=[],
         processed_at=datetime.now(timezone.utc), status=status, collection_slug=slug,
     )
     db.add(document)
@@ -83,8 +83,8 @@ def _seed() -> None:
 
 def test_stats_requires_token(monkeypatch):
     assert client.get(URL).status_code == 401
-    assert client.get(URL, headers={'X-Weave-Reindex-Token': 'wrong'}).status_code == 401
-    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', '')
+    assert client.get(URL, headers={'Authorization': 'Bearer wrong'}).status_code == 401
+    monkeypatch.setattr(settings, 'knowledge_admin_token', '')
     assert client.get(URL, headers=HEADERS).status_code == 503
 
 

@@ -1,9 +1,9 @@
 """The portal access gate (deps.require_knowledge_access): a browser session of
 a non-admin without any explicit knowledge-space grant gets 403 on the portal
 routers, /auth/me still answers (with `knowledge_access: false`) so the portal
-can say why, and personal API tokens (pd_...) are deliberately not affected.
-conftest.py bypasses the gate suite-wide; every test here removes that
-override first.
+can say why. Personal API tokens (pd_...) pass the same gate (no
+bearer exception) and cannot be minted without access, so creating a space
+of one's own can never stand in for a grant.
 """
 
 import uuid
@@ -11,7 +11,7 @@ import uuid
 import pytest
 from fastapi.testclient import TestClient
 
-from app.api.deps import NO_KNOWLEDGE_ACCESS_DETAIL, require_knowledge_access
+from app.api.deps import NO_KNOWLEDGE_ACCESS_DETAIL
 from app.main import app
 from app.models.models import Collection, CollectionGrant, CollectionRole, CollectionVisibility, Team, User, UserRole
 from app.services.security import rate_limiter
@@ -19,15 +19,14 @@ from conftest import BROWSER_HEADERS, TestingSessionLocal, create_test_user, log
 
 
 @pytest.fixture(autouse=True)
-def _real_gate():
-    app.dependency_overrides.pop(require_knowledge_access, None)
+def _reset_rate_limiter():
     rate_limiter.reset()
     yield
 
 
 def _user(role: UserRole = UserRole.USER, team_id: str | None = None):
     name = f'ka-{uuid.uuid4().hex[:10]}'
-    create_test_user(username=name, email=f'{name}@example.com', role=role, team_id=team_id)
+    create_test_user(username=name, email=f'{name}@example.com', role=role, team_id=team_id, knowledge_access=False)
     return name
 
 
@@ -83,9 +82,44 @@ def test_admin_passes_without_grant():
     assert client.get('/api/v1/auth/me').json()['knowledge_access'] is True
 
 
-def test_personal_api_token_is_not_gated():
+def test_user_without_grant_cannot_create_a_space_of_their_own():
+    """Creating a space would make the user its owner -- an
+    implicit self-grant that would open the gate."""
     client = login_as(_user())
-    token = client.post('/api/v1/auth/tokens', json={'name': 'script'}).json()['token']
 
+    response = client.post('/api/v1/collections', json={'name': 'Eigener Bereich', 'description': 'Zweck'})
+
+    assert response.status_code == 403
+    with TestingSessionLocal() as db:
+        assert db.query(Collection).filter(Collection.name == 'Eigener Bereich').count() == 0
+
+
+def test_user_without_grant_cannot_mint_an_api_token():
+    client = login_as(_user())
+
+    assert client.post('/api/v1/auth/tokens', json={'name': 'script'}).status_code == 403
+
+
+def test_personal_api_token_is_gated_like_the_session():
+    """No bearer exception -- a token minted while a grant existed
+    stops working on the portal routers once the last grant is gone, and
+    cannot create a space to regain access."""
+    name = _user()
+    with TestingSessionLocal() as db:
+        user_id = db.query(User).filter(User.username == name).one().id
+    _collection(grants=[CollectionGrant(user_id=user_id, role=CollectionRole.READER)])
+    client = login_as(name)
+    token = client.post('/api/v1/auth/tokens', json={'name': 'script'}).json()['token']
     bare = TestClient(app, headers=BROWSER_HEADERS)
-    assert bare.get('/api/v1/jobs', headers={'Authorization': f'Bearer {token}'}).status_code == 200
+    bearer = {'Authorization': f'Bearer {token}'}
+    assert bare.get('/api/v1/jobs', headers=bearer).status_code == 200
+
+    with TestingSessionLocal() as db:
+        db.query(CollectionGrant).filter(CollectionGrant.user_id == user_id).delete()
+        db.commit()
+
+    jobs = bare.get('/api/v1/jobs', headers=bearer)
+    assert jobs.status_code == 403
+    assert jobs.json() == {'detail': NO_KNOWLEDGE_ACCESS_DETAIL}
+    created = bare.post('/api/v1/collections', json={'name': 'Hintertuer', 'description': 'Zweck'}, headers=bearer)
+    assert created.status_code == 403

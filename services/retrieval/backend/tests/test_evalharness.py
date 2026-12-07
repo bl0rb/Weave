@@ -326,6 +326,7 @@ def test_get_search_fn_queries_the_configured_database(monkeypatch, tmp_path):
     try:
         doc = Document(
             source_job_id=str(uuid.uuid4()),
+            lineage_id=str(uuid.uuid4()),
             content_sha256='f' * 64,
             engine='paddleocr',
             frontmatter={},
@@ -379,12 +380,15 @@ def test_cli_eval_end_to_end_against_seeded_demo_db(monkeypatch, tmp_path, capsy
 
 def test_cli_seed_demo_refuses_non_sqlite_database_url(monkeypatch, caplog):
     caplog.set_level(logging.ERROR)
-    monkeypatch.setattr(settings, 'database_url', 'postgresql://example/weave_knowledge')
+    monkeypatch.setattr(settings, 'database_url', 'postgresql://weave:s3cret-pw@example/weave_knowledge')
 
     exit_code = run_seed_demo()
 
     assert exit_code == 2
     assert any('non-sqlite' in record.message for record in caplog.records)
+    # The database password never reaches the log.
+    assert all('s3cret-pw' not in record.getMessage() for record in caplog.records)
+    assert "'postgresql'" in caplog.text
 
 
 # --- app.cli's `eval` subcommand -------------------------------------------------

@@ -5,30 +5,30 @@ compares it with its own jobs and spaces and withdraws whatever nothing
 stands behind any more through the regular `document.withdrawn` webhook;
 this endpoint itself never changes anything.
 
-Same internal credential as app/api/reindex.py: Ingest already holds it.
+Same internal admin credential as app/api/reindex.py (`require_admin_token`).
 Keyset-paged on the unique `source_job_id` so a large corpus is read in
 bounded steps instead of one unbounded response.
 """
 
-from fastapi import APIRouter, Depends, Header, Query
+from fastapi import APIRouter, Depends, Query
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.reindex import _require_reindex_token
+from app.core.auth import require_admin_token
 from app.core.db import get_db
 from app.models.models import Document
 
-router = APIRouter(prefix='/api/v1/internal/documents', tags=['internal-inventory'])
+router = APIRouter(
+    prefix='/api/v1/internal/documents', tags=['internal-inventory'], dependencies=[Depends(require_admin_token)]
+)
 
 
 @router.get('')
 def document_inventory(
     after: str = Query(default='', max_length=36),
     limit: int = Query(default=500, ge=1, le=1000),
-    x_weave_reindex_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
-    _require_reindex_token(x_weave_reindex_token)
     rows = db.execute(
         select(Document.source_job_id, Document.collection_slug, Document.status)
         .where(Document.source_job_id > after)

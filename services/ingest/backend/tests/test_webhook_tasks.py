@@ -161,7 +161,7 @@ def test_send_webhook_request_signs_body_with_known_secret() -> None:
         status_code = 200
         body = b'{}'
 
-    def _fake_safe_fetch(url, *, method, headers, body, timeout, max_bytes, allowed_private_hosts):
+    def _fake_safe_fetch(url, *, method, headers, body, timeout, total_timeout, max_bytes, allowed_private_hosts):
         captured['headers'] = headers
         captured['body'] = body
         return _FakeResponse()
@@ -186,7 +186,7 @@ def test_send_webhook_request_no_secret_sends_no_signature_header() -> None:
         status_code = 200
         body = b'{}'
 
-    def _fake_safe_fetch(url, *, method, headers, body, timeout, max_bytes, allowed_private_hosts):
+    def _fake_safe_fetch(url, *, method, headers, body, timeout, total_timeout, max_bytes, allowed_private_hosts):
         captured['headers'] = headers
         return _FakeResponse()
 
@@ -207,7 +207,9 @@ def test_send_webhook_request_transport_failure_returns_zero_status() -> None:
     assert 'blocked' in error_message
 
 
-def test_send_webhook_request_4xx_returns_status_and_detail() -> None:
+def test_send_webhook_request_4xx_returns_status_only() -> None:
+    # The receiver's body never reaches the user: it may be an
+    # internal service's error page.
     class _FakeResponse:
         status_code = 422
         body = b'bad payload'
@@ -217,7 +219,7 @@ def test_send_webhook_request_4xx_returns_status_and_detail() -> None:
             'https://example.com/hook', {'event': 'job.finished'}, None, allowed_private_hosts=frozenset()
         )
     assert http_status == 422
-    assert error_message == 'bad payload'
+    assert error_message == 'HTTP 422'
 
 
 # --- Payload builders ---------------------------------------------------------
@@ -626,7 +628,7 @@ def test_deliver_webhook_document_processed_signs_body_like_every_other_event(db
         status_code = 200
         body = b'{}'
 
-    def _fake_safe_fetch(url, *, method, headers, body, timeout, max_bytes, allowed_private_hosts):
+    def _fake_safe_fetch(url, *, method, headers, body, timeout, total_timeout, max_bytes, allowed_private_hosts):
         captured['headers'] = headers
         captured['body'] = body
         return _FakeResponse()

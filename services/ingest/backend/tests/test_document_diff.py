@@ -1,6 +1,8 @@
 """Version comparison: app/services/document_diff.py (pure) and GET
 /api/v1/portal/documents/{job_id}/diff (app/api/document_freshness.py)."""
 
+import time
+
 from app.models.models import Job
 from app.services.document_diff import changed_text, diff_markdown, split_sections, strip_frontmatter
 from tests.conftest import login_as
@@ -121,6 +123,29 @@ def test_duplicate_headings_pair_by_order_and_root_label():
     diff = diff_markdown(base, target)
     assert [section['heading_path'] for section in diff['sections']] == [[], ['FAQ']]
     assert diff['summary'][0].startswith('Abschnitt „Einleitung“ geändert')
+
+
+def test_large_repetitive_sections_are_diffed_in_linear_time():
+    """SequenceMatcher(autojunk=False) is quadratic on identical lines (4,000
+    lines took about 1 s, a 2,000,000-character document hours). Past the
+    line-pair budget, a section falls back to its common first and last
+    lines with the middle as one change -- the same result for one edit."""
+    base = '# A\n\n' + 'x\n' * 999_000
+    target = base + 'y\n'
+    start = time.perf_counter()
+    diff = diff_markdown(base, target)
+    assert time.perf_counter() - start < 1
+    assert diff['stats']['added_lines'] == 1 and diff['stats']['removed_lines'] == 0
+    assert [hunk['op'] for hunk in diff['sections'][0]['hunks']] == ['equal', 'insert']
+
+    many = ''.join(f'# S{i}\n\n' + 'x\n' * 1000 for i in range(600))
+    changed = ''.join(f'# S{i}\n\n' + 'x\n' * 999 + 'y\n' for i in range(600))
+    start = time.perf_counter()
+    diff = diff_markdown(many, changed)
+    assert time.perf_counter() - start < 1
+    assert diff['stats']['sections_changed'] == 600 and diff['stats']['added_lines'] == 600
+    last_hunk = {'op': 'replace', 'base': ['x'], 'target': ['y']}
+    assert all(section['hunks'][-1] == last_hunk for section in diff['sections'])
 
 
 # --- endpoint ---------------------------------------------------------------------

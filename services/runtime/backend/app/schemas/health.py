@@ -8,4 +8,6 @@ class HealthResponse(BaseModel):
     # (see app/main.py's healthcheck: BOTS_DIR unreadable or the FIRST
     # invalid file both abort list_bots() before any count is known).
     bots: int = 0
-    detail: str | None = None
+    # Number of invalid bot configurations when `status` is 'degraded' by
+    # one; never their error text (logged server-side instead).
+    invalid_bot_configs: int = 0

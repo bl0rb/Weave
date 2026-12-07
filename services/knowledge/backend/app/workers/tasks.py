@@ -27,6 +27,7 @@ mirrors contracts/events/document.processed.md's own delivery-retry section
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import threading
@@ -35,7 +36,7 @@ import weakref
 from datetime import datetime, timezone
 
 from celery.signals import worker_ready
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -186,42 +187,57 @@ def _mark_unexpected_failure(db: Session, document_id: str, error: str) -> None:
     db.commit()
 
 
-def _supersede_previous_version(db: Session, document: Document) -> list[str]:
-    """Delete the previous job's chunks and mark it superseded, in the SAME
-    transaction as the current document's own indexing commit (the caller
-    commits right after this returns) -- see app/api/events.py's docstring
-    on `previous_job_id`, Weave-Ingest's own version-chain field, copied
-    onto Document verbatim at webhook receipt.
+def _lineage_siblings(document: Document):
+    """Other versions of this document's lineage in the same knowledge space.
+    A release in one space never retires a document of another
+    space (ADR 0008)."""
+    same_space = (
+        Document.collection_slug.is_(None) if document.collection_slug is None
+        else Document.collection_slug == document.collection_slug
+    )
+    return select(Document).where(
+        Document.lineage_id == document.lineage_id, Document.id != document.id, same_space,
+    )
 
-    A no-op if there is no previous_job_id, or it doesn't resolve to a
-    Document this service has ever indexed (an event received before this
-    service existed, a previous_job_id typo/bug upstream, or a version
-    already superseded by an even-later one).
 
-    Also a no-op when the previous version lives in another knowledge space
-    (different collection_slug): a release in one space must never retire a
-    document other readers rely on in a space the releaser may not even
-    have a role on (ADR 0008).
+def _retire(db: Session, document: Document) -> list[str]:
+    """Mark one version SUPERSEDED and delete its chunks. Returns the S3
+    Vectors keys of the deleted chunks (empty unless VECTOR_BACKEND=s3vectors,
+    see app/services/vector_index.py) for deletion after the commit -- never
+    before: a rolled-back supersede must keep its vectors."""
+    keys = vector_index.chunk_keys(db, document.id)
+    db.execute(delete(Chunk).where(Chunk.document_id == document.id))
+    document.status = DocumentStatus.SUPERSEDED
+    document.chunk_count = 0
+    return keys
 
-    Returns the S3 Vectors keys of the deleted chunks (always empty unless
-    VECTOR_BACKEND=s3vectors, see app/services/vector_index.py) so the
-    caller can delete those vectors once the transaction is committed --
-    never before: a rolled-back supersede must keep its vectors.
-    """
-    if not document.previous_job_id:
-        return []
-    previous = db.execute(
-        select(Document).where(Document.source_job_id == document.previous_job_id)
-    ).scalar_one_or_none()
-    if previous is None or previous.id == document.id:
-        return []
-    if previous.collection_slug != document.collection_slug:
-        return []
-    superseded_keys = vector_index.chunk_keys(db, previous.id)
-    db.execute(delete(Chunk).where(Chunk.document_id == previous.id))
-    previous.status = DocumentStatus.SUPERSEDED
-    previous.chunk_count = 0
-    return superseded_keys
+
+def _newer_version_live(db: Session, document: Document) -> bool:
+    return db.scalar(
+        _lineage_siblings(document).with_only_columns(Document.id).where(
+            Document.document_version > document.document_version,
+            Document.status == DocumentStatus.INDEXED,
+        ).limit(1)
+    ) is not None
+
+
+def _supersede_older_versions(db: Session, document: Document) -> list[str]:
+    """Retire every older version of the lineage in the same space, in the
+    SAME transaction as this version's own indexing commit, flushed before
+    this version becomes INDEXED (uq_documents_live_lineage allows one live
+    version per lineage and space). Gaps in the received chain no longer
+    matter: the lineage identity, not previous_job_id, decides."""
+    keys: list[str] = []
+    older = db.execute(
+        _lineage_siblings(document).where(
+            Document.document_version < document.document_version,
+            Document.status != DocumentStatus.SUPERSEDED,
+        ).with_for_update()
+    ).scalars().all()
+    for previous in older:
+        keys += _retire(db, previous)
+    db.flush()
+    return keys
 
 
 def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = False) -> None:
@@ -232,10 +248,17 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
             document.id,
         )
         return
-    if document.status == DocumentStatus.SUPERSEDED:
-        # A late delivery for an explicitly retired lineage version must
-        # never resurrect it -- true regardless of `reindex`, see
-        # _supersede_previous_version's docstring.
+    if document.status in (DocumentStatus.SUPERSEDED, DocumentStatus.BLOCKED):
+        # A retired lineage version is never resurrected, and a document
+        # held back by the quality gate is never indexed -- true regardless
+        # of `reindex` or of who enqueued the task.
+        return
+    if _newer_version_live(db, document):
+        # A newer version of this lineage is already live: this one can
+        # never become the head again (late or out-of-order delivery).
+        stale = _retire(db, document)
+        db.commit()
+        _enqueue_post_index(str(document.id), stale)
         return
     if document.status == DocumentStatus.INDEXED and not reindex:
         # A duplicate delivery after a successful commit is a no-op, unless
@@ -300,6 +323,17 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
     # webhook-receipt time (should be byte-identical per the contract, but
     # this removes any chance of drift between the two).
     document.frontmatter = frontmatter
+    # Access-relevant metadata comes from the hash-checked snapshot, not
+    # only from the event. The knowledge space decides who may
+    # read the document and which lineage slot it occupies: a snapshot that
+    # names another space than the release event is refused, not moved.
+    if frontmatter.get('collection') != document.collection_slug:
+        logger.error('index_document: snapshot of document %s names another knowledge space than its release', document.id)
+        _mark_failed(db, document, 'snapshot collection does not match the release event')
+        return
+    document.team = frontmatter.get('team')
+    document.department = frontmatter.get('department')
+    document.tags = frontmatter.get('tags') or []
 
     # Defensive: wipe any chunks a previous (crashed/partial) attempt at
     # indexing THIS SAME document already wrote -- an at-least-once task
@@ -326,8 +360,10 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
     ]
 
     document_id = document.id
-    provider = get_provider()
     try:
+        # Inside the try: an unloaded control-plane configuration is a
+        # transient embedding failure and retried like one.
+        provider = get_provider()
         embed_chunks(db, document, chunk_rows, provider)
     except EmbeddingProviderError as exc:
         # Incident 2026-09-22: chunks were deleted above (and embed_chunks
@@ -383,6 +419,8 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
         # cards must follow, or Retrieval (filtering on the model) drops them.
         memory.reembed_document_cards(db, document, provider)
 
+    stale_vector_keys += _supersede_older_versions(db, document)
+
     document.chunk_count = len(chunk_rows)
     document.indexed_at = datetime.now(timezone.utc)
     document.status = DocumentStatus.INDEXED
@@ -392,8 +430,6 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
     # collection_sync_tasks.py) mistakes this perfectly healthy document
     # for a stalled reindex retry and keeps re-triggering full reindexes.
     document.embedding_attempts = 0
-
-    stale_vector_keys += _supersede_previous_version(db, document)
 
     db.commit()
     memory.touch(db, document.collection_slug)
@@ -459,13 +495,26 @@ def _index_document_unlocked(self, document_id: str, *, reindex: bool = False) -
         # interleave chunk deletion and writes. SQLite ignores FOR UPDATE,
         # but the pipeline remains transactionally serialized there by its
         # single-writer behavior.
-        document = db.execute(
-            select(Document).where(Document.id == uuid.UUID(document_id)).with_for_update()
-        ).scalar_one_or_none()
-        if document is None:
+        lineage_id = db.scalar(select(Document.lineage_id).where(Document.id == uuid.UUID(document_id)))
+        if lineage_id is None:
             logger.warning('index_document: document %s not found; nothing to do', document_id)
             return
-        _run_pipeline(self, db, document, reindex=reindex)
+        # One indexer per lineage at a time: the newer-version check
+        # and the supersede of older versions must see every concurrent
+        # version's outcome. Lineage lock first, then the row lock -- the
+        # same order everywhere. PostgreSQL: transaction-scoped advisory
+        # lock across worker processes; the in-process lock covers SQLite.
+        with _document_lock(f'lineage:{lineage_id}'):
+            if db.bind.dialect.name == 'postgresql':
+                key = int.from_bytes(hashlib.sha256(f'lineage:{lineage_id}'.encode()).digest()[:8], signed=True)
+                db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': key})
+            document = db.execute(
+                select(Document).where(Document.id == uuid.UUID(document_id)).with_for_update()
+            ).scalar_one_or_none()
+            if document is None:
+                logger.warning('index_document: document %s not found; nothing to do', document_id)
+                return
+            _run_pipeline(self, db, document, reindex=reindex)
     except Exception as exc:  # noqa: BLE001 - defensive terminal transition, see docstring
         logger.exception('index_document: unexpected failure for document %s', document_id)
         _mark_unexpected_failure(db, document_id, str(exc))

@@ -54,13 +54,18 @@ function configuredApiOrigin(): string | null {
  * browser blocks every API call before it leaves the page -- which is what
  * docker-compose's empty default used to do. Keep the two in sync.
  *
- * new URL() doubles as validation here: a malformed Host header cannot inject
- * anything into the policy, it just yields null and leaves connect-src at 'self'.
+ * The host is matched against a strict pattern before use: new
+ * URL() alone keeps characters such as ';' (e.g. `x;sandbox` or the encoded
+ * `x%3By`), which would inject a directive into the policy. Anything that is
+ * not a plain hostname or a bracketed IPv6 literal, with an optional numeric
+ * port, yields null and leaves connect-src/img-src at 'self'.
  */
+const HOST_PATTERN = /^(?:[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::\d+)?$/;
+
 function requestApiOrigin(request: NextRequest, isHttps: boolean): string | null {
   const forwarded = request.headers.get('x-forwarded-host');
   const host = (forwarded ? forwarded.split(',')[0] : request.headers.get('host'))?.trim();
-  if (!host) return null;
+  if (!host || !HOST_PATTERN.test(host)) return null;
   // window.location.hostname carries no port, and IPv6 literals keep their brackets.
   const hostname = host.startsWith('[') ? host.slice(0, host.indexOf(']') + 1) : host.split(':')[0];
   if (!hostname) return null;

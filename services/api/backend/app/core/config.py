@@ -1,3 +1,4 @@
+from pydantic import Field, IPvAnyInterface
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_SECRET_KEY = 'dev-only-insecure-secret-key-do-not-use-in-production'
@@ -6,7 +7,7 @@ MIN_SECRET_KEY_DISTINCT_CHARS = 8
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore', hide_input_in_errors=True)
 
     app_name: str = 'Weave API'
 
@@ -76,15 +77,18 @@ class Settings(BaseSettings):
     # authenticated user per rolling minute -- see that module's docstring
     # for why fixed-window/in-process is enough for a single-instance
     # skeleton and what a multi-replica deployment needs instead.
-    rate_limit_per_minute: int = 30
+    rate_limit_per_minute: int = Field(30, ge=1)
+    trusted_proxy_ips: list[IPvAnyInterface] = []
+    trusted_proxy_hops: int = Field(1, ge=1)
+    weave_api_public_base_url: str = ''
 
     # --- Chat history (used once app/api/chat.py's POST /v1/chat is filled
     # in, see README's Status). Caps how many of a conversation's most
     # recent messages are replayed to Weave-Runtime as context on the next
     # turn -- unbounded history would make every request's payload (and
     # Weave-Runtime's own context-window usage) grow linearly with
-    # conversation length.
-    history_max_messages: int = 20
+    # conversation length. At most 100: Weave-Runtime refuses longer histories.
+    history_max_messages: int = Field(20, ge=0, le=100)
 
     # --- DB connection pool (SQLAlchemy QueuePool; see app/core/db.py).
     # Only applied for a real server backend (postgres) -- sqlite's default
@@ -124,7 +128,8 @@ class Settings(BaseSettings):
     # outbound payload to Weave-Runtime bounded and to give a caller sending
     # a pasted-in novel a clear 422 instead of an oversized request that
     # only fails once it hits Weave-Runtime's own limits.
-    chat_message_max_length: int = 8000
+    # At most 32,000: Weave-Runtime refuses longer messages.
+    chat_message_max_length: int = Field(8000, ge=1, le=32_000)
 
     # --- Request body cap (app/main.py's BodySizeLimitMiddleware). Any
     # request body larger than this is refused with 413 before a route
@@ -133,9 +138,10 @@ class Settings(BaseSettings):
     # in memory. 1 MiB leaves ample room for every legitimate body here: a
     # chat message is capped at `chat_message_max_length` characters (at
     # most 4 bytes each in UTF-8, plus JSON escaping). The OpenAI-compatible
-    # endpoint is the exception: its clients replay the whole history with no
-    # per-message cap, so a long one can hit 413 -- raise
-    # MAX_REQUEST_BODY_BYTES (weave.yaml) for such clients.
+    # endpoint is the exception: its clients replay the whole history (each
+    # turn up to 32,000 characters, at most 200 turns; only the last
+    # `history_max_messages` are forwarded), so a long replay can hit 413 --
+    # raise MAX_REQUEST_BODY_BYTES (weave.yaml) for such clients.
     max_request_body_bytes: int = 1024 * 1024
 
     # --- OIDC browser-session login (app/api/auth.py, app/services/oidc.py,
@@ -165,12 +171,9 @@ class Settings(BaseSettings):
     # exactly or the provider rejects the code exchange outright.
     oidc_redirect_url: str = ''
     oidc_scopes: str = 'openid email profile'
-    # Optional claim name carrying this user's team (e.g. a Keycloak/Entra
-    # 'groups' claim) -- see app/api/auth.py's `_resolve_team` for exactly
-    # how a list-valued claim is handled (first element wins). Empty
-    # (the default) means every OIDC-provisioned user's `team` stays `None`,
-    # exactly like a CLI-created user with no `--team` given.
-    oidc_team_claim: str = ''
+    # No team claim: a direct-OIDC account never gets
+    # team rights from its IdP group names; team rights come only through
+    # the Weave-Ingest login (ADR 0006).
 
     # --- Cross-origin post-login handoff (app/api/auth.py's `return_to`
     # handling on GET /v1/auth/oidc/login + GET /v1/auth/oidc/callback,
@@ -223,10 +226,10 @@ class Settings(BaseSettings):
     self_service_api_tokens_enabled: bool = False
 
     # --- Interactive API docs: Swagger UI (/docs), ReDoc (/redoc) and the
-    # OpenAPI schema (/openapi.json). On by default; false answers 404 on
-    # all three (app/main.py's api_docs_urls), e.g. for a public production
-    # host that should not list its routes.
-    api_docs_enabled: bool = True
+    # OpenAPI schema (/openapi.json). Off by default (404 on all three, see
+    # app/main.py's api_docs_urls) so a production host does not list its
+    # routes; true enables them, e.g. for local development.
+    api_docs_enabled: bool = False
 
     # --- Federated login via Weave-Ingest (app/api/auth.py's
     # /v1/auth/ingest/login + /callback, app/services/ingest_identity.py).
@@ -260,12 +263,12 @@ class Settings(BaseSettings):
     # Missing while the rest is configured is a 503, never a silent
     # unauthenticated attempt.
     ingest_handoff_secret: str = ''
-    # Service-to-service bearer presented to Weave-Ingest's
-    # get_knowledge_reader dependency (mirrors WEAVE_INGEST_API_TOKEN, the
-    # credential Weave-Knowledge already uses against the same dependency)
-    # -- lets /v1/portal/releases/{id}/artifacts/{filename} fetch release
-    # image bytes on a chat user's behalf without exposing this token to
-    # the browser.
+    # This service's own bearer towards Weave-Ingest (API_INGEST_TOKEN
+    # there). Opens exactly two Ingest routes: release artifacts --
+    # /v1/portal/releases/{id}/artifacts/{filename} fetches release image
+    # bytes on a chat user's behalf without exposing this token to the
+    # browser -- and POST /api/v1/quality/signals. Not the registry, not
+    # the release download, not Weave-Knowledge's token.
     ingest_service_token: str = ''
 
     # --- Quality signals to Weave-Ingest (app/services/quality_signals.py):

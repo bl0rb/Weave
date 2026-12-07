@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { requireSessionCredential } from '@/lib/require-session';
-import { GatewayError, weaveApiFetch, weaveApiFetchJson } from '@/lib/weave-api-server';
+import { GatewayError, NO_STORE_HEADERS, weaveApiFetch, weaveApiFetchJson } from '@/lib/weave-api-server';
 import { errorForHttpStatus, errorForNetworkFailure } from '@/lib/errors';
 import type { StoredConversation } from '@/types/weave-api';
 import { rejectCrossSiteRequest } from '@/lib/request-guard';
@@ -23,13 +23,13 @@ export async function GET(request: NextRequest, context: { params: Promise<{ id:
 
   try {
     const conversation = await weaveApiFetchJson<StoredConversation>(`/v1/conversations/${encodeURIComponent(id)}`, session.credential);
-    return NextResponse.json(conversation);
+    return NextResponse.json(conversation, { headers: NO_STORE_HEADERS });
   } catch (cause) {
     if (cause instanceof GatewayError) {
       const status = cause.kind === 'unauthorized' ? 401 : cause.kind === 'rejected' ? (cause.status ?? 404) : 502;
-      return NextResponse.json(errorForHttpStatus(cause.status ?? status, cause.detail), { status });
+      return NextResponse.json(errorForHttpStatus(cause.status ?? status, cause.detail), { status, headers: NO_STORE_HEADERS });
     }
-    return NextResponse.json(errorForNetworkFailure(cause), { status: 502 });
+    return NextResponse.json(errorForNetworkFailure(cause), { status: 502, headers: NO_STORE_HEADERS });
   }
 }
 
@@ -50,11 +50,11 @@ export async function DELETE(request: NextRequest, context: { params: Promise<{ 
 
   try {
     const response = await weaveApiFetch(`/v1/conversations/${encodeURIComponent(id)}`, session.credential, { method: 'DELETE' });
-    if (response.status === 204) return new NextResponse(null, { status: 204 });
-    if (response.status === 401) return NextResponse.json(errorForHttpStatus(401, null), { status: 401 });
-    if (response.status >= 500) return NextResponse.json(errorForHttpStatus(502, null), { status: 502 });
-    return NextResponse.json(errorForHttpStatus(response.status, null), { status: response.status });
+    if (response.status === 204) return new NextResponse(null, { status: 204, headers: NO_STORE_HEADERS });
+    if (response.status === 401) return NextResponse.json(errorForHttpStatus(401, null), { status: 401, headers: NO_STORE_HEADERS });
+    if (response.status >= 500) return NextResponse.json(errorForHttpStatus(502, null), { status: 502, headers: NO_STORE_HEADERS });
+    return NextResponse.json(errorForHttpStatus(response.status, null), { status: response.status, headers: NO_STORE_HEADERS });
   } catch (cause) {
-    return NextResponse.json(errorForNetworkFailure(cause), { status: 502 });
+    return NextResponse.json(errorForNetworkFailure(cause), { status: 502, headers: NO_STORE_HEADERS });
   }
 }

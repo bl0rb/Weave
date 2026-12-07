@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -143,7 +144,7 @@ def _make_document(db, **overrides) -> Document:
     frontmatter.setdefault('_weave_release_id', str(uuid.uuid4()))
     frontmatter.setdefault('_weave_markdown_sha256', 'b' * 64)
     defaults = dict(
-        source_job_id=str(uuid.uuid4()), content_sha256='a' * 64, engine='paddleocr', frontmatter=frontmatter,
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()), content_sha256='a' * 64, engine='paddleocr', frontmatter=frontmatter,
         tags=[], processed_at=datetime.now(timezone.utc), status=DocumentStatus.PENDING,
     )
     defaults.update(overrides)
@@ -382,7 +383,7 @@ def test_cli_sync_batch_is_capped_by_dimension(fake, monkeypatch):
 def test_index_mirrors_chunks_with_metadata(fake):
     with TestingSessionLocal() as db:
         document = _make_document(db, team='Support', collection_slug='handbuch')
-    _index(document.id)
+    _index(document.id, markdown=_MARKDOWN.replace('team: Support\n', 'team: Support\ncollection: handbuch\n'))
     keys = _chunk_keys(document.id)
     assert keys and set(fake.vectors) == keys
     vector = next(iter(fake.vectors.values()))
@@ -407,11 +408,11 @@ def test_reindex_replaces_old_vectors(fake):
 
 def test_supersede_deletes_previous_version_vectors(fake):
     with TestingSessionLocal() as db:
-        previous = _make_document(db, source_job_id='job-v1', status=DocumentStatus.INDEXED)
+        previous = _make_document(db, source_job_id='job-v1', lineage_id='lineage-1', status=DocumentStatus.INDEXED)
         previous_keys = {str(key) for key in _add_chunks(db, previous, 3)}
         for key in previous_keys:
             fake.vectors[key] = {'key': key}
-        current = _make_document(db, source_job_id='job-v2', previous_job_id='job-v1')
+        current = _make_document(db, source_job_id='job-v2', previous_job_id='job-v1', lineage_id='lineage-1', document_version=2)
     _index(current.id)
     with TestingSessionLocal() as db:
         assert db.get(Document, previous.id).status == DocumentStatus.SUPERSEDED
@@ -451,10 +452,15 @@ def test_failed_index_run_deletes_no_vectors(fake):
 
 def _post_withdrawal(job_id: str):
     body = json.dumps({'event': 'document.withdrawn', 'job_id': job_id}).encode()
-    signature = 'sha256=' + hmac.new(b'vector-test-secret', body, hashlib.sha256).hexdigest()
+    timestamp, event_id = str(int(time.time())), uuid.uuid4().hex
+    message = b'weave.ingest-event.v2\n' + f'{timestamp}\n{event_id}\n'.encode() + body
+    signature = 'v2=' + hmac.new(b'vector-test-secret', message, hashlib.sha256).hexdigest()
     return client.post(
         '/api/v1/events/ingest', content=body,
-        headers={'Content-Type': 'application/json', events_module._SIGNATURE_HEADER: signature},
+        headers={
+            'Content-Type': 'application/json', events_module._SIGNATURE_HEADER: signature,
+            events_module._TIMESTAMP_HEADER: timestamp, events_module._EVENT_ID_HEADER: event_id,
+        },
     )
 
 

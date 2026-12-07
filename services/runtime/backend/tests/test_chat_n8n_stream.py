@@ -52,6 +52,7 @@ def _n8n_stream_bots(tmp_path, monkeypatch):
     (tmp_path / 'n8n-stream-guarded.yaml').write_text(yaml.safe_dump(_GUARDED_BOT_YAML), encoding='utf-8')
     monkeypatch.setattr(settings, 'bots_dir', str(tmp_path))
     monkeypatch.setattr(settings, 'weave_delegation_secret', _SECRET)
+    monkeypatch.setattr(settings, 'weave_n8n_webhook_secret', 'unit-test-n8n-webhook-secret')
     monkeypatch.setattr(settings, 'delegation_token_ttl_seconds', 300)
     monkeypatch.setattr(settings, 'n8n_allowed_base_urls', ['https://n8n.example.test/webhook/'])
     monkeypatch.setattr(settings, 'tools_base_url', 'https://weave-tools.internal.example.com')

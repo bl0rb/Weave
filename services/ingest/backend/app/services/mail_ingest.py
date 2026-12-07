@@ -1,22 +1,25 @@
 """Mail ingestion: pure MIME parsing/rendering (docs/integrations/mail-ingestion.md).
 
+The production caller is the .eml conversion in
+app/services/paddle_service.py (`_eml_to_markdown`): an uploaded .eml file is
+an ordinary upload (size-capped by MAX_UPLOAD_BYTES) and is converted through
+`_parse_bytes`, `_walk_tree` and `_extract_envelope`. The raw-mail API
+(app/api/mail_routes.py, POST /api/v1/mail/messages) has been removed; the
+public entry points `parse_mail_message` / `extract_mail_part` below have no
+production caller any more and are kept only as test-covered internal helpers
+(tests/test_mail_ingest_service.py).
+
 Everything in this module is a pure function of its arguments -- no DB session,
 no ORM import, no Celery, no `datetime.now()` / `uuid4()` calls of its own
-(`ingested_at` and `content_sha256` are passed in by the caller, which is the
-route handler that already computed the streaming sha256 per the design doc's
-step 1). That keeps this module trivially unit-testable with hand-built
-`email.message.EmailMessage` fixtures and reusable from both the ingest
-endpoint (build the manifest once) and the part-content endpoint (re-run the
-walk against stored `raw_content` bytes to extract one part on demand -- "no
-double storage").
+(`ingested_at` and `content_sha256` are passed in by the caller). That keeps
+this module trivially unit-testable with hand-built
+`email.message.EmailMessage` fixtures.
 
-Two things this module deliberately does NOT do, both owned by the API layer:
+Two things this module deliberately does NOT do, both owned by the caller:
   - decide `outcome: 'job'` means "create a Job row" -- this module only
-    decides whether a part *qualifies* (extension/MIME/size); persistence and
-    `job_id` stamping happen in app/api/mail_routes.py.
+    decides whether a part *qualifies* (extension/MIME/size).
   - raise `HTTPException` -- `MailParseError` is a plain exception so this
-    module has zero FastAPI/Starlette dependency; the route converts it to a
-    422.
+    module has zero FastAPI/Starlette dependency.
 
 ## Why not `iter_attachments()`
 
@@ -516,7 +519,10 @@ def _render_body(
 # --- public entry points ---------------------------------------------------
 
 def parse_mail_message(raw: bytes, *, content_sha256: str, ingested_by: str, ingested_at: datetime) -> ParsedMail:
-    """Full parse of one raw RFC-822 message: envelope, rendered body (incl.
+    """Test-covered internal helper; no production caller since the raw-mail
+    route was removed (see module docstring).
+
+    Full parse of one raw RFC-822 message: envelope, rendered body (incl.
     YAML frontmatter), and the ordered part manifest. `content_sha256` and
     `ingested_at` are caller-supplied (see module docstring) so this stays a
     pure function of its arguments; `ingested_by` is the free-form source
@@ -545,7 +551,10 @@ def parse_mail_message(raw: bytes, *, content_sha256: str, ingested_by: str, ing
 
 
 def extract_mail_part(raw: bytes, index: int) -> ExtractedPart | None:
-    """Re-run the same walk against `raw` and return the part at `index`
+    """Test-covered internal helper; no production caller since the raw-mail
+    route and its part-content endpoint were removed (see module docstring).
+
+    Re-run the same walk against `raw` and return the part at `index`
     (whatever its outcome -- inline and skipped parts are downloadable too,
     only their bytes were never persisted separately). Returns None when
     `index` is out of range; the caller (part-content endpoint) additionally

@@ -178,7 +178,9 @@ def test_counts_are_aggregated(monkeypatch, cleanup_jobs):
         ])
         db.commit()
 
-    inactive = create_test_user(username=f'stats-off-{suffix}', email=f'stats-off-{suffix}@example.com', is_active=False)
+    inactive = create_test_user(
+        username=f'stats-off-{suffix}', email=f'stats-off-{suffix}@example.com', is_active=False, knowledge_access=False
+    )
     create_test_user(username=f'stats-adm-{suffix}', email=f'stats-adm-{suffix}@example.com', role=UserRole.ADMIN)
     with TestingSessionLocal() as db:
         db.add(TopicSubscription(user_id=inactive.id, collection_id=public.id, label='Thema'))
@@ -226,11 +228,12 @@ def test_counts_are_aggregated(monkeypatch, cleanup_jobs):
 def test_knowledge_stats_are_proxied(monkeypatch):
     admin = _admin('stats-knowledge-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example/')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'publication-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
     calls = []
 
-    def fake_get(url, headers=None, timeout=None):
-        calls.append((url, headers, timeout))
+    def fake_get(url, headers=None, timeout=None, trust_env=None):
+        calls.append((url, headers, timeout, trust_env))
         return _FakeResponse(KNOWLEDGE_STATS)
 
     monkeypatch.setattr(admin_statistics_module.httpx, 'get', fake_get)
@@ -238,7 +241,8 @@ def test_knowledge_stats_are_proxied(monkeypatch):
     response = admin.get(URL)
     assert response.status_code == 200, response.text
     body = response.json()
-    assert calls == [('https://knowledge.example/api/v1/internal/stats', {'X-Weave-Reindex-Token': 'reindex-secret'}, 5)]
+    # trust_env=False, the service token never goes through an environment proxy.
+    assert calls == [('https://knowledge.example/api/v1/internal/stats', {'Authorization': 'Bearer admin-secret'}, 5, False)]
     assert body['knowledge_error'] is None
     knowledge = body['knowledge']
     assert knowledge['documents']['by_status']['indexed'] == 4
@@ -257,7 +261,7 @@ def test_knowledge_partial_response_defaults(monkeypatch):
         'vector_backend': 'sqlite', 'storage': None,
     }
     monkeypatch.setattr(
-        admin_statistics_module.httpx, 'get', lambda url, headers=None, timeout=None: _FakeResponse(partial),
+        admin_statistics_module.httpx, 'get', lambda url, headers=None, timeout=None, trust_env=None: _FakeResponse(partial),
     )
 
     body = admin.get(URL).json()
@@ -275,7 +279,7 @@ def test_knowledge_foreign_body_is_an_error(monkeypatch):
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
     for foreign in ({}, {'detail': 'Not Found'}, {'chunks': {'total': 3}}):
         monkeypatch.setattr(
-            admin_statistics_module.httpx, 'get', lambda url, headers=None, timeout=None, body=foreign: _FakeResponse(body),
+            admin_statistics_module.httpx, 'get', lambda url, headers=None, timeout=None, trust_env=None, body=foreign: _FakeResponse(body),
         )
         response = admin.get(URL)
         assert response.status_code == 200, response.text
@@ -298,7 +302,7 @@ def test_knowledge_unreachable_does_not_fail_the_endpoint(monkeypatch):
     admin = _admin('stats-knowledge-down-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
 
-    def refused(url, headers=None, timeout=None):
+    def refused(url, headers=None, timeout=None, trust_env=None):
         raise httpx.ConnectError('connection refused')
 
     monkeypatch.setattr(admin_statistics_module.httpx, 'get', refused)
@@ -308,7 +312,7 @@ def test_knowledge_unreachable_does_not_fail_the_endpoint(monkeypatch):
     assert response.json()['knowledge_error'] == 'Die Statistik des Wissensdienstes konnte nicht abgerufen werden.'
 
     for broken in (_FakeResponse({}, status_code=403), _FakeResponse(['not', 'an', 'object'])):
-        monkeypatch.setattr(admin_statistics_module.httpx, 'get', lambda url, headers=None, timeout=None, r=broken: r)
+        monkeypatch.setattr(admin_statistics_module.httpx, 'get', lambda url, headers=None, timeout=None, trust_env=None, r=broken: r)
         response = admin.get(URL)
         assert response.status_code == 200, response.text
         assert response.json()['knowledge'] is None

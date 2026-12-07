@@ -18,15 +18,19 @@ import uuid
 from pathlib import Path
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
 
 import app.core.config as config_module
 from app.models.models import (
     AuthProvider,
+    BackupRun,
+    BackupRunKind,
+    BackupRunStatus,
     Base,
     BrandingAsset,
     BrandingConfig,
+    ChatProviderConfig,
     Collection,
     CollectionVisibility,
     DocumentRelease,
@@ -37,10 +41,12 @@ from app.models.models import (
     JobStatus,
     KnowledgeWithdrawal,
     ManagedBot,
+    RetrievalProviderConfig,
     Session as SessionModel,
     Team,
     User,
     UserRole,
+    VlConnection,
     WebhookConnection,
 )
 from app.services import backup, object_store
@@ -136,19 +142,21 @@ def _build_source_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, SourceSe
         )
         db.add(artifact)
 
+        # The lineage head (job2) is live; the older version (job1) was
+        # withdrawn -- and is superseded by job2's release anyway.
         release_live = DocumentRelease(
-            job_id=job1.id, owner_id=owner.id, markdown_snapshot='snap', markdown_sha256='a' * 64,
-            payload={'event': 'document.released', 'job_id': job1.id}, status='sent', attempts=1,
+            job_id=job2.id, owner_id=owner.id, markdown_snapshot='snap', markdown_sha256='a' * 64,
+            payload={'event': 'document.released', 'job_id': job2.id}, status='sent', attempts=1,
             lease_token='stale-token',
         )
         release_withdrawn = DocumentRelease(
-            job_id=job2.id, owner_id=owner.id, markdown_snapshot='snap2', markdown_sha256='b' * 64,
-            payload={'event': 'document.released', 'job_id': job2.id}, status='sent', attempts=1,
+            job_id=job1.id, owner_id=owner.id, markdown_snapshot='snap2', markdown_sha256='b' * 64,
+            payload={'event': 'document.released', 'job_id': job1.id}, status='sent', attempts=1,
         )
         db.add_all([release_live, release_withdrawn])
         db.flush()
 
-        withdrawal = KnowledgeWithdrawal(job_id=job2.id, status='sent')
+        withdrawal = KnowledgeWithdrawal(job_id=job1.id, status='sent')
         db.add(withdrawal)
 
         # Excluded-table row: must never appear in the archive.
@@ -174,13 +182,13 @@ def test_round_trip_preserves_data_ids_files_blobs_and_reencrypts(monkeypatch, t
     source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
     ids = _build_source_data(monkeypatch, tmp_path, SourceSession)
 
-    archive_path = tmp_path / 'export.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export.weave-backup'
     db = SourceSession()
     try:
         manifest = backup.export_backup(db, passphrase='correct horse battery', out_path=archive_path)
     finally:
         db.close()
-    assert manifest['format_version'] == 1
+    assert manifest['format_version'] == 2
     assert manifest['tables']['jobs'] == 2
 
     # Import onto a fresh, independent target DB under a DIFFERENT
@@ -197,9 +205,7 @@ def test_round_trip_preserves_data_ids_files_blobs_and_reencrypts(monkeypatch, t
         target_db.refresh(admin)
         admin_id = admin.id
 
-        report = backup.import_backup(
-            target_db, path=archive_path, passphrase='correct horse battery', importing_admin_id=admin_id,
-        )
+        report = _import(target_db, archive_path, 'correct horse battery', admin_id)
         target_db.commit()
 
         assert report['tables']['jobs'] == 2
@@ -232,13 +238,13 @@ def test_round_trip_preserves_data_ids_files_blobs_and_reencrypts(monkeypatch, t
         assert decrypt_webhook_secret(webhook_connection.secret_encrypted) == 'hook-secret'
 
         # release whose job has NO KnowledgeWithdrawal is re-queued...
-        release_live = target_db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == ids['job1_id']))
+        release_live = target_db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == ids['job2_id']))
         assert release_live.status == 'pending'
         assert release_live.attempts == 0
         assert release_live.next_attempt_at is not None
         assert release_live.lease_token is None
         # ...one whose job WAS withdrawn is left alone (but leases cleared).
-        release_withdrawn = target_db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == ids['job2_id']))
+        release_withdrawn = target_db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == ids['job1_id']))
         assert release_withdrawn.status == 'sent'
         assert release_withdrawn.lease_token is None
         assert report['requeued_releases'] == 1
@@ -249,7 +255,7 @@ def test_round_trip_preserves_data_ids_files_blobs_and_reencrypts(monkeypatch, t
 def test_transient_tables_excluded_from_archive(monkeypatch, tmp_path):
     source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
     _build_source_data(monkeypatch, tmp_path, SourceSession)
-    archive_path = tmp_path / 'export.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export.weave-backup'
     db = SourceSession()
     try:
         manifest = backup.export_backup(db, passphrase='pw', out_path=archive_path)
@@ -259,10 +265,15 @@ def test_transient_tables_excluded_from_archive(monkeypatch, tmp_path):
     assert set(backup.EXCLUDED_TABLES) == {'sessions', 'login_handoff_codes', 'backup_runs', 'reingest_runs', 'reingest_items'}
     for excluded in backup.EXCLUDED_TABLES:
         assert excluded not in manifest['tables']
-    with tarfile.open(archive_path, 'r:gz') as tar:
-        names = tar.getnames()
+    archive = backup.open_archive(archive_path, 'pw')
+    try:
+        with tarfile.open(archive.path, 'r:') as tar:
+            names = tar.getnames()
+    finally:
+        archive.discard()
+    assert 'tables/jobs.jsonl.gz' in names
     for excluded in backup.EXCLUDED_TABLES:
-        assert f'tables/{excluded}.jsonl' not in names
+        assert f'tables/{excluded}.jsonl.gz' not in names
 
 
 def test_branding_colours_and_asset_bytes_round_trip(monkeypatch, tmp_path):
@@ -278,7 +289,7 @@ def test_branding_colours_and_asset_bytes_round_trip(monkeypatch, tmp_path):
             size_bytes=len(logo),
         ))
         db.commit()
-        archive_path = tmp_path / 'export.weave-backup.tar.gz'
+        archive_path = tmp_path / 'export.weave-backup'
         manifest = backup.export_backup(db, passphrase='pw', out_path=archive_path)
     finally:
         db.close()
@@ -291,7 +302,7 @@ def test_branding_colours_and_asset_bytes_round_trip(monkeypatch, tmp_path):
         admin = User(username='bootstrap', email='bootstrap@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
         target_db.add(admin)
         target_db.commit()
-        backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
         assert target_db.get(BrandingConfig, 'default').primary_color == '#1d6a53'
         assert target_db.get(BrandingAsset, 'logo').data == logo
@@ -302,7 +313,7 @@ def test_branding_colours_and_asset_bytes_round_trip(monkeypatch, tmp_path):
 def test_wrong_passphrase_rejected_before_any_write(monkeypatch, tmp_path):
     source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
     _build_source_data(monkeypatch, tmp_path, SourceSession)
-    archive_path = tmp_path / 'export.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export.weave-backup'
     db = SourceSession()
     try:
         backup.export_backup(db, passphrase='right-passphrase', out_path=archive_path)
@@ -321,9 +332,7 @@ def test_wrong_passphrase_rejected_before_any_write(monkeypatch, tmp_path):
         target_db.refresh(admin)
 
         with pytest.raises(backup.WrongPassphraseError):
-            backup.import_backup(
-                target_db, path=archive_path, passphrase='wrong-passphrase', importing_admin_id=admin.id,
-            )
+            _import(target_db, archive_path, 'wrong-passphrase', admin.id)
         # Refused before any write: still exactly the one bootstrap admin.
         assert target_db.scalar(select(Job).limit(1)) is None
         assert len(target_db.scalars(select(User)).all()) == 1
@@ -334,7 +343,7 @@ def test_wrong_passphrase_rejected_before_any_write(monkeypatch, tmp_path):
 def test_non_fresh_target_refused_then_wiped_with_force(monkeypatch, tmp_path):
     source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
     _build_source_data(monkeypatch, tmp_path, SourceSession)
-    archive_path = tmp_path / 'export.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export.weave-backup'
     db = SourceSession()
     try:
         backup.export_backup(db, passphrase='pw', out_path=archive_path)
@@ -360,12 +369,10 @@ def test_non_fresh_target_refused_then_wiped_with_force(monkeypatch, tmp_path):
         assert any('Dokumente' in reason for reason in state['reasons'])
 
         with pytest.raises(backup.TargetNotFreshError):
-            backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id, force=False)
+            _import(target_db, archive_path, 'pw', admin.id, force=False)
         target_db.rollback()
 
-        report = backup.import_backup(
-            target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id, force=True,
-        )
+        report = _import(target_db, archive_path, 'pw', admin.id, force=True)
         target_db.commit()
         assert report['tables']['jobs'] == 2
         # The stray pre-existing job is gone -- force wiped it.
@@ -377,7 +384,7 @@ def test_non_fresh_target_refused_then_wiped_with_force(monkeypatch, tmp_path):
 def test_admin_merge_matched_username_keeps_login(monkeypatch, tmp_path):
     source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
     ids = _build_source_data(monkeypatch, tmp_path, SourceSession)
-    archive_path = tmp_path / 'export.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export.weave-backup'
     db = SourceSession()
     try:
         backup.export_backup(db, passphrase='pw', out_path=archive_path)
@@ -401,7 +408,7 @@ def test_admin_merge_matched_username_keeps_login(monkeypatch, tmp_path):
         target_db.commit()
         target_db.refresh(admin)
 
-        report = backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        report = _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
 
         users = target_db.scalars(select(User)).all()
@@ -419,7 +426,7 @@ def test_admin_merge_matched_username_keeps_login(monkeypatch, tmp_path):
 def test_admin_merge_no_match_keeps_additional_admin(monkeypatch, tmp_path):
     source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
     ids = _build_source_data(monkeypatch, tmp_path, SourceSession)
-    archive_path = tmp_path / 'export.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export.weave-backup'
     db = SourceSession()
     try:
         backup.export_backup(db, passphrase='pw', out_path=archive_path)
@@ -437,7 +444,7 @@ def test_admin_merge_no_match_keeps_additional_admin(monkeypatch, tmp_path):
         target_db.refresh(admin)
         admin_id, admin_username = admin.id, admin.username
 
-        backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin_id)
+        _import(target_db, archive_path, 'pw', admin_id)
         target_db.commit()
 
         users = target_db.scalars(select(User)).all()
@@ -479,7 +486,7 @@ def test_admin_merge_resets_lockout_and_deactivation(monkeypatch, tmp_path):
     finally:
         db.close()
 
-    archive_path = tmp_path / 'export_lockout.weave-backup.tar.gz'
+    archive_path = tmp_path / 'export_lockout.weave-backup'
     db = SourceSession()
     try:
         backup.export_backup(db, passphrase='pw', out_path=archive_path)
@@ -500,7 +507,7 @@ def test_admin_merge_resets_lockout_and_deactivation(monkeypatch, tmp_path):
         target_db.commit()
         target_db.refresh(admin)
 
-        backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
 
         merged = target_db.scalar(select(User).where(User.username == owner_username))
@@ -513,39 +520,144 @@ def test_admin_merge_resets_lockout_and_deactivation(monkeypatch, tmp_path):
         target_db.close()
 
 
-def _write_minimal_archive(path: Path, passphrase: str, tables: dict) -> None:
-    """Hand-build a minimal, valid archive for one or two small tables --
-    used to exercise the column-mapping rules (unknown column -> warning,
-    missing column -> default) without going through a full export."""
-    import base64
-    import os
+def _import(db, path: Path, passphrase: str, admin_id: str, **kwargs) -> dict:
+    """Decrypt + authenticate, then restore (commits itself); the verified
+    temp file is always removed, like the API and CLI do."""
+    archive = backup.open_archive(path, passphrase)
+    try:
+        return backup.import_backup(db, archive=archive, importing_admin_id=admin_id, **kwargs)
+    finally:
+        archive.discard()
+
+
+def _encrypt_plain_tar(path: Path, passphrase: str, plain: bytes) -> None:
+    encryptor = backup._ArchiveEncryptor(passphrase)
+    path.write_bytes(encryptor.prefix + encryptor.update(plain) + encryptor.finalize())
+
+
+def _write_minimal_archive(
+    path: Path, passphrase: str, tables: dict, members: dict | None = None, manifest_bytes: bytes | None = None,
+) -> None:
+    """Hand-build a minimal, valid (encrypted, authenticated) archive for one
+    or two small tables -- used to exercise the column-mapping rules
+    (unknown column -> warning, missing column -> default) without going
+    through a full export."""
+    import gzip
+    import io
     from datetime import datetime, timezone
 
-    from cryptography.fernet import Fernet
-
-    salt = os.urandom(16)
-    fernet = Fernet(backup._derive_export_fernet_key(passphrase, salt))
     manifest = {
         'format_version': backup.FORMAT_VERSION,
         'created_at': datetime.now(timezone.utc).isoformat(),
         'source': {'alembic_revision': None, 'instance_name': 'test'},
         'tables': {name: len(rows) for name, rows in tables.items()},
-        'encryption': 'passphrase-fernet-v1',
-        'kdf': {
-            'algorithm': 'pbkdf2-hmac-sha256', 'iterations': backup.PBKDF2_ITERATIONS,
-            'salt': base64.b64encode(salt).decode('ascii'),
-        },
-        'passphrase_check': fernet.encrypt(backup.PASSPHRASE_CHECK_PLAINTEXT).decode('utf-8'),
     }
-    with tarfile.open(path, 'w:gz') as tar:
-        backup._add_bytes(tar, 'manifest.json', json.dumps(manifest).encode('utf-8'))
+    plain = io.BytesIO()
+    with tarfile.open(fileobj=plain, mode='w') as tar:
+        backup._add_bytes(tar, 'manifest.json', manifest_bytes or json.dumps(manifest).encode('utf-8'))
         for name, rows in tables.items():
             content = '\n'.join(json.dumps(row) for row in rows).encode('utf-8')
-            backup._add_bytes(tar, f'tables/{name}.jsonl', content)
+            backup._add_bytes(tar, f'tables/{name}.jsonl.gz', gzip.compress(content))
+        for name, data in (members or {}).items():
+            backup._add_bytes(tar, name, data)
+    _encrypt_plain_tar(path, passphrase, plain.getvalue())
+
+
+def _bootstrap_admin(SessionFactory):
+    db = SessionFactory()
+    admin = User(username='bootstrap', email='bootstrap@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
+    db.add(admin)
+    db.commit()
+    db.refresh(admin)
+    return db, admin
+
+
+def test_oversized_manifest_and_member_flood_are_refused_before_reading(monkeypatch, tmp_path):
+    """A padded manifest.json (or a flood of tiny members) is
+    refused, never loaded -- the budgets hold after authentication too."""
+    path = tmp_path / 'big-manifest.weave-backup'
+    _use_backup_dir(monkeypatch, tmp_path, 'manifest')
+    _write_minimal_archive(
+        path, 'pw', {}, manifest_bytes=b'{"format_version": 2' + b' ' * backup._MAX_MANIFEST_BYTES + b'}',
+    )
+    with pytest.raises(backup.IncompatibleArchiveError, match='zu groß'):
+        backup.inspect_backup(path, 'pw')
+
+    path = tmp_path / 'flood.weave-backup'
+    _write_minimal_archive(path, 'pw', {}, members={f'junk/{index}': b'' for index in range(20)})
+    backup.inspect_backup(path, 'pw')  # 21 members: fine with the real cap
+    monkeypatch.setattr(backup, '_MAX_ARCHIVE_MEMBERS', 10)
+    with pytest.raises(backup.IncompatibleArchiveError, match='mehr als 10'):
+        backup.inspect_backup(path, 'pw')
+
+
+def _stored_object_row(object_id: str, **overrides) -> dict:
+    row = {
+        'id': object_id, 'sha256': 'a' * 64, 'size_bytes': 5, 'content_type': 'text/plain', 'backend': 's3',
+        'storage_key': 'objects/source-key', 'chunk_bytes': 64 * 1024, '$object_parts': 1,
+    }
+    row.update(overrides)
+    return row
+
+
+@pytest.mark.parametrize('overrides', [
+    {'chunk_bytes': 0},  # rechunk looped forever, appending empty chunks
+    {'chunk_bytes': -1},
+    {'chunk_bytes': 2**40},
+    {'chunk_bytes': '65536'},
+    {'size_bytes': -5},
+    {'$object_parts': -1},
+    {'$object_parts': 10**9},
+    {'backend': 'db', 'chunk_bytes': 0},  # breaks every later chunked read
+])
+def test_invalid_object_metadata_from_the_archive_is_refused(monkeypatch, tmp_path, overrides):
+    object_id = str(uuid.uuid4())
+    path = tmp_path / 'objects.weave-backup'
+    _write_minimal_archive(
+        path, 'pw', {'stored_objects': [_stored_object_row(object_id, **overrides)]},
+        members={f'objects/{object_id}/0.bin': b'hello'},
+    )
+    _, TargetSession = _new_engine(tmp_path, 'target_objects.db')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_objects')
+    target_db, admin = _bootstrap_admin(TargetSession)
+    try:
+        with pytest.raises(backup.IncompatibleArchiveError, match='Objekt-Metadaten'):
+            _import(target_db, path, 'pw', admin.id)
+    finally:
+        target_db.rollback()
+        target_db.close()
+
+
+def test_valid_object_metadata_restores_and_oversized_parts_are_refused(monkeypatch, tmp_path):
+    object_id = str(uuid.uuid4())
+    path = tmp_path / 'objects.weave-backup'
+    _write_minimal_archive(
+        path, 'pw', {'stored_objects': [_stored_object_row(object_id)]},
+        members={f'objects/{object_id}/0.bin': b'hello'},
+    )
+    _, TargetSession = _new_engine(tmp_path, 'target_objects_ok.db')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_objects_ok')
+    target_db, admin = _bootstrap_admin(TargetSession)
+    try:
+        _import(target_db, path, 'pw', admin.id)
+        target_db.commit()
+        assert object_store.read_bytes(target_db, object_id) == b'hello'
+    finally:
+        target_db.close()
+
+    monkeypatch.setattr(backup, '_MAX_MEMBER_BYTES', 4)
+    _, TargetSession = _new_engine(tmp_path, 'target_objects_big.db')
+    target_db, admin = _bootstrap_admin(TargetSession)
+    try:
+        with pytest.raises(backup.IncompatibleArchiveError, match='zu groß'):
+            _import(target_db, path, 'pw', admin.id)
+    finally:
+        target_db.rollback()
+        target_db.close()
 
 
 def test_unknown_column_tolerated_missing_column_defaulted(monkeypatch, tmp_path):
-    archive_path = tmp_path / 'minimal.weave-backup.tar.gz'
+    archive_path = tmp_path / 'minimal.weave-backup'
     _write_minimal_archive(archive_path, 'pw', {
         'teams': [
             {'id': 'team-x', 'name': 'From Archive', 'nonexistent_future_column': 'surprise'},
@@ -561,7 +673,7 @@ def test_unknown_column_tolerated_missing_column_defaulted(monkeypatch, tmp_path
         target_db.commit()
         target_db.refresh(admin)
 
-        report = backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        report = _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
 
         team = target_db.get(Team, 'team-x')
@@ -581,7 +693,7 @@ def test_pre_visibility_archive_keeps_team_restricted_collections_restricted(mon
     never fall back to the model's default for either kind of row. Being
     older than 0035_collection_grants too, its `read_teams` become member
     grants exactly like that migration's backfill."""
-    archive_path = tmp_path / 'pre-0032.weave-backup.tar.gz'
+    archive_path = tmp_path / 'pre-0032.weave-backup'
     _write_minimal_archive(archive_path, 'pw', {
         'teams': [{'id': 'team-k', 'name': 'Kundenservice'}],
         'collections': [
@@ -598,7 +710,7 @@ def test_pre_visibility_archive_keeps_team_restricted_collections_restricted(mon
         target_db.add(admin)
         target_db.commit()
 
-        report = backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        report = _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
 
         assert target_db.get(Collection, 'c-public').visibility == CollectionVisibility.PUBLIC
@@ -615,7 +727,7 @@ def test_pre_bot_grants_archive_turns_bot_teams_into_user_grants(monkeypatch, tm
     """An archive from before 0036_bot_grants names teams on each bot:
     an empty list stays usable by everyone, a known team becomes a user
     grant -- the same rules as that migration."""
-    archive_path = tmp_path / 'pre-0036.weave-backup.tar.gz'
+    archive_path = tmp_path / 'pre-0036.weave-backup'
     _write_minimal_archive(archive_path, 'pw', {
         'teams': [{'id': 'team-legal', 'name': 'legal'}],
         'managed_bots': [
@@ -632,7 +744,7 @@ def test_pre_bot_grants_archive_turns_bot_teams_into_user_grants(monkeypatch, tm
         target_db.add(admin)
         target_db.commit()
 
-        report = backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        report = _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
 
         assert target_db.get(ManagedBot, 'open-bot').public is True
@@ -665,7 +777,7 @@ def test_pre_space_scoped_page_states_archive_keeps_page_state_per_space(monkeyp
     def page_state(state_id, page_id, version, job_id):
         return {'id': state_id, 'source_id': 's-1', 'page_id': page_id, 'page_version': version, 'job_id': job_id}
 
-    archive_path = tmp_path / 'pre-0040.weave-backup.tar.gz'
+    archive_path = tmp_path / 'pre-0040.weave-backup'
     _write_minimal_archive(archive_path, 'pw', {
         'users': [{'id': 'u-imp', 'username': 'importer', 'email': 'importer@example.com', 'password_hash': 'x', 'role': 'user'}],
         'collections': [
@@ -706,7 +818,7 @@ def test_pre_space_scoped_page_states_archive_keeps_page_state_per_space(monkeyp
         target_db.add(admin)
         target_db.commit()
 
-        backup.import_backup(target_db, path=archive_path, passphrase='pw', importing_admin_id=admin.id)
+        _import(target_db, archive_path, 'pw', admin.id)
         target_db.commit()
 
         states = target_db.scalars(select(ImportPageState)).all()
@@ -718,3 +830,378 @@ def test_pre_space_scoped_page_states_archive_keeps_page_state_per_space(monkeyp
         ]
     finally:
         target_db.close()
+
+
+# --- Format 2: authenticated encryption ---------------------------------
+
+def _multi_segment_archive(monkeypatch, tmp_path: Path) -> Path:
+    """Three plaintext segments and a short final one (random filler member)."""
+    import os
+
+    _use_backup_dir(monkeypatch, tmp_path, 'tamper')
+    path = tmp_path / 'multi.weave-backup'
+    _write_minimal_archive(
+        path, 'pw', {'teams': [{'id': 'team-t', 'name': 'From Archive'}]},
+        members={'filler/random.bin': os.urandom(3 * backup._SEGMENT_BYTES)},
+    )
+    return path
+
+
+def _target_with_existing_data(tmp_path: Path, name: str):
+    _, TargetSession = _new_engine(tmp_path, name)
+    db, admin = _bootstrap_admin(TargetSession)
+    db.add(Job(id='keep-me', original_filename='keep.pdf', upload_path='keep.pdf', status=JobStatus.FINISHED))
+    db.commit()
+    return db, admin
+
+
+def _assert_untouched(db) -> None:
+    db.rollback()
+    assert db.get(Job, 'keep-me') is not None
+    assert [user.username for user in db.scalars(select(User)).all()] == ['bootstrap']
+    assert db.get(Team, 'team-t') is None
+    incoming = backup.incoming_dir()
+    assert not incoming.exists() or not list(incoming.iterdir())
+
+
+def _prefix_length(data: bytes) -> int:
+    return len(backup._MAGIC) + 4 + int.from_bytes(data[8:12], 'big')
+
+
+@pytest.mark.parametrize('where', ['nonce_prefix', 'length', 'middle_segment', 'final_segment'])
+def test_a_changed_byte_is_refused_before_any_write(monkeypatch, tmp_path, where):
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    data = bytearray(path.read_bytes())
+    if where == 'nonce_prefix':
+        # Still valid base64 and the right length: only authentication can tell.
+        start = data.index(b'"nonce_prefix":"') + len(b'"nonce_prefix":"')
+        data[start] = ord('A') if data[start] != ord('A') else ord('B')
+    elif where == 'length':
+        data[11] ^= 0x01
+    elif where == 'middle_segment':
+        data[_prefix_length(data) + backup._SEGMENT_BYTES + backup._TAG_BYTES + 100] ^= 0x01
+    else:
+        data[-1] ^= 0x01
+    path.write_bytes(bytes(data))
+
+    db, admin = _target_with_existing_data(tmp_path, f'target_tamper_{where}.db')
+    try:
+        with pytest.raises(backup.IncompatibleArchiveError):
+            _import(db, path, 'pw', admin.id, force=True)
+        _assert_untouched(db)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize('change', ['cut_tail', 'cut_at_segment_boundary', 'drop_middle_segment', 'append'])
+def test_truncated_reordered_or_extended_archives_are_refused(monkeypatch, tmp_path, change):
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    data = path.read_bytes()
+    prefix = _prefix_length(data)
+    sealed = backup._SEGMENT_BYTES + backup._TAG_BYTES
+    if change == 'cut_tail':
+        data = data[:-10]
+    elif change == 'cut_at_segment_boundary':
+        data = data[:prefix + 2 * sealed]
+    elif change == 'drop_middle_segment':
+        data = data[:prefix + sealed] + data[prefix + 2 * sealed:]
+    else:
+        data = data + b'\x00' * 32
+    path.write_bytes(data)
+
+    db, admin = _target_with_existing_data(tmp_path, f'target_cut_{change}.db')
+    try:
+        with pytest.raises(backup.IncompatibleArchiveError, match='verändert'):
+            _import(db, path, 'pw', admin.id, force=True)
+        _assert_untouched(db)
+    finally:
+        db.close()
+
+
+def test_wrong_key_and_format_1_archives_are_refused(monkeypatch, tmp_path):
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    db, admin = _target_with_existing_data(tmp_path, 'target_wrong_key.db')
+    try:
+        with pytest.raises(backup.WrongPassphraseError):
+            _import(db, path, 'not-the-passphrase', admin.id, force=True)
+        _assert_untouched(db)
+
+        # A format-1 archive is a plain .tar.gz: refused, never read.
+        legacy = tmp_path / 'legacy.weave-backup.tar.gz'
+        with tarfile.open(legacy, 'w:gz') as tar:
+            backup._add_bytes(tar, 'manifest.json', b'{"format_version": 1}')
+        with pytest.raises(backup.IncompatibleArchiveError, match='alten Format'):
+            _import(db, legacy, 'pw', admin.id, force=True)
+        assert legacy.exists()  # never deleted or rewritten
+        _assert_untouched(db)
+    finally:
+        db.close()
+
+
+def test_header_parameters_other_than_the_fixed_ones_are_refused(monkeypatch, tmp_path):
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    data = path.read_bytes()
+    weaker = data.replace(b'"iterations":600000', b'"iterations":100000')
+    header_length = int.from_bytes(weaker[8:12], 'big')
+    weaker = weaker[:8] + header_length.to_bytes(4, 'big') + weaker[12:]
+    path.write_bytes(weaker)
+    with pytest.raises(backup.IncompatibleArchiveError, match='Verschlüsselungsparameter'):
+        backup.inspect_backup(path, 'pw')
+
+
+def test_archive_contains_no_plaintext(monkeypatch, tmp_path):
+    source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
+    _build_source_data(monkeypatch, tmp_path, SourceSession)
+    marker = 'PLAINTEXT-MARKER-4711'
+    db = SourceSession()
+    try:
+        db.add(Collection(slug='marker-space', name=marker))
+        db.commit()
+        archive_path = tmp_path / 'export.weave-backup'
+        backup.export_backup(db, passphrase='correct horse battery', out_path=archive_path)
+    finally:
+        db.close()
+    data = archive_path.read_bytes()
+    assert data.startswith(backup._MAGIC)
+    for needle in (marker.encode(), UPLOAD_BYTES[:64], b'oidc-secret-value', b'manifest.json', b'jobs'):
+        assert needle not in data
+
+
+def test_failed_restore_after_the_wipe_rolls_everything_back(monkeypatch, tmp_path):
+    """A valid, authenticated archive whose rows cannot be inserted fails
+    after the wipe; the single transaction restores the old data."""
+    _use_backup_dir(monkeypatch, tmp_path, 'rollback')
+    path = tmp_path / 'bad-row.weave-backup'
+    _write_minimal_archive(path, 'pw', {
+        'teams': [{'id': 'team-t', 'name': 'From Archive'}],
+        'jobs': [{'id': 'bad-job', 'original_filename': None, 'upload_path': 'x', 'status': 'finished'}],
+    })
+    db, admin = _target_with_existing_data(tmp_path, 'target_rollback.db')
+    try:
+        with pytest.raises(Exception):
+            _import(db, path, 'pw', admin.id, force=True)
+        _assert_untouched(db)
+    finally:
+        db.close()
+
+
+def test_restore_reads_the_verified_plain_tar_directly(monkeypatch, tmp_path):
+    """No gzip-stream random access any more -- the importer
+    opens only the decrypted plain tar ('r:') and seeks to each member."""
+    _use_backup_dir(monkeypatch, tmp_path, 'linear')
+    path = tmp_path / 'many.weave-backup'
+    _write_minimal_archive(path, 'pw', {
+        'teams': [{'id': f'team-{index}', 'name': f'Team {index}'} for index in range(3000)],
+    })
+    modes = []
+    real_open = tarfile.open
+
+    def spy(*args, **kwargs):
+        modes.append(kwargs.get('mode', args[1] if len(args) > 1 else 'r'))
+        return real_open(*args, **kwargs)
+
+    monkeypatch.setattr(backup.tarfile, 'open', spy)
+    _, TargetSession = _new_engine(tmp_path, 'target_linear.db')
+    db, admin = _bootstrap_admin(TargetSession)
+    try:
+        report = _import(db, path, 'pw', admin.id)
+        assert report['tables']['teams'] == 3000
+    finally:
+        db.close()
+    assert modes and set(modes) == {'r:'}
+
+
+def test_clear_incoming_removes_leftovers(monkeypatch, tmp_path):
+    _use_backup_dir(monkeypatch, tmp_path, 'startup')
+    incoming = backup.incoming_dir()
+    incoming.mkdir(parents=True)
+    (incoming / 'left-over.tar').write_bytes(b'x')
+    assert backup.clear_incoming() == 1
+    assert not list(incoming.iterdir())
+
+
+def test_verified_plaintext_is_private_and_discarded(monkeypatch, tmp_path):
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    archive = backup.open_archive(path, 'pw')
+    assert archive.path.parent == backup.incoming_dir()
+    assert archive.path.stat().st_mode & 0o777 == 0o600
+    archive.discard()
+    assert not archive.path.exists()
+
+
+def test_run_liveness_follows_the_holder(tmp_path):
+    _, TargetSession = _new_engine(tmp_path, 'liveness.db')
+    db = TargetSession()
+    try:
+        holder = backup.acquire_run_holder(db, 'run-1')
+        assert backup.run_is_live(db, 'run-1')
+        holder.release()
+        holder.release()  # idempotent
+        assert not backup.run_is_live(db, 'run-1')
+    finally:
+        db.close()
+
+
+def test_cli_import_requires_an_admin_and_export_a_long_passphrase(monkeypatch, tmp_path, capsys):
+    import app.cli as cli
+
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    _, TargetSession = _new_engine(tmp_path, 'target_cli.db')
+    db = TargetSession()
+    db.add(User(username='plain', email='plain@example.com', password_hash=hash_password('Plain1'), role=UserRole.USER))
+    db.commit()
+    db.close()
+    monkeypatch.setattr(cli, 'SessionLocal', TargetSession)
+    monkeypatch.setenv('WEAVE_BACKUP_PASSPHRASE', 'pw')
+    assert cli.run_backup_import(file=str(path), admin_username='plain', force=True) == 1
+    assert 'not an administrator' in capsys.readouterr().err
+
+    assert cli.run_backup_export(out=str(tmp_path / 'short.weave-backup')) == 1
+    assert 'at least 12 characters' in capsys.readouterr().err
+    assert not (tmp_path / 'short.weave-backup').exists()
+
+
+def test_cli_import_restores_and_removes_the_temp_file(monkeypatch, tmp_path, capsys):
+    import app.cli as cli
+
+    path = _multi_segment_archive(monkeypatch, tmp_path)
+    _, TargetSession = _new_engine(tmp_path, 'target_cli_ok.db')
+    db, _admin = _bootstrap_admin(TargetSession)
+    db.close()
+    monkeypatch.setattr(cli, 'SessionLocal', TargetSession)
+    monkeypatch.setenv('WEAVE_BACKUP_PASSPHRASE', 'pw')
+    assert cli.run_backup_import(file=str(path), admin_username='bootstrap', force=False) == 0, capsys.readouterr()
+    with TargetSession() as check:
+        assert check.get(Team, 'team-t') is not None
+    assert not list(backup.incoming_dir().iterdir())
+
+
+def _enforce_foreign_keys(engine) -> None:
+    """Like conftest.py's shared engine: SQLite applies ON DELETE only with
+    this pragma, PostgreSQL always does."""
+    @event.listens_for(engine, 'connect')
+    def _on_connect(dbapi_connection, connection_record) -> None:
+        cursor = dbapi_connection.cursor()
+        cursor.execute('PRAGMA foreign_keys=ON')
+        cursor.close()
+
+    engine.dispose()  # connections opened by create_all predate the listener
+
+
+def test_restore_leaves_runs_of_removed_users_unattributed(monkeypatch, tmp_path):
+    """A run whose creator the restore removed keeps created_by
+    NULL -- the history is never re-attributed to the importing admin."""
+    source_engine, SourceSession = _new_engine(tmp_path, 'source.db')
+    _build_source_data(monkeypatch, tmp_path, SourceSession)
+    archive_path = tmp_path / 'export.weave-backup'
+    with SourceSession() as db:
+        backup.export_backup(db, passphrase='pw', out_path=archive_path)
+
+    target_engine, TargetSession = _new_engine(tmp_path, 'target_runs.db')
+    _enforce_foreign_keys(target_engine)
+    monkeypatch.setattr(config_module.settings, 'secret_key', 'target-secret')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_runs')
+    target_db, admin = _bootstrap_admin(TargetSession)
+    try:
+        # Not in the archive: removed by the restore.
+        other_admin = User(
+            username='other-admin', email='other@example.com', password_hash=hash_password('Other1'),
+            role=UserRole.ADMIN,
+        )
+        target_db.add(other_admin)
+        target_db.flush()
+        orphaned = BackupRun(kind=BackupRunKind.EXPORT, status=BackupRunStatus.FINISHED, created_by=other_admin.id)
+        target_db.add(orphaned)
+        target_db.commit()
+        orphaned_id, other_admin_id = orphaned.id, other_admin.id
+
+        _import(target_db, archive_path, 'pw', admin.id, force=True)
+
+        target_db.expire_all()
+        assert target_db.get(User, other_admin_id) is None
+        assert target_db.get(User, admin.id) is not None
+        run = target_db.get(BackupRun, orphaned_id)
+        assert run is not None  # the history survives the restore
+        assert run.created_by is None
+    finally:
+        target_db.close()
+
+
+def test_key_change_by_export_and_forced_import_into_the_same_database(monkeypatch, tmp_path):
+    """The documented manual SECRET_KEY change: export under key
+    A, then restore with force into the SAME database under key B; every
+    *_encrypted column must decrypt under B afterwards."""
+    from app.services import security
+
+    engine, SessionFactory = _new_engine(tmp_path, 'instance.db')
+    _enforce_foreign_keys(engine)
+    monkeypatch.setattr(config_module.settings, 'secret_key', 'old-instance-secret-key')
+    _use_backup_dir(monkeypatch, tmp_path, 'instance')
+
+    def plain(table: str, column: str) -> str:
+        return f'{table}.{column}-value'
+
+    db, admin = _bootstrap_admin(SessionFactory)
+    try:
+        db.add_all([
+            AuthProvider(
+                slug='kc', display_name='Keycloak', issuer_url='https://idp.example.com', client_id='client-1',
+                client_secret_encrypted=security.encrypt_client_secret(plain('auth_providers', 'client_secret_encrypted')),
+            ),
+            ImportSource(
+                owner_id=admin.id, name='Docs', base_url='https://confluence.example.com',
+                auth_type=ImportAuthType.PAT_BEARER,
+                credential_encrypted=security.encrypt_import_credential(plain('import_sources', 'credential_encrypted')),
+            ),
+            VlConnection(
+                name='VL', base_url='https://vl.example.com', model='m',
+                api_key_encrypted=security.encrypt_vl_api_key(plain('vl_connections', 'api_key_encrypted')),
+            ),
+            ChatProviderConfig(
+                api_key_encrypted=security.encrypt_chat_provider_api_key(
+                    plain('chat_provider_config', 'api_key_encrypted')
+                ),
+            ),
+            RetrievalProviderConfig(
+                embedding_api_key_encrypted=security.encrypt_retrieval_provider_api_key(
+                    plain('retrieval_provider_config', 'embedding_api_key_encrypted')
+                ),
+                rerank_api_key_encrypted=security.encrypt_retrieval_provider_api_key(
+                    plain('retrieval_provider_config', 'rerank_api_key_encrypted')
+                ),
+            ),
+            ManagedBot(
+                id='bot-key-change', name='Bot',
+                auth_token_encrypted=security.encrypt_managed_bot_auth_token(
+                    plain('managed_bots', 'auth_token_encrypted')
+                ),
+            ),
+            WebhookConnection(
+                name='Hook', url='https://hooks.example.com/x',
+                secret_encrypted=security.encrypt_webhook_secret(plain('webhook_connections', 'secret_encrypted')),
+            ),
+        ])
+        db.commit()
+
+        archive_path = tmp_path / 'key-change.weave-backup'
+        backup.export_backup(db, passphrase='key change passphrase', out_path=archive_path)
+        db.rollback()
+
+        monkeypatch.setattr(config_module.settings, 'secret_key', 'new-instance-secret-key')
+        # Before the restore the stored values do not decrypt under B.
+        stored = db.scalar(select(WebhookConnection.secret_encrypted))
+        with pytest.raises(ValueError):
+            security.decrypt_webhook_secret(stored)
+
+        _import(db, archive_path, 'key change passphrase', admin.id, force=True)
+
+        db.expire_all()
+        for table_name, columns in backup.ENCRYPTED_COLUMNS.items():
+            table = Base.metadata.tables[table_name]
+            for column_name, (decrypt, _encrypt) in columns.items():
+                values = db.execute(select(table.c[column_name])).scalars().all()
+                assert values, f'{table_name}.{column_name} has no row to check'
+                for value in values:
+                    assert decrypt(value) == plain(table_name, column_name), f'{table_name}.{column_name}'
+    finally:
+        db.close()

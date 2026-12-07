@@ -111,6 +111,11 @@ def test_admin_crud_is_redacted_and_runtime_projection_requires_service_token(mo
     assert admin_client.get('/api/v1/internal/bots').status_code == 503
     monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-control-token')
     assert admin_client.get('/api/v1/internal/bots', headers={'Authorization': 'Bearer wrong'}).status_code == 401
+    # Runtime's token only -- Retrieval's and Knowledge's are refused.
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', 'retrieval-token')
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-token')
+    for other in ('retrieval-token', 'knowledge-token'):
+        assert admin_client.get('/api/v1/internal/bots', headers={'Authorization': f'Bearer {other}'}).status_code == 401
     internal = admin_client.get(
         '/api/v1/internal/bots',
         headers={'Authorization': 'Bearer runtime-control-token'},
@@ -120,7 +125,8 @@ def test_admin_crud_is_redacted_and_runtime_projection_requires_service_token(mo
     projected = internal.json()['items'][0]
     assert projected['id'] == payload['id']
     assert projected['auth_token'] == 'webhook-bearer-secret'
-    assert projected['teams'] == [team_name]
+    # Team ids, never names.
+    assert projected['teams'] == [_team_id(team_name)]
     assert projected['users'] == []
     assert projected['public'] is False
     assert projected['collections'] == [collection_slug]
@@ -226,7 +232,7 @@ def test_unreachable_runtime_roster_is_logged(monkeypatch, caplog):
     bots; an operator must be able to see that."""
     from app.api.managed_bots import _runtime_bots
 
-    monkeypatch.setattr(settings, 'runtime_api_token', 'runtime-token')
+    monkeypatch.setattr(settings, 'ingest_runtime_token', 'runtime-token')
     monkeypatch.setattr(settings, 'runtime_bots_base_url', 'http://runtime.test')
 
     def unreachable(*args, **kwargs):
@@ -241,7 +247,9 @@ def test_unreachable_runtime_roster_is_logged(monkeypatch, caplog):
 def test_admin_bot_list_projects_nonempty_runtime_roster(monkeypatch):
     admin = _identity('runtime-list-admin', role=UserRole.ADMIN)
     admin_client = login_as(admin.username)
-    monkeypatch.setattr(settings, 'runtime_api_token', 'runtime-token')
+    known_name = _team()
+    known_id = _team_id(known_name)
+    monkeypatch.setattr(settings, 'ingest_runtime_token', 'runtime-token')
     monkeypatch.setattr(settings, 'runtime_bots_base_url', 'http://runtime.test')
     monkeypatch.setattr(
         'app.api.managed_bots.httpx.get',
@@ -251,7 +259,7 @@ def test_admin_bot_list_projects_nonempty_runtime_roster(monkeypatch):
                 'id': 'general-assistant', 'name': 'Allgemeiner Assistent',
                 'description': 'YAML bot', 'kind': 'llm',
                 'retrieval': {'enabled': True}, 'teams': [], 'collections': [],
-                'permissions': {'teams': ['legal-unbekannt']},
+                'permissions': {'teams': [known_id, 'legal-unbekannt', known_name]},
             }],
         })(),
     )
@@ -261,9 +269,12 @@ def test_admin_bot_list_projects_nonempty_runtime_roster(monkeypatch):
     assert item['kind'] == 'llm'
     assert item['source'] == 'runtime'
     assert item['editable'] is True
-    # A team Ingest doesn't know is still shown, so the bot isn't listed as closed.
+    # YAML names teams by id. An id Ingest doesn't know is still
+    # shown, so the bot isn't listed as closed; a team NAME never matches.
     assert item['public'] is False
-    assert [(grant['team_id'], grant['name']) for grant in item['grants']] == [(None, 'legal-unbekannt')]
+    assert [(grant['team_id'], grant['name']) for grant in item['grants']] == [
+        (known_id, known_name), (None, 'legal-unbekannt'), (None, known_name),
+    ]
 
 def test_admin_bot_list_flags_managed_bots_missing_from_runtime_roster(monkeypatch):
     admin = _identity('runtime-rejected-admin', role=UserRole.ADMIN)
@@ -283,7 +294,7 @@ def test_admin_bot_list_flags_managed_bots_missing_from_runtime_roster(monkeypat
     # Runtime unknown (no token): nothing is claimed about its roster.
     assert set(flags().values()) == {False}
 
-    monkeypatch.setattr(settings, 'runtime_api_token', 'runtime-token')
+    monkeypatch.setattr(settings, 'ingest_runtime_token', 'runtime-token')
     monkeypatch.setattr(
         'app.api.managed_bots.httpx.get',
         lambda *args, **kwargs: type('Response', (), {
@@ -356,10 +367,14 @@ def test_internal_projection_omits_disabled_bots(monkeypatch):
 
 def test_admin_roster_with_eight_bots_uses_one_runtime_request(monkeypatch):
     admin_client = login_as(_identity('many-bots-admin', role=UserRole.ADMIN).username)
-    monkeypatch.setattr(settings, 'runtime_api_token', 'runtime-token')
+    monkeypatch.setattr(settings, 'ingest_runtime_token', 'runtime-token')
     calls = []
+    sent_headers = []
+    sent_trust_env = []
     def get(url, **kwargs):
         calls.append(url)
+        sent_headers.append(kwargs.get('headers'))
+        sent_trust_env.append(kwargs.get('trust_env'))
         return SimpleNamespace(status_code=200, raise_for_status=lambda: None, json=lambda: [
             {'id': f'sample-{index}', 'name': f'Sample {index}', 'system_prompt': 'Help.',
              'model': {'provider': 'fake'}, 'retrieval': {'enabled': False}}
@@ -371,6 +386,10 @@ def test_admin_roster_with_eight_bots_uses_one_runtime_request(monkeypatch):
     assert len(response.json()['items']) == 8
     assert len(calls) == 1
     assert calls[0].endswith('/internal/bot-configs')
+    # Ingest's own INGEST_RUNTIME_TOKEN, not Runtime's RUNTIME_API_TOKEN.
+    assert sent_headers == [{'Authorization': 'Bearer runtime-token'}]
+    # The token never goes through an environment proxy.
+    assert sent_trust_env == [False]
 
 
 def test_deleting_a_runtime_bot_persists_suppression_and_hides_it(monkeypatch):
@@ -761,7 +780,7 @@ def test_projection_names_every_granted_person_and_team(monkeypatch):
 
     monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-control-token')
     projected = admin_client.get('/api/v1/internal/bots', headers={'Authorization': 'Bearer runtime-control-token'}).json()['items'][0]
-    assert projected['teams'] == [team_name]
+    assert projected['teams'] == [_team_id(team_name)]
     assert projected['users'] == sorted([owner.id, user.id])
     assert projected['public'] is False
 

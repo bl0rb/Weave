@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/auth/sso/start/route';
 import { SSO_CALLBACK_PATH, buildSsoStartPath } from '@/lib/sso';
-import { SSO_CONVERSATION_COOKIE_NAME, SSO_PKCE_COOKIE_NAME } from '@/lib/sso-pkce';
+import { ssoConversationCookieName, ssoPkceCookieName } from '@/lib/sso-pkce';
 
 function startRequest(provider: string, headers: Record<string, string> = {}): NextRequest {
   return new NextRequest(`http://localhost/api/auth/sso/start?provider=${provider}`, { headers });
@@ -11,7 +11,7 @@ function startRequest(provider: string, headers: Record<string, string> = {}): N
 
 function pkceCookie(res: Response): string {
   const raw = res.headers.get('set-cookie') ?? '';
-  const match = raw.match(new RegExp(`${SSO_PKCE_COOKIE_NAME}=([^;]*)`));
+  const match = raw.match(new RegExp(`${ssoPkceCookieName()}=([^;]*)`));
   expect(match).not.toBeNull();
   return match![1];
 }
@@ -48,6 +48,18 @@ describe('GET /api/auth/sso/start', () => {
     expect(setCookie).toMatch(/SameSite=Lax/i);
     expect(setCookie).toMatch(/Path=\/api\/auth\/sso/);
     expect(setCookie).toMatch(/Max-Age=600/);
+    // An https APP_BASE_URL alone decides the `__Secure-` name and
+    // the Secure flag, even though this request itself arrived over http.
+    expect(setCookie).toMatch(/^__Secure-weave_sso_pkce=[^;]*;.*; Secure/);
+  });
+
+  it('keeps the unprefixed, non-Secure cookie for a plain-http APP_BASE_URL (local dev)', async () => {
+    vi.stubEnv('WEAVE_API_INGEST_LOGIN_ENABLED', 'true');
+    vi.stubEnv('APP_BASE_URL', 'http://localhost:3001');
+
+    const setCookie = (await GET(startRequest('ingest'))).headers.get('set-cookie') ?? '';
+
+    expect(setCookie).toMatch(/^weave_sso_pkce=/);
     expect(setCookie).not.toMatch(/Secure/i);
   });
 
@@ -55,11 +67,11 @@ describe('GET /api/auth/sso/start', () => {
     vi.stubEnv('WEAVE_API_INGEST_LOGIN_ENABLED', 'true');
     const valid = await GET(new NextRequest('http://localhost/api/auth/sso/start?provider=ingest&conversation=conv-1'));
     const setCookie = valid.headers.get('set-cookie') ?? '';
-    expect(setCookie).toMatch(new RegExp(`${SSO_CONVERSATION_COOKIE_NAME}=conv-1;[^,]*Path=/api/auth/sso`, 'i'));
+    expect(setCookie).toMatch(new RegExp(`${ssoConversationCookieName()}=conv-1;[^,]*Path=/api/auth/sso`, 'i'));
     expect(valid.headers.get('location')).not.toContain('conv-1');
 
     const invalid = await GET(new NextRequest('http://localhost/api/auth/sso/start?provider=ingest&conversation=..%2Fevil'));
-    expect(invalid.headers.get('set-cookie') ?? '').not.toContain(SSO_CONVERSATION_COOKIE_NAME);
+    expect(invalid.headers.get('set-cookie') ?? '').not.toContain(ssoConversationCookieName());
   });
 
   it('buildSsoStartPath carries a conversation id', () => {

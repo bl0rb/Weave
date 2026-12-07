@@ -80,7 +80,7 @@ def _space(*, interval: int | None = None, public: bool = False, name: str = 'Re
 
 
 def markdown(body: str, frontmatter: str = '') -> str:
-    return f'---\ncollection: edited\nengine: test\nprocessed_at: now\n{frontmatter}---\n\n{body}'
+    return f'---\ncollection: edited\nengine: paddleocr\nprocessed_at: now\n{frontmatter}---\n\n{body}'
 
 
 def make_doc(space, body: str = '# Reisekosten\n\nTagegeld 24 Euro.\n', *, frontmatter: str = '',

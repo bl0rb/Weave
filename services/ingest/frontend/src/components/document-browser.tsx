@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { Download, Inbox, LoaderCircle, Mail, Pencil, RefreshCcw, RotateCcw, SearchX, Settings2, Trash2, TrendingDown, Webhook } from 'lucide-react';
 
-import { ErrorNotice, Field, inputClass, LoadingState, Modal } from '@/components/admin/admin-shared';
+import { ConfirmDialog, ErrorNotice, Field, inputClass, LoadingState, Modal } from '@/components/admin/admin-shared';
 import { Button } from '@/components/ui/button';
 import { WebhookSendDialog } from '@/components/webhook-send-dialog';
 import type { PaddleCapabilities } from '@/components/dashboard/shared';
@@ -49,6 +49,11 @@ function jobTypeFilterLabels(t: (key: MessageKey) => string): Record<JobTypeFilt
     single: t('portal.jobs.browser.typeSingle'),
   };
 }
+
+/** A destructive action waiting for the user's confirmation. */
+type PendingConfirm =
+  | { kind: 'deleteFolder' | 'restartFolder'; path: string; name: string; count: number }
+  | { kind: 'deleteJob'; job: Job };
 
 type SortKey = 'document' | 'status' | 'profile' | 'pages' | 'created';
 type SortDirection = 'asc' | 'desc';
@@ -327,6 +332,7 @@ export function DocumentBrowser({
   const [currentPage, setCurrentPage] = useState(1);
   const [webhookDialogJob, setWebhookDialogJob] = useState<Job | null>(null);
   const [restartProfileJob, setRestartProfileJob] = useState<Job | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
   const markJobsQueued = (predicate: (job: Job) => boolean) => {
     setItems((current) =>
@@ -902,7 +908,9 @@ export function DocumentBrowser({
                   variant="ghost"
                   className="h-8 w-8 shrink-0 px-0"
                   disabled={restartingFolder === folder.path}
-                  onClick={() => void restartFolder(folder.path)}
+                  onClick={() => setPendingConfirm({ kind: 'restartFolder', path: folder.path, name: folder.name, count: folder.count })}
+                  aria-label={t('portal.jobs.browser.restartFolderAria', { folder: folder.path })}
+                  title={t('portal.jobs.browser.restartFolderAria', { folder: folder.path })}
                 >
                   <RotateCcw className="h-4 w-4 text-slate-700" />
                 </Button>
@@ -912,7 +920,9 @@ export function DocumentBrowser({
                   variant="ghost"
                   className="h-8 w-8 shrink-0 px-0"
                   disabled={deletingFolder === folder.path}
-                  onClick={() => void removeFolder(folder.path)}
+                  onClick={() => setPendingConfirm({ kind: 'deleteFolder', path: folder.path, name: folder.name, count: folder.count })}
+                  aria-label={t('portal.jobs.browser.deleteFolderAria', { folder: folder.path })}
+                  title={t('portal.jobs.browser.deleteFolderAria', { folder: folder.path })}
                 >
                   <Trash2 className="h-4 w-4 text-red-600" />
                 </Button>
@@ -1174,7 +1184,7 @@ export function DocumentBrowser({
                             variant="ghost"
                             className="h-8 w-8 px-0"
                             disabled={job.status === 'RUNNING'}
-                            onClick={() => void removeJob(job.id)}
+                            onClick={() => setPendingConfirm({ kind: 'deleteJob', job })}
                             aria-label={t('common.delete')}
                             title={t('common.delete')}
                           >
@@ -1271,6 +1281,33 @@ export function DocumentBrowser({
             </div>
           </div>
         </div>
+      )}
+
+      {pendingConfirm && (
+        <ConfirmDialog
+          title={
+            pendingConfirm.kind === 'deleteJob'
+              ? t('portal.jobs.browser.confirm.deleteJobTitle', { filename: pendingConfirm.job.original_filename })
+              : pendingConfirm.kind === 'deleteFolder'
+                ? t('portal.jobs.browser.confirm.deleteFolderTitle', { folder: pendingConfirm.path })
+                : t('portal.jobs.browser.confirm.restartFolderTitle', { folder: pendingConfirm.path })
+          }
+          body={
+            pendingConfirm.kind === 'deleteJob'
+              ? t('portal.jobs.browser.confirm.deleteJobBody')
+              : pendingConfirm.kind === 'deleteFolder'
+                ? t('portal.jobs.browser.confirm.deleteFolderBody', { count: pendingConfirm.count })
+                : t('portal.jobs.browser.confirm.restartFolderBody', { count: pendingConfirm.count })
+          }
+          confirmLabel={pendingConfirm.kind === 'restartFolder' ? t('portal.jobs.browser.restart') : t('common.delete')}
+          onClose={() => setPendingConfirm(null)}
+          onConfirm={async () => {
+            if (pendingConfirm.kind === 'deleteJob') await removeJob(pendingConfirm.job.id);
+            else if (pendingConfirm.kind === 'deleteFolder') await removeFolder(pendingConfirm.path);
+            else await restartFolder(pendingConfirm.path);
+            setPendingConfirm(null);
+          }}
+        />
       )}
 
       {webhookDialogJob && (

@@ -50,6 +50,7 @@ def get_or_create_conversation(
     user: User,
     conversation_id: uuid.UUID | None,
     bot_id: str,
+    chat_channel: bool,
 ) -> Conversation:
     """Resolve `conversation_id` (scoped to `user`, per the IDOR discipline
     above) if given, or start a fresh Conversation for `bot_id` otherwise.
@@ -57,9 +58,13 @@ def get_or_create_conversation(
     Raises `ConversationNotFound` / `ConversationBotMismatch` rather than
     ever returning None or a conversation that doesn't actually match this
     caller/bot -- app/api/chat.py maps those to 404/409 respectively.
+
+    `chat_channel` is True for a turn from the Weave chat (browser session).
+    Such a turn marks the thread as a chat thread for good; an API-token
+    turn never sees a chat thread -- it is "not found".
     """
     if conversation_id is None:
-        conversation = Conversation(user_id=user.id, bot_id=bot_id)
+        conversation = Conversation(user_id=user.id, bot_id=bot_id, chat_channel=chat_channel)
         db.add(conversation)
         db.commit()
         db.refresh(conversation)
@@ -68,7 +73,7 @@ def get_or_create_conversation(
     conversation = db.scalar(
         select(Conversation).where(Conversation.id == conversation_id, Conversation.user_id == user.id)
     )
-    if conversation is None:
+    if conversation is None or (conversation.chat_channel and not chat_channel):
         raise ConversationNotFound(f'Conversation {conversation_id} not found')
     if conversation.bot_id != bot_id:
         raise ConversationBotMismatch(
@@ -76,6 +81,9 @@ def get_or_create_conversation(
             conversation_bot_id=conversation.bot_id,
             requested_bot_id=bot_id,
         )
+    if chat_channel and not conversation.chat_channel:
+        conversation.chat_channel = True
+        db.commit()
     return conversation
 
 
@@ -122,6 +130,8 @@ def append_message(
 
 
 _TITLE_MAX_LENGTH = 80
+# Weave-Runtime's per-item history cap (its ChatRequest schema).
+HISTORY_CONTENT_MAX_CHARS = 32_000
 
 
 def _title_from_first_message(content: str) -> str:
@@ -175,4 +185,6 @@ def build_history(
         messages = []
     else:
         messages = messages[-limit:]
-    return [{'role': m.role.value, 'content': m.content} for m in messages]
+    # Weave-Runtime refuses history items over 32,000 characters; a long
+    # stored answer must not break every later turn of its conversation.
+    return [{'role': m.role.value, 'content': m.content[:HISTORY_CONTENT_MAX_CHARS]} for m in messages]

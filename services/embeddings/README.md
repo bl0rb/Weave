@@ -114,6 +114,7 @@ Siehe `.env.example` fuer alle Variablen mit ausfuehrlicher Begruendung. Kurzfas
 | Variable | Default | Bedeutung |
 |---|---|---|
 | `EMBEDDINGS_MODEL` | `intfloat/multilingual-e5-small` | HF-Repo-Name des Modells |
+| `EMBEDDINGS_MODEL_REVISION` | *(leer)* | HF-Revision (Commit-SHA) beider Modelldateien. Leer: fuer das Default-Modell der in `app/core/config.py` gepinnte SHA, fuer jedes andere Modell `main` |
 | `EMBEDDINGS_API_TOKEN` | *(leer -> 503)* | Bearer-Token fuer `/v1/embeddings` und `/v1/models` |
 | `EMBEDDINGS_BATCH_SIZE` | `32` | Interne onnxruntime-Batchgroesse pro Request |
 | `EMBEDDINGS_THREADS` | `0` (= automatisch) | onnxruntime Intra-Op-Threads |

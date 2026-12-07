@@ -129,8 +129,9 @@ function validRequest(value: unknown): value is ApiRequest {
   return isObject(value) && (value.method === 'GET' || value.method === 'POST') && typeof value.path === 'string' && value.path.startsWith('/') && !value.path.startsWith('//');
 }
 
-/** Every object key in a JSON request body, at any depth (like body_key_names in the backend). */
-export function bodyKeyNames(body: unknown): string[] {
+/** Every object key in a JSON request body, at any depth (like body_key_names in the backend), except
+ * keys whose value is one of `placeholders` (the slots a login request fills at run time). */
+export function bodyKeyNames(body: unknown, placeholders: ReadonlySet<unknown> = new Set()): string[] {
   const names: string[] = [];
   const stack: unknown[] = [body];
   while (stack.length) {
@@ -139,7 +140,7 @@ export function bodyKeyNames(body: unknown): string[] {
       for (const item of value) stack.push(item);
     } else if (isObject(value)) {
       for (const [key, item] of Object.entries(value)) {
-        names.push(key);
+        if (!placeholders.has(item)) names.push(key);
         stack.push(item);
       }
     }
@@ -147,17 +148,26 @@ export function bodyKeyNames(body: unknown): string[] {
   return names;
 }
 
-function requestHasSecretName(request: unknown): boolean {
+const LOGIN_PLACEHOLDERS: ReadonlySet<unknown> = new Set(['{username}', '{password}']);
+
+function requestHasSecretName(request: unknown, placeholders: ReadonlySet<unknown> = new Set()): boolean {
   if (!isObject(request)) return false;
   const names = [
     ...(isObject(request.headers) ? Object.keys(request.headers) : []),
-    ...(isObject(request.query) ? Object.keys(request.query) : []),
-    ...bodyKeyNames(request.body),
+    ...(isObject(request.query) ? Object.entries(request.query).filter(([, value]) => !placeholders.has(value)).map(([key]) => key) : []),
+    ...bodyKeyNames(request.body, placeholders),
   ];
   if (typeof request.path === 'string' && request.path.includes('?')) {
     names.push(...Array.from(new URLSearchParams(request.path.slice(request.path.indexOf('?') + 1)).keys()));
   }
   return names.some(looksLikeSecretName);
+}
+
+/** Whether the connection details carry credential material (like ApiConnectionConfig in the backend):
+ * a secret-looking name in the test request, or in the login request unless its value is exactly the
+ * '{username}' / '{password}' placeholder filled in at run time. */
+export function connectionConfigHasSecretName(config: ApiConnectionConfig): boolean {
+  return requestHasSecretName(config.test_request) || requestHasSecretName(config.token_login?.request, LOGIN_PLACEHOLDERS);
 }
 
 /** Enabled attachments need a source (items_path, html_attribute or lookup) and a
@@ -179,7 +189,7 @@ export function validateEndpointConfig(value: unknown): MessageKey | null {
   if (!Array.isArray(paths) || paths.length === 0 || paths.length > 10 || paths.some(path => typeof path !== 'string' || !path.trim())) return 'portal.sourceForm.apiJsonContentPaths';
   const attachments = isObject(value.attachments) ? value.attachments : {};
   const lookup = isObject(attachments.lookup) ? attachments.lookup.request : undefined;
-  if ([value.list.request, value.detail.request, attachments.metadata, attachments.download, lookup].some(requestHasSecretName)) return 'portal.sourceForm.apiJsonSecretName';
+  if ([value.list.request, value.detail.request, attachments.metadata, attachments.download, lookup].some(request => requestHasSecretName(request))) return 'portal.sourceForm.apiJsonSecretName';
   return attachmentsProblem(value);
 }
 

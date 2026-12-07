@@ -3,7 +3,7 @@
   "nodes": [
     {
       "parameters": {
-        "content": "## Weave RAG → OpenAI-kompatibles LLM\n\nBot-Provider-Flow nach `contracts/n8n-flow.md`.\n\n**Vor dem Aktivieren:**\n1. n8n-Umgebung: `WEAVE_DELEGATION_SECRET`, `NODE_FUNCTION_ALLOW_BUILTIN=crypto`, `N8N_BLOCK_ENV_ACCESS_IN_NODE=false`\n2. Weave-Tools: `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false` (Suche nur mit `Authorization: Bearer <delegation_token>`)\n3. Credential *LLM API-Key* (Bearer Auth)\n4. Node **Konfiguration**: `llm_base_url`, `llm_model`\n\nAusführungsdaten werden bewusst nicht gespeichert (Delegations-Token!).\n\nDetails: `docs/integrations/n8n-rag-openai.md`",
+        "content": "## Weave RAG → OpenAI-kompatibles LLM\n\nBot-Provider-Flow nach `contracts/n8n-flow.md`.\n\n**Vor dem Aktivieren:**\n1. Node **Signatur prüfen**: `EXPECTED_BOT_ID` = Bot-ID in Weave. Credential *Weave Replay-Store (Redis)*: Redis, das ALLE n8n-Worker teilen (Queue-Mode-Redis genügt). Ohne Redis kein Durchlauf (fail closed).\n2. n8n-Umgebung: `WEAVE_N8N_WEBHOOK_SECRET` (nie `WEAVE_DELEGATION_SECRET`), `NODE_FUNCTION_ALLOW_BUILTIN=crypto`, `N8N_BLOCK_ENV_ACCESS_IN_NODE=false`\n3. Weave-Tools: `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false` (Suche nur mit `Authorization: Bearer <delegation_token>`)\n4. Credential *LLM API-Key* (Bearer Auth)\n5. Node **Konfiguration**: `llm_base_url`, `llm_model`\n\nAusführungsdaten werden bewusst nicht gespeichert (Delegations-Token!).\n\nDetails: `docs/integrations/n8n-rag-openai.md`",
         "height": 420,
         "width": 380
       },
@@ -37,7 +37,7 @@
     },
     {
       "parameters": {
-        "jsCode": "// Vertrag: contracts/n8n-flow.md, Abschnitt \"Signatur-Pruefung\".\n// HMAC-SHA256 ueber die ROHEN Body-Bytes (Webhook-Option \"Raw Body\"),\n// nie ueber neu serialisiertes JSON.\nconst crypto = require('crypto');\n\nconst secret = $env.WEAVE_DELEGATION_SECRET;\nif (!secret) {\n  throw new Error('WEAVE_DELEGATION_SECRET ist in n8n nicht gesetzt');\n}\n\nconst item = $input.first();\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst expected = Buffer.from(crypto.createHmac('sha256', secret).update(raw).digest('hex'), 'utf8');\nconst received = Buffer.from(String(item.json.headers['x-weave-signature'] ?? ''), 'utf8');\nconst valid = received.length === expected.length && crypto.timingSafeEqual(received, expected);\n\nif (!valid) {\n  return [{ json: { signature_valid: false } }];\n}\n\nconst body = JSON.parse(raw.toString('utf8'));\nconst toolsBaseUrl = String(body.tools_base_url ?? '').replace(/\\/+$/, '');\nif (!toolsBaseUrl) {\n  throw new Error('tools_base_url fehlt im Webhook-Body (TOOLS_BASE_URL in Weave-Runtime setzen)');\n}\n\nreturn [{\n  json: {\n    signature_valid: true,\n    message: body.message,\n    history: Array.isArray(body.history) ? body.history : [],\n    bot_id: body.bot_id,\n    delegation_token: body.delegation_token,\n    search_url: `${toolsBaseUrl}/api/v1/tools/search`,\n  },\n}];\n"
+        "jsCode": "// Vertrag v3: contracts/n8n-flow.md, Abschnitt \"Signatur-Pruefung\".\n// Reihenfolge: Format -> Bot-ID -> Zeitfenster -> HMAC ueber\n// \"v3\\n<ts>\\n<event-id>\\n<bot-id>\\n\" + ROHE Body-Bytes (Webhook-Option\n// \"Raw Body\", nie neu serialisiertes JSON). Kein anderes Verfahren.\n// Die Event-ID prueft danach der Node \"Event-ID einmalig reservieren\".\nconst crypto = require('crypto');\n\n// Die Bot-ID, fuer die dieser Flow Anfragen annimmt (BotConfig.id in Weave).\nconst EXPECTED_BOT_ID = 'n8n-agent';\nconst MAX_SKEW_SECONDS = 60;\n\nconst secret = $env.WEAVE_N8N_WEBHOOK_SECRET;\nif (!secret) {\n  throw new Error('WEAVE_N8N_WEBHOOK_SECRET ist in n8n nicht gesetzt');\n}\n\nconst reject = [{ json: { signature_valid: false } }];\nconst headers = $input.first().json.headers ?? {};\nconst signature = String(headers['x-weave-signature'] ?? '');\nconst timestamp = String(headers['x-weave-timestamp'] ?? '');\nconst eventId = String(headers['x-weave-event-id'] ?? '');\nconst botId = String(headers['x-weave-bot-id'] ?? '');\n\nif (!/^v3=[0-9a-f]{64}$/.test(signature) || !/^[0-9]{1,12}$/.test(timestamp)\n    || !/^[0-9a-f]{32}$/.test(eventId) || botId !== EXPECTED_BOT_ID) {\n  return reject;\n}\nif (Math.abs(Math.floor(Date.now() / 1000) - Number(timestamp)) > MAX_SKEW_SECONDS) {\n  return reject;\n}\n\nconst raw = await this.helpers.getBinaryDataBuffer(0, 'data');\nconst signed = Buffer.concat([Buffer.from(`v3\\n${timestamp}\\n${eventId}\\n${botId}\\n`, 'utf8'), raw]);\nconst expected = Buffer.from('v3=' + crypto.createHmac('sha256', secret).update(signed).digest('hex'), 'utf8');\nconst received = Buffer.from(signature, 'utf8');\nif (received.length !== expected.length || !crypto.timingSafeEqual(received, expected)) {\n  return reject;\n}\n\nconst body = JSON.parse(raw.toString('utf8'));\nif (body.bot_id !== botId) {\n  return reject;\n}\nconst toolsBaseUrl = String(body.tools_base_url ?? '').replace(/\\/+$/, '');\nif (!toolsBaseUrl) {\n  throw new Error('tools_base_url fehlt im Webhook-Body (TOOLS_BASE_URL in Weave-Runtime setzen)');\n}\n\nreturn [{\n  json: {\n    signature_valid: true,\n    valid_through: Number(timestamp) + MAX_SKEW_SECONDS,\n    event_key: `weave:n8n:event:${eventId}`,\n    message: body.message,\n    history: Array.isArray(body.history) ? body.history : [],\n    bot_id: body.bot_id,\n    delegation_token: body.delegation_token,\n    search_url: `${toolsBaseUrl}/api/v1/tools/search`,\n  },\n}];\n"
       },
       "id": "ee5dc3d7-dd5b-40ee-8905-f5f745dd8162",
       "name": "Signatur prüfen",
@@ -85,17 +85,102 @@
     {
       "parameters": {
         "respondWith": "json",
-        "responseBody": "{\"error\": \"invalid signature\"}",
+        "responseBody": "{\"error\": \"invalid request\"}",
         "options": {
           "responseCode": 401
         }
       },
       "id": "36b5abae-36cd-4f80-986a-6da2b19c6e1f",
-      "name": "401 Ungültige Signatur",
+      "name": "401 Ungültige Anfrage",
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
         660,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "incr",
+        "key": "={{ $json.event_key }}",
+        "expire": true,
+        "ttl": 300
+      },
+      "id": "6b0f2a51-3c7e-4d38-9a41-5e2c7f0d9b13",
+      "name": "Event-ID einmalig reservieren",
+      "type": "n8n-nodes-base.redis",
+      "typeVersion": 1,
+      "position": [
+        660,
+        280
+      ],
+      "credentials": {
+        "redis": {
+          "id": "REPLACE_ME",
+          "name": "Weave Replay-Store (Redis)"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "0c1d7e3a-9b54-4f6e-8a21-3d5b7c9e1f02",
+              "leftValue": "={{ $json[$('Signatur prüfen').first().json.event_key] }}",
+              "rightValue": 1,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a4e9c2d7-5f31-4b80-9e6a-2c8d1f7b3e45",
+      "name": "Event-ID neu?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const request = $('Signatur prüfen').first().json;\n// Zwischen Signaturprüfung und Redis kann ein Worker länger als die TTL warten.\nif (!(Math.floor(Date.now() / 1000) <= request.valid_through)) {\n  throw new Error('Zeitfenster bei der Event-ID-Reservierung abgelaufen');\n}\nreturn [{ json: request }];\n"
+      },
+      "id": "e7b3f1a9-2d64-4c58-b0e2-9a1c5d3f7b86",
+      "name": "Anfrage übernehmen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\": \"duplicate event\"}",
+        "options": {
+          "responseCode": 409
+        }
+      },
+      "id": "c2f8a6d4-7e19-4b3c-a5d0-8f6e2b9c1a37",
+      "name": "409 Wiederholung",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
         500
       ]
     },
@@ -149,7 +234,7 @@
       "type": "n8n-nodes-base.set",
       "typeVersion": 3.4,
       "position": [
-        660,
+        1320,
         280
       ]
     },
@@ -178,7 +263,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        880,
+        1540,
         280
       ]
     },
@@ -191,7 +276,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1100,
+        1760,
         280
       ]
     },
@@ -225,7 +310,7 @@
       "type": "n8n-nodes-base.if",
       "typeVersion": 2.2,
       "position": [
-        1320,
+        1980,
         280
       ]
     },
@@ -240,7 +325,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        1540,
+        2200,
         480
       ]
     },
@@ -262,7 +347,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1540,
+        2200,
         260
       ],
       "credentials": {
@@ -281,7 +366,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1760,
+        2420,
         260
       ]
     },
@@ -295,7 +380,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        1980,
+        2640,
         260
       ]
     }
@@ -327,14 +412,14 @@
       "main": [
         [
           {
-            "node": "Konfiguration",
+            "node": "Event-ID einmalig reservieren",
             "type": "main",
             "index": 0
           }
         ],
         [
           {
-            "node": "401 Ungültige Signatur",
+            "node": "401 Ungültige Anfrage",
             "type": "main",
             "index": 0
           }
@@ -408,6 +493,46 @@
         [
           {
             "node": "Antwort an Weave",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Event-ID einmalig reservieren": {
+      "main": [
+        [
+          {
+            "node": "Event-ID neu?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Event-ID neu?": {
+      "main": [
+        [
+          {
+            "node": "Anfrage übernehmen",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "409 Wiederholung",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Anfrage übernehmen": {
+      "main": [
+        [
+          {
+            "node": "Konfiguration",
             "type": "main",
             "index": 0
           }

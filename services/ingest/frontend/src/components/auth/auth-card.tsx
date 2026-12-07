@@ -7,7 +7,7 @@ import { LanguageSwitch } from '@/i18n/language-switch';
 import { useI18n } from '@/i18n/provider';
 
 /**
- * Centered full-page shell for the auth pages (/login, /setup):
+ * Centered full-page shell for the auth page (/login):
  * Weave Ingest logo mark on top, white rounded card below.
  */
 export function AuthShell({

@@ -170,6 +170,17 @@ describe('PassageDialog', () => {
     expect(String(fetchMock.mock.calls[0][0])).toBe(`/api/sources/passage?document_id=${DOC}&chunk_id=7&context=1`);
   });
 
+  it('never loads an external image from a passage; a release artifact goes through the proxy', async () => {
+    stubPassage(() => json(makePassage({ chunks: [
+      { chunk_id: 7, chunk_index: 2, heading_path: [], page_start: 4, page_end: 4, is_target: true,
+        text: 'Bild ![t](https://attacker.example/t.gif) und ![d](/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/d.png)' },
+    ] })));
+    fireEvent.click(renderButton());
+    const cited = await screen.findByRole('region', { name: 'Zitierte Textstelle' });
+    expect([...cited.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual(['/api/portal-artifacts/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/d.png']);
+    expect(screen.getByRole('link', { name: 't' }).getAttribute('href')).toBe('https://attacker.example/t.gif');
+  });
+
   it('links a website source to the cited text on the page', async () => {
     stubPassage(() => json(makePassage({ source_kind: 'website', source_url: 'https://example.org/r' })));
     fireEvent.click(renderButton());

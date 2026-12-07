@@ -28,6 +28,9 @@ export interface AuthUser {
    * knowledge-space grant -- the backend then answers 403 on every portal
    * route and app-chrome.tsx shows the "no access" screen instead. */
   knowledge_access?: boolean | null;
+  /** Only on GET /auth/me: the account has a local password, so backup
+   * export/restore must re-send it as `current_password`. */
+  has_password?: boolean;
 }
 
 /** TeamResponse from the backend. */
@@ -67,18 +70,6 @@ export interface AdminProvider {
   admin_group: string | null;
   bot_admin_group: string | null;
   created_at: string;
-}
-
-/** GET /api/v1/auth/setup-status */
-export interface SetupStatusResponse {
-  needs_setup: boolean;
-}
-
-/** POST /api/v1/auth/setup */
-export interface SetupRequest {
-  username: string;
-  email: string;
-  password: string;
 }
 
 /** POST /api/v1/auth/login */

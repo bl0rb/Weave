@@ -65,7 +65,7 @@ auf oberster Ebene; daher der Eintrag "values" in der Liste unten.
      und skaliert danach nie -- die Meldung steckt in ihrem status, den
      niemand liest. */}}
 {{- if gt (int $auto.minReplicas) (int $auto.maxReplicas) }}
-{{- fail (printf "autoscaling.%s: minReplicas (%v) ist groesser als maxReplicas (%v)." $w.key $auto.minReplicas $auto.maxReplicas) }}
+{{- fail (printf "autoscaling.%s: minReplicas ist groesser als maxReplicas." $w.key) }}
 {{- end }}
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" $w.component) }}
 ---

@@ -123,24 +123,84 @@ def _boundary_patterns(*phrases: str) -> tuple[re.Pattern[str], ...]:
     return tuple(re.compile(rf'\b{re.escape(phrase)}\b') for phrase in phrases)
 
 
+@dataclass(frozen=True)
+class _InOrder:
+    """`first`, then `second` later on the same line -- exactly what the
+    regex `first.*second` matched, but in linear time: `.*` between two
+    anchors rescans to the line end for every occurrence of `first`, which
+    is quadratic on a long message repeating it. The earliest
+    `first` leaves the most room for `second`, so one search each suffices.
+    Duck-types `re.Pattern.search` for the pattern tuples below.
+    """
+
+    first: re.Pattern[str]
+    second: re.Pattern[str]
+
+    def search(self, text: str) -> bool:
+        for line in text.split('\n'):  # `.` never crossed a newline
+            match = self.first.search(line)
+            if match and self.second.search(line, match.end()):
+                return True
+        return False
+
+
+# Small-talk questions: their own question mark is no sign of a factual
+# question (see `_is_greeting`).
+_SMALL_TALK_QUESTION_PATTERNS = _boundary_patterns('wie geht', 'how are you')
+
 # Greeting/small-talk/thanks, mixed German and English per the task's own
 # example list ('hallo', 'danke', 'wie geht', ...). `dank\w*` is a stem
 # match (not a fixed phrase) so it covers 'danke', 'dankeschön', and the
 # 'dank' in 'vielen dank'/'besten dank' with one pattern.
 _GREETING_PATTERNS = _boundary_patterns(
     'hallo', 'servus', 'moin', 'guten morgen', 'guten tag', 'guten abend',
-    'hi', 'hey', 'hello', 'wie geht', 'thanks', 'thank you', 'how are you',
-) + (re.compile(r'\bdank\w*\b'),)
+    'hi', 'hey', 'hello', 'thanks', 'thank you',
+) + _SMALL_TALK_QUESTION_PATTERNS + (re.compile(r'\bdank\w*\b'),)
+
+# Words that may accompany a greeting or thanks without carrying a request
+# of their own ('Hallo mein Freund, wie geht es dir heute?', 'Vielen Dank
+# für die Hilfe!'). Any other word left over is content.
+_GREETING_FILLER = frozenset({
+    'mein', 'meine', 'lieber', 'liebe', 'liebes', 'lieben', 'freund', 'freundin', 'es', 'du', 'dir', 'dich',
+    'ihnen', 'euch', 'ihr', 'sie', 'wir', 'uns', 'ich', 'mir', 'heute', 'so', 'denn', 'schön', 'schoen', 'sehr',
+    'viel', 'vielen', 'vielmals', 'beste', 'besten', 'herzlich', 'herzlichen', 'tausend', 'recht', 'und', 'auch',
+    'noch', 'nochmal', 'mal', 'im', 'voraus', 'für', 'fuer', 'die', 'deine', 'ihre', 'eure', 'hilfe', 'antwort',
+    'ok', 'okay', 'super', 'toll', 'prima', 'perfekt', 'gut', 'alle', 'allerseits', 'zusammen', 'leute', 'team',
+    'bot', 'na', 'ja', 's', 'my', 'dear', 'friend', 'there', 'everyone', 'all', 'and', 'you', 'your', 'for',
+    'the', 'help', 'very', 'much', 'a', 'lot', 'good', 'great', 'again', 'too', 'is', 'it', 'going', 'doing',
+    'today', 'morning', 'afternoon', 'evening', 'guys', 'folks',
+})
+
+
+def _is_greeting(message: str) -> bool:
+    """True when the lowercased `message` is essentially a greeting or
+    thanks: once every greeting phrase is removed, only filler words remain
+    -- or a single other word (a name: 'Hallo Anna!') with no question mark
+    of its own. A greeting or thanks around a factual question ('Hallo, wie
+    hoch ist X?', '... Danke im Voraus') must still reach retrieval and the
+    source guard, so the message is then routed on its content.
+    """
+    if not any(pattern.search(message) for pattern in _GREETING_PATTERNS):
+        return False
+    rest = message
+    for pattern in _GREETING_PATTERNS:
+        rest = pattern.sub(' ', rest)
+    words = [word for word in re.findall(r'\w+', rest) if word not in _GREETING_FILLER]
+    if not words:
+        return True
+    asks = '?' in rest and not any(pattern.search(message) for pattern in _SMALL_TALK_QUESTION_PATTERNS)
+    return len(words) == 1 and not asks
+
 
 # Document direct-processing: the user is handing this message's own
 # attachment/pasted content to the bot for summarize/translate, not asking
-# a knowledge-base question. 'fass\w*...zusammen' is a stem+wildcard regex
-# (not a fixed-phrase boundary match) so it covers 'fasse/fasst/fass ...
-# zusammen' with one pattern, mirroring 'dank\w*' above.
+# a knowledge-base question. 'fass\w*...zusammen' is a stem match plus an
+# ordered second word (not a fixed-phrase boundary match) so it covers
+# 'fasse/fasst/fass ... zusammen' with one entry, mirroring 'dank\w*' above.
 _DOCUMENT_PATTERNS = _boundary_patterns(
     'dieses pdf', 'diesem pdf', 'dieses dokument', 'diesem dokument',
     'anbei', 'angehängt', 'angehaengt', 'übersetze', 'uebersetze',
-) + (re.compile(r'\bfass\w*\b.*\bzusammen\b'),)
+) + (_InOrder(re.compile(r'\bfass\w*\b'), re.compile(r'\bzusammen\b')),)
 
 # Action imperatives: the user wants something DONE (a tool call), not
 # answered. 'schick\w*' covers 'schick/schicke/schicken'; the other two
@@ -148,7 +208,7 @@ _DOCUMENT_PATTERNS = _boundary_patterns(
 _ACTION_PATTERNS = _boundary_patterns('buche', 'sende', 'storniere') + (
     re.compile(r'\bschick\w*\b'),
     re.compile(r'\berstelle\s+ein\s+ticket\b'),
-    re.compile(r'\blege\b.*\ban\b'),
+    _InOrder(re.compile(r'\blege\b'), re.compile(r'\ban\b')),
 )
 
 # "What do you know about?": the person asks which knowledge, topics,
@@ -174,7 +234,9 @@ _KNOWLEDGE_OVERVIEW_PATTERNS = (
         r'\b(?:verfügbar|verfuegbar|vorhanden|zur verfügung|zur verfuegung|zugriff|hast du|kennst du|gibt es|kannst du)\b'
         r'(?!\s+(?:mir\s+|uns\s+)?' + _DE_TOPIC_PREPOSITION + r'\b)'
     ),
-    re.compile(r'\b(?:was|worüber|worueber)\s+(?:weißt|weisst)\s+du\s*(?:alles|denn|so|eigentlich)?\s*\??\s*$'),
+    # One quantifier per whitespace run before `$`: `\s*\??\s*$` split a long
+    # run of spaces in every possible way (cubic).
+    re.compile(r'\b(?:was|worüber|worueber)\s+(?:weißt|weisst)\s+du(?:\s+(?:alles|denn|so|eigentlich))?[\s?]*$'),
     re.compile(r'\b(?:wobei|womit|wozu)\s+kannst\s+du\s+(?:mir\s+)?helfen\b'),
     re.compile(
         r'\b(?:what|which)\b.{0,40}\b(?:knowledge|topics?|sources?|documents?|information)\b'
@@ -182,7 +244,7 @@ _KNOWLEDGE_OVERVIEW_PATTERNS = (
         r'\b(?:available|do you have|can you access|have you got|is there|are there|do you know|can you)\b'
         r'(?!\s+(?:me\s+)?' + _EN_TOPIC_PREPOSITION + r'\b)'
     ),
-    re.compile(r'\bwhat\s+do\s+you\s+know\s*\??\s*$'),
+    re.compile(r'\bwhat\s+do\s+you\s+know[\s?]*$'),
     re.compile(r'\bwhat\s+can\s+you\s+help\b'),
 )
 
@@ -228,8 +290,8 @@ def answered_from_bot_overview(message: str) -> bool:
 
 # Multi-step/comparison: 'vergleich\w*' covers 'vergleiche/vergleichen/...'.
 _COMPLEX_PATTERNS = (
-    re.compile(r'\bvergleich\w*\b.*\b(?:und|oder)\b'),
-    re.compile(r'\berst\b.*\bdann\b'),
+    _InOrder(re.compile(r'\bvergleich\w*\b'), re.compile(r'\b(?:und|oder)\b')),
+    _InOrder(re.compile(r'\berst\b'), re.compile(r'\bdann\b')),
 )
 
 
@@ -249,7 +311,7 @@ def _matched_rules_intent(message: str, memory: bool = False) -> Intent | None:
     or None if nothing matched -- in which case _decide_rules applies the
     retrieval-dependent 'sonst' default itself.
     """
-    if any(pattern.search(message) for pattern in _GREETING_PATTERNS):
+    if _is_greeting(message):
         return 'conversational'
     if memory and any(
         pattern.search(message) for pattern in (*_KNOWLEDGE_OVERVIEW_PATTERNS, *_MEMORY_OVERVIEW_PATTERNS)
@@ -297,7 +359,8 @@ _LLM_SYSTEM_PROMPT = (
     '- conversational: greetings, small talk, thanks, and questions about which '
     "knowledge, topics or sources the bot itself has available (answered from the bot's "
     'own configuration, not from the knowledge base)\n'
-    "- knowledge: a question answerable from the bot's knowledge base\n"
+    "- knowledge: a question answerable from the bot's knowledge base, also when it comes with "
+    'a greeting or thanks\n'
     '- document: the user is handing over a document/text of their own to '
     'process directly (summarize, translate, ...)\n'
     '- action: the user wants an action performed (book, send, create a '

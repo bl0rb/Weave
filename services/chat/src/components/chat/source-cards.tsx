@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { ChevronDown, FileText } from 'lucide-react';
 import type { Source } from '@/types/weave-api';
-import { toProxiedImageUrl } from '@/lib/portal-artifact-url';
+import { proxiedImageUrls } from '@/lib/portal-artifact-url';
 import { translateDefault } from '@/i18n/messages';
 import type { MessageKey, MessageVars } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
@@ -142,7 +142,7 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
   const spaces = answerSpaces(sources);
   const mixed = spaces.length > 1;
 
-  const images = Array.from(new Set(sources.flatMap((source) => source.images ?? [])));
+  const images = proxiedImageUrls(sources.flatMap((source) => source.images ?? []));
 
   return (
     <div className="mt-3">
@@ -153,10 +153,10 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
           </p>
           <div className="flex flex-wrap gap-2">
             {images.map((image) => (
-              // eslint-disable-next-line @next/next/no-img-element -- proxied, per-message remote image, not a static asset
+              // eslint-disable-next-line @next/next/no-img-element -- same-origin proxied release artifact, not a static asset
               <img
                 key={image}
-                src={toProxiedImageUrl(image)}
+                src={image}
                 alt=""
                 className="h-20 w-20 rounded-[var(--radius-control)] border border-[var(--line)] object-cover"
               />

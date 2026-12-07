@@ -134,7 +134,12 @@ Ergebnis-Reihenfolge. Deshalb:
   wirklich "kann noch keinen Request bedienen", nicht "startet halt noch
   kurz". Ueberwacht `warm` aktiv (z.B. per Alerting), nicht nur den reinen
   HTTP-Status von `/health` -- der ist by design IMMER 200, auch waehrend
-  des Ladens.
+  des Ladens. `status` ist `starting` (laedt), `ok` (warm) oder `error`
+  (Laden fehlgeschlagen, wird nie warm; Ursache im Log). `GET /ready`
+  antwortet 503, bis das Modell warm ist -- das ist die Readiness-Probe.
+- `POST /rerank` bewertet hoechstens eine Anfrage gleichzeitig; wer den
+  Platz nicht binnen 5 s bekommt, erhaelt 503 `reranker busy` mit
+  `Retry-After`.
 - Wer sich auf Reranking als Qualitaetsmerkmal verlaesst, sollte dessen
   Verfuegbarkeit getrennt von der Verfuegbarkeit der Suche selbst
   ueberwachen -- ein Dashboard, das nur "Suche antwortet" misst, wird einen
@@ -147,6 +152,7 @@ Siehe `.env.example` fuer alle Variablen mit Begruendung. Kurzfassung:
 | Variable | Default | Bedeutung |
 |---|---|---|
 | `RERANKER_MODEL` | `onnx-community/gte-multilingual-reranker-base` | HF-Repo mit ONNX-Datei und `tokenizer.json` |
+| `RERANKER_MODEL_REVISION` | *(leer)* | HF-Revision (Commit-SHA) beider Dateien. Leer: fuer das Default-Modell der in `app/core/config.py` gepinnte SHA, fuer jedes andere Modell `main` |
 | `RERANKER_ONNX_FILE` | `onnx/model_int8.onnx` | ONNX-Datei im Repo, siehe Modellwahl |
 | `RERANKER_API_TOKEN` | *(leer)* | **Pflicht** -- fail-closed, siehe oben |
 | `RERANKER_BATCH_SIZE` | `16` | Paare pro onnxruntime-Durchlauf |

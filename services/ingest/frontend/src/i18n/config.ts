@@ -1,6 +1,4 @@
 // Locale settings shared by the server layout and the client provider.
-// The cookie name is deliberately identical in services/chat so a switch in
-// one app carries over to the other when both are served from the same host.
 
 export const LOCALES = ['de', 'en'] as const;
 export type Locale = (typeof LOCALES)[number];
@@ -9,12 +7,11 @@ export type Locale = (typeof LOCALES)[number];
 export type LocalePreference = Locale | 'auto';
 
 export const DEFAULT_LOCALE: Locale = 'de';
-// Renamed from 'weave_locale': language now follows the browser by default
-// (Auto), with an explicit Auto/DE/EN choice on top (see provider.tsx) —
-// the old cookie's mere presence used to mean an explicit pick, so this
-// rename deliberately resets every browser's stored choice back to Auto
+// Own name, not the chat's 'weave_lang': cookies are scoped by
+// host, not port, so a shared name let either app overwrite the other's
+// value on one host. The old name is not read; browsers fall back to Auto
 // once.
-export const LOCALE_COOKIE = 'weave_lang';
+export const LOCALE_COOKIE = 'weave_ingest_lang';
 
 /** BCP 47 tags for Intl date/number formatting. */
 export const INTL_LOCALE: Record<Locale, string> = { de: 'de-DE', en: 'en-GB' };

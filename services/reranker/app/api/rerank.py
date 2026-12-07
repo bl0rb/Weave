@@ -4,9 +4,11 @@ Weave-Retrieval's HttpReranker (backend/app/services/reranker.py in that
 repo), the one caller this shape is built for.
 """
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
+from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import require_service_token
 from app.core.config import settings
@@ -30,9 +32,32 @@ router = APIRouter()
 # cold weight download) is the healthcheck's job, not a request's.
 _MODEL_WAIT_SECONDS = 1.0
 
+# Same pattern as weave-embeddings after its 2026-09-22 OOM incident:
+# Starlette's 40-thread pool alone would let a burst score in parallel on
+# one CPU-bound onnxruntime session (each run already uses
+# RERANKER_THREADS cores). One scoring at a time; a request that cannot get
+# the slot within the queue wait gets 503 + Retry-After instead of piling
+# up -- the wait stays short because Weave-Retrieval's rerank budget is only
+# a few seconds and it falls back to the RRF order on failure anyway.
+_MAX_CONCURRENT_RERANKS = 1
+_QUEUE_WAIT_SECONDS = 5.0
+_RETRY_AFTER_SECONDS = 5
+
+# Created lazily: an asyncio.Semaphore binds to the event loop that first
+# waits on it, and this module is imported before uvicorn's loop exists.
+# tests/test_rerank_api.py resets it per test for the same reason.
+_rerank_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_rerank_semaphore() -> asyncio.Semaphore:
+    global _rerank_semaphore
+    if _rerank_semaphore is None:
+        _rerank_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_RERANKS)
+    return _rerank_semaphore
+
 
 @router.post('/rerank', response_model=RerankResponse)
-def rerank(request: RerankRequest, _: None = Depends(require_service_token)) -> RerankResponse:
+async def rerank(request: RerankRequest, _: None = Depends(require_service_token)) -> RerankResponse:
     # Checked BEFORE touching the model at all -- a cross-encoder scores
     # every document individually (see app/core/config.py's
     # reranker_max_documents docstring), so this is a CPU-latency guardrail,
@@ -54,10 +79,24 @@ def rerank(request: RerankRequest, _: None = Depends(require_service_token)) -> 
             request.model, settings.reranker_model,
         )
 
-    if not reranker_model.warm and not reranker_model.wait_until_warm(timeout=_MODEL_WAIT_SECONDS):
+    # Both the warm wait and scoring block: run them in worker threads so
+    # the event loop (and /health, /ready) stays responsive.
+    if not reranker_model.warm and not await run_in_threadpool(
+        reranker_model.wait_until_warm, timeout=_MODEL_WAIT_SECONDS
+    ):
         raise HTTPException(status_code=503, detail='reranker model is still loading; retry shortly')
 
-    scores = reranker_model.score(request.query, request.documents)
+    semaphore = _get_rerank_semaphore()
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=_QUEUE_WAIT_SECONDS)
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=503, detail='reranker busy', headers={'Retry-After': str(_RETRY_AFTER_SECONDS)}
+        ) from exc
+    try:
+        scores = await run_in_threadpool(reranker_model.score, request.query, request.documents)
+    finally:
+        semaphore.release()
 
     top_n = len(request.documents) if request.top_n is None else min(request.top_n, len(request.documents))
     ranked = sorted(enumerate(scores), key=lambda pair: pair[1], reverse=True)[:top_n]

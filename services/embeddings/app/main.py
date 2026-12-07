@@ -35,6 +35,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.core.auth import require_api_token
+from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import settings
 from app.schemas.embeddings import (
     EmbeddingItem,
@@ -94,7 +95,9 @@ async def lifespan(app: FastAPI):
     # (never blocks process exit even mid-download).
 
 
-app = FastAPI(title=settings.app_name, lifespan=lifespan)
+# Internal service: no interactive API docs or OpenAPI schema (404).
+app = FastAPI(title=settings.app_name, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodySizeLimitMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 
 

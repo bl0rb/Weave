@@ -222,7 +222,10 @@ it('edits a stored connection: prefilled, PATCHes the changes, keeps the stored 
   expect(password.required).toBe(false);
   expect(password.placeholder).toBe('Leer lassen, um die gespeicherten Zugangsdaten zu behalten');
 
-  fireEvent.change(screen.getByRole('textbox', { name: /^Basis-URL/ }), { target: { value: 'https://kb.example.com/sabio-web/services' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'Wissen' } });
+  // Only a trailing slash more: the same target, the stored credential still applies.
+  fireEvent.change(screen.getByRole('textbox', { name: /^Basis-URL/ }), { target: { value: 'https://kb.example.com/web/services/' } });
+  expect(password.required).toBe(false);
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
 
   await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1));
@@ -230,13 +233,34 @@ it('edits a stored connection: prefilled, PATCHes the changes, keeps the stored 
   const patch = api.mock.calls.find(([path, init]) => path === '/api/v1/import/sources/kb' && init?.method === 'PATCH');
   const body = JSON.parse(patch?.[1]?.body as string);
   expect(body).toEqual({
-    name: 'Serviceware Knowledge (sabio)', base_url: 'https://kb.example.com/sabio-web/services', auth_type: 'token_login', auth_username: 'importer',
+    name: 'Wissen', base_url: 'https://kb.example.com/web/services/', auth_type: 'token_login', auth_username: 'importer',
     allow_private_target: false,
     api_config: { preset: 'serviceware_knowledge', api_key: null, token_login: sabio.connection.token_login, oauth2: null, test_request: sabio.connection.test_request },
   });
   expect('credential' in body).toBe(false);
   expect(api.mock.calls.some(([path]) => path === '/api/v1/import/sources/kb/test')).toBe(true);
-  expect(onSaved.mock.calls[0][0]).toMatchObject({ id: 'kb', base_url: 'https://kb.example.com/sabio-web/services', server_kind: 'api' });
+  expect(onSaved.mock.calls[0][0]).toMatchObject({ id: 'kb', name: 'Wissen', server_kind: 'api' });
+});
+
+it('editing: a changed base URL needs the credential again (the backend does not carry it over)', async () => {
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/api-presets') return [sabio, generic];
+    if (path === '/api/v1/import/sources/kb' && options?.method === 'PATCH') return { ...stored, ...JSON.parse(options.body as string) };
+    if (path === '/api/v1/import/sources/kb/test') return { ok: true, detail: 'OK', server_kind: 'api' };
+    return {};
+  });
+  const { container } = render(<ApiSetupDialog source={stored} onClose={() => {}} onCreated={() => {}} />);
+  await screen.findByRole('option', { name: 'Serviceware Knowledge (sabio)' });
+  fireEvent.change(screen.getByRole('textbox', { name: /^Basis-URL/ }), { target: { value: 'https://kb.example.com/sabio-web/services' } });
+  const password = container.querySelector('input[type="password"]') as HTMLInputElement;
+  expect(password.required).toBe(true);
+  expect(password.placeholder).toBe('');
+  expect(screen.getByText(/Die Adresse wurde geändert/)).toBeTruthy();
+  fireEvent.change(password, { target: { value: 'new-password' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  await waitFor(() => expect(api.mock.calls.some(([path, init]) => path === '/api/v1/import/sources/kb' && init?.method === 'PATCH')).toBe(true));
+  const patch = api.mock.calls.find(([path, init]) => path === '/api/v1/import/sources/kb' && init?.method === 'PATCH');
+  expect(JSON.parse(patch?.[1]?.body as string)).toMatchObject({ base_url: 'https://kb.example.com/sabio-web/services', credential: 'new-password' });
 });
 
 it('editing: a changed auth type starts from the preset details and needs a new credential', async () => {
@@ -278,6 +302,8 @@ it('editing: tells a non-admin when the backend dropped the private-target relea
   const checkbox = container.querySelector('input[type="checkbox"]') as HTMLInputElement;
   expect(checkbox.checked).toBe(true);
   fireEvent.change(screen.getByRole('textbox', { name: /^Basis-URL/ }), { target: { value: 'https://other.example.com/sabio-web/services' } });
+  // A new target needs the credential again.
+  fireEvent.change(container.querySelector('input[type="password"]') as HTMLInputElement, { target: { value: 'new-password' } });
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
   await screen.findByText(/Freigabe des internen Ziels wurde entfernt/);
   const patch = vi.mocked(memberApi).mock.calls.find(([path, init]) => path === '/api/v1/import/sources/kb' && init?.method === 'PATCH');

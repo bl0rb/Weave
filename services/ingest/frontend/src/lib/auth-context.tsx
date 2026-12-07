@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { useRouter } from 'next/navigation';
 import { apiFetch, loginUrl } from '@/lib/api';
-import type { AuthUser, SetupStatusResponse } from '@/lib/auth-types';
+import type { AuthUser } from '@/lib/auth-types';
 import { useI18n } from '@/i18n/provider';
 
 interface AuthContextValue {
@@ -26,7 +26,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 function onAuthPage(): boolean {
   if (typeof window === 'undefined') return true;
   const { pathname } = window.location;
-  return ['/login', '/setup'].some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  return ['/login'].some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
 
 async function fetchMe(): Promise<AuthUser | null> {
@@ -68,7 +68,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   }, [t]);
 
-  // Initial session check: /me, then setup-status routing on 401.
+  // Initial session check: /me, then /login on 401.
   useEffect(() => {
     let cancelled = false;
 
@@ -97,20 +97,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           if (!cancelled) setUser(null);
 
           if (res.status === 401 && !onAuthPage()) {
-            let needsSetup = false;
-            try {
-              const status = await apiFetch('/api/v1/auth/setup-status', {
-                skipAuthRedirect: true,
-              });
-              if (status.ok) {
-                needsSetup = ((await status.json()) as SetupStatusResponse).needs_setup;
-              }
-            } catch {
-              // Backend unreachable — fall through to /login.
-            }
             if (!cancelled) {
               redirected = true;
-              router.replace(needsSetup ? '/setup' : loginUrl());
+              router.replace(loginUrl());
             }
           }
         }

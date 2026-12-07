@@ -503,6 +503,28 @@ class OAuth2ClientConfig(BaseModel):
         return value or None
 
 
+_LOGIN_PLACEHOLDERS = frozenset({'{username}', '{password}'})
+
+
+def _secret_request_names(request: ApiRequest, placeholders: frozenset[str]) -> list[str]:
+    """Header, query and JSON body key names of `request` that look like a
+    secret. A query or body entry whose value is exactly one of
+    `placeholders` is a slot filled at run time, not credential material."""
+    names = [*request.headers, *rel_path_query_names(request.path)]
+    names.extend(key for key, value in request.query.items() if value not in placeholders)
+    stack = [request.body]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if not (isinstance(item, str) and item in placeholders):
+                    names.append(str(key))
+                stack.append(item)
+        elif isinstance(value, list):
+            stack.extend(value)
+    return [name for name in names if looks_like_secret_name(name)]
+
+
 class ApiConnectionConfig(BaseModel):
     """ImportSource.api_config: non-secret connection details."""
 
@@ -513,6 +535,25 @@ class ApiConnectionConfig(BaseModel):
     oauth2: OAuth2ClientConfig | None = None
     # Used by /test; default GET of the base URL.
     test_request: ApiRequest | None = None
+
+    @model_validator(mode='after')
+    def _refuse_secret_names(self) -> 'ApiConnectionConfig':
+        # api_config is stored and returned in plain text: credential
+        # material belongs in the encrypted credential only. The login
+        # request may name the slots its '{username}'/'{password}'
+        # placeholders are substituted into (query and body only).
+        checks = []
+        if self.test_request is not None:
+            checks.append(('test_request', self.test_request, frozenset()))
+        if self.token_login is not None:
+            checks.append(('token_login.request', self.token_login.request, _LOGIN_PLACEHOLDERS))
+        for label, request, placeholders in checks:
+            for name in _secret_request_names(request, placeholders):
+                raise ValueError(
+                    f'{label}: {name!r} looks like a secret; credentials belong in the connection\'s '
+                    'credential, not in api_config'
+                )
+        return self
 
 
 class ApiPreviewRequest(BaseModel):

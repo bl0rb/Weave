@@ -87,7 +87,7 @@ def refresh_settings() -> None:
     refresh_control_plane; unreachable or never saved keeps the current
     values."""
     base_url = settings.chat_config_base_url.rstrip('/')
-    token = settings.chat_config_service_token
+    token = settings.weave_ingest_api_token
     if not base_url or not token:
         return
     try:
@@ -197,7 +197,7 @@ def fetch_llm_config(endpoint: str = 'default') -> LlmConfig | None:
     none (standalone, disabled, unreachable, incomplete) -- the caller then
     builds extractively instead of failing."""
     base_url = settings.chat_config_base_url.rstrip('/')
-    token = settings.chat_config_service_token
+    token = settings.weave_ingest_api_token
     if not base_url or not token:
         return None
     try:
@@ -294,6 +294,23 @@ def _body(document: Document) -> str:
     return _NOISE_RE.sub('', body)
 
 
+def _data_block(tag: str, text: str) -> str:
+    """Wrap untrusted text in the `<<<TAG ... TAG>>>` data block the system
+    prompts describe. Any `<<<`/`>>>` inside the text is neutralised first,
+    so a document containing `DOKUMENT>>>` cannot close the
+    block early and place text that reads as outside of the data."""
+    safe = text.replace('<<<', '‹‹‹').replace('>>>', '›››')
+    return f'<<<{tag}\n{safe}\n{tag}>>>'
+
+
+def _document_block(document: Document) -> str:
+    # The uploader picks the file name: data too, so inside the block.
+    return _data_block('DOKUMENT', (
+        f'Dateiname: {document.original_filename or "-"}\n\n'
+        f'{_body(document)[:settings.memory_max_input_chars]}'
+    ))
+
+
 def _headings(body: str) -> list[tuple[int, str]]:
     found = []
     for line in body.splitlines():
@@ -369,10 +386,7 @@ def summarize_document(document: Document, llm: LlmConfig | None) -> DocumentSum
     fallback = extractive_document_summary(document)
     if llm is None:
         return fallback
-    user = (
-        f'Dateiname: {document.original_filename or "-"}\n<<<DOKUMENT\n'
-        f'{_body(document)[:settings.memory_max_input_chars]}\nDOKUMENT>>>'
-    )
+    user = _document_block(document)
     try:
         data = _llm_json(llm, _DOCUMENT_SYSTEM, user)
         summary = data.get('summary')
@@ -440,7 +454,7 @@ def summarize_collection(
         return fallback
     lines = [f'Name: {name}', f'Beschreibung: {description or "-"}', 'Dokumente:']
     lines += [f'- {entry.title} ({entry.document_type}): {_clip(entry.summary or "", 300)}' for entry in entries]
-    user = '<<<BEREICH\n' + '\n'.join(lines)[:settings.memory_max_input_chars] + '\nBEREICH>>>'
+    user = _data_block('BEREICH', '\n'.join(lines)[:settings.memory_max_input_chars])
     try:
         data = _llm_json(llm, _COLLECTION_SYSTEM, user)
         summary = data.get('summary')
@@ -656,10 +670,7 @@ _CARDS_SYSTEM = (
 def generate_cards(document: Document, llm: LlmConfig) -> list[CardDraft]:
     """At most `_MAX_CARDS_PER_DOCUMENT` cards for `document`. Raises on any
     model failure -- unlike the summaries there is no extractive fallback."""
-    user = (
-        f'Dateiname: {document.original_filename or "-"}\n<<<DOKUMENT\n'
-        f'{_body(document)[:settings.memory_max_input_chars]}\nDOKUMENT>>>'
-    )
+    user = _document_block(document)
     items = _llm_json(llm, _CARDS_SYSTEM, user).get('cards')
     if not isinstance(items, list):
         raise ValueError('cards missing')
@@ -790,9 +801,14 @@ def _build_cards(
     needing = [
         d for d in documents if d.id in existing and existing[d.id].cards_sha256 != snapshots[d.id]
     ]
+    # Documents whose cards already failed for this content go last (stable
+    # sort), so failing documents cannot take every run's budget.
+    needing.sort(key=lambda d: existing[d.id].cards_sha256 == _cards_failed(snapshots[d.id]))
     batch = needing[:budget] if llm is not None else []
     # Changed since built (stale facts go even without a model) plus the batch.
-    forget_documents = [d for d in needing if existing[d.id].cards_sha256 is not None] + batch
+    forget_documents = [
+        d for d in needing if existing[d.id].cards_sha256 not in (None, _cards_failed(snapshots[d.id]))
+    ] + batch
     for document in forget_documents:
         existing[document.id].cards_sha256 = None
     forget = {str(document.id) for document in forget_documents}
@@ -806,7 +822,7 @@ def _build_cards(
             db.delete(card)
     db.commit()
 
-    calls = failures = 0
+    calls = failures = built = 0
     error: str | None = None
     provider = None
     for document in batch:
@@ -839,13 +855,31 @@ def _build_cards(
             embed_cards(fresh, provider)
             existing[document.id].cards_sha256 = snapshots[document.id]
             db.commit()
-        except Exception as exc:  # noqa: BLE001 - no cards for this document this run; the next run retries
+            built += 1
+        except Exception as exc:  # noqa: BLE001 - no cards for this document this run; a later run retries
             db.rollback()
             error = f'Karten für Dokument {document.id}: {exc}'[:500]
             logger.warning('knowledge memory: cards for document %s failed', document.id, exc_info=True)
+            try:
+                existing[document.id].cards_sha256 = _cards_failed(snapshots[document.id])
+                db.commit()
+            except Exception:  # e.g. withdrawn meanwhile; it then simply stays first
+                db.rollback()
+                logger.warning('knowledge memory: could not mark the cards of document %s as failed', document.id, exc_info=True)
         finally:
             db.expire(document, ['markdown_body'])
-    return calls, failures, llm is not None and len(needing) > len(batch), error
+    # Like the upgrades: continue on the next tick only while the run made
+    # progress or documents are left that were not tried for their content
+    # yet, so a model that keeps failing ends the run instead of paying for
+    # the same failing calls on every tick; a later trigger retries them.
+    untried = any(existing[d.id].cards_sha256 != _cards_failed(snapshots[d.id]) for d in needing[len(batch):])
+    return calls, failures, llm is not None and (untried or (built > 0 and len(needing) > len(batch))), error
+
+
+def _cards_failed(snapshot: str) -> str:
+    """`cards_sha256` of a document whose cards failed for exactly this
+    content: never equal to a snapshot, so the document still needs cards."""
+    return hashlib.sha256(f'cards-failed:{snapshot}'.encode()).hexdigest()
 
 
 # --- Admin: metrics and manual rebuild (via Weave-Ingest) ----------------------

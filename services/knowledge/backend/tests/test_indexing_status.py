@@ -21,7 +21,7 @@ def corpus(monkeypatch):
     reference = {'job_id': str(uuid.uuid4()), 'release_id': str(uuid.uuid4()), 'markdown_sha256': 'a' * 64}
     with TestingSessionLocal() as db:
         doc = Document(
-            source_job_id=reference['job_id'], content_sha256='b' * 64,
+            source_job_id=reference['job_id'], lineage_id=reference['job_id'], content_sha256='b' * 64,
             engine='test', processed_at=datetime.now(timezone.utc),
             status=DocumentStatus.INDEXED, chunk_count=2, indexed_at=datetime.now(timezone.utc),
             frontmatter={'_weave_release_id': reference['release_id'], '_weave_markdown_sha256': reference['markdown_sha256'], 'private': 'not for the portal'},
@@ -182,3 +182,17 @@ def test_rejects_expired_future_wrong_context_and_tampered_requests(corpus, opti
 @pytest.mark.parametrize('size', [0, 51])
 def test_batch_size_is_bounded(corpus, size):
     assert _post([corpus[0]] * size).status_code == 422
+
+
+def test_oversized_status_body_is_413_before_it_is_read(corpus):
+    """The 32 KiB bound now holds before the body is buffered,
+    not after -- the middleware answers on the declared length alone,
+    before even the (here stale) timestamp is checked."""
+    from app.api.indexing import STATUS_BODY_LIMIT
+
+    response = client.post('/api/v1/indexing/status', content=b'x' * (STATUS_BODY_LIMIT + 1), headers={
+        'Content-Type': 'application/json', 'X-Weave-Status-Timestamp': '0',
+        'X-Weave-Status-Signature': 'sha256=' + '0' * 64,
+    })
+    assert response.status_code == 413
+    assert response.json() == {'detail': 'Request body too large'}

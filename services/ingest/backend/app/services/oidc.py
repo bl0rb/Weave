@@ -73,11 +73,14 @@ def exchange_code_for_tokens(token_endpoint: str, **form_params: str) -> dict:
     grant) and return the parsed JSON response."""
     body = urlencode(form_params).encode('utf-8')
     try:
+        # No redirects: the body carries the client secret and
+        # the authorization code, and must never be replayed elsewhere.
         response = safe_fetch(
             token_endpoint,
             method='POST',
             headers={'Content-Type': 'application/x-www-form-urlencoded'},
             body=body,
+            max_redirects=0,
         )
     except SafeFetchError as exc:
         raise OIDCError(f'token exchange failed: {exc}') from exc
@@ -184,5 +187,12 @@ def validate_id_token(
 
     if claims.get('nonce') != nonce:
         raise OIDCError('ID token nonce mismatch')
+
+    # Authorized party (OIDC Core 3.1.3.7): with several audiences the token
+    # must have been issued to us, and a present `azp` must name us.
+    aud = claims.get('aud')
+    azp = claims.get('azp')
+    if (isinstance(aud, list) and len(aud) > 1 and azp is None) or (azp is not None and azp != audience):
+        raise OIDCError('ID token authorized party mismatch')
 
     return claims

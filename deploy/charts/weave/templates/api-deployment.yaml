@@ -50,6 +50,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -84,10 +86,11 @@ spec:
               protocol: TCP
           env:
             # ERST die Geheimnisse, DANN die Konfiguration: DATABASE_URL
-            # unten traegt $(POSTGRES_PASSWORD), und Kubernetes ersetzt ein
+            # unten traegt $(API_DB_PASSWORD), und Kubernetes ersetzt ein
             # $(VAR) nur aus einem Eintrag WEITER OBEN in derselben Liste.
             # Umgedreht wuerde sich dieser Dienst mit dem Passwort
-            # "$(POSTGRES_PASSWORD)" anmelden. Siehe _helpers.tpl.
+            # "$(API_DB_PASSWORD)" anmelden. Siehe _helpers.tpl. Rolle:
+            # weave_api, Eigentuemer nur von weave_api.
             #
             # rename: weave.yaml nennt den Wert WEAVE_API_SECRET_KEY, damit
             # jeder Dienst laut ADR-0003 seinen eigenen .env-Schluessel hat;
@@ -100,8 +103,8 @@ spec:
                   "overrides" (dict
                     "DATABASE_URL" (include "weave.databaseUrl" (dict "ctx" $
                       "database" $.Values.postgresql.databases.api
-                      "user" (include "weave.postgresUser" $)
-                      "passwordVar" "POSTGRES_PASSWORD"))
+                      "user" "weave_api"
+                      "passwordVar" "API_DB_PASSWORD"))
                     "RUNTIME_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "runtime"))
                     "RETRIEVAL_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "retrieval"))
                     "INGEST_API_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend"))
@@ -145,4 +148,12 @@ spec:
             timeoutSeconds: {{ $c.probes.readiness.timeoutSeconds }}
             failureThreshold: {{ $c.probes.readiness.failureThreshold }}
           {{- end }}
+          {{- with include "weave.postgresCaVolumeMount" $ }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "weave.postgresCaVolume" $ }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 {{- end }}

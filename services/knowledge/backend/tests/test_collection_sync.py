@@ -16,7 +16,8 @@ import httpx
 import pytest
 
 from app.core.config import settings
-from app.models.models import Collection
+from app.models.models import Collection, RegistrySyncState
+from app.services import collection_sync as collection_sync_module
 from app.services.collection_sync import CollectionSyncError, fetch_job_collections, sync_collections
 from tests.conftest import TestingSessionLocal
 
@@ -40,6 +41,7 @@ def _cleanup():
     db = _db()
     try:
         db.query(Collection).delete()
+        db.query(RegistrySyncState).delete()
         db.commit()
     finally:
         db.close()
@@ -364,10 +366,9 @@ def test_sync_persists_visibility_and_read_users_verbatim(monkeypatch):
         db.close()
 
 
-def test_sync_falls_back_to_public_when_visibility_missing_and_read_teams_empty(monkeypatch):
-    """An older Weave-Ingest's registry response omits `visibility`/
-    `read_users` entirely -- falls back to the pre-`visibility` contract:
-    empty `read_teams` means public."""
+def test_sync_treats_missing_visibility_as_restricted_even_with_empty_read_teams(monkeypatch):
+    """A registry entry without `visibility` is never public --
+    no fallback to the pre-`visibility` contract (fail closed)."""
     monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
     payload = [{'slug': 'public', 'name': 'Public', 'description': None, 'read_teams': []}]
 
@@ -381,16 +382,14 @@ def test_sync_falls_back_to_public_when_visibility_missing_and_read_teams_empty(
     db = _db()
     try:
         public = db.get(Collection, 'public')
-        assert public.visibility == 'public'
+        assert public.visibility == 'restricted'
         assert public.read_users == []
     finally:
         db.close()
 
 
-def test_sync_falls_back_to_restricted_when_visibility_missing_and_read_teams_non_empty(monkeypatch):
-    """Same older-Weave-Ingest case, but a non-empty `read_teams` falls back
-    to 'restricted' -- using the JUST-ASSIGNED read_teams for this entry,
-    not any stale previous value."""
+def test_sync_treats_missing_visibility_as_restricted_with_read_teams(monkeypatch):
+    """Same missing-`visibility` case with a team grant: restricted."""
     monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
     payload = [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None, 'read_teams': ['support']}]
 
@@ -527,7 +526,7 @@ def test_sync_switching_cards_off_deletes_them_and_on_marks_the_space(monkeypatc
         ])
         for slug in ('aus', 'an', 'weg'):
             document = Document(
-                source_job_id=str(uuid.uuid4()), content_sha256='a' * 64, engine='paddleocr', collection_slug=slug,
+                source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()), content_sha256='a' * 64, engine='paddleocr', collection_slug=slug,
                 processed_at=now, status=DocumentStatus.INDEXED,
             )
             db.add(document)
@@ -553,4 +552,44 @@ def test_sync_switching_cards_off_deletes_them_and_on_marks_the_space(monkeypatc
         db.query(KnowledgeMemory).delete()
         db.query(Document).delete()
         db.commit()
+        db.close()
+
+
+# --- order of overlapping syncs --------------------------------------
+
+
+def test_an_older_sync_never_overwrites_a_newer_one(monkeypatch):
+    """Sync A starts first and fetches the registry while team `support`
+    may still read; sync B starts later, after the revocation, and commits
+    first. A's late result must be discarded, not restore the grant."""
+    monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
+    t0 = datetime(2026, 12, 7, 10, 0, tzinfo=timezone.utc)
+    before = [{'slug': 'handbuch', 'name': 'Handbuch', 'visibility': 'restricted', 'read_teams': ['support']}]
+    after = [{'slug': 'handbuch', 'name': 'Handbuch', 'visibility': 'restricted', 'read_teams': []}]
+
+    def run(started_at, payload):
+        monkeypatch.setattr(collection_sync_module, '_database_now', lambda _db: started_at)
+        with patch('app.services.collection_sync.httpx.get', return_value=_FakeResponse(200, payload)):
+            db = _db()
+            try:
+                sync_collections(db)
+            finally:
+                db.close()
+
+    run(t0.replace(second=5), after)  # B: started later, applied first
+    run(t0, before)  # A: started earlier, finished later
+
+    db = _db()
+    try:
+        handbuch = db.get(Collection, 'handbuch')
+        assert handbuch.read_teams == []
+        assert db.get(RegistrySyncState, 1).started_at.replace(tzinfo=timezone.utc) == t0.replace(second=5)
+    finally:
+        db.close()
+
+    run(t0.replace(second=9), before)  # a genuinely newer sync still applies
+    db = _db()
+    try:
+        assert db.get(Collection, 'handbuch').read_teams == ['support']
+    finally:
         db.close()

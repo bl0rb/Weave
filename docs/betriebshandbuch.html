@@ -378,19 +378,15 @@
 <!-- ══════════ 3 ══════════ -->
 <section id="bootstrap">
   <div class="sec-head"><span class="no">03</span><h2>Erstinbetriebnahme</h2></div>
-  <p>Zwei Tokens entstehen erst, wenn der Stack schon läuft — das ist ein Henne-Ei-Problem, das sich nur in dieser Reihenfolge auflösen lässt.</p>
+  <p>Service-Credentials und Erstadmin werden vor dem ersten Start konfiguriert.</p>
   <ol class="steps">
     <li>
+      <h3>Service-Credential erzeugen</h3>
+      <p><code>WEAVE_KNOWLEDGE_INGEST_API_TOKEN</code> vor dem Rendern über den Secret-Manager bereitstellen. Knowledge liest damit Registry und freigegebene Snapshots.</p>
+    </li>
+    <li>
       <h3>Ersten Administrator in Weave-Ingest anlegen</h3>
-      <p>Über die Setup-Seite des Ingest-Frontends. Der erste Nutzer wird automatisch Administrator.</p>
-    </li>
-    <li>
-      <h3>Dort einen persönlichen API-Token erzeugen</h3>
-      <p>In den Einstellungen. Dieser Token muss zu einem <strong>Administrator</strong> gehören: Weave-Knowledge holt die Collection-Registry über einen Admin-Endpunkt, weil sie die komplette Zugriffskarte des Systems ausgibt.</p>
-    </li>
-    <li>
-      <h3>Token eintragen und Knowledge neu starten</h3>
-      <p>Als <code>WEAVE_KNOWLEDGE_INGEST_API_TOKEN</code> in die <code>.env</code>, dann <code>docker compose … restart weave-knowledge weave-knowledge-worker</code>. Bis dahin läuft der Registry-Sync in ein 401 und die Collection-Rechte bleiben leer.</p>
+      <p><code>BOOTSTRAP_ADMIN_USERNAME</code>, <code>BOOTSTRAP_ADMIN_EMAIL</code> und <code>WEAVE_BOOTSTRAP_ADMIN_PASSWORD</code> vor dem Rendern setzen. Nach den Migrationen legt Ingest den Administrator bei leerer Benutzertabelle an.</p>
     </li>
     <li>
       <h3>Ein Dokument im Wissensportal freigeben</h3>
@@ -413,15 +409,16 @@
     <table>
       <thead><tr><th>Dienst</th><th>Variable</th><th>Wofür</th></tr></thead>
       <tbody>
-        <tr><td class="k">Ingest</td><td><code>SECRET_KEY</code></td><td>Verschlüsselt gespeicherte Zugangsdaten. Pflicht, sobald die Datenbank nicht SQLite ist</td></tr>
+        <tr><td class="k">Ingest</td><td><code>SECRET_KEY</code></td><td>Verschlüsselt gespeicherte Zugangsdaten. Pflicht bei jedem Start, mindestens 32 Zeichen und 8 verschiedene Zeichen</td></tr>
         <tr><td class="k">Ingest</td><td><code>REDIS_URL</code></td><td>Celery-Broker für die OCR-Verarbeitung — logische DB <code>0</code></td></tr>
         <tr><td class="k">Ingest</td><td><code>CORS_ORIGINS</code></td><td>Erlaubte Frontend-Herkunft. Zugleich der CSRF-Schutz</td></tr>
         <tr><td class="k">Knowledge</td><td><code>WEAVE_INGEST_BASE_URL</code></td><td>Woher Markdown und Registry geholt werden</td></tr>
-        <tr><td class="k">Knowledge</td><td><code>WEAVE_INGEST_API_TOKEN</code></td><td>Admin-Token aus Ingest (Schritt 2 oben)</td></tr>
+        <tr><td class="k">Knowledge</td><td><code>WEAVE_INGEST_API_TOKEN</code></td><td>Service-Credential für Registry und Snapshots</td></tr>
         <tr><td class="k">Knowledge</td><td><code>WEAVE_INGEST_WEBHOOK_SECRET</code></td><td>Prüft eingehende Events. Ohne Wert: <code>503</code> — dieser Endpunkt schreibt in den Index</td></tr>
         <tr><td class="k">Retrieval</td><td><code>RETRIEVAL_API_TOKEN</code></td><td>Service-Auth. Ohne Wert antwortet jeder Aufruf mit <code>503</code></td></tr>
         <tr><td class="k">Runtime</td><td><code>RUNTIME_API_TOKEN</code></td><td>Nimmt nur Aufrufe des Gateways an</td></tr>
-        <tr><td class="k">Runtime</td><td><code>WEAVE_DELEGATION_SECRET</code></td><td>Signiert Delegations-Token. Ohne Wert wird keines ausgestellt</td></tr>
+        <tr><td class="k">Runtime</td><td><code>WEAVE_DELEGATION_SECRET</code></td><td>Signiert Delegations-Token. Ohne Wert wird keines ausgestellt. Nie in n8n hinterlegen</td></tr>
+        <tr><td class="k">Runtime</td><td><code>WEAVE_N8N_WEBHOOK_SECRET</code></td><td>Signiert die Anfrage an n8n (<code>X-Weave-Signature</code>). Leer oder gleich <code>WEAVE_DELEGATION_SECRET</code>: kein n8n-Aufruf</td></tr>
         <tr><td class="k">Ingest + Runtime</td><td><code>CHAT_CONFIG_SERVICE_TOKEN</code></td><td>Schützt die interne Projektion der zentralen Chat-Konfiguration samt entschlüsseltem Provider-Key (ADR-0007). Ein geteilter Wert: Ingest prüft, Runtime ruft</td></tr>
         <tr><td class="k">API</td><td><code>INTROSPECTION_SERVICE_TOKEN</code></td><td>Erlaubt anderen Diensten, Tokens prüfen zu lassen</td></tr>
         <tr><td class="k">API</td><td><code>SECRET_KEY</code> (<code>WEAVE_API_SECRET_KEY</code>)</td><td>Signiert den OIDC-Login-State. Zufällig, mindestens 32 Zeichen — sonst startet Weave-API nicht</td></tr>
@@ -445,8 +442,8 @@
       <tbody>
         <tr>
           <td class="k"><code>WEAVE_DELEGATION_SECRET</code></td>
-          <td>Runtime <span style="color:var(--faint)">stellt aus</span><br>Tools <span style="color:var(--faint)">prüft</span></td>
-          <td>Jeder n8n- und MCP-Aufruf scheitert. Fehlt er ganz: beide Seiten verweigern hart statt unsigniert zu arbeiten</td>
+          <td>Runtime <span style="color:var(--faint)">stellt aus</span><br>Tools · MCP <span style="color:var(--faint)">prüfen</span></td>
+          <td>Jeder n8n- und MCP-Aufruf scheitert. Fehlt er ganz: beide Seiten verweigern hart statt unsigniert zu arbeiten. Nie in n8n; der Webhook-Schlüssel <code>WEAVE_N8N_WEBHOOK_SECRET</code> ist ein eigener Wert nur für Runtime und n8n (Wechsel: <code>docs/betrieb.md</code> 9.0)</td>
         </tr>
         <tr>
           <td class="k"><code>INTROSPECTION_SERVICE_TOKEN</code></td>
@@ -489,11 +486,14 @@
   <div class="box note">
     <div class="t">Ohne Geheimnisse im Klartext prüfen</div>
     <p>Vergleiche Fingerabdrücke statt Werte — so landet nichts in der Historie oder im Log:</p>
-    <pre><span class="p">for</span> c <span class="p">in</span> weave_runtime weave_tools_backend; <span class="p">do</span>
+    <pre><span class="p">for</span> c <span class="p">in</span> weave_runtime weave_tools_backend weave_tools_mcp; <span class="p">do</span>
   <span class="p">echo</span> -n "$c: "
   <span class="p">docker exec</span> $c printenv WEAVE_DELEGATION_SECRET | shasum | cut -c1-8
 <span class="p">done</span>
-<span class="c"># Zwei gleiche Zeilen = gut.</span></pre>
+<span class="c"># Drei gleiche Zeilen = gut.</span>
+<span class="p">docker exec</span> weave_runtime printenv WEAVE_N8N_WEBHOOK_SECRET | shasum | cut -c1-8
+<span class="c"># Muss sich vom Wert oben unterscheiden. In Tools/MCP fehlt er ganz.</span>
+<span class="c"># Schlüsselwechsel mit Prüfung je Replikat: docs/betrieb.md, Abschnitt 9.0.</span></pre>
   </div>
 </section>
 
@@ -632,7 +632,7 @@
   </div>
   <div class="box warn">
     <div class="t">Das Team entscheidet über die Collections</div>
-    <p>Weave-API liest Team und Admin-Rechte bei <em>jeder</em> Anmeldung neu aus Ingest — eine Änderung dort wirkt beim nächsten Anmelden. Der Teamname muss zeichengleich in <code>read_teams</code> der Collection stehen, sonst meldet sich jemand erfolgreich an und findet nichts. Der Anzeigename folgt einer Umbenennung dagegen nicht: verknüpft wird über die Ingest-Benutzer-ID.</p>
+    <p>Weave-API liest Team und Admin-Rechte bei <em>jeder</em> Anmeldung neu aus Ingest — eine Änderung dort wirkt beim nächsten Anmelden. Dienstübergreifend zählt die Team-ID aus Ingest, nicht der Name: Sie muss in <code>read_teams</code> der Collection stehen, sonst meldet sich jemand erfolgreich an und findet nichts. Freigaben in der Oberfläche setzen die ID von selbst; eine Umbenennung ändert nichts. Der Anzeigename folgt einer Umbenennung dagegen nicht: verknüpft wird über die Ingest-Benutzer-ID.</p>
   </div>
 
   <h3>Alternative: OIDC direkt am Gateway</h3>
@@ -643,7 +643,6 @@
         <tr><td class="k"><code>OIDC_ISSUER</code></td><td>Basis-URL des Providers. Zusammen mit der Client-ID schaltet sie OIDC überhaupt erst frei</td></tr>
         <tr><td class="k"><code>OIDC_CLIENT_ID</code><br><code>OIDC_CLIENT_SECRET</code></td><td>Zugangsdaten der registrierten Anwendung</td></tr>
         <tr><td class="k"><code>OIDC_REDIRECT_URL</code></td><td>Muss beim Provider zeichengleich hinterlegt sein</td></tr>
-        <tr><td class="k"><code>OIDC_TEAM_CLAIM</code></td><td>Aus welchem Claim das Team gelesen wird. Leer heißt: Nutzer ohne Team — und damit ohne lesbare Collections</td></tr>
         <tr><td class="k"><code>OIDC_POST_LOGIN_ALLOWED_URLS</code></td><td>Erlaubte Rücksprungziele. Nur hier eintragen, was du wirklich kontrollierst</td></tr>
       </tbody>
     </table>
@@ -666,7 +665,8 @@
     <table>
       <thead><tr><th>Variable</th><th>Dienst</th><th>Bedeutung</th></tr></thead>
       <tbody>
-        <tr><td class="k"><code>WEAVE_DELEGATION_SECRET</code></td><td>Runtime · Tools</td><td>Signiert und prüft das Token. Zeichengleich, sonst geht nichts</td></tr>
+        <tr><td class="k"><code>WEAVE_DELEGATION_SECRET</code></td><td>Runtime · Tools</td><td>Signiert und prüft das Token. Zeichengleich, sonst geht nichts. Nie in n8n</td></tr>
+        <tr><td class="k"><code>WEAVE_N8N_WEBHOOK_SECRET</code></td><td>Runtime · n8n-Flows</td><td>Signiert bzw. prüft die Anfrage an n8n. Eigener Wert, nie gleich dem Delegations-Schlüssel</td></tr>
         <tr><td class="k"><code>DELEGATION_TOKEN_TTL_SECONDS</code></td><td>Runtime</td><td>Gültigkeit, Vorgabe 300 Sekunden</td></tr>
         <tr><td class="k"><code>TOOLS_BASE_URL</code></td><td>Runtime</td><td>Wird dem Flow mitgegeben, damit er zurückfindet</td></tr>
         <tr><td class="k"><code>N8N_ALLOWED_BASE_URLS</code></td><td>Runtime</td><td>Erlaubte Webhook-Adressen. Leer heißt: n8n-Bots sind abgeschaltet</td></tr>

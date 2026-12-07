@@ -157,6 +157,29 @@ def test_0026_repairs_missing_memberships_without_promoting_readers(tmp_path, mo
     engine.dispose()
 
 
+def test_0024_downgrade_refuses_to_promote_readers(tmp_path, monkeypatch):
+    """Without user_teams.role every membership is a member again: the
+    downgrade refuses while a reader exists."""
+    db_url = f'sqlite:///{tmp_path / "team_roles.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0024_user_team_roles')
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO user_teams (user_id, team_id, role) VALUES ('u1', 't1', 'reader'), ('u2', 't1', 'member')"))
+
+    with pytest.raises(RuntimeError, match='1 team memberships'):
+        command.downgrade(cfg, '0023_managed_bot_kinds')
+
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM user_teams WHERE role = 'reader'"))
+    command.downgrade(cfg, '0023_managed_bot_kinds')
+    assert 'role' not in {column['name'] for column in inspect(engine).get_columns('user_teams')}
+    engine.dispose()
+
+
 def test_0027_bot_tombstones_round_trip(tmp_path, monkeypatch):
     db_url = f'sqlite:///{tmp_path / "bot_tombstones.db"}'
     monkeypatch.setattr(settings, 'database_url', db_url)
@@ -221,12 +244,12 @@ def test_0004_auth_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch)
 
         conn.execute(text(
             "INSERT INTO users (id, username, email, role, is_active, created_at, updated_at) "
-            "VALUES ('u1', 'alice', 'Alice@Example.com', 'user', 1, '2026-01-01', '2026-01-01')"
+            "VALUES ('u1', 'alice', 'Alice@Example.com', 'USER', 1, '2026-01-01', '2026-01-01')"
         ))
         try:
             conn.execute(text(
                 "INSERT INTO users (id, username, email, role, is_active, created_at, updated_at) "
-                "VALUES ('u2', 'bob', 'alice@example.com', 'user', 1, '2026-01-01', '2026-01-01')"
+                "VALUES ('u2', 'bob', 'alice@example.com', 'USER', 1, '2026-01-01', '2026-01-01')"
             ))
         except Exception:
             pass
@@ -658,8 +681,9 @@ def test_0010_openwebui_migration_upgrade_downgrade_round_trip(tmp_path, monkeyp
     # 0009 test -- openwebui_pushes/import_page_states both FK onto `jobs`
     # and `users`, which only physically exist after the real chain runs):
     # openwebui_connections + openwebui_pushes + import_page_states +
-    # import_sources refresh columns ---
-    command.upgrade(cfg, 'head')
+    # import_sources refresh columns. 0067 drops the Open WebUI tables
+    # again, so stop right before it ---
+    command.upgrade(cfg, '0066_collection_chat_only')
 
     insp = inspect(engine)
     tables = set(insp.get_table_names())
@@ -785,7 +809,7 @@ def test_0010_openwebui_migration_upgrade_downgrade_round_trip(tmp_path, monkeyp
     assert 'mail_message_id' in job_columns
 
     # --- re-upgrade: should cleanly re-apply from the 0009 baseline ---
-    command.upgrade(cfg, 'head')
+    command.upgrade(cfg, '0066_collection_chat_only')
     insp = inspect(engine)
     tables = set(insp.get_table_names())
     for expected in ('openwebui_connections', 'openwebui_pushes', 'import_page_states'):
@@ -1317,8 +1341,9 @@ def test_0036_bot_grants_keep_who_may_use_a_bot(tmp_path, monkeypatch) -> None:
         conn.execute(text("INSERT INTO teams (id, name, created_at) VALUES ('t-legal', 'legal', CURRENT_TIMESTAMP)"))
         for bot_id, teams in [('open-bot', '[]'), ('legal-bot', '["legal", "gone"]')]:
             conn.execute(text(
-                "INSERT INTO managed_bots (id, name, webhook_url, teams, collections) "
-                "VALUES (:id, :id, 'https://n8n.example.com/webhook/x', :teams, '[]')"
+                "INSERT INTO managed_bots (id, name, webhook_url, teams, collections, kind, retrieval_enabled, "
+                "retrieval_filters, rerank, include_uncollected) "
+                "VALUES (:id, :id, 'https://n8n.example.com/webhook/x', :teams, '[]', 'n8n', 0, '{}', 1, 1)"
             ), {'id': bot_id, 'teams': teams})
 
     command.upgrade(cfg, 'head')
@@ -1330,11 +1355,55 @@ def test_0036_bot_grants_keep_who_may_use_a_bot(tmp_path, monkeypatch) -> None:
     assert public == {'open-bot': 1, 'legal-bot': 0}
     assert grants == [('legal-bot', None, 't-legal', 'user')]
 
+    # A restricted bot without a team grant would become "every team"
+    # under the old model: the downgrade refuses.
+    command.downgrade(cfg, '0036_bot_grants')
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO managed_bots (id, name, webhook_url, collections, public) "
+            "VALUES ('person-bot', 'P', 'https://n8n.example.com/webhook/p', '[]', 0)"
+        ))
+    with pytest.raises(RuntimeError, match='person-bot'):
+        command.downgrade(cfg, '0035_collection_grants')
+    with engine.begin() as conn:
+        conn.execute(text("DELETE FROM managed_bots WHERE id = 'person-bot'"))
+
     command.downgrade(cfg, '0035_collection_grants')
     with engine.connect() as conn:
         teams = dict(conn.execute(text('SELECT id, teams FROM managed_bots')).all())
     assert json.loads(teams['open-bot']) == []
     assert json.loads(teams['legal-bot']) == ['legal']
+    engine.dispose()
+
+
+def test_0037_reset_runs_once_and_never_again_over_new_choices(tmp_path, monkeypatch) -> None:
+    """A downgrade below 0037 refuses while accounts hold a
+    choice made after the reset, so a re-upgrade cannot wipe it again."""
+    db_url = f'sqlite:///{tmp_path / "locale_reset.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0036_bot_grants')
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO users (id, username, email, role, is_active, locale, created_at, updated_at) "
+            "VALUES ('u1', 'alice', 'alice@example.com', 'user', 1, 'en', '2026-01-01', '2026-01-01')"
+        ))
+    command.upgrade(cfg, '0037_locale_auto')
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT locale FROM users WHERE id = 'u1'")).scalar_one() is None
+        conn.execute(text("UPDATE users SET locale = 'de' WHERE id = 'u1'"))
+
+    with pytest.raises(RuntimeError, match='1 accounts have a stored language choice'):
+        command.downgrade(cfg, '0036_bot_grants')
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT locale FROM users WHERE id = 'u1'")).scalar_one() == 'de'
+
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE users SET locale = NULL"))
+    command.downgrade(cfg, '0036_bot_grants')
     engine.dispose()
 
 
@@ -1571,8 +1640,10 @@ def test_0050_turns_each_imported_scope_into_a_sync(tmp_path, monkeypatch) -> No
     command.upgrade(cfg, '0049_oidc_access_group')
 
     # Source s1 (auto-sync on, 6 h) imported space DOC into A twice, page 42
-    # into A, and DOC into B (its newest finished run, i.e. the old sync
-    # template). r5 went into a deleted space. Source s2 never synced.
+    # into A, DOC into B, and last DOC into a since-deleted space (r5: its
+    # newest finished run, i.e. the old sync template, which the old
+    # scheduler kept failing on). Source s2 never synced. Source s3 (auto-sync
+    # on) last finished page 9 into A, which still exists.
     runs = [
         ('r1', 's1', 'space', 'DOC', 'space-a', 'FINISHED', '2026-01-01', 'Handbuch'),
         ('r2', 's1', 'page', '42', 'space-a', 'FINISHED', '2026-01-02', 'Seite'),
@@ -1580,13 +1651,14 @@ def test_0050_turns_each_imported_scope_into_a_sync(tmp_path, monkeypatch) -> No
         ('r4', 's1', 'space', 'DOC', 'space-b', 'FINISHED', '2026-01-04', 'Handbuch B'),
         ('r5', 's1', 'space', 'DOC', 'space-gone', 'FINISHED', '2026-01-05', ''),
         ('r6', 's2', 'page', '7', None, 'FINISHED', '2026-01-06', ''),
+        ('r7', 's3', 'page', '9', 'space-a', 'FINISHED', '2026-01-07', ''),
     ]
     with engine.begin() as conn:
         conn.execute(text(
             "INSERT INTO users (id, username, email, created_at, updated_at) "
             "VALUES ('u1', 'u1', 'u1@example.com', '2026-01-01', '2026-01-01')"
         ))
-        for source_id, enabled in (('s1', 1), ('s2', 0)):
+        for source_id, enabled in (('s1', 1), ('s2', 0), ('s3', 1)):
             conn.execute(text(
                 "INSERT INTO import_sources (id, owner_id, name, base_url, auth_type, credential_encrypted, "
                 "refresh_enabled, refresh_interval_seconds, last_refresh_at, created_at, updated_at) "
@@ -1616,16 +1688,23 @@ def test_0050_turns_each_imported_scope_into_a_sync(tmp_path, monkeypatch) -> No
         run_sync = dict(conn.execute(text('SELECT id, sync_id FROM import_runs')).all())
     assert set(syncs) == {
         ('s1', 'space', 'DOC', 'space-a'), ('s1', 'page', '42', 'space-a'),
-        ('s1', 'space', 'DOC', 'space-b'), ('s2', 'page', '7', None),
+        ('s1', 'space', 'DOC', 'space-b'), ('s2', 'page', '7', None), ('s3', 'page', '9', 'space-a'),
     }
     doc_a, page_a = syncs[('s1', 'space', 'DOC', 'space-a')], syncs[('s1', 'page', '42', 'space-a')]
     doc_b, page_s2 = syncs[('s1', 'space', 'DOC', 'space-b')], syncs[('s2', 'page', '7', None)]
-    # Only the old template inherits the schedule; nothing else syncs on its own.
-    assert (bool(doc_b.enabled), doc_b.interval_seconds) == (True, 21600)
+    page_s3 = syncs[('s3', 'page', '9', 'space-a')]
+    # Only a surviving template inherits the schedule (s3). s1's template
+    # (r5) is gone with its space: none of s1's syncs runs on its own, not
+    # even the next-newest DOC -> B.
+    assert (bool(page_s3.enabled), page_s3.interval_seconds) == (True, 21600)
+    assert not doc_b.enabled and doc_b.interval_seconds is None and doc_b.last_success_at is None
     assert not doc_a.enabled and not page_a.enabled and not page_s2.enabled
     assert doc_a.root_page_title == 'Handbuch'
     assert json.loads(doc_a.options) == {'max_pages': 50}
-    assert run_sync == {'r1': doc_a.id, 'r2': page_a.id, 'r3': doc_a.id, 'r4': doc_b.id, 'r5': None, 'r6': page_s2.id}
+    assert run_sync == {
+        'r1': doc_a.id, 'r2': page_a.id, 'r3': doc_a.id, 'r4': doc_b.id, 'r5': None, 'r6': page_s2.id,
+        'r7': page_s3.id,
+    }
 
     with pytest.raises(Exception):
         with engine.begin() as conn:
@@ -1662,8 +1741,8 @@ def test_0052_markdown_objects_round_trip_and_guarded_downgrade(tmp_path, monkey
         ))
         conn.execute(text(
             "INSERT INTO jobs (id, original_filename, upload_path, status, created_at, updated_at, "
-            "result_markdown_object_id) VALUES ('job-1', 'a.pdf', 'inbox/a.pdf', 'FINISHED', "
-            "'2026-01-01', '2026-01-01', 'obj-1')"
+            "result_markdown_object_id, lineage_id) VALUES ('job-1', 'a.pdf', 'inbox/a.pdf', 'FINISHED', "
+            "'2026-01-01', '2026-01-01', 'obj-1', 'job-1')"
         ))
     with pytest.raises(RuntimeError, match='storage migrate --to db'):
         command.downgrade(cfg, '0051_knowledge_memory_config')

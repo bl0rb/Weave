@@ -34,6 +34,19 @@ describe('SourcesPanel', () => {
     expect(screen.queryByRole('link')).toBeNull();
   });
 
+  it('shows only release-artifact images, proxied, and never loads an external one', () => {
+    const { container } = render(
+      <SourcesPanel sources={[makeSource({ images: ['https://attacker.example/pixel.gif?d=x', '/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/a.png'] })]} />
+    );
+    expect([...container.querySelectorAll('img')].map((img) => img.getAttribute('src'))).toEqual(['/api/portal-artifacts/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/a.png']);
+  });
+
+  it('shows no image strip when every image is external', () => {
+    const { container } = render(<SourcesPanel sources={[makeSource({ images: ['https://attacker.example/pixel.gif'] })]} />);
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.queryByText('Bilder aus den Quellen')).toBeNull();
+  });
+
   it('numbers only the sources the answer cites', () => {
     const { container } = render(
       <SourcesPanel sources={[makeSource({ ref: 3 }), makeSource({ document_id: 'doc-2', ref: null })]} />

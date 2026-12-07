@@ -4,14 +4,16 @@ passages and images when signed in with the session cookie, but never with
 a personal API token -- an API token is an integration, possibly an
 external service provider, even when it calls the chat route itself."""
 
+import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from sqlalchemy import select
 
-from app.core.auth import SESSION_COOKIE_NAME
+from app.core.auth import session_cookie_name
 from app.core.security import hash_session_token
 from app.models.models import Session as SessionModel
-from app.models.models import User
+from app.models.models import Conversation, Message, MessageRole, User
 from tests.conftest import auth_headers, client, make_user_with_token
 
 
@@ -75,7 +77,7 @@ def _session_headers(db_session, username: str) -> dict[str, str]:
         user_id=user.id, token_hash=hash_session_token(raw), expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
     ))
     db_session.commit()
-    return {'Cookie': f'{SESSION_COOKIE_NAME}={raw}'}
+    return {'Cookie': f'{session_cookie_name()}={raw}'}
 
 
 def _token_headers(db_session, username: str) -> dict[str, str]:
@@ -130,3 +132,50 @@ def test_space_list_and_passages_leave_chat_only_out_for_an_api_token(db_session
         ['handbuch', 'intern', '__none__'],
         ['handbuch', '__none__'],
     ]
+
+
+def _session_for(db_session, user) -> dict[str, str]:
+    raw = f'session-{user.username}'
+    db_session.add(SessionModel(
+        user_id=user.id, token_hash=hash_session_token(raw), expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+    ))
+    db_session.commit()
+    return {'Cookie': f'{session_cookie_name()}={raw}'}
+
+
+def test_a_chat_thread_never_reaches_the_same_persons_api_token(db_session, monkeypatch):
+    """A thread with any browser-chat turn may carry
+    chat-only content in its answers, title and history -- an API token of
+    the same person can neither list, read, continue, rate nor delete it."""
+    monkeypatch.setattr('app.services.runtime_client.chat', _RecordingChat())
+    user, raw_token = make_user_with_token(db_session, username='thread-owner', team='Support')
+    db_session.commit()
+    token = auth_headers(raw_token)
+    session = _session_for(db_session, user)
+
+    chat_thread = client.post('/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Intern?'}, headers=session).json()['conversation_id']
+    api_thread = client.post('/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Extern?'}, headers=token).json()['conversation_id']
+    answer_id = db_session.scalar(
+        select(Message.id).where(Message.conversation_id == uuid.UUID(chat_thread), Message.role == MessageRole.ASSISTANT)
+    )
+
+    assert {c['id'] for c in client.get('/v1/conversations', headers=session).json()['items']} == {chat_thread, api_thread}
+    assert {c['id'] for c in client.get('/v1/conversations', headers=token).json()['items']} == {api_thread}
+    assert client.get(f'/v1/conversations/{chat_thread}', headers=token).status_code == 404
+    continued = client.post(
+        '/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Weiter', 'conversation_id': chat_thread}, headers=token
+    )
+    assert continued.status_code == 404
+    assert client.put(f'/v1/messages/{answer_id}/feedback', json={'rating': 'helpful'}, headers=token).status_code == 404
+    assert client.delete(f'/v1/conversations/{chat_thread}', headers=token).status_code == 404
+
+    # An API thread continued in the browser chat becomes a chat thread.
+    assert client.post(
+        '/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Im Chat', 'conversation_id': api_thread}, headers=session
+    ).status_code == 200
+    assert client.get(f'/v1/conversations/{api_thread}', headers=token).status_code == 404
+
+    assert client.delete('/v1/conversations', headers=token).status_code == 204
+    db_session.expire_all()
+    assert db_session.get(Conversation, uuid.UUID(chat_thread)) is not None
+    assert db_session.get(Conversation, uuid.UUID(api_thread)).chat_channel is True

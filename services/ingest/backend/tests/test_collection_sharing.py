@@ -131,6 +131,30 @@ def test_reader_reads_but_never_uploads_manages_or_uses_the_directory():
     assert outsider_client.get(f'/api/v1/collections/{collection_id}').status_code == 404
 
 
+def test_only_members_and_owners_see_the_whole_grant_list():
+    """A reader (also any user of a public space) sees the owners
+    as contacts, never who else was granted access."""
+    owner = _user('share-list-owner')
+    member = _user('share-list-member')
+    reader = _user('share-list-reader')
+    other_reader = _user('share-list-other')
+    created = _create(login_as(owner.username), 'Grant List', visibility='public', grants=[
+        {'user_id': member.id, 'role': 'member'},
+        {'user_id': reader.id, 'role': 'reader'},
+        {'user_id': other_reader.id, 'role': 'reader'},
+    ])
+    assert created.status_code == 200, created.text
+    collection_id = created.json()['collection_id']
+    everyone = {owner.id, member.id, reader.id, other_reader.id}
+
+    for user in (owner, member):
+        body = login_as(user.username).get(f'/api/v1/collections/{collection_id}').json()
+        assert {grant['user_id'] for grant in body['grants']} == everyone
+    for user in (reader, _user('share-list-public')):
+        body = login_as(user.username).get(f'/api/v1/collections/{collection_id}').json()
+        assert _subjects(body) == [(owner.id, None, 'owner')]
+
+
 def test_person_member_uploads_but_cannot_change_settings_or_sharing():
     owner = _user('share-member-owner')
     member = _user('share-member-person')

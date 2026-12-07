@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/sources/passage/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 const TOKEN = 'wt_super_secret_personal_token';
 const DOC = '1b4e28ba-2fa1-11d2-883f-0016d3cca427';
 
 function passageRequest(query: string, { withCookie = true } = {}): NextRequest {
   const headers: Record<string, string> = {};
-  if (withCookie) headers.cookie = `${SESSION_COOKIE_NAME}=${TOKEN}`;
+  if (withCookie) headers.cookie = `${sessionCookieName()}=${TOKEN}`;
   return new NextRequest(`http://localhost/api/sources/passage?${query}`, { headers });
 }
 

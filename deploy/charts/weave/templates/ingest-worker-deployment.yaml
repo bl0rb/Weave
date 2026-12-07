@@ -43,8 +43,7 @@ Auftrag (app/workers/tasks.py).
 {{- $cacheClaim = $cache.persistence.existingClaim | default (include "weave.componentName" (dict "ctx" $ "component" "ingest-worker-model-cache")) }}
 {{- end }}
 {{- $ov := dict
-      "POSTGRES_HOST" (include "weave.postgresHost" $)
-      "POSTGRES_PORT" (include "weave.postgresPort" $)
+      "DATABASE_URL" (include "weave.databaseUrl" (dict "ctx" $ "database" (include "weave.postgresIngestDatabase" $) "user" "weave_ingest" "passwordVar" "INGEST_DB_PASSWORD"))
       "REDIS_URL" (include "weave.redisUrl" (dict "ctx" $ "db" 0))
       "PORTAL_KNOWLEDGE_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "knowledge"))
       "CELERY_QUEUES" $pool.queues
@@ -52,6 +51,7 @@ Auftrag (app/workers/tasks.py).
       "DB_MAX_OVERFLOW" (toString $w.dbPool.maxOverflow)
       "TMPDIR" "/scratch"
       "WORKER_TMP_DIR" "/scratch/tasks" }}
+{{- $ov = merge $ov (include "weave.ingestClusterAddresses" $ | fromYaml) }}
 {{- if not $pool.ocr }}
 {{- $_ := set $ov "INGEST_WORKER_CONCURRENCY" (toString $w.concurrency) }}
 {{- end }}
@@ -97,6 +97,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" $ }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       # Celery beendet bei SIGTERM erst die laufenden Auftraege. Was nach
       # dieser Frist noch laeuft, stellt der Reaper neu ein (Heartbeat in
       # der Datenbank, app/workers/tasks.py).
@@ -141,12 +143,15 @@ spec:
             # Erst die Geheimnisse, dann die Konfiguration -- REDIS_URL traegt
             # $(REDIS_PASSWORD), siehe den Kopf von _helpers.tpl.
             #
-            # Der Worker bekommt dieselbe Umgebung wie das Backend, absichtlich:
-            # er importiert dasselbe app/core/config.py, das beim Import
-            # abbricht, wenn SECRET_KEY fuer eine Nicht-SQLite-Datenbank fehlt.
-            # Ein Zuviel schadet hier nicht, ein Zuwenig laesst den Prozess gar
-            # nicht erst starten.
-            {{- include "weave.secretEnv" (dict "ctx" $ "service" "ingest") | nindent 12 }}
+            # Beide Pools bekommen nur die Geheimnisse, die Worker-Code liest
+            # (wie weave-ingest-worker in der Compose-Datei): Datenbank,
+            # Redis, SECRET_KEY (app/core/config.py bricht ohne ihn beim Import
+            # ab), S3 und den HMAC-Schluessel der Veroeffentlichung
+            # (app/workers/publication_tasks.py). Kein Dienst-Token: Worker
+            # rufen keine Dienst-Route auf.
+            {{- include "weave.secretEnv" (dict "ctx" $ "service" "ingest" "only" (list
+                  "INGEST_DB_PASSWORD" "REDIS_PASSWORD" "SECRET_KEY" "S3_SECRET_ACCESS_KEY"
+                  "PORTAL_KNOWLEDGE_WEBHOOK_SECRET")) | nindent 12 }}
             {{- /* weave.yaml names this INGEST_WORKER_CONCURRENCY (so it
                  cannot collide with weave-knowledge-worker's own
                  CELERY_WORKER_CONCURRENCY in docker-compose.weave.yml's
@@ -182,6 +187,9 @@ spec:
             - name: model-cache
               mountPath: /home/weave-ingest
             {{- end }}
+            {{- with include "weave.postgresCaVolumeMount" $ }}
+            {{- . | nindent 12 }}
+            {{- end }}
       volumes:
         # Fluechtig und je Pod: ein Verzeichnis je laufendem Auftrag
         # (WORKER_TMP_DIR) plus die Zwischendateien der Konvertierung (TMPDIR).
@@ -205,6 +213,9 @@ spec:
             {}
             {{- end }}
           {{- end }}
+        {{- end }}
+        {{- with include "weave.postgresCaVolume" $ }}
+        {{- . | nindent 8 }}
         {{- end }}
 {{- end }}
 {{- end }}

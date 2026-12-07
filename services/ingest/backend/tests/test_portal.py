@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 import yaml
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.core.config import settings
 from app.models.models import (
@@ -82,10 +83,13 @@ def _job(
     quality: str = 'allow',
     import_run_id: str | None = None,
     mail_message_id: str | None = None,
+    previous: Job | None = None,
 ) -> Job:
     db = _db()
     try:
         value = Job(
+            previous_job_id=previous.id if previous else None,
+            document_version=previous.document_version + 1 if previous else 1,
             original_filename='guide.pdf',
             upload_path='/tmp/guide.pdf',
             status=JobStatus.FINISHED,
@@ -93,7 +97,7 @@ def _job(
             import_run_id=import_run_id,
             mail_message_id=mail_message_id,
             content_sha256=hashlib.sha256(b'portal-upload').hexdigest(),
-            result_markdown=markdown or '---\ncollection: edited\nengine: test\nprocessed_at: now\n---\n\n# Guide\n',
+            result_markdown=markdown or '---\ncollection: edited\nengine: paddleocr\nprocessed_at: now\n---\n\n# Guide\n',
             processing_info={
                 'settings': {'collection_id': collection.id},
                 'execution': {'quality_gate': {'grade': 'A', 'recommendation': quality}},
@@ -282,6 +286,15 @@ def test_portal_preview_hash_canonicalizes_authoritative_collection_and_release(
         assert client.get(forbidden_url, headers=service_headers).status_code == 401
     for protected_url in (snapshot_url, '/api/v1/collections/registry'):
         assert client.get(protected_url, headers={'Authorization': 'Bearer wrong'}).status_code == 401
+    # Weave-API's own ingest token opens neither the registry nor the
+    # release download (only artifacts and quality signals), and neither
+    # does any other caller's token.
+    monkeypatch.setattr(settings, 'api_ingest_token', 'api-test-credential')
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', 'retrieval-test-credential')
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-test-credential')
+    for other in ('api-test-credential', 'retrieval-test-credential', 'runtime-test-credential'):
+        for protected_url in (snapshot_url, '/api/v1/collections/registry', '/api/v1/collections/registry/jobs'):
+            assert client.get(protected_url, headers={'Authorization': f'Bearer {other}'}).status_code == 401
     monkeypatch.setattr(settings, 'knowledge_ingest_api_token', '')
     assert client.get('/api/v1/collections/registry', headers=service_headers).status_code == 401
 
@@ -320,14 +333,14 @@ def test_portal_collection_zip_contains_only_visible_ready_unprotected_markdown(
         email=f'portal-export-outsider-{uuid.uuid4().hex[:8]}@example.com',
     )
     collection = _collection(owner.id)
-    frozen = _job(owner.id, collection, markdown='---\nengine: test\n---\n\n# Frozen marker\n')
-    current = _job(owner.id, collection, markdown='---\nengine: test\n---\n\n# Current marker\n')
-    protected = _job(owner.id, collection, markdown='---\nengine: test\n---\n\n# Protected marker\n')
-    contributed = _job(outsider.id, collection, markdown='---\nengine: test\n---\n\n# Contributed marker\n')
-    hidden = _job(outsider.id, _collection(outsider.id), markdown='---\nengine: test\n---\n\n# Hidden marker\n')
-    pending = _job(owner.id, collection, markdown='---\nengine: test\n---\n\n# Pending marker\n')
+    frozen = _job(owner.id, collection, markdown='---\nengine: paddleocr\n---\n\n# Frozen marker\n')
+    current = _job(owner.id, collection, markdown='---\nengine: paddleocr\n---\n\n# Current marker\n')
+    protected = _job(owner.id, collection, markdown='---\nengine: paddleocr\n---\n\n# Protected marker\n')
+    contributed = _job(outsider.id, collection, markdown='---\nengine: paddleocr\n---\n\n# Contributed marker\n')
+    hidden = _job(outsider.id, _collection(outsider.id), markdown='---\nengine: paddleocr\n---\n\n# Hidden marker\n')
+    pending = _job(owner.id, collection, markdown='---\nengine: paddleocr\n---\n\n# Pending marker\n')
     other_collection = _collection(owner.id)
-    other = _job(owner.id, other_collection, markdown='---\nengine: test\n---\n\n# Other marker\n')
+    other = _job(owner.id, other_collection, markdown='---\nengine: paddleocr\n---\n\n# Other marker\n')
 
     authed = login_as(owner.username)
     preview = authed.get(f'/api/v1/portal/documents/{frozen.id}').json()
@@ -340,7 +353,7 @@ def test_portal_collection_zip_contains_only_visible_ready_unprotected_markdown(
     db = _db()
     try:
         db.get(Job, frozen.id).original_filename = '../Handbuch.pdf'
-        db.get(Job, frozen.id).result_markdown = '---\nengine: test\n---\n\n# Later edit marker\n'
+        db.get(Job, frozen.id).result_markdown = '---\nengine: paddleocr\n---\n\n# Later edit marker\n'
         db.get(Job, current.id).original_filename = 'Handbuch.PDF'
         db.get(Job, protected.id).password_hash = 'opaque-password-hash'
         db.get(Job, pending.id).status = JobStatus.PENDING
@@ -394,7 +407,7 @@ def test_portal_release_normalizes_unquoted_yaml_datetime_before_json_persistenc
     job = _job(
         user.id,
         collection,
-        markdown='---\nprocessed_at: 2026-09-01T12:00:00Z\nnested:\n  happened: 2026-09-01\nengine: test\n---\n\n# Date\n',
+        markdown='---\nprocessed_at: 2026-09-01T12:00:00Z\nnested:\n  happened: 2026-09-01\nengine: paddleocr\n---\n\n# Date\n',
     )
     authed = login_as(user.username)
     preview = authed.get(f'/api/v1/portal/documents/{job.id}')
@@ -426,7 +439,7 @@ def test_portal_release_rejects_non_json_yaml_shape(monkeypatch):
         username=f'portal-yaml-{uuid.uuid4().hex[:8]}', email=f'portal-yaml-{uuid.uuid4().hex[:8]}@example.com'
     )
     collection = _collection(user.id)
-    job = _job(user.id, collection, markdown='---\nvalues: !!set {one: null}\nengine: test\n---\n\n# Shape\n')
+    job = _job(user.id, collection, markdown='---\nvalues: !!set {one: null}\nengine: paddleocr\n---\n\n# Shape\n')
     authed = login_as(user.username)
     response = authed.get(f'/api/v1/portal/documents/{job.id}')
     assert response.status_code == 409
@@ -1090,6 +1103,25 @@ def test_portal_reindex_collection_requires_manage_permission(monkeypatch):
     assert response.status_code == 403, response.text
 
 
+def test_portal_reindex_collection_has_its_own_small_rate_limit(monkeypatch):
+    # Each reindex re-queues every release of the space.
+    from app.api import portal
+
+    _configure(monkeypatch)
+    delivered: list[str] = []
+    monkeypatch.setattr('app.api.portal.publication_tasks.deliver_release.delay', delivered.append)
+    user = create_test_user(
+        username=f'portal-reindex-rl-{uuid.uuid4().hex[:8]}', email=f'portal-reindex-rl-{uuid.uuid4().hex[:8]}@example.com'
+    )
+    collection = _collection(user.id)
+    authed = login_as(user.username)
+    url = f'/api/v1/portal/collections/{collection.id}/reindex'
+    for _ in range(portal._COLLECTION_REINDEX_PER_MINUTE):
+        assert authed.post(url).status_code == 200
+    response = authed.post(url)
+    assert response.status_code == 429, response.text
+
+
 def test_issued_release_blocks_job_deletion_with_conflict(monkeypatch):
     _configure(monkeypatch)
     user = create_test_user(
@@ -1122,7 +1154,7 @@ def test_failed_release_delivery_can_be_reconciled_and_download_stays_snapshot(m
     )
     release_id = response.json()['id']
     monkeypatch.setattr(publication_tasks, 'SessionLocal', TestingSessionLocal)
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', lambda *args, **kwargs: (503, 'temporary'))
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args, **kwargs: (503, 'temporary'))
     monkeypatch.setattr(publication_tasks.celery_app, 'send_task', lambda *args, **kwargs: None)
     publication_tasks.deliver_release.run(release_id)
     db = _db()
@@ -1133,7 +1165,7 @@ def test_failed_release_delivery_can_be_reconciled_and_download_stays_snapshot(m
     finally:
         db.close()
 
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', lambda *args, **kwargs: (204, None))
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args, **kwargs: (204, None))
     db = _db()
     try:
         db.get(DocumentRelease, release_id).next_attempt_at = datetime.now(timezone.utc)
@@ -1399,9 +1431,10 @@ def test_portal_in_chat_excludes_superseded_and_withdrawn_releases(monkeypatch):
     b1, b2, b3 = _job(user.id, collection), _job(user.id, collection), _job(user.id, collection)
     withdrawn = _job(user.id, collection)
     with _db() as db:
-        db.get(Job, a2.id).previous_job_id = a1.id
-        db.get(Job, b2.id).previous_job_id = b1.id
-        db.get(Job, b3.id).previous_job_id = b2.id
+        # Lineage identity is fixed at insert; chain the fixtures explicitly.
+        for job, previous, root, version in ((a2, a1, a1, 2), (b2, b1, b1, 2), (b3, b2, b1, 3)):
+            row = db.get(Job, job.id)
+            row.previous_job_id, row.lineage_id, row.document_version = previous.id, root.id, version
         for job in (a1, a2, b1, b3, withdrawn):
             db.add(DocumentRelease(job_id=job.id, owner_id=user.id, markdown_snapshot='# x', markdown_sha256='0' * 64, payload={}, status='sent'))
         db.add(KnowledgeWithdrawal(job_id=withdrawn.id, status='sent'))
@@ -1517,3 +1550,88 @@ def test_collection_upload_reports_a_start_it_could_not_queue(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()['start_error']
     assert response.json()['status'] == 'PENDING'
+
+
+def test_only_the_lineage_head_is_released_and_superseded_releases_are_never_redelivered(monkeypatch):
+    """Lineage end to end on the Ingest side: the lineage identity is fixed at
+    insert, only the newest version may be released (also across an
+    unreleased version in between), and an older release is never delivered
+    to Knowledge again once a newer version is released."""
+    _configure(monkeypatch)
+    monkeypatch.setattr('app.api.portal.publication_tasks.deliver_release.delay', lambda release_id: None)
+    suffix = uuid.uuid4().hex[:8]
+    user = create_test_user(username=f'portal-head-{suffix}', email=f'portal-head-{suffix}@example.com')
+    collection = _collection(user.id)
+    authed = login_as(user.username)
+
+    def release(job):
+        sha = authed.get(f'/api/v1/portal/documents/{job.id}').json()['markdown_sha256']
+        return authed.post(f'/api/v1/portal/documents/{job.id}/release', json={'markdown_sha256': sha})
+
+    v1 = _job(user.id, collection)
+    first = release(v1)
+    assert first.status_code == 202, first.text
+    v2 = _job(user.id, collection, previous=v1)
+    v3 = _job(user.id, collection, previous=v2)
+    assert {v1.lineage_id, v2.lineage_id, v3.lineage_id} == {v1.id}
+
+    assert authed.get(f'/api/v1/portal/documents/{v2.id}').json()['can_release'] is False
+    refused = release(v2)
+    assert refused.status_code == 409 and 'only the current version' in refused.text
+    # Bulk release of v2+v3 (scenario f): only the head goes out.
+    monkeypatch.setattr(publication_tasks.deliver_release, 'delay', lambda release_id: None)
+    bulk = authed.post('/api/v1/portal/documents/bulk', json={'job_ids': [v2.id, v3.id], 'action': 'release'})
+    assert bulk.status_code == 200, bulk.text
+    assert bulk.json()['done'] == 1
+    assert [(item['job_id'], item['reason']) for item in bulk.json()['errors']] == [(v2.id, 'Nicht die aktuelle Version')]
+    with _db() as db:
+        head_id = db.scalar(select(DocumentRelease.id).where(DocumentRelease.job_id == v3.id))
+
+    with _db() as db:
+        db.get(DocumentRelease, first.json()['id']).status = 'failed'
+        db.commit()
+    assert authed.post(f"/api/v1/portal/releases/{first.json()['id']}/retry").status_code == 409
+    assert authed.post(f'/api/v1/portal/documents/{v1.id}/reindex').status_code == 409
+
+    sent = []
+    monkeypatch.setattr(publication_tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args, **kwargs: sent.append(args) or (204, None))
+    with _db() as db:
+        db.get(DocumentRelease, first.json()['id']).status = 'pending'
+        db.commit()
+    publication_tasks.deliver_release.run(first.json()['id'])
+    publication_tasks.deliver_release.run(head_id)
+    assert [payload['job_id'] for _url, payload, *_rest in sent] == [v3.id]
+    assert sent[0][1]['lineage_id'] == v1.id and sent[0][1]['document_version'] == 3
+    with _db() as db:
+        stale = db.get(DocumentRelease, first.json()['id'])
+        assert stale.status == 'failed' and 'Superseded' in stale.error_message
+
+    with _db() as db:
+        db.add(Job(
+            original_filename='fork.pdf', upload_path='/tmp/fork.pdf', status=JobStatus.FINISHED, owner_id=user.id,
+            previous_job_id=v1.id, document_version=2,
+        ))
+        with pytest.raises(IntegrityError):
+            db.commit()
+
+
+def test_retry_of_a_withdrawn_release_is_refused(monkeypatch):
+    """A withdrawn document is never delivered to Knowledge again,
+    not even through 'Erneut senden'."""
+    _configure(monkeypatch)
+    monkeypatch.setattr('app.api.portal.publication_tasks.deliver_release.delay', lambda release_id: None)
+    suffix = uuid.uuid4().hex[:8]
+    user = create_test_user(username=f'portal-wdr-{suffix}', email=f'portal-wdr-{suffix}@example.com')
+    job = _job(user.id, _collection(user.id))
+    authed = login_as(user.username)
+    sha = authed.get(f'/api/v1/portal/documents/{job.id}').json()['markdown_sha256']
+    release_id = authed.post(f'/api/v1/portal/documents/{job.id}/release', json={'markdown_sha256': sha}).json()['id']
+    with _db() as db:
+        db.get(DocumentRelease, release_id).status = 'failed'
+        db.add(KnowledgeWithdrawal(job_id=job.id, status='sent'))
+        db.commit()
+    response = authed.post(f'/api/v1/portal/releases/{release_id}/retry')
+    assert response.status_code == 409 and 'withdrawn' in response.text
+    with _db() as db:
+        assert db.get(DocumentRelease, release_id).status == 'failed'

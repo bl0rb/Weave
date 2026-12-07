@@ -1,12 +1,14 @@
 import logging
+import re
 
 import redis as redis_lib
-from fastapi import APIRouter, Depends, FastAPI
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.auth import router_admin as auth_admin_router
 from app.api.auth import router_bot_admin as auth_bot_admin_router
@@ -57,6 +59,121 @@ from app.database.session import SessionLocal, get_db
 from app.schemas.jobs import HealthResponse
 from app.services.security import _rate_limit_redis
 
+# Request bodies are read (form data spooled to disk, JSON into memory)
+# before any route dependency -- authentication included -- runs, so the
+# size limit has to sit in front of the app. JSON routes get a fixed 10 MiB
+# (the largest, a 2,000,000-character markdown save, is at most 8 MB as
+# UTF-8 JSON); the two document upload routes and the backup restore upload
+# get their own file limit plus 1 MiB for the multipart framing and fields.
+_DEFAULT_BODY_LIMIT_BYTES = 10 * 1024 * 1024
+_MULTIPART_OVERHEAD_BYTES = 1024 * 1024
+_DOCUMENT_UPLOAD_PATH_RE = re.compile(r'^/api/v1/(?:collections/[^/]+/)?upload$')
+_BACKUP_UPLOAD_PATH = '/api/v1/admin/backup/imports'
+
+
+class _BodyTooLarge(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail='Request body too large')
+
+
+def body_limit_for_path(path: str) -> int:
+    # Settings read per request so a changed setting (tests) applies at once.
+    if _DOCUMENT_UPLOAD_PATH_RE.match(path):
+        return settings.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES
+    if path == _BACKUP_UPLOAD_PATH:
+        return settings.backup_max_upload_bytes + _MULTIPART_OVERHEAD_BYTES
+    return _DEFAULT_BODY_LIMIT_BYTES
+
+
+class BodySizeLimitMiddleware:
+    """Refuses request bodies over `body_limit_for_path` with 413, before
+    any route or auth dependency runs. Pure ASGI (not BaseHTTPMiddleware)
+    so streamed responses pass through untouched. A declared Content-Length
+    is checked up front; a chunked body without one is counted while the
+    route reads it, so it can never be spooled past the limit either."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http':
+            await self.app(scope, receive, send)
+            return
+        limit = body_limit_for_path(scope['path'])
+        for name, value in scope['headers']:
+            if name == b'content-length' and value.isdigit() and int(value) > limit:
+                await self._reject(scope, receive, send)
+                return
+
+        received = 0
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message['type'] == 'http.request':
+                received += len(message.get('body', b''))
+                if received > limit:
+                    # An HTTPException, so FastAPI's body parsing re-raises
+                    # it as-is (anything else becomes a 400 there) and the
+                    # exception middleware answers 413.
+                    raise _BodyTooLarge()
+            return message
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message['type'] == 'http.response.start':
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _BodyTooLarge:
+            # Only reached if a route read the body outside FastAPI's own
+            # exception handling; too late to answer once it has started.
+            if response_started:
+                raise
+            await self._reject(scope, receive, send)
+
+    @staticmethod
+    async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse({'detail': 'Request body too large'}, status_code=status.HTTP_413_CONTENT_TOO_LARGE)
+        await response(scope, receive, send)
+
+
+# Added to every HTTP response unless the route set the header itself.
+# No frontend embeds API responses in a frame, so framing is
+# denied outright. HSTS belongs to the TLS-terminating proxy, not here.
+_DEFAULT_SECURITY_HEADERS = (
+    (b'x-content-type-options', b'nosniff'),
+    (b'referrer-policy', b'no-referrer'),
+    (b'x-frame-options', b'DENY'),
+)
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI (not BaseHTTPMiddleware) so streamed responses pass
+    through untouched; only the response start message is amended."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http':
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message['type'] == 'http.response.start':
+                headers = list(message.get('headers', []))
+                present = {name.lower() for name, _ in headers}
+                headers.extend((name, value) for name, value in _DEFAULT_SECURITY_HEADERS if name not in present)
+                message = {**message, 'headers': headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers)
+
+
 def api_docs_urls(enabled: bool) -> dict[str, str | None]:
     """Swagger UI (/docs), ReDoc (/redoc) and the OpenAPI schema
     (/openapi.json): FastAPI's defaults when enabled, all three 404 otherwise.
@@ -70,6 +187,8 @@ def api_docs_urls(enabled: bool) -> dict[str, str | None]:
 
 app = FastAPI(title=settings.app_name, **api_docs_urls(settings.api_docs_enabled))
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+# Added first, so CORS stays outermost and a 413 still carries its headers.
+app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
@@ -77,12 +196,18 @@ app.add_middleware(
     allow_methods=['*'],
     allow_headers=['*'],
 )
+# Outermost, so CORS preflights and 413s carry the headers too.
+app.add_middleware(SecurityHeadersMiddleware)
 
 
 @app.on_event('startup')
 def startup() -> None:
     with SessionLocal() as db:
         bootstrap_admin(db)
+    # Restore temp files of a process that died mid-run.
+    from app.services.backup import clear_incoming
+
+    clear_incoming()
 
 
 # Public, unauthenticated router: liveness/readiness probes have no session
@@ -156,7 +281,7 @@ app.include_router(branding_admin_router)
 app.include_router(knowledge_registry_router)
 app.include_router(knowledge_release_router)
 # Service-to-service quality-signal intake (POST /api/v1/quality/signals):
-# service bearer only (require_service_token on the router), no session.
+# service bearer only (require_service_caller per route), no session.
 app.include_router(quality_service_router)
 
 # Secure-by-default: every other /api/v1 route (jobs, folders, collections,

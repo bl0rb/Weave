@@ -4,12 +4,12 @@ import { setSessionCookie } from '@/lib/session';
 import { resolveAppBaseUrl } from '@/lib/sso';
 import { chatPath } from '@/lib/conversation-link';
 import {
-  SSO_CONVERSATION_COOKIE_NAME,
-  SSO_PKCE_COOKIE_NAME,
   clearPkceCookie,
   readPkceCookie,
   readSsoConversationCookie,
   setSsoConversationCookie,
+  ssoConversationCookieName,
+  ssoPkceCookieName,
 } from '@/lib/sso-pkce';
 import { GatewayError, exchangeSessionCode } from '@/lib/weave-api-server';
 
@@ -61,10 +61,10 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const response = await handleCallback(request);
   // Single use, whatever the outcome: a verifier that has been sent to
   // Weave-API once is never offered again.
-  if (request.cookies.has(SSO_PKCE_COOKIE_NAME)) {
+  if (request.cookies.has(ssoPkceCookieName())) {
     clearPkceCookie(request, response);
   }
-  if (request.cookies.has(SSO_CONVERSATION_COOKIE_NAME)) {
+  if (request.cookies.has(ssoConversationCookieName())) {
     setSsoConversationCookie(request, response, null);
   }
   return response;

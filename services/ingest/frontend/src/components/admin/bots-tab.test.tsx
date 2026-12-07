@@ -375,3 +375,31 @@ it('closes the bot actions menu with Escape', async () => {
   fireEvent.keyDown(document, { key: 'Escape' });
   expect(trigger.getAttribute('aria-expanded')).toBe('false');
 });
+
+// Document.team holds the team id, so the subagent's team filter
+// shows team names but stores the id.
+it('stores the team id, not the name, as a subagent team filter', async () => {
+  render(<BotsTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Bot hinzufügen' }));
+  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'agent-bot' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'Agent Bot' } });
+  step(/Verhalten/);
+  fireEvent.change(screen.getByRole('textbox', { name: 'System-Prompt' }), { target: { value: 'Antworte anhand der Recherche.' } });
+  step(/Subagenten/);
+  fireEvent.click(screen.getByRole('switch', { name: /Agentenmodus/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Subagent hinzufügen' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'IT Support' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Fachlicher Auftrag' }), { target: { value: 'Beantwortet IT-Fragen.' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Servicewissen' }));
+  fireEvent.change(await screen.findByRole('combobox', { name: /^LLM-Endpunkt des Subagenten/ }), { target: { value: 'tools-llm' } });
+
+  const teamFilter = screen.getByRole('combobox', { name: 'Gruppe (Filter)' });
+  expect(within(teamFilter).getByRole('option', { name: 'Service' }).getAttribute('value')).toBe('team-1');
+  fireEvent.change(teamFilter, { target: { value: 'team-1' } });
+
+  step(/Überprüfen/);
+  fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
+  expect(body.agent.subagents[0].filters).toEqual({ team: 'team-1' });
+});

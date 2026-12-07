@@ -30,6 +30,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave-ingest.serviceAccountName" . }}
+      automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -57,7 +58,7 @@ spec:
                   name: {{ required "database.passwordSecret.name is required" .Values.database.passwordSecret.name }}
                   key: {{ required "database.passwordSecret.key is required" .Values.database.passwordSecret.key }}
             - name: DATABASE_URL
-              value: postgresql+psycopg://{{ required "database.user is required" .Values.database.user }}:$(DATABASE_PASSWORD)@{{ required "database.host is required" .Values.database.host }}:{{ .Values.database.port }}/{{ required "database.database is required" .Values.database.database }}
+              value: {{ include "weave-ingest.databaseUrl" . | quote }}
             - name: DATABASE_SCHEMA
               value: {{ .Values.database.schema | quote }}
             {{- if include "weave-ingest.redisAuthEffective" . }}
@@ -82,6 +83,19 @@ spec:
                   name: {{ include "weave-ingest.secretKeySecretName" . }}
                   key: {{ include "weave-ingest.secretKeySecretKey" . }}
             {{- end }}
+            {{- with .Values.backend.bootstrapAdmin }}
+            {{- if or .username .email .passwordSecret.name }}
+            - name: BOOTSTRAP_ADMIN_USERNAME
+              value: {{ required "backend.bootstrapAdmin.username is required for bootstrap" .username | quote }}
+            - name: BOOTSTRAP_ADMIN_EMAIL
+              value: {{ required "backend.bootstrapAdmin.email is required with a username" .email | quote }}
+            - name: BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "backend.bootstrapAdmin.passwordSecret.name is required with a username" .passwordSecret.name }}
+                  key: {{ .passwordSecret.key | default "password" }}
+            {{- end }}
+            {{- end }}
             - name: PUBLIC_API_URL
               value: {{ include "weave-ingest.publicApiUrl" . | quote }}
             - name: RUN_ALEMBIC_ON_STARTUP
@@ -89,10 +103,6 @@ spec:
             {{- if .Values.backend.maxUploadBytes }}
             - name: MAX_UPLOAD_BYTES
               value: {{ .Values.backend.maxUploadBytes | quote }}
-            {{- end }}
-            {{- if .Values.mail.maxMessageBytes }}
-            - name: MAX_MAIL_MESSAGE_BYTES
-              value: {{ .Values.mail.maxMessageBytes | quote }}
             {{- end }}
             - name: IMPORT_ENABLED
               value: {{ .Values.importer.enabled | quote }}
@@ -147,6 +157,9 @@ spec:
           volumeMounts:
             - name: shared-storage
               mountPath: /app/backend/storage
+            {{- with include "weave-ingest.databaseCaVolumeMount" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
       volumes:
         # Always mount shared-storage: the backend runs as non-root and cannot
         # create /app/backend/storage inside the root-owned image filesystem.
@@ -155,8 +168,14 @@ spec:
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-storage" (include "weave-ingest.fullname" .)) .Values.persistence.existingClaim }}
           {{- else }}
-          emptyDir: {}
+          # Node-local scratch: bounded by persistence.size so a full upload
+          # directory evicts this pod instead of filling the node disk.
+          emptyDir:
+            sizeLimit: {{ required "persistence.size is required (sizeLimit of the storage emptyDir)" .Values.persistence.size }}
           {{- end }}
+        {{- with include "weave-ingest.databaseCaVolume" . }}
+        {{- . | nindent 8 }}
+        {{- end }}
       {{- with .Values.backend.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

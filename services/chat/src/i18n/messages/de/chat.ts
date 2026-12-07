@@ -101,6 +101,8 @@ export const chat = {
   // Shared by source-cards.tsx and sources-panel.tsx (same Source fields,
   // laid out differently — see source-cards.tsx's own docstring).
   'sources.imagesLabel': 'Bilder aus den Quellen',
+  // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
+  'image.external': 'Externes Bild: {host}',
   'sources.documentFallback': 'Dokument {id}',
   'sources.score': 'Relevanz {value} %',
   'sources.collectionLabel': 'Collection: {collection}',

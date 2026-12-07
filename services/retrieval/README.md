@@ -50,10 +50,10 @@ Weave-Retrieval ist der **Hybrid Search Service** des Weave-Systems. Sie bietet 
    - **Vektor-Suche** (`vector_search()`): Cosine-Similarity über `chunks.embedding` — auf Postgres pgvectors `<=>`-Operator mit dem HNSW-Index, auf SQLite (lokale Entwicklung/Tests) ein reiner Python-Fallback. Nur Chunks, deren `embedding_model` exakt zu `settings.embedding_model` passt, werden verglichen. Optional liefert stattdessen ein Amazon-S3-Vectors-Index die Kandidaten (siehe "Vektor-Index: pgvector oder S3 Vectors" unten).
    - **Volltext-Suche** (`fulltext_search()`): auf Postgres `websearch_to_tsquery('simple', ...)` gegen die generierte `chunks.tsv`-Spalte, gerankt mit `ts_rank`; auf SQLite ein Fallback über Token-Overlap.
 4. **Reciprocal Rank Fusion** (`rrf_fuse()`): kombiniert beide Ranglisten allein über die RANG-Position jedes Kandidaten in jeder Liste (`1 / (rrf_k + rang)`, `rrf_k` konfigurierbar über `RRF_K`, Default 60) — nicht über die Rohscores, die zwischen Cosine-Similarity und Volltext-Rang nicht vergleichbar wären. Ein Chunk, den BEIDE Signale finden, gewinnt fast immer gegen einen, den nur ein Signal findet. Die fusionierten Top `top_k` Kandidaten gehen in die nächste Stufe.
-5. **Reranking** (optional, `settings.rerank_provider`, `app/services/reranker.py`): `none` (Default) reicht die RRF-Reihenfolge unverändert durch (`NoopReranker`); `fake` ist ein deterministischer, abhängigkeitsfreier Provider für Tests/Demos; `api` spricht einen Cohere/Jina-kompatiblen `POST {base_url}/rerank`-Endpunkt. **Ein Reranker-Ausfall lässt die Suche niemals scheitern**: Eine `RerankError` wird abgefangen, die Suche fällt auf die unveränderte RRF-Reihenfolge zurück (`scores.rerank = null` für jedes Ergebnis) und `trace.rerank_error = true` markiert das für Monitoring/Debugging.
+5. **Reranking** (optional, `settings.rerank_provider`, `app/services/reranker.py`): `none` (Default) reicht die RRF-Reihenfolge unverändert durch (`NoopReranker`); `fake` ist ein deterministischer, abhängigkeitsfreier Provider für Tests/Demos; `api` spricht einen Cohere/Jina-kompatiblen `POST {base_url}/rerank`-Endpunkt. **Ein Reranker-Ausfall lässt die Suche niemals scheitern**: Eine `RerankError` wird abgefangen, die Suche fällt auf die unveränderte RRF-Reihenfolge zurück (`scores.rerank = null` für jedes Ergebnis) und `trace.rerank_error = true` markiert das für Monitoring/Debugging. Der API-Reranker hat dabei ein festes Gesamtbudget von 3,5 s je Suche (höchstens 2 Versuche), damit der Rückfall innerhalb des 10-s-Budgets der Runtime greift. **Ebenso lässt ein Embedding-Ausfall die Suche nicht scheitern**: Die Anfrage-Einbettung hat ein festes Gesamtbudget von 2,5 s (höchstens 2 Versuche, danach 10 s Pause je Provider-Einstellung); scheitert sie, antwortet die Suche nur aus dem Volltext-Leg, `trace.embedding_error = true`, `trace.vector_backend = null`.
 6. **`final_k`-Kürzung**: erst NACH dem Reranking wird auf die finalen `final_k` Ergebnisse gekürzt (Reranker-Integration "Top `top_k` → Final `final_k` Ergebnisse"). Ein explizites `final_k > top_k` wird von der API bereits vor dem eigentlichen Pipeline-Lauf mit `400` abgelehnt — ein Reranker kann eine Kandidatenmenge nur verkleinern, niemals vergrößern. Fehlt `final_k`, gilt `min(SEARCH_FINAL_K, top_k)` — ein Aufrufer, der nur ein kleines `top_k` schickt, bekommt also kein `400`. Fehlt `top_k`, gilt `max(SEARCH_TOP_K, final_k)` — ein Aufrufer, der nur `final_k` schickt (z.B. ein Bot ohne eigenes `top_k`), bekommt nie weniger Kandidaten als angefragte Ergebnisse und ebenfalls kein `400`. (`SEARCH_TOP_K`/`SEARCH_FINAL_K` meinen hier jeweils den zentralen Wert aus der Ingest-Admin-Trefferzahl, falls gesetzt.)
 
-Jede Antwort enthält einen `trace` mit Kandidatenzahlen pro Stufe (`vector_candidates`, `fulltext_candidates`, `fused`, `reranked`, `returned`), dem `rerank_error`-Flag, `timings_ms` pro Stufe (`embed`, `vector_search`, `fulltext_search`, `fuse`, `rerank`) sowie den effektiv verwendeten Parametern (`top_k`, `final_k`, `rrf_k`, `semantic_weight`, `lexical_weight`, `rerank_requested`, `rerank_provider`/`rerank_model` — `null`, wenn kein Reranker lief —, `embedding_model`, `vector_backend`) — für genau das Monitoring, das oben unter "Verantwortlichkeiten" gefordert ist.
+Jede Antwort enthält einen `trace` mit Kandidatenzahlen pro Stufe (`vector_candidates`, `fulltext_candidates`, `fused`, `reranked`, `returned`), dem `rerank_error`- und dem `embedding_error`-Flag, `timings_ms` pro Stufe (`embed`, `vector_search`, `fulltext_search`, `fuse`, `rerank`) sowie den effektiv verwendeten Parametern (`top_k`, `final_k`, `rrf_k`, `semantic_weight`, `lexical_weight`, `rerank_requested`, `rerank_provider`/`rerank_model` — `null`, wenn kein Reranker lief —, `embedding_model`, `vector_backend`) — für genau das Monitoring, das oben unter "Verantwortlichkeiten" gefordert ist.
 
 ## Vektor-Index: pgvector oder S3 Vectors (optional)
 
@@ -84,9 +84,9 @@ Benötigte IAM-Rechte für Weave-Retrieval: `s3vectors:QueryVectors` und `s3vect
 
 ## API
 
-`POST /api/v1/search` verlangt `Authorization: Bearer <RETRIEVAL_API_TOKEN>` (service-zu-service, ADR-0002-Muster). `GET /health` ist unauthentifiziert und prüft per `SELECT 1`, ob die konfigurierte Datenbank erreichbar ist.
+`POST /api/v1/search` verlangt `Authorization: Bearer <token>` mit dem Token des Aufrufers: `RETRIEVAL_API_TOKEN` (Weave-API), `RUNTIME_RETRIEVAL_TOKEN` (Runtime) oder `TOOLS_RETRIEVAL_TOKEN` (Tools). `/collections` nimmt dieselben drei an, `/memory` nur Runtimes, `/passage` und `/releases/{id}/collection` nur Weave-APIs (`contracts/technical-identities.md`). `GET /health` ist unauthentifiziert und prüft per `SELECT 1`, ob die konfigurierte Datenbank erreichbar ist.
 
-**Request** (`filters`, `allowed_teams`, `allowed_collections`, `top_k`, `final_k` sind alle optional — siehe `app/schemas/search.py:SearchRequest`):
+**Request** (`filters`, `allowed_teams`, `allowed_collections`, `top_k`, `final_k` sind alle optional — siehe `app/schemas/search.py:SearchRequest`). Alle Teamangaben (`allowed_teams`, `filters.team`, `teams`/`team`-Parameter, `read_teams`, `documents.team`) sind Weave-Ingest-Team-IDs (`teams.id`), nie Teamnamen:
 
 ```json
 POST /api/v1/search
@@ -99,7 +99,7 @@ Content-Type: application/json
     "department": "IT-Support",
     "tags": ["vpn"]
   },
-  "allowed_teams": ["Kundenservice"],
+  "allowed_teams": ["5d0b7f3a-2c41-4e8b-9a6f-1e2d3c4b5a69"],
   "allowed_collections": ["support-docs"],
   "top_k": 20,
   "final_k": 5
@@ -123,7 +123,7 @@ Content-Type: application/json
       "document_version": 1,
       "source": "it-support-faq.pdf",
       "original_filename": "IT-Support-FAQ.pdf",
-      "team": "Kundenservice",
+      "team": "5d0b7f3a-2c41-4e8b-9a6f-1e2d3c4b5a69",
       "department": "IT-Support",
       "scores": { "vector": 0.91, "fulltext": 0.83, "rrf": 0.031, "rerank": 0.97 },
       "embedding_model": "fake-embed",
@@ -145,6 +145,7 @@ Content-Type: application/json
     "fused": 15,
     "reranked": 15,
     "rerank_error": false,
+    "embedding_error": false,
     "timings_ms": { "embed": 1.2, "vector_search": 3.4, "fulltext_search": 2.1, "fuse": 0.1, "rerank": 45.6 },
     "top_k": 20,
     "final_k": 5,
@@ -160,7 +161,7 @@ Content-Type: application/json
 }
 ```
 
-Fehlerfälle: `401` (fehlendes/falsches Bearer-Token), `503` (kein `RETRIEVAL_API_TOKEN` konfiguriert — niemals "Auth aus"), `422` (z.B. leere `query`), `400` (explizites `final_k > top_k`).
+Fehlerfälle: `401` (fehlendes/falsches Bearer-Token), `503` (für die Route ist kein Aufrufer-Token konfiguriert — niemals "Auth aus"; ein nicht gesetztes Token passt nie), `422` (z.B. leere `query`), `400` (explizites `final_k > top_k`).
 
 `source_job_id` ist die `Document.source_job_id` (stabile Weave-Ingest-Job-ID genau dieser Dokumentversion) — der Schlüssel, unter dem Feedback, Prüfaufgaben und Golden-Set-Urteile ein Dokument referenzieren.
 
@@ -171,7 +172,7 @@ Liefert den Ziel-Chunk eines Dokuments plus bis zu `context` (0–3, Default 1) 
 ```json
 POST /api/v1/passage
 { "document_id": "b4b997e4-f2e6-4944-9943-78de9dce77ae", "chunk_id": 42, "context": 1,
-  "allowed_teams": ["Kundenservice"], "allowed_collections": ["support-docs", "__none__"] }
+  "allowed_teams": ["5d0b7f3a-2c41-4e8b-9a6f-1e2d3c4b5a69"], "allowed_collections": ["support-docs", "__none__"] }
 
 200 OK
 { "document_id": "b4b997e4-…", "source_job_id": "0b6f3f0e-…", "title": "IT-Support FAQ",
@@ -192,10 +193,10 @@ Weave-Retrieval ist die **Lese-Autorität** des "Collections"-Vertrags (siehe di
 
 - **`POST /api/v1/memory`** (ADR-0009, `Authorization` wie `/search`): Bereichs-Übersichten und Dokument-Zusammenfassungen aus `knowledge_memory` für Überblicksfragen. Body `{query, allowed_collections, allowed_teams?, collection?, limit?}`; `allowed_collections` ist Pflicht, `null` wird mit `422` abgelehnt. Dokument-Zusammenfassungen laufen durch dieselbe `apply_filters()`-Bedingung wie die Suche und kommen in der Reihenfolge der hybriden Chunk-Suche (im Text genannte Titel/Dateinamen zuerst). Übersichten gibt es nur für erlaubte Bereiche, ihr Text entfällt (`stale: true`), sobald ein Quelldokument nicht mehr indiziert ist.
 
-- **`GET /api/v1/collections?team=<slug>&user=<weave-ingest-user-id>`** (`Authorization: Bearer <RETRIEVAL_API_TOKEN>`, wie `/search`) liefert alle Collections, die dieser `team`/`user`-Kontext lesen darf: jede **öffentliche** Collection (`visibility == "public"`, das massgebliche Sichtbarkeits-Flag — siehe `contracts/chunk-store.md`) plus jede `"restricted"` Collection, deren `read_teams` das Team explizit nennt ODER deren `read_users` `user` explizit nennt. Ohne `team`/`teams`-Parameter kommen nur die öffentlichen (plus ggf. per-`user` freigegebenen) zurück; ohne `user`-Parameter gilt nur der öffentliche und der Team-Anteil dieser Regel (kein Platzhalter für "jede Person").
+- **`GET /api/v1/collections?team=<weave-ingest-team-id>&user=<weave-ingest-user-id>`** (`Authorization: Bearer` mit dem Aufrufer-Token, wie `/search`) liefert alle Collections, die dieser `team`/`user`-Kontext lesen darf: jede **öffentliche** Collection (`visibility == "public"`, das massgebliche Sichtbarkeits-Flag — siehe `contracts/chunk-store.md`) plus jede `"restricted"` Collection, deren `read_teams` das Team explizit nennt ODER deren `read_users` `user` explizit nennt. Ohne `team`/`teams`-Parameter kommen nur die öffentlichen (plus ggf. per-`user` freigegebenen) zurück; ohne `user`-Parameter gilt nur der öffentliche und der Team-Anteil dieser Regel (kein Platzhalter für "jede Person").
 
   ```json
-  GET /api/v1/collections?team=Kundenservice&user=3f7c1e2a-...
+  GET /api/v1/collections?team=5d0b7f3a-...&user=3f7c1e2a-...
 
   [
     { "slug": "support-docs", "name": "Support-Dokumentation", "description": null, "public": false },

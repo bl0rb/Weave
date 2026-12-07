@@ -55,7 +55,7 @@ class FakeFetch:
         self.routes = dict(routes or {})
         self.calls: list[dict] = []
 
-    def __call__(self, url, *, method='GET', headers=None, body=None, timeout=0, max_redirects=5, max_bytes=0,
+    def __call__(self, url, *, method='GET', headers=None, body=None, timeout=0, total_timeout=0, max_redirects=5, max_bytes=0,
                  allowed_private_hosts=None, extra_sensitive_headers=frozenset(), refuse_cross_origin_body=False):
         call = {
             'url': url, 'method': method, 'headers': dict(headers or {}), 'body': body, 'max_redirects': max_redirects,
@@ -520,6 +520,15 @@ def test_detail_errors_skip_statuses_success_path_and_non_json(fetch):
     assert transient.value.transient is True
 
 
+def test_deeply_nested_json_is_reported_as_not_json(fetch):
+    # json.loads raises RecursionError (not JSONDecodeError) on
+    # [[[[...]]]]; it must surface as the readable "kein JSON" error that
+    # /test and /api-preview report, never an unhandled exception.
+    fetch.routes[('GET', f'{BASE}/items/1')] = raw_response(b'[' * 200_000 + b']' * 200_000, content_type='application/json')
+    with pytest.raises(ConfluenceError, match='kein JSON'):
+        _client().fetch_page('1')
+
+
 def test_record_mapping_versions_and_conversion(fetch):
     fetch.routes[('GET', f'{BASE}/items/9')] = json_response({
         'title': 'Hello <World>', 'body': '<h1>Head</h1><p>Text &amp; more</p>', 'updated': '2026-01-02',
@@ -856,10 +865,10 @@ def test_presets_validate_against_the_schemas():
 
 def test_private_host_entries_for_api_connections():
     assert website.private_hosts_for(kind='api', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset({'kb.corp:443'})
-    assert website.private_hosts_for(kind='api', base_url='http://kb.corp:8080/x', allow_private_target=True, global_allowlist=['a']) == frozenset({'a', 'kb.corp:8080'})
+    assert website.private_hosts_for(kind='api', base_url='http://kb.corp:8080/x', allow_private_target=True, global_allowlist=['a:1']) == frozenset({'a:1', 'kb.corp:8080'})
     assert website.private_hosts_for(kind='api', base_url='https://kb.corp', allow_private_target=False, global_allowlist=[]) == frozenset()
-    # website behaviour unchanged
-    assert website.private_hosts_for(kind='website', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset({'kb.corp'})
+    # A website release is bound to the effective port too.
+    assert website.private_hosts_for(kind='website', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset({'kb.corp:443'})
     assert api_source.oauth_private_hosts(token_url='https://kb.corp/token', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset({'kb.corp:443'})
     assert api_source.oauth_private_hosts(token_url='https://sso.corp/token', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset()
     assert api_source.oauth_private_hosts(token_url='https://sso.corp/token', base_url='https://kb.corp', allow_private_target=False, global_allowlist=['sso.corp:443']) == frozenset({'sso.corp:443'})
@@ -915,6 +924,43 @@ def test_an_api_ignoring_the_paging_parameters_stops_on_a_repeated_page(fetch):
     # Stopped after the repeat, but never a complete view (missing-record
     # detection stays off): the API may hold more than one page.
     assert len(fetch.calls) == 2 and client.truncated is True
+
+
+def test_a_cycling_api_stops_as_truncated_instead_of_running_to_the_request_cap(fetch):
+    # Cursors alternating c1, c2, c1, ... (and pages alternating
+    # their content) never repeat the PREVIOUS page, so only the set of
+    # pages seen in this enumeration ends the loop -- after the first
+    # repeat, not after MAX_LIST_REQUESTS.
+    def cycling_cursor(call):
+        cursor = parse_qs(urlsplit(call['url']).query).get('cursor', [''])[0]
+        return json_response({'items': [{'id': 'b' if cursor == 'c1' else 'a'}], 'next': 'c2' if cursor == 'c1' else 'c1'})
+
+    fetch.routes[('GET', f'{BASE}/items')] = cycling_cursor
+    client = _client(endpoint=_endpoint(list={'request': {'path': '/items'}, 'items_path': 'items', 'pagination': {'type': 'cursor', 'cursor_path': 'next'}}))
+    assert [ref.id for ref in client.enumerate(100)] == ['a', 'b']
+    assert len(fetch.calls) == 3 and client.truncated is True
+
+    fetch.calls.clear()
+    fetch.routes[('GET', f'{BASE}/items')] = lambda call: _items(int(parse_qs(urlsplit(call['url']).query)['p'][0]) % 2)
+    client = _client(endpoint=_endpoint(list={'request': {'path': '/items'}, 'items_path': 'items', 'pagination': {'type': 'page', 'page_param': 'p', 'first_page': 0, 'size_param': None}}))
+    assert [ref.id for ref in client.enumerate(100)] == ['0', '1']
+    assert len(fetch.calls) == 3 and client.truncated is True
+
+
+def test_the_cycle_memory_survives_a_chunk_boundary_and_is_dropped_when_done(fetch):
+    def cycling_cursor(call):
+        cursor = parse_qs(urlsplit(call['url']).query).get('cursor', [''])[0]
+        return json_response({'items': [{'id': 'b' if cursor == 'c1' else 'a'}], 'next': 'c2' if cursor == 'c1' else 'c1'})
+
+    fetch.routes[('GET', f'{BASE}/items')] = cycling_cursor
+    endpoint = _endpoint(list={'request': {'path': '/items'}, 'items_path': 'items', 'pagination': {'type': 'cursor', 'cursor_path': 'next'}})
+    state, seen = api_source.initial_enum_state(), set()
+    while not state['done']:
+        # Every page in a new chunk: state goes through the JSON column.
+        refs, state = _client(endpoint=endpoint).list_page(json.loads(json.dumps(state)), seen, 100)
+        seen.update(ref.id for ref in refs)
+    assert seen == {'a', 'b'} and state['truncated'] is True and state['requests'] == 3
+    assert 'seen_pages' not in state
 
 
 def test_fewer_ids_than_the_reported_total_or_a_missing_list_is_incomplete(fetch):

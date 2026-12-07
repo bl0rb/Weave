@@ -607,7 +607,7 @@ def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     result = agents_service.run_subagent(
         bot, subagent, state['message'], state['agent_scope'], state['subagent_llm_provider'],
         model=subagent_model.model, temperature=subagent_model.temperature, allowed_teams=state['allowed_teams'],
-        memory=ctx.memory,
+        cancel=ctx.cancel, memory=ctx.memory,
     )
     timings = _timing(state, 'agent_ms', agent_start)
     writer(ChatStreamStatusEvent(
@@ -722,7 +722,15 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
                 # The agent paths report any failure with their own fixed
                 # text (see stream_bridge.py) -- never the provider's own.
                 raise
-            writer(ChatStreamErrorEvent(detail=str(exc)))
+            # The LLMError text names the
+            # internal endpoint URL and may quote the upstream body -- fine
+            # for the server log, never for a browser.
+            chat_service.logger.warning('LLM stream turn failed for bot %s: %s', bot.id, exc)
+            if exc.transient:
+                detail = 'Das Sprachmodell ist derzeit nicht erreichbar. Bitte versuche es später erneut.'
+            else:
+                detail = 'Das Sprachmodell hat die Anfrage nicht beantwortet.'
+            writer(ChatStreamErrorEvent(detail=detail))
             return {'errored': True, 'streamed': True}
         return {
             'timings_ms': _timing(state, 'llm_ms', llm_start), 'streamed': True,

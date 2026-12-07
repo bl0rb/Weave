@@ -39,13 +39,24 @@
 #
 #   WEAVE_DELEGATION_SECRET
 #     Shared by: weave-runtime (issuer, mints a delegation token per n8n
-#     bot turn) and weave-tools-backend (verifier, checks the token's HMAC
-#     before letting a delegated caller through). See
+#     bot turn) and weave-tools-backend + weave-tools-mcp (verifiers, check
+#     the token's HMAC before letting a delegated caller through). See
 #     contracts/n8n-flow.md.
 #     If they differ: EVERY delegation token Weave-Runtime issues fails
 #     Weave-Tools' signature check. Weave-Tools returns one generic error
 #     for this (by design -- see the contract's "niemals unterscheiden"
 #     rule), so it just looks like every n8n-provider bot turn is broken.
+#     NEVER give this value to n8n or its task runners: whoever
+#     holds it can mint delegation tokens for any team.
+#
+#   WEAVE_N8N_WEBHOOK_SECRET (weave-runtime only, NOT shared with Tools)
+#     Signs X-Weave-Signature on every request to an n8n flow; the n8n flows
+#     hold it to verify that signature. Must differ from
+#     WEAVE_DELEGATION_SECRET -- weave-runtime refuses to sign otherwise.
+#     Two separately generated values (`render` refuses equal, blank or
+#     placeholder keys). Changing them is a hard cutover (docs/betrieb.md
+#     section 9.0): `up -d --force-recreate` the three services -- `restart`
+#     keeps the old values, and an exported shell variable beats deploy/.env.
 #
 #   INTROSPECTION_SERVICE_TOKEN
 #     Shared by: weave-tools-backend (caller, resolves a raw Personal-Token
@@ -69,27 +80,38 @@
 #     authenticated MCP/REST call into Weave-Tools fails the same way
 #     INTROSPECTION_SERVICE_TOKEN's own drift does.
 #
-#   RETRIEVAL_API_TOKEN
-#     Shared by: weave-retrieval (verifier) and EVERY caller of it --
-#     weave-runtime, weave-tools-backend, and weave-api all present this
-#     same static bearer token to weave-retrieval's require_service_token.
-#     If any one of them has a different value (or none): that specific
-#     caller gets 401 (wrong token) or 503 (weave-retrieval itself has an
-#     empty RETRIEVAL_API_TOKEN, refusing to compare against anything) from
-#     every call it makes to Weave-Retrieval.
-#
-#   RUNTIME_API_TOKEN
-#     Shared by: weave-runtime (verifier) and weave-api (caller, proxies
-#     GET /v1/bots and friends through to it).
-#     If they differ: weave-api's calls into Weave-Runtime's
-#     /internal/bots surface fail with 401/503.
+#   Service-to-service token matrix: one static token per caller x
+#   target, each accepted by the target only on the routes that caller
+#   needs (contracts/technical-identities.md). A wrong or missing value
+#   gives exactly that caller 401 (503 while a route has no token at all).
+#     RETRIEVAL_API_TOKEN            weave-api -> weave-retrieval
+#     RUNTIME_RETRIEVAL_TOKEN        weave-runtime -> weave-retrieval (the
+#       runtime reads WEAVE_RUNTIME_RETRIEVAL_TOKEN as RETRIEVAL_API_TOKEN)
+#     TOOLS_RETRIEVAL_TOKEN          weave-tools(-mcp) -> weave-retrieval
+#       (tools read WEAVE_TOOLS_RETRIEVAL_TOKEN as RETRIEVAL_API_TOKEN)
+#     RUNTIME_API_TOKEN              weave-api -> weave-runtime (all but
+#       /internal/bot-configs)
+#     INGEST_RUNTIME_TOKEN           weave-ingest-backend -> weave-runtime
+#       (/internal/bot-configs only)
+#     CHAT_CONFIG_SERVICE_TOKEN      weave-runtime -> weave-ingest-backend
+#     KNOWLEDGE_INGEST_API_TOKEN     weave-knowledge(-worker) -> ingest (the
+#       knowledge side reads WEAVE_KNOWLEDGE_INGEST_API_TOKEN as
+#       WEAVE_INGEST_API_TOKEN)
+#     API_INGEST_TOKEN               weave-api -> ingest (api reads it as
+#       INGEST_SERVICE_TOKEN)
+#     RETRIEVAL_INGEST_TOKEN         weave-retrieval -> ingest (retrieval
+#       reads INGEST_API_TOKEN)
+#     KNOWLEDGE_ADMIN_TOKEN          weave-ingest-backend -> weave-knowledge
+#       internal admin routes
+#   WEAVE_KNOWLEDGE_WEBHOOK_SECRET is an HMAC key only, never a bearer.
 #
 # Each is defined ONCE below as a compose variable (resolved from your
 # `deploy/.env`, see deploy/README.md) and simply referenced by name in
 # every service that needs it -- there is no separate "define" step beyond
 # using the identical ${VAR_NAME} in each place. Generate every one of
 # these with e.g. `openssl rand -hex 32`; never reuse one shared secret's
-# value for another (they protect different trust boundaries).
+# value for another (they protect different trust boundaries -- `render`
+# and `check` refuse two secrets with the same value).
 #
 # Two more pairs of this same shape exist ONLY once you opt into the real
 # model services below (weave-embeddings/weave-reranker) instead of the
@@ -216,6 +238,12 @@ services:
       # weave-retrieval's own DATABASE_URL uses below (RETRIEVAL_DB_PASSWORD),
       # since that init script is what actually sets this role's password.
       RETRIEVAL_DB_PASSWORD: ${RETRIEVAL_DB_PASSWORD:?RETRIEVAL_DB_PASSWORD is required}
+      # Per-service login roles, created by the init script;
+      # each service presents its own password back below. POSTGRES_USER
+      # above is the superuser and is used by no application service.
+      INGEST_DB_PASSWORD: ${INGEST_DB_PASSWORD:?INGEST_DB_PASSWORD is required}
+      KNOWLEDGE_DB_PASSWORD: ${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?API_DB_PASSWORD is required}
     volumes:
       - pgdata:/var/lib/postgresql/data:rw
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
@@ -225,8 +253,11 @@ services:
       timeout: 5s
       retries: 36
       start_period: 10s
+    # Data network only: reachable by the services that own a
+    # database, not by runtime/tools/model services or anything else that
+    # joins weave_netbridge (e.g. an n8n stack).
     networks:
-      - weave_netbridge
+      - weave_data
 
   redis:
     # Redis for Celery broker/result backend and caching. Only Weave-Ingest
@@ -283,12 +314,14 @@ services:
     volumes:
       - redisdata:/data:rw
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      # REDISCLI_AUTH instead of -a: the password stays out of the
+      # process list.
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 36
     networks:
-      - weave_netbridge
+      - weave_data
 
   # --- Weave-Ingest ---
 
@@ -309,8 +342,9 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-weave_ingest}
-      POSTGRES_USER: ${POSTGRES_USER:-weave}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      # Own login role, never the superuser.
+      POSTGRES_USER: weave_ingest
+      POSTGRES_PASSWORD: ${INGEST_DB_PASSWORD:?INGEST_DB_PASSWORD is required}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required — it encrypts sessions and stored credentials}
       SERVICE_NAME: ${SERVICE_NAME:-ingest-worker}
@@ -328,6 +362,10 @@ services:
       # Swagger UI /docs, /redoc, /openapi.json -- see weave.yaml.
       API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
       CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000"]}
+      # Reverse proxies allowed to set X-Forwarded-For/-Proto;
+      # see weave.yaml. Empty: one shared rate-limit bucket behind a proxy.
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-[]}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
       # --- Identity provider for the rest of the platform (OPTIONAL).
       # Weave-API borrows this service's users, teams and OIDC connections
       # rather than configuring identity a second time; see that service's
@@ -348,7 +386,12 @@ services:
       HANDOFF_SECRET: ${HANDOFF_SECRET:-}
       PORTAL_KNOWLEDGE_BASE_URL: ${PORTAL_KNOWLEDGE_BASE_URL:-http://weave-knowledge:8000}
       PORTAL_KNOWLEDGE_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:-}
+      # One inbound token per caller, each opening only its routes.
       CHAT_CONFIG_SERVICE_TOKEN: ${CHAT_CONFIG_SERVICE_TOKEN:?CHAT_CONFIG_SERVICE_TOKEN is required}
+      API_INGEST_TOKEN: ${API_INGEST_TOKEN:?API_INGEST_TOKEN is required}
+      RETRIEVAL_INGEST_TOKEN: ${RETRIEVAL_INGEST_TOKEN:?RETRIEVAL_INGEST_TOKEN is required}
+      # Outbound: Bearer on weave-knowledge's internal admin routes.
+      KNOWLEDGE_ADMIN_TOKEN: ${KNOWLEDGE_ADMIN_TOKEN:?KNOWLEDGE_ADMIN_TOKEN is required}
       EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-fake}
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
@@ -372,13 +415,14 @@ services:
       MCP_OAUTH_AUDIENCE: ${MCP_OAUTH_AUDIENCE:-}
       MCP_OAUTH_SUBJECT_CLAIM: ${MCP_OAUTH_SUBJECT_CLAIM:-sub}
       MCP_OAUTH_REQUIRED_SCOPES: '${MCP_OAUTH_REQUIRED_SCOPES:-["mcp.read"]}'
-      RUNTIME_API_TOKEN: ${RUNTIME_API_TOKEN:?RUNTIME_API_TOKEN is required}
+      # Outbound: GET /internal/bot-configs on weave-runtime, nothing else.
+      INGEST_RUNTIME_TOKEN: ${INGEST_RUNTIME_TOKEN:?INGEST_RUNTIME_TOKEN is required}
       BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
       BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
       BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
-      CHAT_LLM_PRIVATE_HOST_ALLOWLIST: '${CHAT_LLM_PRIVATE_HOST_ALLOWLIST:-["host.docker.internal","ollama","vllm","llm"]}'
+      CHAT_LLM_PRIVATE_HOST_ALLOWLIST: '${CHAT_LLM_PRIVATE_HOST_ALLOWLIST:-[]}'
       SYSTEM_STATUS_TARGETS: '${SYSTEM_STATUS_TARGETS:-["ingest-frontend=http://weave-ingest-frontend:3000","knowledge=http://weave-knowledge:8000","embeddings=http://weave-embeddings:8000","retrieval=http://weave-retrieval:8000","reranker=http://weave-reranker:8000","runtime=http://weave-runtime:8000","api=http://weave-api:8000","tools=http://weave-tools-backend:8000","tools-mcp=http://weave-tools-mcp:8000","chat=http://weave-tools-frontend:3000"]}'
-      WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge"]}'
+      WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
     volumes:
       # Only archives uploaded for a restore (BACKUP_DIR's default) --
       # exports are streamed, never stored. Uploads, results and images
@@ -401,6 +445,7 @@ services:
       start_period: 10s
     networks:
       - weave_netbridge
+      - weave_data
 
   weave-ingest-worker:
     # Celery worker for async task processing (document extraction, cleanup,
@@ -421,8 +466,9 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: ${POSTGRES_PORT:-5432}
       POSTGRES_DB: ${POSTGRES_DB:-weave_ingest}
-      POSTGRES_USER: ${POSTGRES_USER:-weave}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      # Own login role, never the superuser.
+      POSTGRES_USER: weave_ingest
+      POSTGRES_PASSWORD: ${INGEST_DB_PASSWORD:?INGEST_DB_PASSWORD is required}
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required — it encrypts sessions and stored credentials}
       SERVICE_NAME: ${SERVICE_NAME:-ingest-worker}
@@ -446,7 +492,7 @@ services:
       CELERY_MAX_TASKS_PER_CHILD: ${CELERY_MAX_TASKS_PER_CHILD:-5}
       PORTAL_KNOWLEDGE_BASE_URL: ${PORTAL_KNOWLEDGE_BASE_URL:-http://weave-knowledge:8000}
       PORTAL_KNOWLEDGE_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:-}
-      WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge"]}'
+      WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
     volumes:
       # No shared storage with the backend: the worker copies each job's
       # original from PostgreSQL into its own per-task temp directory.
@@ -463,6 +509,7 @@ services:
         condition: service_healthy
     networks:
       - weave_netbridge
+      - weave_data
 
   weave-ingest-frontend:
     # SPA frontend (React/Next.js) for document upload, job monitoring,
@@ -516,25 +563,28 @@ services:
     image: ghcr.io/bl0rb/weave-knowledge:${WEAVE_KNOWLEDGE_TAG:-latest}
     restart: always
     container_name: weave_knowledge
-    ports:
-      - ${KNOWLEDGE_PORT:-8001}:8000
+    # Internal: no host port; reachable only on the Compose
+    # networks. Health check: `docker compose exec weave-knowledge ...`.
     environment:
       # This service's Settings only reads a single DATABASE_URL (unlike
       # Weave-Ingest, which also accepts split POSTGRES_HOST/PORT/DB/USER/
       # PASSWORD fields) -- built here from the same shared postgres
       # credentials as Weave-Ingest, just against the weave_knowledge
       # database instead.
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-weave}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
+      DATABASE_URL: postgresql+psycopg://weave_knowledge:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
-      SECRET_KEY: ${WEAVE_KNOWLEDGE_SECRET_KEY:?WEAVE_KNOWLEDGE_SECRET_KEY is required}
       # Weave-Knowledge needs a real Weave-Ingest API access (a personal
       # token of a dedicated service user) to fetch a job's markdown_url --
       # see contracts/events/document.processed.md's markdown_url section.
       WEAVE_INGEST_BASE_URL: http://weave-ingest-backend:8000
       CHAT_CONFIG_BASE_URL: http://weave-ingest-backend:8000
-      CHAT_CONFIG_SERVICE_TOKEN: ${CHAT_CONFIG_SERVICE_TOKEN:?CHAT_CONFIG_SERVICE_TOKEN is required}
+      # Its one token towards Ingest (registry, release download,
+      # contradictions, control plane).
       WEAVE_INGEST_API_TOKEN: ${WEAVE_KNOWLEDGE_INGEST_API_TOKEN:?WEAVE_KNOWLEDGE_INGEST_API_TOKEN is required}
       WEAVE_INGEST_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:?WEAVE_KNOWLEDGE_WEBHOOK_SECRET is required}
+      # Bearer weave-ingest-backend presents on /api/v1/internal/{reindex,
+      # documents, stats, memory}. The worker below does not need it.
+      KNOWLEDGE_ADMIN_TOKEN: ${KNOWLEDGE_ADMIN_TOKEN:?KNOWLEDGE_ADMIN_TOKEN is required}
       # ADR-0009 knowledge memory, same value as the worker below: a
       # withdrawal handled here marks the collection for a rebuild.
       KNOWLEDGE_MEMORY_MODE: ${KNOWLEDGE_MEMORY_MODE:-off}
@@ -590,6 +640,7 @@ services:
       start_period: 10s
     networks:
       - weave_netbridge
+      - weave_data
 
   weave-knowledge-worker:
     # Celery worker consuming the `weave.knowledge.index` queue (docs/adr/0001:
@@ -615,14 +666,12 @@ services:
     # unchanged when it used the old KNOWLEDGE_WORKER_CONCURRENCY name).
     command: ["celery", "-A", "app.workers.tasks", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}", "-Q", "weave.knowledge.index"]
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-weave}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
+      DATABASE_URL: postgresql+psycopg://weave_knowledge:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
-      SECRET_KEY: ${WEAVE_KNOWLEDGE_SECRET_KEY:?WEAVE_KNOWLEDGE_SECRET_KEY is required}
       WEAVE_INGEST_BASE_URL: http://weave-ingest-backend:8000
       WEAVE_INGEST_API_TOKEN: ${WEAVE_KNOWLEDGE_INGEST_API_TOKEN:?WEAVE_KNOWLEDGE_INGEST_API_TOKEN is required}
       WEAVE_INGEST_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:?WEAVE_KNOWLEDGE_WEBHOOK_SECRET is required}
       CHAT_CONFIG_BASE_URL: http://weave-ingest-backend:8000
-      CHAT_CONFIG_SERVICE_TOKEN: ${CHAT_CONFIG_SERVICE_TOKEN:?CHAT_CONFIG_SERVICE_TOKEN is required}
       # Same client timeout/retry ceiling as weave-knowledge above -- this
       # worker is what actually calls the embedding provider during
       # indexing, so it needs the identical values.
@@ -647,6 +696,7 @@ services:
         condition: service_healthy
     networks:
       - weave_netbridge
+      - weave_data
 
   # --- Weave-Retrieval (Hybrid Search: pgvector + tsvector, RRF fusion) ---
   # Build context lives in this monorepo's services/retrieval/backend
@@ -668,16 +718,18 @@ services:
     image: ghcr.io/bl0rb/weave-retrieval:${WEAVE_RETRIEVAL_TAG:-latest}
     restart: always
     container_name: weave_retrieval
-    ports:
-      - ${RETRIEVAL_PORT:-8002}:8000
+    # Internal: no host port; reachable only on the Compose
+    # networks. Health check: `docker compose exec weave-retrieval ...`.
     environment:
-      DATABASE_URL: postgresql+psycopg://${RETRIEVAL_DB_USER:-weave_retrieval_ro}:${RETRIEVAL_DB_PASSWORD:?RETRIEVAL_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
-      # Static bearer token every caller of THIS service presents -- see
-      # the file header's RETRIEVAL_API_TOKEN entry for who all shares it
-      # (weave-runtime, weave-tools-backend, weave-api).
+      DATABASE_URL: postgresql+psycopg://weave_retrieval_ro:${RETRIEVAL_DB_PASSWORD:?RETRIEVAL_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
+      # One inbound token per caller (file header): weave-api,
+      # weave-runtime, weave-tools(-mcp) -- each only on its own routes.
       RETRIEVAL_API_TOKEN: ${RETRIEVAL_API_TOKEN:?RETRIEVAL_API_TOKEN is required}
+      RUNTIME_RETRIEVAL_TOKEN: ${RUNTIME_RETRIEVAL_TOKEN:?RUNTIME_RETRIEVAL_TOKEN is required}
+      TOOLS_RETRIEVAL_TOKEN: ${TOOLS_RETRIEVAL_TOKEN:?TOOLS_RETRIEVAL_TOKEN is required}
       CHAT_CONFIG_BASE_URL: http://weave-ingest-backend:8000
-      CHAT_CONFIG_SERVICE_TOKEN: ${CHAT_CONFIG_SERVICE_TOKEN:?CHAT_CONFIG_SERVICE_TOKEN is required}
+      # Its own token towards Ingest: /internal/retrieval-provider only.
+      INGEST_API_TOKEN: ${INGEST_API_TOKEN:?INGEST_API_TOKEN is required}
       # Same shared `x-embedding-env` anchor weave-knowledge (+worker) use
       # above -- MUST resolve to the identical model/dimension weave-
       # knowledge indexed chunks with, since embedding a query in a
@@ -725,6 +777,7 @@ services:
       start_period: 10s
     networks:
       - weave_netbridge
+      - weave_data
 
   # --- Weave-Embeddings / Weave-Reranker (self-hosted CPU model services) ---
   # Both live in this monorepo's services/ directory, each its OWN
@@ -764,8 +817,8 @@ services:
     image: ghcr.io/bl0rb/weave-embeddings:${WEAVE_EMBEDDINGS_TAG:-latest}
     restart: always
     container_name: weave_embeddings
-    ports:
-      - ${EMBEDDINGS_PORT:-8006}:8000
+    # Internal: no host port; reachable only on the Compose
+    # networks. Health check: `docker compose exec weave-embeddings ...`.
     environment:
       EMBEDDINGS_MODEL: ${EMBEDDINGS_MODEL:-intfloat/multilingual-e5-small}
       # Empty, not `:?...is required` like most other service tokens in
@@ -834,8 +887,8 @@ services:
     image: ghcr.io/bl0rb/weave-reranker:${WEAVE_RERANKER_TAG:-latest}
     restart: always
     container_name: weave_reranker
-    ports:
-      - ${RERANKER_PORT:-8007}:8000
+    # Internal: no host port; reachable only on the Compose
+    # networks. Health check: `docker compose exec weave-reranker ...`.
     environment:
       RERANKER_MODEL: ${RERANKER_MODEL:-onnx-community/gte-multilingual-reranker-base}
       RERANKER_ONNX_FILE: ${RERANKER_ONNX_FILE:-onnx/model_int8.onnx}
@@ -889,17 +942,19 @@ services:
     image: ghcr.io/bl0rb/weave-runtime:${WEAVE_RUNTIME_TAG:-latest}
     restart: always
     container_name: weave_runtime
-    ports:
-      - ${RUNTIME_PORT:-8003}:8000
+    # Internal: no host port; reachable only on the Compose
+    # networks. Health check: `docker compose exec weave-runtime ...`.
     environment:
-      # Static bearer token every caller of THIS service presents (today:
-      # weave-api's gateway). See the file header's RUNTIME_API_TOKEN entry.
+      # Inbound (file header): weave-api's gateway on every
+      # /internal route but /internal/bot-configs, weave-ingest-backend on
+      # that one route only.
       RUNTIME_API_TOKEN: ${RUNTIME_API_TOKEN:?RUNTIME_API_TOKEN is required}
-      # Weave-Runtime is the CALLER here -- RETRIEVAL_API_TOKEN is what
-      # THIS service presents to Weave-Retrieval, the SAME shared value
-      # documented in the file header, not a value this service invents.
+      INGEST_RUNTIME_TOKEN: ${INGEST_RUNTIME_TOKEN:?INGEST_RUNTIME_TOKEN is required}
+      # Weave-Runtime is the CALLER here -- its OWN token towards
+      # Weave-Retrieval (RUNTIME_RETRIEVAL_TOKEN there), read as
+      # RETRIEVAL_API_TOKEN.
       RETRIEVAL_BASE_URL: http://weave-retrieval:8000
-      RETRIEVAL_API_TOKEN: ${RETRIEVAL_API_TOKEN:?RETRIEVAL_API_TOKEN is required}
+      RETRIEVAL_API_TOKEN: ${WEAVE_RUNTIME_RETRIEVAL_TOKEN:?WEAVE_RUNTIME_RETRIEVAL_TOKEN is required}
       RETRIEVAL_TIMEOUT_SECONDS: ${RETRIEVAL_TIMEOUT_SECONDS:-10}
       # 'fake' is a deterministic, dependency-free provider -- no real LLM
       # API key or outbound network access needed for a first boot. Point
@@ -926,6 +981,9 @@ services:
       # Weave-Tools below is the verifier.
       WEAVE_DELEGATION_SECRET: ${WEAVE_DELEGATION_SECRET:?WEAVE_DELEGATION_SECRET is required}
       DELEGATION_TOKEN_TTL_SECONDS: ${DELEGATION_TOKEN_TTL_SECONDS:-300}
+      # Runtime-only key for X-Weave-Signature -- see the file
+      # header. Deliberately not passed to any weave-tools container.
+      WEAVE_N8N_WEBHOOK_SECRET: ${WEAVE_N8N_WEBHOOK_SECRET:?WEAVE_N8N_WEBHOOK_SECRET is required -- see docs/betrieb.md section 9.0}
       # JSON list of webhook base URLs an n8n-provider bot's webhook_url
       # must match. The guard applies to local YAML and centrally managed
       # bots whenever Runtime resolves the roster. Empty disables n8n bots.
@@ -977,9 +1035,9 @@ services:
     ports:
       - ${API_PORT:-8004}:8000
     environment:
-      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-weave}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_api
+      DATABASE_URL: postgresql+psycopg://weave_api:${API_DB_PASSWORD:?API_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_api
       # Own SECRET_KEY per docs/adr/0003 -- never the same value as
-      # SECRET_KEY/WEAVE_KNOWLEDGE_SECRET_KEY above.
+      # Ingest's SECRET_KEY above.
       SECRET_KEY: ${WEAVE_API_SECRET_KEY:?WEAVE_API_SECRET_KEY is required}
       # Weave-API is the CALLER of both services below -- both tokens are
       # the SAME shared values documented in the file header, verified by
@@ -995,6 +1053,9 @@ services:
       # behind ANY Personal-Token in this database.
       INTROSPECTION_SERVICE_TOKEN: ${INTROSPECTION_SERVICE_TOKEN:?INTROSPECTION_SERVICE_TOKEN is required}
       RATE_LIMIT_PER_MINUTE: ${RATE_LIMIT_PER_MINUTE:-30}
+      TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-[]}
+      TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-1}
+      WEAVE_API_PUBLIC_BASE_URL: ${WEAVE_API_PUBLIC_BASE_URL:-}
       HISTORY_MAX_MESSAGES: ${HISTORY_MAX_MESSAGES:-20}
       MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-1048576}
       # Swagger UI /docs, /redoc, /openapi.json -- see weave.yaml.
@@ -1022,7 +1083,6 @@ services:
       # see deploy/README.md's "SSO einrichten".
       OIDC_REDIRECT_URL: ${OIDC_REDIRECT_URL:-}
       OIDC_SCOPES: ${OIDC_SCOPES:-openid email profile}
-      OIDC_TEAM_CLAIM: ${OIDC_TEAM_CLAIM:-}
       # Cross-origin post-login handoff: weave-tools-frontend (or any other
       # UI on a different origin than this gateway) asks to be redirected
       # back to ITSELF after login via `return_to` instead of relying on
@@ -1069,15 +1129,12 @@ services:
       # HANDOFF_SECRET above. Without it the exchange goes out
       # unauthenticated and the callback answers 503 rather than trying.
       INGEST_HANDOFF_SECRET: ${INGEST_HANDOFF_SECRET:-}
-      # Service-to-service bearer for GET /v1/portal/releases/{id}/artifacts/{filename}
-      # (this gateway's own proxy onto Weave-Ingest's release-artifact
-      # endpoint, used by Weave-Chat to show source images -- see
-      # app/api/portal_artifacts.py). Weave-Ingest's get_knowledge_reader
-      # dependency checks a SINGLE shared secret (knowledge_ingest_api_token),
-      # so this reuses the exact same value already shared with
-      # weave-knowledge-backend below (WEAVE_INGEST_API_TOKEN there) rather
-      # than minting a second secret Weave-Ingest would also need to accept.
-      INGEST_SERVICE_TOKEN: ${WEAVE_KNOWLEDGE_INGEST_API_TOKEN:-}
+      # This gateway's OWN bearer towards Weave-Ingest (API_INGEST_TOKEN
+      # there): GET /api/v1/portal/releases/{id}/artifacts/{filename}
+      # (source images in Weave-Chat, app/api/portal_artifacts.py) and POST
+      # /api/v1/quality/signals -- nothing else, in particular not the
+      # registry or the release download weave-knowledge reads.
+      INGEST_SERVICE_TOKEN: ${INGEST_SERVICE_TOKEN:?INGEST_SERVICE_TOKEN is required}
     depends_on:
       postgres:
         condition: service_healthy
@@ -1093,6 +1150,7 @@ services:
       start_period: 10s
     networks:
       - weave_netbridge
+      - weave_data
 
   # --- Weave-Tools (MCP + REST Tool Surface for delegated/scoped access) ---
   # Build context (backend) is this monorepo's services/tools directory,
@@ -1123,8 +1181,8 @@ services:
     image: ghcr.io/bl0rb/weave-tools-backend:${WEAVE_TOOLS_TAG:-latest}
     restart: always
     container_name: weave_tools_backend
-    ports:
-      - ${TOOLS_PORT:-8005}:8000
+    # Internal: no host port; reachable only on the Compose
+    # networks. Health check: `docker compose exec weave-tools-backend ...`.
     environment:
       # Gates the REST surface only (X-Tools-Service-Token header, NOT the
       # MCP server -- see above). A deployment-level "may this caller reach
@@ -1141,10 +1199,10 @@ services:
       INTROSPECTION_SERVICE_TOKEN: ${INTROSPECTION_SERVICE_TOKEN:?INTROSPECTION_SERVICE_TOKEN is required}
       WEAVE_API_TIMEOUT_SECONDS: ${WEAVE_API_TIMEOUT_SECONDS:-10}
       # Both scope-resolution paths' onward calls (list_collections,
-      # search) -- RETRIEVAL_API_TOKEN is the SAME shared value documented
-      # in the file header, verified by weave-retrieval above.
+      # search) -- Weave-Tools' OWN token towards weave-retrieval
+      # (TOOLS_RETRIEVAL_TOKEN there), read as RETRIEVAL_API_TOKEN.
       RETRIEVAL_BASE_URL: http://weave-retrieval:8000
-      RETRIEVAL_API_TOKEN: ${RETRIEVAL_API_TOKEN:?RETRIEVAL_API_TOKEN is required}
+      RETRIEVAL_API_TOKEN: ${WEAVE_TOOLS_RETRIEVAL_TOKEN:?WEAVE_TOOLS_RETRIEVAL_TOKEN is required}
       RETRIEVAL_TIMEOUT_SECONDS: ${RETRIEVAL_TIMEOUT_SECONDS:-10}
       # Symmetric secret -- see the file header's WEAVE_DELEGATION_SECRET
       # entry. Weave-Tools is the VERIFIER side; weave-runtime above is the
@@ -1201,7 +1259,7 @@ services:
       INTROSPECTION_SERVICE_TOKEN: ${INTROSPECTION_SERVICE_TOKEN:?INTROSPECTION_SERVICE_TOKEN is required}
       WEAVE_API_TIMEOUT_SECONDS: ${WEAVE_API_TIMEOUT_SECONDS:-10}
       RETRIEVAL_BASE_URL: http://weave-retrieval:8000
-      RETRIEVAL_API_TOKEN: ${RETRIEVAL_API_TOKEN:?RETRIEVAL_API_TOKEN is required}
+      RETRIEVAL_API_TOKEN: ${WEAVE_TOOLS_RETRIEVAL_TOKEN:?WEAVE_TOOLS_RETRIEVAL_TOKEN is required}
       RETRIEVAL_TIMEOUT_SECONDS: ${RETRIEVAL_TIMEOUT_SECONDS:-10}
       WEAVE_DELEGATION_SECRET: ${WEAVE_DELEGATION_SECRET:?WEAVE_DELEGATION_SECRET is required}
       DELEGATION_TOKEN_TTL_SECONDS: ${DELEGATION_TOKEN_TTL_SECONDS:-300}
@@ -1297,9 +1355,17 @@ services:
       - weave_netbridge
 
 networks:
+  # Service-to-service traffic and outbound access (IdP, S3, model
+  # providers, n8n). Other stacks may join it by name.
   weave_netbridge:
     driver: bridge
     name: weave_netbridge
+  # PostgreSQL and Redis only: `internal` = no route outside
+  # the host, and only the services that own data are members.
+  weave_data:
+    driver: bridge
+    name: weave_data
+    internal: true
 
 # Docker-managed named volumes, created as weave-ingest_<name> on first start.
 # They persist through `docker compose down` (use `down -v` to remove).

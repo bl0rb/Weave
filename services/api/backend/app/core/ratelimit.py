@@ -15,7 +15,8 @@ one window, immediately followed by another limit's worth in the first
 second of the next). Acceptable for a first cut; call out explicitly rather
 than silently accepting it as if it were a sliding window.
 
-Keyed per user (not per IP): behind a shared NAT/reverse proxy every caller
+Authenticated routes are keyed per user. Browser login and code exchange
+use separate client-IP budgets. On authenticated routes, behind a shared NAT/reverse proxy every caller
 would otherwise share one IP-scoped budget, letting one user's traffic
 exhaust another's.
 
@@ -24,13 +25,14 @@ tests can advance time deterministically without a real sleep -- see
 tests/test_ratelimit.py.
 """
 
+import ipaddress
 import random
 import time
 from dataclasses import dataclass
 from threading import Lock
 from typing import Callable
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from sqlalchemy import delete
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -159,6 +161,36 @@ class DatabaseRateLimiter:
 # `enforce_rate_limit` below looks the name up in this module's namespace on
 # every call, so it always sees whichever instance currently sits here.
 rate_limiter: FixedWindowRateLimiter | DatabaseRateLimiter = DatabaseRateLimiter()
+
+
+def trusted_login_proxy(request: Request) -> bool:
+    try:
+        peer = ipaddress.ip_address(request.client.host) if request.client else None
+    except ValueError:
+        return False
+    return peer is not None and any(peer in proxy.network for proxy in settings.trusted_proxy_ips)
+
+
+def _login_client(request: Request) -> str:
+    peer = request.client.host if request.client else 'unknown'
+    client = peer
+    if trusted_login_proxy(request):
+        forwarded = request.headers.get('x-forwarded-for')
+        hops = (forwarded.split(',') if forwarded else [request.headers.get('x-real-ip', '')])
+        if len(hops) >= settings.trusted_proxy_hops:
+            try:
+                client = str(ipaddress.ip_address(hops[-settings.trusted_proxy_hops].strip())).partition('%')[0]
+            except ValueError:
+                client = peer
+    return client
+
+
+def enforce_login_rate_limit(request: Request) -> None:
+    rate_limiter.check(f'login:{_login_client(request)}')
+
+
+def enforce_exchange_rate_limit(request: Request) -> None:
+    rate_limiter.check(f'exchange:{_login_client(request)}')
 
 
 def enforce_rate_limit(

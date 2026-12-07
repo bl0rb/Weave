@@ -18,8 +18,8 @@
 # Wrapper-Chart, das es als Dependency zieht und alles Standortspezifische
 # ergaenzt -- Secret-Provisionierung (External Secrets Operator/Vault),
 # Ingress-Hostnamen, StorageClasses, NetworkPolicies, ArgoCD-Sync-Waves.
-# Dieses Chart erzwingt davon nichts: es rendert keine SecretStore-,
-# ExternalSecret- oder NetworkPolicy-Objekte, kennt keinen Vorgabe-Hostnamen,
+# Dieses Chart erzwingt davon nichts: es rendert keine SecretStore- oder
+# ExternalSecret-Objekte, kennt keinen Vorgabe-Hostnamen,
 # hat Ingress per Vorgabe aus, und jedes Objekt nimmt zusaetzliche
 # Annotationen aus global.commonAnnotations bzw. dem jeweiligen Workload
 # entgegen, damit ein Wrapper z.B. Sync-Waves setzen kann, ohne dieses Chart
@@ -27,6 +27,17 @@
 
 nameOverride: ""
 fullnameOverride: ""
+
+# NetworkPolicies fuer die internen Dienste: knowledge,
+# retrieval, runtime, tools-backend, embeddings, reranker und die
+# mitgelieferten Postgres/Redis nehmen nur Verbindungen von den Pods dieses
+# Releases an, die sie aufrufen (templates/networkpolicy.yaml). false nur,
+# wenn ein Wrapper-Chart eigene Policies mitbringt.
+networkPolicy:
+  enabled: true
+  # Namespace des KEDA-Operators; nur mit autoscaling.ingestWorker.engine=keda
+  # gebraucht (er liest Redis und Postgres).
+  kedaNamespace: keda
 
 global:
   # Praefix fuer JEDES image.repository unten, z.B. "registry.corp.internal"
@@ -104,6 +115,8 @@ secrets:
   # Dienst startet und seine EIGENE Startpruefung sagt, welche Einstellung
   # fehlt (jeder Weave-Dienst prueft seine Pflichtwerte beim Start). Auf
   # false setzen, wenn der Pod lieber gar nicht erst starten soll.
+  # POSTGRES_PASSWORD und REDIS_PASSWORD sind unabhaengig davon nie
+  # optional: ohne sie liefe Redis mit einem bekannten Passwort.
   optional: true
 
 # Variablen aus values.generated.yaml, die in einem Cluster keine Bedeutung
@@ -126,14 +139,8 @@ env:
     # immer auf 8000 (Backends) bzw. 3000 (Frontends).
     - BACKEND_PORT
     - FRONTEND_PORT
-    - KNOWLEDGE_PORT
-    - RETRIEVAL_PORT
-    - RUNTIME_PORT
     - API_PORT
-    - TOOLS_PORT
     - TOOLS_FRONTEND_PORT
-    - EMBEDDINGS_PORT
-    - RERANKER_PORT
     # Compose-eigene Container-Limits; im Chart macht das
     # ingestWorker.resources.
     - WORKER_CPUS
@@ -190,14 +197,17 @@ ingestBackend:
     size: 4
     maxOverflow: 3
   # Fluechtiger Platz je Pod (emptyDir unter /scratch, TMPDIR): Starlette
-  # puffert dort hochgeladene Dateien, bevor sie in PostgreSQL landen, und
-  # eine Wiederherstellung ueber die Oberflaeche legt das hochgeladene
-  # Archiv dort ab (bis BACKUP_MAX_UPLOAD_BYTES, Standard 2 GiB, beim
-  # Hochladen kurz doppelt). Exporte werden gestreamt und nie gespeichert.
-  # Dauerhafte Daten liegen ausschliesslich in PostgreSQL. Leer = kein
-  # sizeLimit.
+  # puffert dort hochgeladene Dateien (Dokumente bis 100 MiB), bevor sie in
+  # PostgreSQL landen. Eine Wiederherstellung ueber die Oberflaeche braucht
+  # dort den Upload-Puffer (bis BACKUP_MAX_UPLOAD_BYTES = 2 GiB) plus das
+  # entschluesselte, gepruefte Archiv in BACKUP_DIR/incoming (hoechstens so
+  # gross) -- zusammen hoechstens 4 GiB, und es laeuft immer nur eine.
+  # Exporte werden gestreamt und nie gespeichert. Pflicht und mindestens
+  # 5Gi: eine Wiederherstellung plus 1 GiB fuer gleichzeitige
+  # Dokument-Uploads; das Rendern bricht sonst ab. Der Knoten muss so viel
+  # fluechtigen Speicher je Pod haben.
   scratch:
-    sizeLimit: ""
+    sizeLimit: 6Gi
   resources: {}
   podAnnotations: {}
   podLabels: {}
@@ -873,7 +883,9 @@ reranker:
       failureThreshold: 60
     readiness:
       enabled: true
-      path: /health
+      # /ready is 503 until the model is warm (also after a failed load),
+      # unlike liveness's /health above which answers 200 mid-download.
+      path: /ready
       initialDelaySeconds: 15
       periodSeconds: 10
       timeoutSeconds: 5
@@ -920,11 +932,16 @@ postgresql:
   # Superuser-Reserve (3), Migrationen, Monitoring, Admin-Zugriffe, KEDA.
   reservedConnections: 15
 
-  # Die Rolle, unter der Ingest, Knowledge und API schreiben, kommt aus
-  # weave.yaml (config.postgres.POSTGRES_USER); ihr Passwort aus dem Secret
-  # unter dem Schluessel POSTGRES_PASSWORD. Die Read-only-Rolle heisst
-  # config.retrieval.RETRIEVAL_DB_USER, ihr Passwort liegt unter
-  # RETRIEVAL_DB_PASSWORD. Beide werden hier deshalb nicht wiederholt.
+  # Rollen: jeder Dienst verbindet mit seiner eigenen festen
+  # Rolle, keine davon Superuser -- weave_ingest, weave_knowledge, weave_api
+  # (je Eigentuemer nur der eigenen Datenbank), weave_retrieval_ro (SELECT
+  # auf den Vertragstabellen von weave_knowledge) und mit KEDA
+  # weave_keda_ro. Passwoerter im Plattform-Secret: INGEST_DB_PASSWORD,
+  # KNOWLEDGE_DB_PASSWORD, API_DB_PASSWORD, RETRIEVAL_DB_PASSWORD,
+  # KEDA_DB_PASSWORD. config.postgres.POSTGRES_USER mit POSTGRES_PASSWORD ist
+  # nur noch die Verwaltungsrolle (bundled: Superuser des Containers,
+  # external: Vorgabe fuer dbBootstrap.superuser). Angelegt werden die Rollen
+  # vom db-bootstrap-Job.
 
   # Die Namen der drei Datenbanken. weave_ingest steht als POSTGRES_DB in
   # weave.yaml und wird von dort gelesen; die beiden anderen kennt weave.yaml
@@ -936,6 +953,21 @@ postgresql:
   external:
     host: ""
     port: 5432
+    # TLS zum fremden Server: verify-full (Vorgabe; Zertifikat
+    # und Hostname gegen die System-CAs, sslrootcert=system) oder require
+    # (nur verschluesselt). Unverschluesselt gibt es nicht.
+    sslMode: verify-full
+    # Wurzelzertifikat einer privaten CA (PEM) aus einem vorhandenen Secret,
+    # das dieses Chart nicht anlegt. Mit name wird es read-only unter
+    # /etc/weave/pg-ca in jeden Pod mit DATABASE_URL und in den
+    # db-bootstrap-Job eingehaengt; sslrootcert zeigt dann auf diese Datei
+    # statt auf die System-CAs (bei require prueft libpq damit die Kette).
+    # Der KEDA-Trigger (autoscaling.ingestWorker.engine=keda) laeuft im
+    # KEDA-Operator und sieht diese Datei nicht: dort muss die CA im
+    # Operator liegen.
+    caSecret:
+      name: ""
+      key: ca.crt
 
   cnpg:
     # ACHTUNG, VOR DEM ERSTEN EINSATZ PRUEFEN: dieses Image MUSS die
@@ -1002,17 +1034,18 @@ postgresql:
     bootstrap:
       initdb:
         # CNPG legt beim Bootstrap GENAU EINE Datenbank an. Die beiden
-        # anderen und die Read-only-Rolle macht der db-bootstrap-Job --
-        # siehe templates/db-bootstrap-job.yaml.
+        # anderen und alle uebrigen Rollen macht der db-bootstrap-Job --
+        # siehe templates/db-bootstrap-job.yaml. owner ist die Dienstrolle
+        # von Weave-Ingest.
         database: weave_ingest
-        owner: weave
+        owner: weave_ingest
         # Name eines Secrets vom Typ kubernetes.io/basic-auth mit den
         # Schluesseln username und password fuer den owner oben. Dieses
         # Chart legt es NICHT an -- das ist die Naht fuer den External
         # Secrets Operator bzw. das Wrapper-Chart. Leer heisst: CNPG
-        # erzeugt selbst ein Passwort, das dann aber nicht dasselbe ist wie
-        # POSTGRES_PASSWORD im Plattform-Secret, und die Dienste kommen
-        # nicht herein.
+        # erzeugt selbst ein Passwort; der db-bootstrap-Job setzt danach
+        # INGEST_DB_PASSWORD aus dem Plattform-Secret. Ist eines gesetzt,
+        # muss es INGEST_DB_PASSWORD sein.
         secret:
           name: ""
         encoding: UTF8
@@ -1199,8 +1232,15 @@ dbBootstrap:
   wait:
     retries: 60
     intervalSeconds: 5
+  # Einmalig fuer den Umstieg einer Installation von vor den festen Dienstrollen (deploy/
+  # README.md, "Datenbankrollen"): true uebertraegt Tabellen, Sequenzen,
+  # Typen und Funktionen, die noch der alten gemeinsamen Rolle gehoeren, an
+  # die Dienstrollen. false (Vorgabe): findet der Job solche Objekte, bricht
+  # er ab, ohne an den Tabellen etwas zu aendern -- keine automatische
+  # Migration bestehender Installationen.
+  adoptExistingObjects: false
   # Zugangsdaten, mit denen der Job verbindet. Er braucht CREATE DATABASE und
-  # CREATE ROLE, also Superuser oder eine Rolle mit CREATEDB und CREATEROLE.
+  # CREATE ROLE und legt pgvector an, also in der Regel einen Superuser.
   superuser:
     # Leer = abgeleitet: im Modus cnpg "postgres" (die Rolle, fuer die CNPG
     # sein superuserSecret ausstellt), sonst config.postgres.POSTGRES_USER.
@@ -1316,10 +1356,6 @@ autoscaling:
       pollingInterval: 30
       # So lange muss die Last unten bleiben, bevor KEDA abbaut.
       scaleDownStabilizationSeconds: 600
-      # sslmode der Datenbankverbindung, mit der KEDA laufende Auftraege
-      # zaehlt: disable fuer die Modi bundled/cnpg im Cluster, require fuer
-      # einen externen Server, der TLS erzwingt.
-      postgresSslMode: disable
   ingestWorkerIo:
     enabled: false
     minReplicas: 1
@@ -1398,6 +1434,11 @@ autoscaling:
 # clusterintern miteinander und gehoert nicht ins Internet -- insbesondere
 # nicht retrieval, runtime und toolsBackend, die nur ein statisches
 # Bearer-Token trennt.
+#
+# Jeder eingeschaltete Ingress braucht EIGENE Hostnamen: Cookies
+# gelten je Host, ohne Port und ohne Pfad, zwei Dienste auf einem Host saehen
+# gegenseitig ihre Sitzungs-Cookies. Ein Host in zwei Ingresses bricht das
+# Rendern ab.
 ingress:
   ingestFrontend:
     enabled: false
@@ -1413,6 +1454,11 @@ ingress:
     # Achtung: Uploads gehen hier durch. Die Body-Size-Grenze des
     # Ingress-Controllers muss zu MAX_UPLOAD_BYTES passen, sonst bricht der
     # Upload am Ingress ab, bevor die Anwendung ihn ueberhaupt sieht.
+    # Ohne hosts[].paths nur die oeffentlichen /api/v1/<segment>-Pfade
+    # (weave.ingestBackendPublicPaths in templates/_helpers.tpl):
+    # /api/v1/internal und /api/v1/quality (nur per Service-Token) bleiben
+    # clusterintern. Eigene paths "/", "/api", "/api/v1" oder
+    # unter /api/v1/internal bzw. /api/v1/quality brechen das Rendern ab.
     enabled: false
     className: ""
     annotations: {}
@@ -1436,7 +1482,10 @@ ingress:
     enabled: false
     className: ""
     # Siehe Kommentar bei ingress.chat.annotations -- die API terminiert
-    # denselben n8n-Streaming-Traffic (POST /v1/chat/stream).
+    # denselben n8n-Streaming-Traffic (POST /v1/chat/stream). Ohne
+    # hosts[].paths nur /v1 und /health: /internal, /docs und /openapi.json
+    # bleiben clusterintern (templates/ingress.yaml). Eigene paths
+    # "/" oder unter /internal brechen das Rendern ab.
     annotations:
       nginx.ingress.kubernetes.io/proxy-buffering: "off"
       nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"

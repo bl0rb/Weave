@@ -64,7 +64,7 @@ To place the data on a specific share or disk instead, see
 # key every stored OIDC client secret, Confluence credential and VL API key
 # is encrypted under. Compose refuses to start until they are set.
 ./scripts/init-env.sh
-
+# In .env set BOOTSTRAP_ADMIN_USERNAME, BOOTSTRAP_ADMIN_EMAIL and BOOTSTRAP_ADMIN_PASSWORD.
 docker compose up -d
 ```
 
@@ -78,7 +78,7 @@ WEAVE_INGEST_TAG=latest
 WEAVE_INGEST_PUBLIC_API_URL=http://NAS_IP:8000    # optional — see below
 
 # Since v1.1.0 (authentication):
-SECRET_KEY=generate-with-openssl-rand-hex-32   # signs sessions, encrypts stored secrets — set once, never change
+SECRET_KEY=generate-with-openssl-rand-hex-32   # signs OIDC state, encrypts stored secrets — always required; change only via docs/betrieb.md
 REDIS_PASSWORD=change-this-too
 PUBLIC_API_URL=http://NAS_IP:8000              # backend URL used for OIDC redirect URIs
 CORS_ORIGINS=["http://NAS_IP:3000"]            # your frontend origin(s); no wildcard — cookies are credentialed
@@ -105,7 +105,7 @@ Endpoints:
 - Frontend: `http://NAS_IP:3000`
 - Backend: `http://NAS_IP:8000`
 
-First run: open `http://NAS_IP:3000/setup` and create the initial admin account. Everything else requires a login from then on. Database migrations run automatically on backend startup.
+First run: set `BOOTSTRAP_ADMIN_USERNAME`, `BOOTSTRAP_ADMIN_EMAIL` and `BOOTSTRAP_ADMIN_PASSWORD` in `.env` before the first start; the backend creates that admin once while no user exists (there is no anonymous setup page). Everything else requires a login from then on. Database migrations run automatically on backend startup.
 
 ### Storing data on a NAS share
 
@@ -157,10 +157,11 @@ Install from GHCR OCI chart:
 ```bash
 helm install weave-ingest oci://ghcr.io/bl0rb/charts/weave-ingest --version 0.1.0 \
   --namespace weave-ingest --create-namespace \
-  --set auth.secretKey.value=$(openssl rand -hex 32)
+  --set auth.secretKey.value=$(openssl rand -hex 32) \
+  --set redis.auth.password=$(openssl rand -hex 32)
 ```
 
-Since chart 1.1.0 a `SECRET_KEY` is required — the chart refuses to render without `auth.secretKey.value` or `auth.secretKey.existingSecret` (prefer the latter in real deployments, e.g. provisioned via External Secrets Operator). More chart options and examples are in [charts/weave-ingest/README.md](charts/weave-ingest/README.md).
+Since chart 1.1.0 a `SECRET_KEY` is required — the chart refuses to render without `auth.secretKey.value` or `auth.secretKey.existingSecret` (prefer the latter in real deployments, e.g. provisioned via External Secrets Operator). The chart also no longer generates a Redis password: set `redis.auth.existingSecret` or `redis.auth.password`, otherwise rendering fails; an existing installation keeps its previously generated Secret `<release>-redis-auth` and names it in `redis.auth.existingSecret` to keep the password. More chart options and examples are in [charts/weave-ingest/README.md](charts/weave-ingest/README.md).
 
 ## Core Features
 
@@ -182,7 +183,7 @@ Since chart 1.1.0 a `SECRET_KEY` is required — the chart refuses to render wit
 - User accounts with per-user/team data visibility, local login and OIDC SSO
 - Admin console for knowledge areas, n8n-backed bots, agent-mode subagents, users, teams, identity providers, worker logs, sign-in logs, Paddle runtime settings, VL connections, retrieval providers, technical identities, disaster-recovery backup/restore, and a read-only view of the running configuration with connection checks
 - Retrieval provider keys use a clear precedence: an encrypted Admin-UI override wins; otherwise the key and provider settings come from the deployment environment or Vault-injected environment variables. The UI shows only the source (`admin`, `env/vault`, or `none`) and never exposes the secret.
-- **Passphrase-encrypted disaster recovery**: export/import every user, knowledge space, connection and file into one `.weave-backup.tar.gz` archive, downloaded or written to an S3 bucket from the admin console, or with `python -m app.cli backup export|import` — see `docs/betrieb.md` section 12.
+- **Encrypted, authenticated disaster recovery**: export/import every user, knowledge space, connection and file into one `.weave-backup` archive (format 2, AES-256-GCM over the whole archive; format-1 `.weave-backup.tar.gz` archives are no longer restored), downloaded or written to an S3 bucket from the admin console, or with `python -m app.cli backup export|import` — see `docs/betrieb.md` section 12.
 - **Index maintenance**: re-embed the whole corpus or rebuild the index from stored releases on demand, and re-index a single document or an entire knowledge space from the review page without reprocessing it.
 - **Technical identities**: standalone credentials for an MCP client or REST integration outside Weave — explicitly granted collections, a one-time `wti_...` token, rotation, revocation and an audit log. See `contracts/technical-identities.md`.
 - **Quality-grade filtering, explanations and bulk actions** in the review portal: filter any document list by grade (A/B/C/none), see the signals and thresholds behind a grade, and release, skip or delete several documents at once.
@@ -326,8 +327,8 @@ Every document processed through a collection carries that collection's slug in 
 - `PATCH /api/v1/collections/{id}` — rename or change the description/`visibility`/`responsible_team_id`/`grants` (owner or admin; the stable slug never changes). Also queues the internal [`collection.updated`](../../contracts/events/collection.updated.md) freshness notification for Weave-Knowledge.
 - `DELETE /api/v1/collections/{id}` — delete an empty knowledge area (owner or admin); with `with_content=true&confirm_name=<exact name>` also every document in it, released ones withdrawn from Knowledge first. Password-protected documents, active imports and assignments to a bot or an active technical identity always block deletion (ADR 0008)
 - `GET /api/v1/collections/{id}` — detail, including the ids of jobs uploaded into it, the caller's `role`, `visibility` and `grants` (`[{user_id, team_id, role, name, team, is_active}]` — never email or any other personal field)
-- `GET /api/v1/collections/registry` — **admin-only.** `{"items": [{slug, name, description, visibility, read_teams, read_users, memory_cards_enabled, chat_only}, ...]}` for every collection, unfiltered by caller visibility (same `{items: [...]}` envelope every other list endpoint here uses). `memory_cards_enabled` is the per-space switch for Knowledge's question/answer cards ("Wissenskarten", default `false`; consumers treat a missing field as `false`). This is the sync endpoint **Weave-Knowledge** polls to populate its own `collections` registry table, which **Weave-Retrieval** then reads to decide which collections a caller may search. It intentionally returns no document content or job data — identity/ACL metadata only, but that ACL metadata is the complete cross-team/cross-person access map of the system, so a non-admin caller gets 403. **The account whose token Weave-Knowledge uses for this sync must be an admin.**
-- `GET /api/v1/directory/users?q=<text>&limit=<1..50>` / `GET /api/v1/directory/teams` — the person/team picker behind the grants: case-insensitive search over active users' username/team, and every team with its id and member count. Allowed for admins and for owners of at least one collection or bot (403 otherwise); never returns email or any other personal field, and `display_name` is always `null` today (this service has no per-user display name field yet).
+- `GET /api/v1/collections/registry` — **admin-only.** `{"items": [{slug, name, description, visibility, read_teams, read_users, memory_cards_enabled, chat_only}, ...]}` for every collection, unfiltered by caller visibility; `read_teams` holds stable team ids (`teams.id`), never names, so renaming a team changes no access (same `{items: [...]}` envelope every other list endpoint here uses). `memory_cards_enabled` is the per-space switch for Knowledge's question/answer cards ("Wissenskarten", default `false`; consumers treat a missing field as `false`). This is the sync endpoint **Weave-Knowledge** polls to populate its own `collections` registry table, which **Weave-Retrieval** then reads to decide which collections a caller may search. It intentionally returns no document content or job data — identity/ACL metadata only, but that ACL metadata is the complete cross-team/cross-person access map of the system, so a non-admin caller gets 403. **The account whose token Weave-Knowledge uses for this sync must be an admin.**
+- `GET /api/v1/directory/users?q=<text>&limit=<1..50>` / `GET /api/v1/directory/teams` — the person/team picker behind the grants: case-insensitive search over active users' username/team, and every team with its id and member count. This is where an operator looks up the team ids that file-defined Runtime bots (`permissions.teams`, `retrieval.filters.team`) need. Allowed for admins and for owners of at least one collection or bot (403 otherwise); never returns email or any other personal field, and `display_name` is always `null` today (this service has no per-user display name field yet).
 
 Rather than relying solely on Weave-Knowledge's periodic poll against the endpoint above, `POST /api/v1/collections` and `PATCH /api/v1/collections/{id}` also queue a dedicated, signed [`collection.updated`](../../contracts/events/collection.updated.md) notification to Weave-Knowledge. Its payload contains only `event`, `timestamp`, and `slug`; it deliberately carries no ACL data (`visibility`/`read_teams`/`read_users`). Knowledge responds by re-pulling the admin-protected registry. This internal notification is not exposed through user-managed webhook subscriptions and is never sent to n8n.
 
@@ -482,11 +483,11 @@ Weave Ingest is built to run inside your own network. What is wired in by defaul
 
 | Area | Implementation |
 | --- | --- |
-| Sessions | Opaque database-backed tokens (not JWTs), stored as SHA-256, `HttpOnly` · `Secure` · `SameSite=Lax`, sliding 7 days with a hard 30-day cap, revoked instantly on logout or deactivation |
-| Login | bcrypt, one constant-time verification on every path (no username enumeration), one generic error for every failure mode, plus a per-account lockout after 10 failed attempts |
+| Sessions | Opaque database-backed tokens (not JWTs), stored as SHA-256, `HttpOnly` · `SameSite=Lax`, fixed 12-hour lifetime without sliding extension, revoked instantly on logout or deactivation. Sessions and personal tokens of an SSO account count only within 12 hours of its last SSO login (`users.oidc_validated_at`). `Secure` only when `PUBLIC_API_URL` is https or the request arrived over TLS (directly or via a proxy listed in `TRUSTED_PROXY_IPS`). With an https `PUBLIC_API_URL` the cookie is `__Host-weave_ingest_session` and the OIDC flow cookie `__Secure-weave_ingest_oidc_state`; the UI language cookie is `weave_ingest_lang` |
+| Login | bcrypt, one constant-time verification on every path (no username enumeration), one generic error for every failure mode, a per-account lockout after 10 failed attempts, and a per-client rate limit. Behind a reverse proxy that limit is per client only once `TRUSTED_PROXY_IPS` names the proxy -- otherwise all clients share the proxy's one bucket. The first admin comes only from `BOOTSTRAP_ADMIN_*` |
 | API tokens | `Authorization: Bearer`, stored as SHA-256, optional expiry, never mixed up with a browser session |
 | Outbound requests | Every admin-supplied URL (OIDC discovery, Confluence import, VL endpoints) goes through `safe_fetch`: connection pinned to the validated IP (no DNS rebinding), every redirect hop re-checked, credentials dropped on origin change, cloud-metadata addresses blocked unconditionally |
-| Secrets at rest | OIDC client secrets, import credentials and VL API keys under three HKDF-separated Fernet keys derived from `SECRET_KEY` |
+| Secrets at rest | Every stored credential (OIDC client secrets, import credentials, VL, chat and retrieval provider API keys, managed-bot tokens, webhook secrets) under its own HKDF-separated Fernet key derived from the one `SECRET_KEY` ([ADR-0003](../../docs/adr/0003-secrets-strategie.md)) |
 | Rows | Jobs, collections and mail scoped by owner and team; ownerless legacy rows are admin-only |
 | HTTP | CSP, `X-Frame-Options`, `nosniff`, `Referrer-Policy`, `Permissions-Policy`, HSTS over TLS; CSRF checked via `Origin`/`Referer` on every state-changing request |
 | Containers | All three images run as UID/GID 1000, `no-new-privileges` and `cap_drop: ALL` in compose, matching `securityContext` in the Helm chart |
@@ -496,9 +497,9 @@ Weave Ingest is built to run inside your own network. What is wired in by defaul
 
 **Two things worth knowing when you deploy:**
 
-- `SECRET_KEY` is what makes the stored third-party credentials readable. Set it once via `scripts/init-env.sh` (or your secret manager) and keep it — rotating it invalidates every stored OIDC client secret, import credential and VL API key, and they have to be entered again.
+- `SECRET_KEY` is what makes the stored third-party credentials readable. Set it once via `scripts/init-env.sh` (or your secret manager) and keep it — changing it makes every stored credential unreadable (they have to be entered again) and is only done with the manual procedure in [docs/betrieb.md](../../docs/betrieb.md), section „Schlüsselwechsel Ingest-SECRET_KEY“ (backup export, new key, backup import).
 - Self-hosted VL endpoints (vLLM, Ollama, LiteLLM) live on private addresses, which `safe_fetch` blocks by default. List them in `VL_PRIVATE_HOST_ALLOWLIST` (`["vl.internal:8000"]`), the same way `IMPORT_PRIVATE_HOST_ALLOWLIST` works for an internal Confluence. Cloud-metadata addresses stay blocked either way.
-- Any private-address target needs an app-level allowlist on top of the firewall rule: an internal Confluence in `IMPORT_PRIVATE_HOST_ALLOWLIST`, a self-hosted VL endpoint in `VL_PRIVATE_HOST_ALLOWLIST`, or a generic export receiver in `WEBHOOK_PRIVATE_HOST_ALLOWLIST`. A host that is reachable from inside the pod is still rejected with `resolves to a blocked address` until it is listed. Set the relevant value on every component that makes that outbound request and restart it — see [docs/firewall-requirements.md](../../docs/firewall-requirements.md#privateinternal-targets-need-an-app-level-allowlist-too).
+- Any private-address target needs an app-level allowlist on top of the firewall rule: an internal Confluence in `IMPORT_PRIVATE_HOST_ALLOWLIST`, a self-hosted VL endpoint in `VL_PRIVATE_HOST_ALLOWLIST`, or a generic export receiver in `WEBHOOK_PRIVATE_HOST_ALLOWLIST`. Entries are always `host:port` (a bare host is rejected at startup, it would open every port). A target that is reachable from inside the pod is still rejected with `is not an allowed target` until it is listed. Set the relevant value on every component that makes that outbound request and restart it — see [docs/firewall-requirements.md](../../docs/firewall-requirements.md#privateinternal-targets-need-an-app-level-allowlist-too).
 
 To report a vulnerability, please open a GitHub Security Advisory rather than a public issue.
 

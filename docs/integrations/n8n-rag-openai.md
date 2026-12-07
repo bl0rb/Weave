@@ -9,8 +9,11 @@ beliebigen OpenAI-kompatiblen Endpunkt (vLLM, Ollama, LiteLLM, OpenAI, …)
 beantworten.
 
 ```text
-Weave-Runtime ──POST + X-Weave-Signature──▶ Webhook
-  → Signatur prüfen (HMAC über Roh-Body)      ─ ungültig → 401
+Weave-Runtime ──POST + X-Weave-Signature: v3=… (+ Timestamp, Event-Id, Bot-Id)──▶ Webhook
+  → Signatur prüfen (Bot-ID, ±60 s, HMAC über v3-Präfix + Roh-Body) ─ ungültig → 401
+  → Event-ID einmalig reservieren (Redis INCR, 300 s) ─ Redis-Fehler → Lauf bricht ab
+  → Event-ID neu? (INCR == 1)                  ─ Wiederholung → 409
+  → Anfrage übernehmen (Frist nach Redis erneut prüfen, bei Ablauf abbrechen)
   → Konfiguration (LLM-URL, Modell, top_k, Prompt)
   → Weave-Tools: POST {tools_base_url}/api/v1/tools/search
        Authorization: Bearer <delegation_token>
@@ -22,17 +25,30 @@ Weave-Runtime ──POST + X-Weave-Signature──▶ Webhook
 ## Einrichtung in n8n
 
 1. Umgebungsvariablen der n8n-Instanz (bei externen Task-Runnern auch am Runner):
-   - `WEAVE_DELEGATION_SECRET` — identisch mit Weave-Runtime und Weave-Tools
+   - `WEAVE_N8N_WEBHOOK_SECRET` — identisch mit Weave-Runtime (nur für die Signaturprüfung)
+   - **nicht** `WEAVE_DELEGATION_SECRET`: dieser Schlüssel gehört ausschließlich Weave-Runtime
+     und Weave-Tools; ist er aus einer älteren Einrichtung noch gesetzt, entfernen
+     (auch an Task-Runnern). n8n reicht das Delegations-Token nur weiter.
    - `NODE_FUNCTION_ALLOW_BUILTIN=crypto` — für die HMAC-Prüfung im Code-Node
    - `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` — damit der Code-Node das Secret lesen darf
 2. Workflow importieren (*Import from File*).
-3. Credential **LLM API-Key** (Typ *Bearer Auth*) mit dem Key des LLM-Endpunkts
+3. Node **Signatur prüfen**: `EXPECTED_BOT_ID` auf die `id` des Weave-Bots setzen
+   (Vorgabe `n8n-agent`). Anfragen für eine andere Bot-ID lehnt der Flow ab.
+4. Credential **Weave Replay-Store (Redis)** (Typ *Redis*) anlegen und am Node
+   *Event-ID einmalig reservieren* auswählen. Es muss ein Redis sein, das **alle**
+   n8n-Instanzen, Worker und Webhook-Prozesse gemeinsam nutzen (im Queue-Mode
+   genügt dasselbe Redis). Ein Redis je Instanz schützt nicht vor Replays über
+   andere Worker. Ist Redis nicht erreichbar, bricht der Lauf ab (Weave meldet
+   `503`); er läuft nie ohne Reservierung weiter.
+5. Uhren von Weave-Runtime, n8n und allen Workern per NTP synchronisieren
+   (Fenster ±60 s).
+6. Credential **LLM API-Key** (Typ *Bearer Auth*) mit dem Key des LLM-Endpunkts
    anlegen und am Node *LLM: Chat Completion* auswählen (ohne Key:
    Authentifizierung auf *None*). Für Weave braucht n8n keine gespeicherten
    Zugangsdaten — die Suche läuft mit dem Delegations-Token aus dem Webhook.
-4. Node **Konfiguration** anpassen: `llm_base_url` (inkl. `/v1`), `llm_model`,
+7. Node **Konfiguration** anpassen: `llm_base_url` (inkl. `/v1`), `llm_model`,
    optional `top_k`, `temperature`, `max_history`, `system_prompt`.
-5. Workflow aktivieren. Produktions-URL: `https://<n8n>/webhook/weave-rag-openai`.
+8. Workflow aktivieren. Produktions-URL: `https://<n8n>/webhook/weave-rag-openai`.
 
 ## Einrichtung in Weave-Runtime
 
@@ -51,12 +67,22 @@ Bot nach [services/runtime/bots/n8n-agent.yaml.example](../../services/runtime/b
 ## Manuell testen
 
 Weave-Tools akzeptiert im `Authorization`-Header auch ein persönliches Token.
-Für einen Test ohne Weave-Runtime lässt sich der Body daher selbst signieren:
+Für einen Test ohne Weave-Runtime lässt sich eine Anfrage daher selbst nach
+Vertrag v3 signieren — nur in einer Testumgebung, mit einem Test-Token und dem
+Webhook-Schlüssel der Testinstanz. Schlüssel und Body gehen nicht als
+Prozessargument mit (sonst sichtbar in `ps`/Shell-Tracing): Python liest den
+Schlüssel aus der Umgebung und den Body von stdin, `curl` den Body von stdin.
+Jede Ausführung erzeugt eine neue Event-ID; ein zweites Senden derselben
+Ausgabe beantwortet der Flow mit `409`.
 
 ```bash
-BODY='{"allowed_collections":[],"bot_id":"n8n-agent","delegation_token":"<PERSÖNLICHES_TOKEN>","history":[],"message":"Welche Verträge laufen nächsten Monat aus?","tools_base_url":"http://weave-tools-backend:8000","user":{"id":"test","team":null,"teams":[],"username":"test"}}'
-SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "$WEAVE_DELEGATION_SECRET" -hex | sed 's/^.* //')
-curl -sS https://<n8n>/webhook/weave-rag-openai -H 'Content-Type: application/json' -H "X-Weave-Signature: $SIG" --data-binary "$BODY"
+BODY='{"allowed_collections":[],"bot_id":"n8n-agent","delegation_token":"<TEST_TOKEN>","history":[],"message":"Welche Verträge laufen nächsten Monat aus?","tools_base_url":"http://weave-tools-backend:8000","user":{"id":"test","team":null,"teams":[],"username":"test"}}'
+HDR=$(printf '%s' "$BODY" | python3 -c '
+import hashlib, hmac, os, sys, time, uuid
+body, ts, eid, bot = sys.stdin.buffer.read(), str(int(time.time())), uuid.uuid4().hex, "n8n-agent"
+sig = hmac.new(os.environb[b"WEAVE_N8N_WEBHOOK_SECRET"], f"v3\n{ts}\n{eid}\n{bot}\n".encode() + body, hashlib.sha256).hexdigest()
+print(f"X-Weave-Timestamp: {ts}\nX-Weave-Event-Id: {eid}\nX-Weave-Bot-Id: {bot}\nX-Weave-Signature: v3={sig}")')
+printf '%s' "$BODY" | curl -sS https://<n8n>/webhook/weave-rag-openai -H 'Content-Type: application/json' -H @<(printf '%s\n' "$HDR") --data-binary @-
 ```
 
 ## Andere Tools: Bearer gegen Weave
@@ -72,6 +98,10 @@ Webhook und Signaturprüfung entfallen dann.
 
 ## Hinweise
 
+- **Replay-Schutz:** Signatur, Zeitfenster, Bot-ID und Event-ID werden geprüft,
+  bevor Weave-Tools oder das LLM aufgerufen werden (Vertrag, Abschnitt
+  „Signatur-Pruefung“). Wer den Flow erweitert, hängt neue Schritte hinter
+  *Anfrage übernehmen*, nie davor.
 - **Keine Ausführungsdaten:** Der Workflow speichert bewusst keine Executions,
   weil Webhook-Body und Header das Delegations-Token enthalten (Vertrag,
   Abschnitt „Geheimhaltung“). Zum Debuggen nur in einer Testumgebung und nur

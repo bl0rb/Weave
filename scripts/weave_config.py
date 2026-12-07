@@ -5,7 +5,9 @@ Reads weave.yaml (see that file's own header for the full schema) and
 supports three subcommands:
 
     weave_config.py render
-        Writes deploy/.env for the docker-compose stack. Every value marked
+        Writes deploy/.env for the docker-compose stack, plus the two fixed
+        signing keys read from WEAVE_DELEGATION_SECRET and
+        WEAVE_N8N_WEBHOOK_SECRET (never from weave.yaml). Every value marked
         `secret: true` in weave.yaml is read from an OS environment variable
         at render time -- never written into weave.yaml itself. Every value
         shared across services is computed exactly once and mirrored into
@@ -27,9 +29,14 @@ supports three subcommands:
         limits out of range (validated on every backend), and a deploy/.env
         that no longer matches weave.yaml -- values added by hand, or values
         declared since the last render.
-        Exits non-zero on any finding. Never prints a secret's actual value
-        -- only a short fingerprint, so the check's output itself is safe to
-        paste into a chat or a ticket.
+        It also checks the two fixed signing keys in that one file
+        (`--keys-only`: only those, without weave.yaml; with --service-env:
+        not at all -- developer operation, docs/betrieb.md 9.0).
+        Exits non-zero on any finding. Output rule: no
+        message of any subcommand prints a value or a freely entered name --
+        only fixed text, code constants, paths, line numbers and short
+        fingerprints -- so the output is safe to paste into a chat or a
+        ticket, even when a key sits in the wrong field.
 
     weave_config.py helm-values
         Writes deploy/charts/weave/values.generated.yaml -- the same
@@ -49,14 +56,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
+import math
 import os
-import os
+import re
+import secrets
 import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -82,6 +94,17 @@ KNOWN_EMBEDDING_DIMENSIONS: dict[str, int] = {
 # CORS_ORIGINS/FRONTEND_PORT check below.
 LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]")
 
+# Signing key separation (contracts/n8n-flow.md, docs/betrieb.md 9.0). Both
+# keys are FIXED, not part of weave.yaml:
+# fixed names, read by `render` from exactly these environment variables,
+# written as two fixed lines into deploy/.env, handed by the Compose file
+# (`:?`) and the chart (fixed secretKeyRef) to fixed recipients only --
+# weave-runtime both, weave-tools(-mcp) the delegation key, n8n and its
+# runners the webhook key outside this tool. weave.yaml must not name them.
+DELEGATION_SECRET_VAR = "WEAVE_DELEGATION_SECRET"
+WEBHOOK_SECRET_VAR = "WEAVE_N8N_WEBHOOK_SECRET"
+SIGNING_KEY_VARS = (DELEGATION_SECRET_VAR, WEBHOOK_SECRET_VAR)
+
 # Accepted VECTOR_BACKEND values -- the same tuple Weave-Knowledge and
 # Weave-Retrieval validate at startup (app/core/config.py, ADR-0010).
 VECTOR_BACKENDS = ("pgvector", "s3vectors")
@@ -97,7 +120,18 @@ def _split_origin(origin: str) -> tuple[str, str]:
 
 
 class ConfigError(Exception):
-    """Raised for a problem in weave.yaml itself (not a check finding)."""
+    """Raised for a problem in weave.yaml itself (not a check finding). The
+    message is fixed text plus a line number of weave.yaml -- never a name
+    or value from the file (any of them may be a key pasted into the wrong
+    place)."""
+
+
+# Names in weave.yaml (the grammar decides whether a
+# name is valid, it is no proof that a string holds no secret -- so names
+# are never printed either). In this grammar every spelling of a signing key
+# name that a consumer might read as the key is the constant itself.
+_VAR_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_SERVICE_NAME_RE = re.compile(r"[a-z][a-z0-9-]*")
 
 
 @dataclass
@@ -115,13 +149,28 @@ class Item:
     env_var: str | None = None  # only for secret: true
     comment: str = ""
     manual_targets: list[str] = field(default_factory=list)
+    line: int = 0  # line of the entry in weave.yaml -- what diagnostics name
 
     @property
     def is_shared(self) -> bool:
         return len(self.targets) > 1 or len({t[1] for t in self.targets}) > 1
 
 
-def _parse_item(key: str, raw: dict, default_target: tuple[str, str] | None) -> Item:
+def _check_name(name: Any, pattern: re.Pattern[str], line: int) -> None:
+    if not (isinstance(name, str) and pattern.fullmatch(name)):
+        allowed = "A-Z, 0-9, _" if pattern is _VAR_NAME_RE else "a-z, 0-9, -"
+        raise ConfigError(f"Zeile {line}: ungueltiger Name (erlaubt: {allowed}, Buchstabe am Anfang)")
+    if name in SIGNING_KEY_VARS:
+        raise ConfigError(
+            f"Zeile {line}: {name} ist reserviert -- die Signaturschluessel sind fest und stehen nicht in "
+            f"weave.yaml (docs/betrieb.md 9.0)"
+        )
+
+
+def _parse_item(key: str, raw: Any, default_target: tuple[str, str] | None, line: int) -> Item:
+    _check_name(key, _VAR_NAME_RE, line)
+    if not isinstance(raw, dict):
+        raise ConfigError(f"Zeile {line}: Eintrag ist keine Abbildung")
     secret = bool(raw.get("secret", False))
     required = bool(raw.get("required", False))
     value_type = raw.get("type", "string")
@@ -129,43 +178,88 @@ def _parse_item(key: str, raw: dict, default_target: tuple[str, str] | None) -> 
     manual_targets = raw.get("manual_targets", []) or []
 
     if "targets" in raw:
-        targets = [(t["service"], t["var"]) for t in raw["targets"]]
+        try:
+            targets = [(t["service"], t["var"]) for t in raw["targets"]]
+        except (KeyError, TypeError):
+            raise ConfigError(f"Zeile {line}: targets braucht je Ziel 'service' und 'var'") from None
     elif default_target is not None:
         targets = [default_target]
     else:
-        raise ConfigError(f"{key}: neither 'targets' nor a default target given")
+        raise ConfigError(f"Zeile {line}: weder 'targets' noch ein Standardziel")
+    for service, var in targets:
+        _check_name(service, _SERVICE_NAME_RE, line)
+        _check_name(var, _VAR_NAME_RE, line)
 
     if secret:
         env_var = raw.get("env_var")
         if not env_var:
-            raise ConfigError(f"{key}: secret entries need 'env_var'")
+            raise ConfigError(f"Zeile {line}: ein Geheimnis braucht 'env_var'")
+        _check_name(env_var, _VAR_NAME_RE, line)
         return Item(
             key=key, secret=True, required=required, value_type=value_type,
             targets=targets, env_var=env_var, comment=comment,
-            manual_targets=manual_targets,
+            manual_targets=manual_targets, line=line,
         )
 
     if "value" not in raw:
-        raise ConfigError(f"{key}: non-secret entries need 'value'")
+        raise ConfigError(f"Zeile {line}: ein nicht geheimer Eintrag braucht 'value'")
     return Item(
         key=key, secret=False, required=required, value_type=value_type,
         targets=targets, literal=raw["value"], comment=comment,
-        manual_targets=manual_targets,
+        manual_targets=manual_targets, line=line,
     )
+
+
+def _key_lines(node: Any, path: tuple = (), out: dict | None = None) -> dict[tuple, int]:
+    """Line (1-based) of every mapping key in the composed YAML tree, by key
+    path -- the positions diagnostics name instead of the names."""
+    out = {} if out is None else out
+    if isinstance(node, yaml.MappingNode):
+        for key_node, value_node in node.value:
+            sub = path + (key_node.value if isinstance(key_node, yaml.ScalarNode) else None,)
+            out[sub] = key_node.start_mark.line + 1
+            _key_lines(value_node, sub, out)
+    return out
 
 
 def load_items(config_path: Path) -> list[Item]:
     """Parse weave.yaml into a flat list of Items (shared + per-service)."""
-    with config_path.open(encoding="utf-8") as f:
-        doc = yaml.safe_load(f) or {}
+    try:
+        text = config_path.read_text(encoding="utf-8")
+        lines = _key_lines(yaml.compose(text, Loader=yaml.SafeLoader))
+        doc = yaml.safe_load(text) or {}
+    except yaml.YAMLError as exc:
+        # The parser's own message quotes the offending input: line only.
+        mark = getattr(exc, "problem_mark", None)
+        raise ConfigError(f"kein gueltiges YAML (Zeile {mark.line + 1})" if mark else "kein gueltiges YAML") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError(f"nicht lesbar ({type(exc).__name__})") from None
+    except Exception as exc:
+        # The constructor raises outside yaml.YAMLError for a tagged scalar
+        # it cannot convert (ValueError for `!!int abc`, KeyError for
+        # `!!bool abc`, ...), quoting the scalar:
+        # whatever it raises, type only.
+        raise ConfigError(f"kein gueltiges YAML (Wert passt nicht zu seinem Tag: {type(exc).__name__})") from None
+
+    def line(*path: Any) -> int:
+        return lines.get(path, 0)
+
+    if not isinstance(doc, dict):
+        raise ConfigError("Zeile 1: die Datei ist keine Abbildung")
+    def mapping(value: Any, *path: Any) -> dict:
+        if not isinstance(value or {}, dict):
+            raise ConfigError(f"Zeile {line(*path)}: Block ist keine Abbildung")
+        return value or {}
 
     items: list[Item] = []
-    for key, raw in (doc.get("shared") or {}).items():
-        items.append(_parse_item(key, raw, default_target=None))
+    for key, raw in mapping(doc.get("shared"), "shared").items():
+        items.append(_parse_item(key, raw, None, line("shared", key)))
 
-    for service, block in (doc.get("services") or {}).items():
-        for key, raw in (block.get("settings") or {}).items():
-            items.append(_parse_item(key, raw, default_target=(service, key)))
+    for service, block in mapping(doc.get("services"), "services").items():
+        _check_name(service, _SERVICE_NAME_RE, line("services", service))
+        settings = mapping(block, "services", service).get("settings")
+        for key, raw in mapping(settings, "services", service, "settings").items():
+            items.append(_parse_item(key, raw, (service, key), line("services", service, "settings", key)))
 
     return items
 
@@ -182,55 +276,94 @@ def serialize(value: Any, value_type: str) -> str:
             # trace that names the field but not the cause. Failing here
             # says what actually happened.
             try:
-                json.loads(value)
+                parsed = json.loads(value)
             except json.JSONDecodeError as exc:
                 raise ValueError(
-                    f'Override ist kein gueltiges JSON: {value!r}. '
+                    f'Override ist kein gueltiges JSON. '
                     f'Eine Liste muss als JSON-Array mit Anfuehrungszeichen '
                     f'geschrieben werden, z.B. \'["http://localhost:3000"]\'. '
                     f'(Tipp: beim Uebernehmen aus einer .env entfernt die '
                     f'Shell die Anfuehrungszeichen.)'
                 ) from exc
+            if not isinstance(parsed, list):
+                raise ValueError("Override muss ein JSON-Array sein.")
             return value
         return json.dumps(value, separators=(",", ":"))
     if value_type == "bool":
         if isinstance(value, str):
+            if value.lower() not in {"true", "false", "1", "0", "yes", "no", "on", "off", "y", "n", "t", "f"}:
+                raise ValueError("Ungueltiger boolescher Wert.")
             return value
         return "true" if value else "false"
+    if value_type == "int" and not re.fullmatch(r"[+-]?[0-9]+", str(value)):
+        raise ValueError("Eine Ganzzahl wird erwartet.")
+    if value_type == "float":
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError):
+            finite = False
+        if not finite:
+            raise ValueError("Eine endliche Zahl wird erwartet.")
     return str(value)
+
+
+# Per run: fingerprints compare values within one output, but a pasted
+# output is no unsalted hash to brute-force a short value from.
+_FINGERPRINT_KEY = secrets.token_bytes(32)
 
 
 def fingerprint(value: str) -> str:
     if not value:
         return "(leer)"
-    return "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+    return "fp:" + hmac.new(_FINGERPRINT_KEY, value.encode("utf-8"), hashlib.sha256).hexdigest()[:12]
 
 
 # ---------------------------------------------------------------------------
 # render
 # ---------------------------------------------------------------------------
 
-def resolve_for_render(item: Item, environ: dict[str, str]) -> tuple[str, list[str]]:
+def resolve_for_render(item: Item, environ: Mapping[str, str]) -> tuple[str, bool]:
     """Resolve one Item's value for `render`.
 
-    Returns (serialized_value, missing_required_env_vars).
+    Returns (serialized_value, required_secret_missing).
     """
     if item.secret:
         raw = environ.get(item.env_var, "")
-        if not raw and item.required:
-            return "", [item.env_var]
-        return raw, []
+        return raw, not raw and item.required
 
     # Non-secret: the literal default from weave.yaml, unless an operator
     # exported an environment variable matching the RENDERED variable name
     # (the first target's var name) to override it for this machine.
     override_name = item.targets[0][1]
     if override_name in environ:
-        return environ[override_name], []
-    return serialize(item.literal, item.value_type), []
+        return serialize(environ[override_name], item.value_type), False
+    return serialize(item.literal, item.value_type), False
 
 
-def render(config_path: Path, out_path: Path, environ: dict[str, str] | None = None) -> int:
+# docker compose reads deploy/.env with interpolation: an unquoted value
+# with `$` is expanded, ` #` starts a comment, and a leading quote changes
+# how the rest is read. Such a value is refused, never written altered.
+_UNSAFE_ENV_VALUE_RE = re.compile(r"[$\0]|\s#|^[\"'`]")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Replace `path` with `text` only once all of it is written: a failed
+    write leaves the previous file byte for byte."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent, text=True)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as temp_file:
+            temp_file.write(text)
+        os.replace(temp_name, path)
+    except BaseException:
+        try:
+            os.unlink(temp_name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def render(config_path: Path, out_path: Path, environ: Mapping[str, str] | None = None) -> int:
     environ = os.environ if environ is None else environ
     try:
         items = load_items(config_path)
@@ -239,34 +372,68 @@ def render(config_path: Path, out_path: Path, environ: dict[str, str] | None = N
         return 2
 
     rendered: dict[str, str] = {}
-    missing: list[str] = []
-    collisions: list[str] = []
+    item_values: list[tuple[Item, str]] = []
+    missing: set[int] = set()
+    collisions: set[int] = set()
+    unsafe: set[int] = set()
+    overridden: set[int] = set()
 
     for item in items:
-        value, item_missing = resolve_for_render(item, environ)
-        missing.extend(item_missing)
+        try:
+            value, item_missing = resolve_for_render(item, environ)
+        except ValueError as exc:
+            print(f"Fehler in {config_path}:{item.line}: {exc}", file=sys.stderr)
+            return 2
+        if not item.secret and item.targets[0][1] in environ:
+            overridden.add(item.line)
+        if item_missing:
+            missing.add(item.line)
+        item_values.append((item, value))
+        if _UNSAFE_ENV_VALUE_RE.search(value):
+            unsafe.add(item.line)
         for _service, var in item.targets:
             if var in rendered and rendered[var] != value:
-                collisions.append(
-                    f"{var}: '{item.key}' ergibt widerspruechliche Werte "
-                    f"fuer denselben .env-Schluessel"
-                )
+                collisions.add(item.line)
             rendered[var] = value
 
-    if missing:
-        print(
-            "Fehlende Pflicht-Geheimnisse -- vor dem Rendern in der Umgebung setzen:",
-            file=sys.stderr,
-        )
-        for name in sorted(set(missing)):
-            print(f"  export {name}=...", file=sys.stderr)
+    # Both keys from their fixed environment variables, as they are --
+    # render never generates, rotates or keeps a key.
+    keys = {var: environ.get(var, "") for var in SIGNING_KEY_VARS}
+    if missing or not all(keys.values()):
+        print("Fehlende Pflicht-Geheimnisse -- vor dem Rendern in der Umgebung setzen:", file=sys.stderr)
+        for var in SIGNING_KEY_VARS:
+            if not keys[var]:
+                print(f"  export {var}=...", file=sys.stderr)
+        for line in sorted(missing):
+            print(f"  {config_path}:{line}: die env_var dieses Eintrags", file=sys.stderr)
         return 1
 
     if collisions:
-        print("Widerspruechliche Werte in weave.yaml selbst:", file=sys.stderr)
-        for c in collisions:
-            print(f"  {c}", file=sys.stderr)
+        print("Widerspruechliche Werte in weave.yaml selbst (gleiches Ziel, anderer Wert):", file=sys.stderr)
+        for line in sorted(collisions):
+            print(f"  {config_path}:{line}", file=sys.stderr)
         return 2
+
+    if unsafe:
+        print(
+            "Nicht geschrieben -- Wert mit '$', NUL, ' #' oder fuehrendem Anfuehrungszeichen "
+            "(docker compose wuerde ihn anders lesen):",
+            file=sys.stderr,
+        )
+        for line in sorted(unsafe):
+            print(f"  {config_path}:{line}", file=sys.stderr)
+        return 1  # same exit as the re-read refusal below: the value breaks the form
+
+    reused = reused_secret_values(item_values)
+    if reused:
+        print(
+            "Nicht geschrieben -- derselbe Wert fuer verschiedene Geheimnisse (je "
+            "Vertrauenszweck ein eigener Wert, z.B. `openssl rand -hex 32` je env_var):",
+            file=sys.stderr,
+        )
+        for lines, fp in reused:
+            print(f"  {', '.join(f'{config_path}:{line}' for line in lines)} = {fp}", file=sys.stderr)
+        return 1
 
     lines = [
         RENDER_HEADER,
@@ -274,35 +441,313 @@ def render(config_path: Path, out_path: Path, environ: dict[str, str] | None = N
         "# DO NOT COMMIT -- this file carries real secrets (see .gitignore).",
         "",
     ]
-    for var in sorted(rendered):
-        lines.append(f"{var}={rendered[var]}")
-    lines.append("")
-
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=f'.{out_path.name}.', dir=out_path.parent, text=True)
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as temp_file:
-            temp_file.write("\n".join(lines))
-        os.replace(temp_name, out_path)
-    except BaseException:
-        try:
-            os.unlink(temp_name)
-        except FileNotFoundError:
-            pass
-        raise
-
-    manual_notes = [
-        (item.key, note)
-        for item in items
-        if item.manual_targets
-        for note in item.manual_targets
+    lines += [f"{var}={rendered[var]}" for var in sorted(rendered)]
+    lines += [
+        "",
+        "# Signaturschluessel (docs/betrieb.md 9.0): fest, nicht aus weave.yaml. weave-runtime liest",
+        "# beide, weave-tools und weave-tools-mcp nur den Delegationsschluessel.",
+        *(f"{var}={keys[var]}" for var in SIGNING_KEY_VARS),
+        "",
     ]
-    print(f"Geschrieben: {out_path} ({len(rendered)} Variablen).")
-    if manual_notes:
-        print("\nManuelle Nacharbeit noetig (nicht per .env abbildbar):")
-        for key, note in manual_notes:
-            print(f"  {key}: {note.strip()}")
+    text = "\n".join(lines)
+
+    # Only generated, separate keys, in the one form every consumer reads
+    # alike, and no key value under any other name.
+    key_problems = key_pair_problems(keys)
+    # One variable, one line: a value with a line break would turn into
+    # definitions of its own for every reader of the file.
+    key_problems += [
+        f"{out_path}:{lineno}: der Wert enthaelt einen Zeilenumbruch -- in einer .env nicht darstellbar"
+        for lineno, line in enumerate(lines, start=1)
+        if any(brk in line for brk in ("\n", *_FOREIGN_LINE_BREAKS))
+    ]
+    if not key_problems:
+        # Whatever the format of the other values (only once both keys are
+        # valid -- an invalid key is refused anyway).
+        key_problems = key_value_elsewhere(text, {var: {value} for var, value in keys.items()}, out_path)
+        # The shell render runs in is what docker compose interpolates as
+        # well: another export carrying a key value would reach a service
+        # under its own name (same rule as check).
+        carriers = sum(
+            1 for name, value in environ.items()
+            if name not in SIGNING_KEY_VARS and any(keys[var] in value for var in SIGNING_KEY_VARS)
+        )
+        if carriers:
+            key_problems.append(
+                f"Die Umgebung exportiert {carriers} weitere Variable(n) mit einem Schluesselwert -- docker compose "
+                f"reichte ihn unter deren Namen weiter. Finden: `env | grep -F -e \"${DELEGATION_SECRET_VAR}\" "
+                f"-e \"${WEBHOOK_SECRET_VAR}\"`, dann `unset`."
+            )
+    if not key_problems:
+        # Check the bytes about to be published, not the values
+        # in memory -- another value starting with a quote would change what
+        # every reader takes from the key lines.
+        written, key_problems = key_lines_from_text(text, out_path)
+        if not key_problems and written != keys:
+            key_problems = [f"{out_path}: die geschriebenen Schluesselzeilen ergaeben andere Werte"]
+    if key_problems:
+        print("Nicht geschrieben -- die .env waere ungueltig (Signaturschluessel, docs/betrieb.md 9.0):", file=sys.stderr)
+        for problem in key_problems:
+            print(f"  {problem}", file=sys.stderr)
+        return 1
+
+    _write_atomic(out_path, text)
+
+    print(f"Geschrieben: {out_path} ({len(rendered) + len(keys)} Variablen).")
+    if overridden:
+        print("\nAus der Umgebung statt aus weave.yaml uebernommen (Override):")
+        for line in sorted(overridden):
+            print(f"  {config_path}:{line}")
+    manual = sorted({item.line for item in items if item.manual_targets})
+    if manual:
+        print("\nManuelle Nacharbeit noetig (nicht per .env abbildbar), siehe manual_targets in:")
+        for line in manual:
+            print(f"  {config_path}:{line}")
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Signing key separation: the keys in the one file they come from
+# ---------------------------------------------------------------------------
+#
+# Hard cutover (docs/betrieb.md 9.0): the
+# operator generates both keys by hand and replaces every old value. This
+# tool neither generates, rotates nor remembers keys -- it only refuses a
+# configuration that is invalid NOW. Supported production paths:
+# deploy/.env for Compose, the chart values (checked by the
+# chart), and the complete source file of an existingSecret. Services run
+# on their own with their own .env files are developer operation.
+#
+# Output rule: every message is fixed text plus code
+# constants, the path given on the command line, line numbers and
+# fingerprints. A value or a name read from a file or the environment is
+# never printed.
+
+# The only form in which a key may appear: docker compose (.env / --env-file),
+# python-dotenv (pydantic-settings in Runtime and Tools), `kubectl create
+# secret --from-env-file` and a POSIX shell all read such a value
+# identically. Whitespace, quotes, '#', '$', '\' and the like make at least
+# one of them read a different value.
+_KEY_VALUE_RE = re.compile(r"[A-Za-z0-9_\-+/=.:,@%]+")
+# `secrets.token_urlsafe(48)` gives 64 characters; anything shorter than this
+# is a hand-made value, not a generated key.
+MIN_KEY_LENGTH = 32
+# Secrets issued by a third party: no length rule of ours (check 7a).
+EXTERNAL_SECRETS = frozenset({
+    "EMBEDDING_API_KEY", "RERANK_API_KEY", "S3VECTORS_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY",
+    "LLM_API_KEY", "OIDC_CLIENT_SECRET", "BOOTSTRAP_ADMIN_PASSWORD",
+})
+# Placeholders of the .env.example files besides the key markers below.
+_SECRET_PLACEHOLDER_MARKERS = ("generate-me", "replace-me", "insecure")
+_PLACEHOLDER_MARKERS = ("changeme", "change-me", "change_me", "placeholder", "example")
+_KEY_LINE_HINT = (
+    "erlaubt ist nur `NAME=wert` am Zeilenanfang, einmal je Datei, in Grossbuchstaben, ohne "
+    "Leerzeichen, Anfuehrungszeichen, '#', '$' oder '\\'"
+)
+# Any spelling of a key name anywhere in a line: pydantic-settings matches
+# setting names case-insensitively and python-dotenv also accepts a quoted
+# name ('NAME'=v); docker compose does neither.
+_KEY_MENTION_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])({DELEGATION_SECRET_VAR}|{WEBHOOK_SECRET_VAR})(?![A-Za-z0-9_])", re.IGNORECASE
+)
+# Matched spelling -> constant. Lower-cased like pydantic-settings: upper()
+# would miss variants such as U+212A KELVIN SIGN, which lower-cases to "k".
+_KEY_BY_LOWER = {var.lower(): var for var in SIGNING_KEY_VARS}
+# Line breaks python-dotenv (\r) or str.splitlines() honour and docker
+# compose and kubectl do not: they would let one reader see a definition
+# the other does not.
+_FOREIGN_LINE_BREAKS = ("\r", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+# The supported form of a file the keys are read from: every
+# line -- split on '\n' only -- is empty, a comment with '#' in column 0, or
+# `NAME=value` with NAME at column 0 and a value that does not start with a
+# quote or whitespace. In this form a value can never continue on the next
+# line, so docker compose, python-dotenv and `kubectl create secret
+# --from-env-file` all read every line as a binding of its own. Anything else
+# is not interpreted but refused as not verifiable -- this tool does not try
+# to be a second dotenv parser.
+_PLAIN_LINE_RE = re.compile(r"(?:#.*|[A-Za-z_][A-Za-z0-9_]*=(?:[^\"'\s].*)?)?")
+_PLAIN_FORM_HINT = (
+    "unterstuetzt ist nur: leere Zeile, Kommentar mit '#' in Spalte 1, oder NAME=wert ab Spalte 1, "
+    "der Wert ohne fuehrendes Anfuehrungszeichen oder Leerzeichen und einzeilig"
+)
+
+
+def reused_secret_values(values: list[tuple[Item, str]]) -> list[tuple[list[int], str]]:
+    """One value, one trust purpose. Groups the non-empty values of
+    secret entries and returns, per value used by two or more DIFFERENT
+    entries, (their weave.yaml lines, fingerprint). Values only third
+    parties issue (EXTERNAL_SECRETS, e.g. one provider key for embedding
+    and reranking) may coincide among themselves. Never names the value."""
+    groups: dict[str, dict[int, Item]] = {}
+    for item, value in values:
+        if item.secret and value:
+            groups.setdefault(value, {})[item.line] = item
+    return [
+        (sorted(by_line), fingerprint(value))
+        for value, by_line in groups.items()
+        if len(by_line) > 1 and any(item.key not in EXTERNAL_SECRETS for item in by_line.values())
+    ]
+
+
+def key_value_problem(var: str, value: str) -> str | None:
+    """Why `value` is no acceptable key for `var`; None if it is. Never
+    names the value."""
+    if not value.strip():
+        return f"{var} ist leer"
+    if not _KEY_VALUE_RE.fullmatch(value):
+        return (
+            f"{var} enthaelt Zeichen, die nicht jede Konfigurationsquelle gleich liest "
+            f"(Leerzeichen, Anfuehrungszeichen, '#', '$', '\\', ...)"
+        )
+    if len(value) < MIN_KEY_LENGTH:
+        return f"{var} ist kuerzer als {MIN_KEY_LENGTH} Zeichen -- kein erzeugter Schluessel"
+    if any(marker in value.lower() for marker in _PLACEHOLDER_MARKERS):
+        return f"{var} ist ein Platzhalter, kein erzeugter Schluessel"
+    return None
+
+
+def key_pair_problems(values: Mapping[str, str]) -> list[str]:
+    """Problems of the signing keys in `values` (var -> value; absent vars are
+    skipped): each must be a generated key, and the two must differ."""
+    problems = [
+        problem
+        for var in SIGNING_KEY_VARS
+        if var in values and (problem := key_value_problem(var, values[var]))
+    ]
+    if all(var in values for var in SIGNING_KEY_VARS) and keys_overlap(
+        values[DELEGATION_SECRET_VAR], values[WEBHOOK_SECRET_VAR]
+    ):
+        problems.append(
+            f"{WEBHOOK_SECRET_VAR} ist identisch mit {DELEGATION_SECRET_VAR} oder enthaelt ihn (bzw. umgekehrt) -- "
+            f"jeder n8n-Flow koennte Delegationstoken ausstellen"
+        )
+    return problems
+
+
+def keys_overlap(delegation: str, webhook: str) -> bool:
+    """True if one key is (or contains) the other: whoever holds the webhook
+    key would then hold the delegation key as well."""
+    d, w = delegation.strip(), webhook.strip()
+    return bool(d and w) and (d in w or w in d)
+
+
+def _env_lines(text: str) -> list[str]:
+    """Lines as docker compose and kubectl split them: on '\\n' only. Python's
+    str.splitlines() also breaks on \\v, \\f, U+0085, U+2028 ... and would read
+    a different value than the deployment does."""
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def key_value_elsewhere(text: str, keys: Mapping[str, set[str]], label: Path | str) -> list[str]:
+    """Every line of `text` that carries a value of a signing key (var ->
+    values) without being that key's own line: whoever reads
+    that variable would hold the key, whatever its name or input source.
+    Raw text, not parsed values, and whatever the format of the value: a
+    copy reaches its reader verbatim."""
+    return [
+        f"{label}:{lineno}: enthaelt den Wert von {var} unter anderem Namen -- jeder Leser dieser Zeile erhielte "
+        f"den Schluessel (erlaubt nur als {var}=...)"
+        for lineno, line in enumerate(_env_lines(text), start=1)
+        for var, values in sorted(keys.items())
+        if not line.startswith(f"{var}=") and any(value and value in line for value in values)
+    ]
+
+
+def key_lines_from_text(text: str, label: Path | str) -> tuple[dict[str, str], list[str]]:
+    """The signing keys defined in `text` (var -> value; a var not defined is
+    absent), plus every reason they cannot be trusted: the whole file must be
+    in the plain-line form above, and each line naming a key must be its one
+    canonical definition `NAME=value` (no case variant, no second definition,
+    no key name inside another value). The caller must not trust the values
+    while the list is non-empty; then they are empty too."""
+    if any(brk in text for brk in _FOREIGN_LINE_BREAKS):
+        return {}, [
+            f"{label}: enthaelt Zeilenumbrueche ausser \\n (\\r, \\v, \\f, U+2028, ...) -- nicht ueberpruefbar, "
+            f"python-dotenv liest sie anders als compose"
+        ]
+    lines = _env_lines(text)
+    unverifiable = [lineno for lineno, raw in enumerate(lines, start=1) if not _PLAIN_LINE_RE.fullmatch(raw)]
+    if unverifiable:
+        shown = ", ".join(str(n) for n in unverifiable[:10]) + (" ..." if len(unverifiable) > 10 else "")
+        return {}, [
+            f"{label}: Zeile {shown} nicht ueberpruefbar -- {_PLAIN_FORM_HINT}. Welchen Wert ein Leser fuer "
+            f"{DELEGATION_SECRET_VAR}/{WEBHOOK_SECRET_VAR} aus der Datei nimmt, liesse sich sonst nicht sicher bestimmen"
+        ]
+    values: dict[str, str] = {}
+    problems: list[str] = []
+    seen: set[str] = set()
+    for lineno, raw in enumerate(lines, start=1):
+        match = None if raw.startswith("#") else _KEY_MENTION_RE.search(raw)
+        if not match:
+            continue
+        name = _KEY_BY_LOWER.get(match.group(1).lower())
+        if name is None:
+            # A Unicode case variant (U+017F, U+0130 ...) that matches
+            # case-insensitively but lower-cases to no constant: refused
+            # by position, the spelling is content.
+            problems.append(f"{label}:{lineno}: nennt einen Signaturschluessel-Namen in abweichender Schreibweise ({_KEY_LINE_HINT})")
+            continue
+        where = f"{label}:{lineno}: {name}"
+        value = raw[len(name) + 1:]
+        if name in seen:
+            problems.append(f"{where} ist mehrfach definiert ({_KEY_LINE_HINT})")
+        elif not raw.startswith(f"{name}=") or (value and not _KEY_VALUE_RE.fullmatch(value)):
+            problems.append(f"{where}: Zeile nicht eindeutig ({_KEY_LINE_HINT})")
+        else:
+            values[name] = value
+        seen.add(name)
+    return ({}, problems) if problems else (values, problems)
+
+
+def read_key_lines(env_path: Path) -> tuple[dict[str, str], list[str]]:
+    """`key_lines_from_text` for the file at `env_path`, read bytewise (no
+    newline translation: a \\r stays visible). A file that is missing or not
+    UTF-8 is not verifiable."""
+    try:
+        text = env_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {}, [f"{env_path}: nicht lesbar als UTF-8-Textdatei ({type(exc).__name__}) -- nicht ueberpruefbar"]
+    return key_lines_from_text(text, env_path)
+
+
+def key_file_findings(path: Path, environ: Mapping[str, str] | None = None) -> list[str]:
+    """Signing key check of the one file both keys come from -- deploy/.env, or the
+    complete source file of an existingSecret: supported file form, both
+    keys present, generated and separate, no key value on any other line.
+    With `environ` (the CLI passes the process environment), also what
+    docker compose would take from this shell instead: a different export
+    of a key, or another export carrying a key value."""
+    environ = environ or {}
+    values, problems = read_key_lines(path)
+    if not problems:
+        problems += [f"{path}: {var} fehlt" for var in SIGNING_KEY_VARS if var not in values]
+        problems += [f"{path}: {problem}" for problem in key_pair_problems(values)]
+    problems += [
+        f"Die Umgebung exportiert {var} mit einem anderen Wert als {path} -- docker compose zieht ihn der "
+        f"Datei vor. `unset {var}` bzw. CI-Variable ersetzen."
+        for var in SIGNING_KEY_VARS
+        if var in environ and var in values and environ[var] != values[var]
+    ]
+    if not problems:
+        # Exclusivity, whatever the format of any other value. (Only once
+        # both keys are valid -- an invalid key is refused anyway, and a
+        # short one would match half the file.)
+        text = path.read_bytes().decode("utf-8")
+        problems += key_value_elsewhere(text, {var: {values[var]} for var in SIGNING_KEY_VARS}, path)
+        carriers = sum(
+            1 for name, value in environ.items()
+            if name not in SIGNING_KEY_VARS and any(values[var] in value for var in SIGNING_KEY_VARS)
+        )
+        if carriers:
+            problems.append(
+                f"Die Umgebung exportiert {carriers} weitere Variable(n) mit einem Schluesselwert -- docker compose "
+                f"reichte ihn unter deren Namen weiter. Finden: `env | grep -F -e \"${DELEGATION_SECRET_VAR}\" "
+                f"-e \"${WEBHOOK_SECRET_VAR}\"`, dann `unset`."
+            )
+    return [f"Signaturschluessel: {problem}" for problem in problems]
 
 
 # ---------------------------------------------------------------------------
@@ -414,8 +859,7 @@ def helm_values(config_path: Path, out_path: Path) -> int:
             lines.append(f"    - {var}")
     lines.append("")
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(lines), encoding="utf-8")
+    _write_atomic(out_path, "\n".join(lines))
 
     n_config = sum(len(v) for v in config.values())
     n_secrets = sum(len(v) for v in secrets.values())
@@ -461,13 +905,27 @@ def parse_env_file(path: Path) -> dict[str, str]:
 @dataclass
 class Finding:
     message: str
+    # Signing key separation finding (deploy/.env).
+    signing_key: bool = False
 
 
 def check(
     config_path: Path,
     default_env_file: Path,
     service_env_overrides: dict[str, Path] | None = None,
+    environ: Mapping[str, str] | None = None,
 ) -> list[Finding]:
+    """`environ`: the shell `check` runs in, compared for the signing keys
+    (the CLI passes os.environ; None compares nothing). The signing keys are
+    checked in `default_env_file` (deploy/.env) -- not with
+    `service_env_overrides`: services run with their own .env files are
+    developer operation.
+
+    Output rule: no finding prints a
+    value or a name read from weave.yaml, a checked file or the environment
+    -- any of them may be a key in the wrong place. Findings name code
+    constants, causes, fixed limits, the paths given on the command line,
+    line numbers and fingerprints only."""
     service_env_overrides = service_env_overrides or {}
     items = load_items(config_path)
 
@@ -477,6 +935,14 @@ def check(
         if path not in file_cache:
             file_cache[path] = parse_env_file(path)
         return file_cache[path]
+
+    def env_line(path: Path, var: str) -> str:
+        """`path:line` of `var` in an env file -- the position, not the name."""
+        if path.exists():
+            for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
+                if not raw.strip().startswith("#") and raw.strip().partition("=")[0].strip() == var:
+                    return f"{path}:{lineno}"
+        return f"{path} (nicht gesetzt)"
 
     def lookup(service: str, var: str) -> str | None:
         path = service_env_overrides.get(service, default_env_file)
@@ -497,18 +963,14 @@ def check(
         ]
         distinct = {v for _s, _var, v in resolved if v is not None}
         if len(distinct) > 1:
-            if item.secret:
-                shown = [
-                    f"{source_label(s, v)} = {fingerprint(val or '')}"
-                    for s, v, val in resolved
-                ]
-            else:
-                shown = [
-                    f"{source_label(s, v)} = {val!r}"
-                    for s, v, val in resolved
-                ]
+            # Fingerprints only, public entries too: any field may hold a
+            # key by mistake (rule: check()'s docstring).
+            shown = [
+                f"{env_line(service_env_overrides.get(s, default_env_file), v)} = {fingerprint(val or '')}"
+                for s, v, val in resolved
+            ]
             findings.append(Finding(
-                f"Geteilter Wert '{item.key}' laeuft auseinander:\n    "
+                f"Geteilter Wert ({config_path}:{item.line}) laeuft auseinander:\n    "
                 + "\n    ".join(shown)
             ))
 
@@ -519,8 +981,9 @@ def check(
         for service, var in item.targets:
             val = lookup(service, var)
             if not val:
+                path = service_env_overrides.get(service, default_env_file)
                 findings.append(Finding(
-                    f"Pflichtwert fehlt: {source_label(service, var)} ist nicht gesetzt."
+                    f"Pflichtwert fehlt: {config_path}:{item.line} ist in {path} nicht gesetzt."
                 ))
 
     # --- 3) SEARCH_TOP_K vs RERANKER_MAX_DOCUMENTS --------------------------
@@ -540,8 +1003,8 @@ def check(
             else:
                 if top_k > max_docs:
                     findings.append(Finding(
-                        f"retrieval.SEARCH_TOP_K ({top_k}) ist groesser als "
-                        f"reranker.RERANKER_MAX_DOCUMENTS ({max_docs}) bei "
+                        f"retrieval.SEARCH_TOP_K ist groesser als "
+                        f"reranker.RERANKER_MAX_DOCUMENTS bei "
                         f"RERANK_PROVIDER=api: der Reranker antwortet mit 413, "
                         f"jede Suche faellt still auf die unrerankte Reihenfolge "
                         f"zurueck (docs/betrieb.md Abschnitt 7)."
@@ -560,12 +1023,12 @@ def check(
             actual = int(dimension_raw)
         except ValueError:
             findings.append(Finding(
-                f"{service}.EMBEDDING_DIMENSION ist keine Zahl ({dimension_raw!r})."
+                f"{service}.EMBEDDING_DIMENSION ist keine Zahl."
             ))
             continue
         if actual != expected:
             findings.append(Finding(
-                f"{service}.EMBEDDING_DIMENSION ({actual}) passt nicht zum "
+                f"{service}.EMBEDDING_DIMENSION passt nicht zum "
                 f"konfigurierten Modell {model!r} (erwartet: {expected}). "
                 f"Eine falsche Dimension braucht eine Migration und einen "
                 f"vollstaendigen Reindex (docs/betrieb.md Abschnitt 7.4/7.5), "
@@ -588,8 +1051,8 @@ def check(
         except json.JSONDecodeError:
             origins = None
             findings.append(Finding(
-                f"ingest.CORS_ORIGINS ist kein gueltiges JSON-Array "
-                f"({origins_raw}) -- pydantic-settings verweigert den Start."
+                "ingest.CORS_ORIGINS ist kein gueltiges JSON-Array "
+                "-- pydantic-settings verweigert den Start."
             ))
         if isinstance(origins, list) and origins:
             parsed = [_split_origin(str(o)) for o in origins]
@@ -597,9 +1060,9 @@ def check(
             hits_port = any(port == str(frontend_port) for _host, port in parsed)
             if all_local and not hits_port:
                 findings.append(Finding(
-                    f"ingest.CORS_ORIGINS ({origins_raw}) nennt nicht den Port, "
+                    f"ingest.CORS_ORIGINS nennt nicht den Port, "
                     f"auf dem das Frontend veroeffentlicht wird "
-                    f"(ingest.FRONTEND_PORT = {frontend_port}). Der Browser "
+                    f"(ingest.FRONTEND_PORT). Der Browser "
                     f"bekommt dann auf jede Anfrage 'Disallowed CORS origin' "
                     f"(Preflight 400, danach ein 401 ohne CORS-Header); "
                     f"Einrichtung und Login sind unmoeglich "
@@ -656,14 +1119,13 @@ def check(
                 allowed = json.loads(allowed_raw)
             except json.JSONDecodeError:
                 findings.append(Finding(
-                    f"api.OIDC_POST_LOGIN_ALLOWED_URLS ist kein gueltiges JSON-Array "
-                    f"({allowed_raw})."
+                    "api.OIDC_POST_LOGIN_ALLOWED_URLS ist kein gueltiges JSON-Array."
                 ))
             else:
                 if isinstance(allowed, list) and expected_callback not in allowed:
                     findings.append(Finding(
-                        f"api.OIDC_POST_LOGIN_ALLOWED_URLS enthaelt {expected_callback!r} "
-                        f"nicht. Die Anmeldung gelingt dann und laesst den Nutzer "
+                        f"api.OIDC_POST_LOGIN_ALLOWED_URLS enthaelt chat.CHAT_APP_BASE_URL + "
+                        f"'/api/auth/sso/callback' nicht. Die Anmeldung gelingt dann und laesst den Nutzer "
                         f"trotzdem auf dem Gateway statt zurueck im Chat -- ohne "
                         f"Fehlermeldung, weil ein nicht erlaubtes return_to "
                         f"absichtlich still ignoriert wird."
@@ -694,7 +1156,7 @@ def check(
     for service, backend in backends.items():
         if backend not in VECTOR_BACKENDS:
             findings.append(Finding(
-                f"{service}: VECTOR_BACKEND {backend!r} ist unbekannt (erlaubt: "
+                f"{service}: VECTOR_BACKEND ist unbekannt (erlaubt: "
                 f"{', '.join(VECTOR_BACKENDS)}) -- der Dienst verweigert den Start."
             ))
     if backends["retrieval"] == "s3vectors" and backends["knowledge"] != "s3vectors":
@@ -759,7 +1221,7 @@ def check(
         if number is None or number < low or (high is not None and number > high):
             allowed = f"{low}..{high}" if high is not None else f">= {low}"
             findings.append(Finding(
-                f"{source_label('retrieval', var)} = {raw!r} liegt nicht in "
+                f"{source_label('retrieval', var)} liegt nicht in "
                 f"{allowed} -- Weave-Retrieval verweigert den Start, auch mit "
                 f"VECTOR_BACKEND=pgvector."
             ))
@@ -774,11 +1236,67 @@ def check(
             search_top_k = None
         if search_top_k and max_top_k < search_top_k * overfetch:
             findings.append(Finding(
-                f"retrieval.S3VECTORS_MAX_TOP_K ({max_top_k}) ist kleiner als "
-                f"SEARCH_TOP_K * S3VECTORS_OVERFETCH ({search_top_k} * {overfetch}) "
+                f"retrieval.S3VECTORS_MAX_TOP_K ist kleiner als "
+                f"SEARCH_TOP_K * S3VECTORS_OVERFETCH "
                 f"-- jede Abfrage wird gekappt, und jeder Treffer, den die "
                 f"Postgres-Nachpruefung verwirft, kostet Recall gegenueber pgvector."
             ))
+
+    # Mirror Tools' startup URL contract so a clean check can be deployed.
+    for var in ("MCP_OAUTH_ISSUER", "MCP_OAUTH_RESOURCE_URL"):
+        raw = lookup("tools", var)
+        if not raw:
+            continue
+        try:
+            url = urlsplit(raw)
+            local_resource = var == "MCP_OAUTH_RESOURCE_URL" and url.hostname in ("localhost", "127.0.0.1", "::1")
+            valid = (url.hostname and not (url.username or url.password or url.query or url.fragment)
+                     and (url.scheme == "https" or (local_resource and url.scheme == "http"))
+                     and (var != "MCP_OAUTH_RESOURCE_URL" or url.path.endswith("/mcp")))
+        except ValueError:
+            valid = False
+        if not valid:
+            findings.append(Finding(f"tools.{var} ist keine gueltige OAuth-URL."))
+
+    # --- 7a) secret strength -------------------------------------------
+    # Every secret Weave generates itself: >= MIN_KEY_LENGTH characters and
+    # no documented placeholder. Credentials issued by third parties (their
+    # format is theirs) are only checked for placeholders.
+    for item in items:
+        if not item.secret:
+            continue
+        for service, var in item.targets:
+            value = (lookup(service, var) or "").strip()
+            if not value:
+                continue
+            path = service_env_overrides.get(service, default_env_file)
+            if any(marker in value.lower() for marker in _PLACEHOLDER_MARKERS + _SECRET_PLACEHOLDER_MARKERS):
+                findings.append(Finding(f"{env_line(path, var)}: Platzhalter statt Geheimnis ({config_path}:{item.line})."))
+            elif var in {"SECRET_KEY", "WEAVE_API_SECRET_KEY"} and len(set(value)) < 8:
+                findings.append(Finding(f"{env_line(path, var)}: weniger als 8 verschiedene Zeichen ({config_path}:{item.line})."))
+            elif item.key not in EXTERNAL_SECRETS and len(value) < MIN_KEY_LENGTH:
+                findings.append(Finding(
+                    f"{env_line(path, var)}: kuerzer als {MIN_KEY_LENGTH} Zeichen -- kein erzeugtes "
+                    f"Geheimnis ({config_path}:{item.line}); erzeugen mit `openssl rand -hex 32`."
+                ))
+
+    # --- 7b) Signing key separation ----------------------------------------
+    if not service_env_overrides:
+        findings.extend(Finding(message, signing_key=True) for message in key_file_findings(default_env_file, environ))
+
+    # --- 7c) one value per trust purpose ----------------------------
+    # Two different secret entries with the same value: whoever holds one
+    # token gets every route of the other. Positions and fingerprints only.
+    reuse_values = [
+        (item, (lookup(service, var) or "").strip())
+        for item in items if item.secret
+        for service, var in item.targets
+    ]
+    for lines, fp in reused_secret_values(reuse_values):
+        findings.append(Finding(
+            "Derselbe Wert fuer verschiedene Geheimnisse (je Vertrauenszweck ein eigener "
+            f"Wert): {', '.join(f'{config_path}:{line}' for line in lines)} = {fp}"
+        ))
 
     # --- 8) is the .env still what weave.yaml would render? -----------------
     # deploy/.env is generated. Anything in it that weave.yaml does not
@@ -793,22 +1311,29 @@ def check(
     declared: set[str] = {var for item in items for _service, var in item.targets}
     if not service_env_overrides and _was_rendered(default_env_file):
         present = set(values_for(default_env_file))
-        undeclared = sorted(present - declared)
+        undeclared = present - declared - set(SIGNING_KEY_VARS)
         if undeclared:
+            # Line numbers, not names: an undeclared name is file content too
+            # -- a key pasted onto a line of its own would be one.
+            lines = [
+                str(lineno)
+                for lineno, raw in enumerate(default_env_file.read_text(encoding="utf-8").splitlines(), start=1)
+                if not raw.strip().startswith("#") and raw.strip().partition("=")[0].strip() in undeclared
+            ]
             findings.append(Finding(
-                "Von Hand in die .env geschrieben (weave.yaml kennt sie nicht): "
-                + ", ".join(undeclared)
+                "Von Hand in die .env geschrieben (weave.yaml kennt sie nicht): Zeile "
+                + ", ".join(lines)
                 + ". Entweder in weave.yaml deklarieren oder aus der .env entfernen "
                 "-- der naechste `render` wuerde sie stillschweigend verlieren."
             ))
-        stale = sorted(
-            var for item in items if not item.required
+        stale = sorted({
+            item.line for item in items if not item.required
             for _service, var in item.targets if var not in present
-        )
+        })
         if stale:
             findings.append(Finding(
                 "In weave.yaml deklariert, aber nicht in der .env (sie ist aelter als "
-                "weave.yaml): " + ", ".join(stale)
+                f"weave.yaml): {config_path} Zeile " + ", ".join(map(str, stale))
                 + ". Der Stack laeuft derweil auf den Compose-Voreinstellungen -- "
                 "`render` einmal neu ausfuehren."
             ))
@@ -824,15 +1349,24 @@ def _parse_service_env_args(pairs: list[str]) -> dict[str, Path]:
     result: dict[str, Path] = {}
     for pair in pairs:
         if "=" not in pair:
-            raise SystemExit(
-                f"--service-env erwartet DIENST=PFAD, bekommen: {pair!r}"
-            )
+            raise SystemExit("--service-env erwartet DIENST=PFAD")
         service, _, path_str = pair.partition("=")
         result[service.strip()] = Path(path_str.strip())
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Output boundary: a traceback may quote input, so none is printed --
+    # an unexpected error ends with a fixed text, its type and exit code 2.
+    try:
+        return _main(argv)
+    except Exception as exc:
+        print(f"Abbruch: unerwarteter Fehler ({type(exc).__name__}); Details werden nicht ausgegeben.",
+              file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(
         description="Render/validate the Weave platform's weave.yaml configuration."
     )
@@ -871,6 +1405,15 @@ def main(argv: list[str] | None = None) -> int:
             "Dienst sein eigenes .env hat). Mehrfach angebbar."
         ),
     )
+    check_p.add_argument(
+        "--keys-only", action="store_true",
+        help=(
+            f"Nur {DELEGATION_SECRET_VAR}/{WEBHOOK_SECRET_VAR} in genau der Datei --env-file pruefen "
+            "(Signaturschluessel): deploy/.env oder die vollstaendige Quelldatei eines existingSecret -- mit allen "
+            "Eintraegen, dann fallen auch Kopien eines Schluessels unter anderem Namen auf. weave.yaml "
+            "und alle uebrigen Pruefungen entfallen; die Ausgabe nennt den geprueften Umfang."
+        ),
+    )
 
     args = parser.parse_args(argv)
 
@@ -882,13 +1425,39 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "check":
         overrides = _parse_service_env_args(args.service_env)
-        findings = check(args.config, args.env_file, overrides)
+        if args.keys_only:
+            if overrides:
+                print("--keys-only prueft genau eine Datei (--env-file); --service-env ist Entwicklerbetrieb "
+                      "(docs/betrieb.md 9.0).", file=sys.stderr)
+                return 2
+            findings = [Finding(m, signing_key=True) for m in key_file_findings(args.env_file, os.environ)]
+            if not findings:
+                print(
+                    f"OK (nur Signaturschluessel) -- {args.env_file}: unterstuetzte Dateiform, {DELEGATION_SECRET_VAR} und "
+                    f"{WEBHOOK_SECRET_VAR} vorhanden, erzeugt und getrennt, kein Schluesselwert in einer anderen "
+                    "Zeile, keine abweichenden oder weiteren Exporte dieser Shell. Nicht geprueft: alle uebrigen "
+                    "Werte, ob diese Datei wirklich die Quelle des existingSecret ist, und die Umgebung laufender "
+                    "Prozesse (docs/betrieb.md 9.0)."
+                )
+                return 0
+        else:
+            try:
+                findings = check(args.config, args.env_file, overrides, os.environ)
+            except ConfigError as exc:
+                print(f"Fehler in {args.config}: {exc}", file=sys.stderr)
+                return 2
+        # Single-service .env files are developer operation: such a
+        # check says nothing about the signing keys.
+        note = ("\nHinweis: Signaturschluessel nicht geprueft -- mit --service-env (Einzelbetrieb = "
+                "Entwicklerbetrieb, docs/betrieb.md 9.0). Produktiv: deploy/.env bzw. `check --keys-only`.")
         if not findings:
-            print("OK -- keine Widersprueche gefunden.")
+            print("OK -- keine Widersprueche gefunden." + (note if overrides else ""))
             return 0
         print(f"{len(findings)} Problem(e) gefunden:\n")
         for i, finding in enumerate(findings, 1):
             print(f"{i}. {finding.message}\n")
+        if overrides:
+            print(note.lstrip("\n"))
         return 1
 
     parser.error(f"unbekannter Befehl: {args.command}")

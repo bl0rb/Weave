@@ -248,7 +248,7 @@ def test_backup_carries_s3_objects_into_either_backend(s3, tmp_path, monkeypatch
         db.commit()
         upload_id = upload.id
         source_keys = set(db.scalars(select(StoredObject.storage_key)))
-        archive = tmp_path / 'export.weave-backup.tar.gz'
+        archive = tmp_path / 'export.weave-backup'
         backup.export_backup(db, passphrase='pw', out_path=archive)
 
     s3.objects.clear()  # the archive alone must be enough
@@ -260,8 +260,11 @@ def test_backup_carries_s3_objects_into_either_backend(s3, tmp_path, monkeypatch
         admin = User(username='admin', email='admin@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
         db.add(admin)
         db.commit()
-        backup.import_backup(db, path=archive, passphrase='pw', importing_admin_id=admin.id)
-        db.commit()
+        verified = backup.open_archive(archive, 'pw')
+        try:
+            backup.import_backup(db, archive=verified, importing_admin_id=admin.id)
+        finally:
+            verified.discard()
         assert {row.backend for row in db.scalars(select(StoredObject))} == {target_backend}
         # A restore never reuses the source instance's keys (shared buckets).
         assert not source_keys & set(db.scalars(select(StoredObject.storage_key)))

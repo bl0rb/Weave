@@ -29,6 +29,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.models import Collection, CollectionSlugTombstone, Job, KnowledgeWithdrawal
+from app.services.knowledge_admin import knowledge_admin_headers
 
 PAGE_SIZE = 500
 _TIMEOUT_SECONDS = 30.0
@@ -84,7 +85,7 @@ def _client() -> httpx.Client:
 
 def _fetch_pages(client: httpx.Client):
     url = f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/documents'
-    headers = {'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret}
+    headers = knowledge_admin_headers()
     after = ''
     while True:
         try:

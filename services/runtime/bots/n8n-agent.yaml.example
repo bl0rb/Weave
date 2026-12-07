@@ -19,8 +19,9 @@
 #   2. dessen Basis-URL in N8N_ALLOWED_BASE_URLS eintragen (.env) -- z. B.
 #      N8N_ALLOWED_BASE_URLS=["https://n8n.internal.example.com/webhook/"]
 #   3. WEAVE_DELEGATION_SECRET setzen (identisch mit Weave-Tools' eigenem
-#      WEAVE_DELEGATION_SECRET) und TOOLS_BASE_URL auf die von n8n aus
-#      erreichbare Weave-Tools-URL.
+#      WEAVE_DELEGATION_SECRET, NIE in n8n), WEAVE_N8N_WEBHOOK_SECRET setzen
+#      (eigener Wert, derselbe im n8n-Flow -- siehe contracts/n8n-flow.md)
+#      und TOOLS_BASE_URL auf die von n8n aus erreichbare Weave-Tools-URL.
 #   4. diese Datei nach bots/n8n-agent.yaml kopieren (Endung ".example"
 #      entfernen) -- erst dann erscheint der Bot in list_bots()/GET
 #      /internal/bots.

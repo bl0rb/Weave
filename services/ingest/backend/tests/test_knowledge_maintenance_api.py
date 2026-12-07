@@ -33,6 +33,7 @@ def _admin(prefix: str):
 def _configure_publication(monkeypatch):
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
     monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'publication-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
 
 
 def _make_job_and_release(db, *, owner_id: str, status: str = 'sent', withdrawn: bool = False) -> str:
@@ -166,7 +167,9 @@ def _fake_knowledge(monkeypatch, documents: list[dict], *, fail: bool = False) -
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == '/api/v1/internal/documents'
-        assert request.headers['X-Weave-Reindex-Token'] == 'publication-secret'
+        # The admin bearer; the publication (HMAC) secret is never sent.
+        assert request.headers['Authorization'] == 'Bearer admin-secret'
+        assert 'X-Weave-Reindex-Token' not in request.headers
         if fail:
             return httpx.Response(500)
         after = request.url.params.get('after', '')

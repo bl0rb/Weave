@@ -79,6 +79,21 @@ def test_list_bots_rejects_unknown_fields(bots_dir):
         list_bots()
 
 
+def test_list_bots_rejects_duplicate_bot_ids_across_files(bots_dir):
+    # A second file with the same id must not silently win.
+    (bots_dir / 'a.yaml').write_text(_MINIMAL_BOT, encoding='utf-8')
+    (bots_dir / 'b.yaml').write_text(_MINIMAL_BOT.replace('Minimal Bot', 'Copy'), encoding='utf-8')
+    for load in (list_bots, list_local_bots):
+        with pytest.raises(BotConfigError, match="b.yaml: duplicate bot id 'minimal'"):
+            load()
+
+
+def test_disabled_managed_entry_without_id_does_not_crash_the_roster(bots_dir, monkeypatch):
+    (bots_dir / 'minimal.yaml').write_text(_MINIMAL_BOT, encoding='utf-8')
+    monkeypatch.setattr('app.services.botconfig.fetch_managed_bots', lambda: [{'enabled': False}])
+    assert [bot.id for bot in list_bots()] == ['minimal']
+
+
 def test_load_bot_returns_matching_bot(bots_dir):
     (bots_dir / 'minimal.yaml').write_text(_MINIMAL_BOT, encoding='utf-8')
     bot = load_bot('minimal')

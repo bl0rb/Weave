@@ -113,7 +113,7 @@ fi
 
 expect_fail "synchronous mit minSyncReplicas" "altes und neues API" \
   -f "$EX" --set "$P.minSyncReplicas=1" --set "$P.maxSyncReplicas=1"
-expect_fail "synchronous.number >= instances" "synchronous.number=2" \
+expect_fail "synchronous.number >= instances" "synchronous.number ist nicht kleiner" \
   -f "$EX" --set "$P.synchronous.number=2"
 expect_fail "Plugin mit eingebautem Backup" "Cannot enable a WAL archiver plugin" \
   -f "$EX" --set "$P.backup.enabled=true" --set "$P.backup.destinationPath=s3://x/" \

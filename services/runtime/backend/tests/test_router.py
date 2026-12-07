@@ -122,6 +122,79 @@ def test_knowledge_like_question_without_retrieval_falls_back_to_conversational(
     assert decision.confidence == 0.6
 
 
+def test_greeting_or_thanks_around_a_factual_question_still_routes_to_knowledge():
+    # A polite question must not skip retrieval and the source guard.
+    for message in (
+        'Hallo, wie hoch ist die Reisekostenpauschale?',
+        'Hallo, wie lange ist die Kündigungsfrist laut Arbeitsvertrag?',
+        'Wie hoch ist die Reisekostenpauschale? Danke im Voraus',
+        'Guten Morgen! Wie viele Urlaubstage habe ich?',
+        'Dank der neuen Regelung: wie viel Urlaub bleibt mir?',
+        'Hi, how many vacation days do I get?',
+        'Hallo, Urlaubsanspruch?',
+    ):
+        decision = route(message, _bot(retrieval_enabled=True))
+        assert decision.intent == 'knowledge', message
+        assert decision.needs_retrieval is True, message
+
+
+def test_pure_greetings_and_thanks_stay_conversational():
+    for message in (
+        'Hallo!',
+        'Hallo mein Freund, wie geht es dir heute?',
+        "Hi, wie geht's?",
+        'Vielen Dank für die Hilfe!',
+        'Danke, super!',
+        'Guten Morgen zusammen',
+        'Hallo Anna!',
+        'Hi there, how are you doing today?',
+        'Thanks a lot!',
+    ):
+        decision = route(message, _bot(retrieval_enabled=True))
+        assert decision.intent == 'conversational', message
+        assert decision.needs_retrieval is False, message
+
+
+def test_greeting_with_another_intent_keeps_that_intent():
+    assert route('Hallo, fass dieses PDF zusammen.', _bot(retrieval_enabled=False)).intent == 'document'
+    assert route('Danke! Buche mir bitte einen Flug.', _bot(retrieval_enabled=False)).intent == 'action'
+
+
+def test_ordered_two_word_patterns_keep_their_regex_semantics():
+    bot = _bot(retrieval_enabled=False)
+    assert route('Fasse bitte den Text zusammen', bot).intent == 'document'
+    assert route('Lege mir einen Termin an', bot).intent == 'action'
+    assert route('Erst prüfen, dann buchen', bot).intent == 'complex'
+    # Order and same-line still matter, exactly like `first.*second` did.
+    assert route('Zusammen fassen wir das', bot).intent == 'conversational'
+    assert route('Vergleiche\nund', bot).intent == 'conversational'
+
+
+def test_rules_router_is_linear_on_adversarial_maximum_length_messages():
+    # `a.*b` with many `a` and no `b`, and stacked `\s*` before
+    # `$`, took 0.2-0.35 s (quadratic) and hours (cubic) at 32,000 chars;
+    # now a few ms. Generous bound against slow CI machines.
+    import time
+
+    from app.schemas.chat import MAX_MESSAGE_CHARS
+
+    def filled(unit: str) -> str:
+        return (unit * (MAX_MESSAGE_CHARS // len(unit) + 1))[:MAX_MESSAGE_CHARS]
+
+    messages = [filled(unit) for unit in ('lege ', 'fasse ', 'vergleich ', 'erst ', 'welche themen ', 'hallo ')]
+    messages += [
+        ('was weißt du' + ' ' * MAX_MESSAGE_CHARS)[: MAX_MESSAGE_CHARS - 1] + 'x',
+        ('what do you know' + ' ' * MAX_MESSAGE_CHARS)[: MAX_MESSAGE_CHARS - 1] + 'x',
+    ]
+    bot = _bot(retrieval_enabled=True)
+    for message in messages:
+        started = time.perf_counter()
+        route(message, bot)
+        route(message, bot, memory=True)
+        elapsed = time.perf_counter() - started
+        assert elapsed < 1.0, (message[:20], elapsed)
+
+
 # --- RULES mode: a couple of supporting cases past the worked examples ------
 
 

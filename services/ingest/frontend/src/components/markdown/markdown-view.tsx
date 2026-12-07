@@ -183,12 +183,13 @@ function ArtifactImage({
 }
 
 /**
- * External-host image: never auto-fetched (no automatic third-party
- * requests from a viewer's browser) — click-to-load placeholder instead.
+ * External-host image: never loaded — no request
+ * from a viewer's browser to a third party, and the page CSP's img-src
+ * (middleware.ts) allows no foreign host anyway. Shown as a link the viewer
+ * may open deliberately, without referrer.
  */
 function ExternalImage({ src, alt }: { src: string; alt?: string }) {
   const { t } = useI18n();
-  const [load, setLoad] = useState(false);
 
   let host = '';
   try {
@@ -197,27 +198,17 @@ function ExternalImage({ src, alt }: { src: string; alt?: string }) {
     return <BrokenImagePlaceholder label={src} />;
   }
 
-  if (load) {
-    return (
-      // eslint-disable-next-line @next/next/no-img-element -- user-approved external host; domains are unknown at build time so next/image cannot be configured for them
-      <img
-        src={src}
-        alt={alt || host}
-        loading="lazy"
-        referrerPolicy="no-referrer"
-        className="my-2 h-auto max-w-full rounded-md border border-slate-200"
-      />
-    );
-  }
   return (
-    <button
-      type="button"
-      onClick={() => setLoad(true)}
+    <a
+      href={src}
+      target="_blank"
+      rel="noopener noreferrer"
+      title={src}
       className="my-2 inline-flex max-w-full items-center gap-2 rounded-md border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-600 hover:border-emerald-300 hover:bg-emerald-50"
     >
       <ImageOff className="h-4 w-4 shrink-0" aria-hidden="true" />
-      <span className="truncate">{t('portal.markdownView.loadExternalImage', { host })}</span>
-    </button>
+      <span className="truncate">{alt || t('portal.markdownView.externalImage', { host })}</span>
+    </a>
   );
 }
 

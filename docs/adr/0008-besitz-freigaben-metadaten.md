@@ -8,7 +8,7 @@
 
 Ein Wissensbereich (`collections` in Weave-Ingest) hat genau einen Besitzer (`owner_id`). Zugriff entsteht heute aus drei Quellen:
 
-- Freigabe an Teams (`read_teams`). Ob eine Person darüber auch hochladen und pflegen darf, entscheidet ihre Teamrolle (`user_teams.role`: `member` oder `reader`) – für alle Bereiche dieses Teams gleich.
+- Freigabe an Teams (`read_teams`, seit der Umstellung auf Team-IDs dienstübergreifend als Weave-Ingest-Team-IDs, nie als Namen). Ob eine Person darüber auch hochladen und pflegen darf, entscheidet ihre Teamrolle (`user_teams.role`: `member` oder `reader`) – für alle Bereiche dieses Teams gleich.
 - Freigabe an Personen (`read_users`), bewusst nur lesend.
 - Implizit über das Hauptteam des Besitzers (`users.team_id`): Wer im selben Team ist, sieht den Bereich; wer dort `member` ist, darf ihn verwalten.
 
@@ -72,7 +72,7 @@ SSO-Konten entstehen bei der ersten Anmeldung. Eine Freigabe an eine SSO-Person 
 
 ### Dienstübergreifender Vertrag
 
-Weave-Knowledge und Weave-Retrieval brauchen nur die Leserechte. Der Registry-Vertrag (`visibility`, `read_teams`, `read_users`) bleibt deshalb unverändert: Weave-Ingest berechnet ihn aus allen Freigaben, da jede Rolle Lesen einschließt. Rechteänderungen erfordern weiterhin keine Neuindizierung.
+Weave-Knowledge und Weave-Retrieval brauchen nur die Leserechte. Der Registry-Vertrag (`visibility`, `read_teams`, `read_users`) bleibt deshalb unverändert: Weave-Ingest berechnet ihn aus allen Freigaben, da jede Rolle Lesen einschließt. Rechteänderungen erfordern weiterhin keine Neuindizierung. `read_teams` trägt seit der Umstellung auf Team-IDs die stabilen Team-IDs (`teams.id`), ebenso `permissions.teams` der Bots und die Teamangaben der Identität; eine Team-Umbenennung ändert dienstübergreifend nichts.
 
 ### Löschen und Entfernen
 
@@ -91,7 +91,7 @@ Weave-Knowledge und Weave-Retrieval brauchen nur die Leserechte. Der Registry-Ve
 - `read_teams` wird zu Mitglied-Freigaben. Durch die Regel „niedrigere Rolle gilt" wirken die Teamrollen wie bisher.
 - Das Hauptteam des Besitzers wird zur Mitglied-Freigabe und zum zuständigen Team. Seine Mitglieder behalten damit ihre bisherigen Rechte.
 - Bereiche ohne Besitzer (Altbestand mit `owner_id = NULL`) bleiben Admins vorbehalten, bis ein Admin einen Besitzer setzt.
-- Bots: `teams` wird zu Nutzer-Freigaben, eine leere Liste zu „für alle freigegeben". Besitzer setzt ein Admin nach der Migration.
+- Bots: `teams` wird zu Nutzer-Freigaben, eine leere Liste zu „für alle freigegeben". Besitzer setzt ein Admin nach der Migration. In Runtime-YAML-Bots stehen in `permissions.teams` seit der Umstellung auf Team-IDs Team-IDs; unbekannte IDs zeigt die Bot-Verwaltung an, ordnet sie aber keinem Team zu (nie per Namen).
 
 ## Konsequenzen
 

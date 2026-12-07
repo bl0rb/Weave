@@ -7,7 +7,7 @@ covers GET /internal/bots plus POST /internal/chat's HTTP-contract edges
 bot with the 'fake' LLM provider, the same as every other route this stage
 of the suite exercises."""
 
-from tests.conftest import AUTH_HEADERS, client
+from tests.conftest import AUTH_HEADERS, INGEST_HEADERS, client
 
 
 def test_bulk_bot_configs_use_one_snapshot_and_mask_credentials(monkeypatch):
@@ -25,7 +25,7 @@ def test_bulk_bot_configs_use_one_snapshot_and_mask_credentials(monkeypatch):
         return bots
     monkeypatch.setattr('app.api.internal.list_bots', snapshot)
     assert client.get('/internal/bot-configs').status_code == 401
-    response = client.get('/internal/bot-configs', headers=AUTH_HEADERS)
+    response = client.get('/internal/bot-configs', headers=INGEST_HEADERS)
     assert response.status_code == 200, response.text
     assert len(response.json()) == 8
     assert len(calls) == 1
@@ -46,7 +46,7 @@ def test_bot_configs_omit_empty_hit_counts_for_older_ingest(monkeypatch):
         'system_prompt': 'Assist.', 'retrieval': {'enabled': True, 'top_k': 30, 'final_k': 7},
     })]
     monkeypatch.setattr('app.api.internal.list_bots', lambda: bots)
-    response = client.get('/internal/bot-configs', headers=AUTH_HEADERS)
+    response = client.get('/internal/bot-configs', headers=INGEST_HEADERS)
     assert response.status_code == 200, response.text
     central, own = (item['retrieval'] for item in response.json())
     assert 'top_k' not in central and 'final_k' not in central
@@ -75,7 +75,7 @@ def test_list_bots_returns_both_example_bots_with_expected_shape():
     legal = by_id['legal-support']
     assert legal['retrieval'] == {'enabled': True}
     assert legal['kind'] == 'llm'
-    assert legal['teams'] == ['legal', 'management']
+    assert legal['teams'] == ['PLATZHALTER-team-id-legal', 'PLATZHALTER-team-id-management']
     assert legal['collections'] == ['vertraege']
 
 
@@ -120,11 +120,31 @@ def test_chat_rejects_empty_message():
     assert resp.status_code == 422
 
 
+def test_chat_rejects_oversized_message_and_history():
+    # One turn's text is bounded before routing ever runs.
+    from app.schemas.chat import MAX_HISTORY_MESSAGES, MAX_MESSAGE_CHARS
+
+    turn = {'role': 'user', 'content': 'x'}
+    for body in (
+        {**_VALID_CHAT_BODY, 'message': 'x' * (MAX_MESSAGE_CHARS + 1)},
+        {**_VALID_CHAT_BODY, 'history': [{**turn, 'content': 'x' * (MAX_MESSAGE_CHARS + 1)}]},
+        {**_VALID_CHAT_BODY, 'history': [turn] * (MAX_HISTORY_MESSAGES + 1)},
+        {**_VALID_CHAT_BODY, 'bot_id': 'x' * 256},
+    ):
+        assert client.post('/internal/chat', json=body, headers=AUTH_HEADERS).status_code == 422
+        assert client.post('/internal/chat/stream', json=body, headers=AUTH_HEADERS).status_code == 422
+    at_limit = {
+        **_VALID_CHAT_BODY, 'message': 'Hallo ' + 'x' * (MAX_MESSAGE_CHARS - 6),
+        'history': [turn] * MAX_HISTORY_MESSAGES,
+    }
+    assert client.post('/internal/chat', json=at_limit, headers=AUTH_HEADERS).status_code == 200
+
+
 def test_chat_accepts_history_and_user():
     body = {
         **_VALID_CHAT_BODY,
         'history': [{'role': 'user', 'content': 'Hi'}, {'role': 'assistant', 'content': 'Hallo!'}],
-        'user': {'id': 'u-1', 'team': 'legal'},
+        'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-legal'},
     }
     resp = client.post('/internal/chat', json=body, headers=AUTH_HEADERS)
     # general-assistant has no team restriction (permissions.teams == []) --

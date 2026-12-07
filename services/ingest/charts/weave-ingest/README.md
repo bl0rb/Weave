@@ -101,6 +101,13 @@ scaling signal for a GPU-bound solo worker.
 
 1. If `persistence.enabled=true`, your StorageClass should support `ReadWriteMany` so backend and worker can access shared files. With `persistence.enabled=false`, backend and worker fall back to per-pod `emptyDir` volumes at the storage path (non-persistent, not shared between pods) so they keep working as non-root.
 2. Set `frontend.apiUrl` to a browser-reachable backend URL (usually your backend ingress host).
+   The backend ingress routes only the public `/api/v1/<segment>` paths by
+   default (`weave-ingest.backendPublicPaths` in `templates/_helpers.tpl`);
+   `/api/v1/internal` and `/api/v1/quality` are service-token routes for other
+   Weave services and stay inside the cluster. Leave
+   `ingress.backend.hosts[].paths` empty to use that list; own paths `/`,
+   `/api`, `/api/v1` or anything under `/api/v1/internal` or `/api/v1/quality`
+   fail rendering, and `pathType` must be `Prefix` or `Exact`.
 3. PostgreSQL must be external. Configure `database.*` and provide `database.passwordSecret`.
 4. Default mode runs Alembic in backend startup (`backend.runAlembicOnStartup=true`).
 5. For multi-replica backend setups, prefer `migrationJob.enabled=true` with `backend.runAlembicOnStartup=false`.
@@ -138,9 +145,10 @@ Practical implications:
   uploads aren't rejected by the ingress controller before they reach the
   backend.
 
-  The same applies to raw mail ingestion (`POST /api/v1/mail/messages`, see
-  `mail.maxMessageBytes`): size the ingress body-size limit to cover
-  whichever of `backend.maxUploadBytes` / `mail.maxMessageBytes` is larger.
+  This also covers `.eml` mail files: they are ordinary uploads, capped by
+  `backend.maxUploadBytes`. `mail.maxMessageBytes` is deprecated and has no
+  effect (the raw-mail route `POST /api/v1/mail/messages` it capped has been
+  removed).
 
 ## Scaling Logic
 
@@ -181,8 +189,27 @@ Defaults per component:
 Every value is overridable, e.g. `frontend.podSecurityContext`,
 `backend.containerSecurityContext`, `worker.podSecurityContext`,
 `redis.containerSecurityContext`, `migrationJob.podSecurityContext`, etc.
-`readOnlyRootFilesystem` is intentionally left unset because the backend and
-worker containers write to `/tmp` and application directories at runtime.
+`readOnlyRootFilesystem: true` is set only for `redis`, which runs with
+`--save ""` (no RDB snapshots; the broker state never outlived the pod anyway)
+and therefore writes nothing to disk. It stays unset for the backend, worker
+and migration job (they write to `/tmp` and application directories at
+runtime) and for the frontend (Next.js writes `.next/cache` at runtime).
+
+No component talks to the Kubernetes API: the chart's ServiceAccount and every
+pod set `automountServiceAccountToken: false`. Every `emptyDir` carries a
+`sizeLimit` (`worker.modelCache.sizeLimit`, and `persistence.size` for the
+storage `emptyDir` when `persistence.enabled=false`), so a runaway pod is
+evicted instead of filling the node disk.
+
+### NetworkPolicies
+
+The chart always renders ingress NetworkPolicies (a CNI that enforces them is
+required for any effect): a default deny for every pod of the release, then
+the `http` port of `frontend` and `backend` open to any source (ingress
+controller, other namespaces), and the bundled `redis` reachable only from the
+release's `backend` and `worker` pods. The worker and the migration job accept
+no ingress. Egress is not restricted (PostgreSQL, IdP, LLM/VL endpoints,
+webhook targets, model downloads).
 
 ### Worker model cache
 
@@ -196,8 +223,8 @@ path so model downloads succeed:
   `emptyDir` volume and mount, and sets `HOME=/home/weave-ingest` on the worker
   container. Set to `false` if you bake models into the image or provide
   your own writable `$HOME` some other way.
-- `worker.modelCache.sizeLimit` (default `""`, unlimited) sets the
-  `emptyDir.sizeLimit`; leave empty to let the node decide.
+- `worker.modelCache.sizeLimit` (default `10Gi`, required) sets the
+  `emptyDir.sizeLimit`.
 - `worker.modelCache.persistence.enabled` (default `false`) backs the model
   cache with a PVC (`<release>-worker-model-cache`, or
   `worker.modelCache.persistence.existingClaim`) instead of the `emptyDir`.
@@ -238,32 +265,44 @@ shared `/app/backend/storage` PVC) — it is added whenever
 ### Redis authentication
 
 Redis is both the Celery broker/result backend and reachable from every
-backend/worker pod, so it should not sit open on the network. Wiring is
-optional/back-compatible:
+backend/worker pod, so it should not sit open on the network. Auth is
+mandatory:
 
-- **Bundled redis** (`redis.enabled=true`, the default): `redis.auth.enabled`
-  defaults to `true`. The chart generates a password into a
-  `<release>-redis-auth` Secret the first time it's installed (preserved
-  across upgrades via `lookup`, so an upgrade doesn't rotate the password and
-  break existing broker connections), passes it to the bundled redis
-  container as `--requirepass`, and wires the same value into backend/worker/
-  the migration job's `REDIS_URL` via a `REDIS_PASSWORD` env + Kubernetes
-  `$(REDIS_PASSWORD)` substitution (the same pattern already used for
+- **Bundled and external redis alike**: `redis.auth.existingSecret` or
+  `redis.auth.password` is required; rendering fails otherwise. The chart
+  does not generate a password: a generated one would differ on
+  every `helm template`, `--dry-run` and GitOps (e.g. Argo CD) render, so the
+  same values always render the same manifests. The password goes to the
+  bundled redis container as `--requirepass` and into backend/worker's
+  `REDIS_URL` via a `REDIS_PASSWORD` env + Kubernetes `$(REDIS_PASSWORD)`
+  substitution (the same pattern already used for
   `DATABASE_URL`/`DATABASE_PASSWORD`) — so the password itself is never
   duplicated as a literal string anywhere in the rendered manifests.
-- **External redis** (`redis.enabled=false`): auth stays off by default
-  (identical unauthenticated `REDIS_URL` to before this chart supported
-  auth) unless you explicitly opt in by setting `redis.auth.password` or
-  `redis.auth.existingSecret`.
 - `redis.auth.existingSecret` points at a secret you manage yourself
-  (key `redis.auth.existingSecretKey`, default `password`). It must already
-  exist before `helm install`/`upgrade` — its value is read via `lookup`,
-  which can't see a secret created earlier in the same install.
-- `redis.auth.password` is a plaintext override (mainly for local/CI use);
-  it takes priority over both `existingSecret` and auto-generation.
+  (key `redis.auth.existingSecretKey`, default `password`). It must exist
+  before the pods start, and it takes priority over `redis.auth.password`.
+- `redis.auth.password` is a plaintext value (mainly for local/CI use); only
+  when `existingSecret` is empty the chart creates a `<release>-redis-auth`
+  Secret from it.
+- **Upgrading from an earlier chart version** that generated the password:
+  that `<release>-redis-auth` Secret carries `helm.sh/resource-policy: keep`
+  and stays in the cluster. Set `redis.auth.existingSecret` to its name to
+  keep the password.
 
-To disable auth entirely (e.g. a trusted, network-isolated redis), set
-`redis.auth.enabled=false`.
+`redis.auth.enabled=false` is the only opt-out, for a trusted,
+network-isolated redis.
+
+### Migration hook
+
+`migrationJob.enabled=true` runs `alembic upgrade head` as a
+`pre-install,pre-upgrade` hook. Hooks run before any regular resource of the
+release exists, so the job references only objects created outside the
+release: `auth.secretKey.existingSecret` is required (a chart-managed
+`<release>-auth` Secret from `auth.secretKey.value` would not exist yet on the
+first install; rendering fails otherwise), it gets no redis credentials
+(Alembic needs no redis), and it uses the chart's ServiceAccount only when
+`serviceAccount.create=false` (a pre-existing account), otherwise the
+namespace's `default` account — without a token either way.
 
 ### Authentication
 
@@ -277,8 +316,8 @@ access path). Wiring:
   pre-existing Secret you manage) or `auth.secretKey.value` (plaintext,
   local/CI use — the chart then creates and manages a `<release>-auth`
   Secret from it; prefer `existingSecret` for real deployments so the key
-  doesn't live in plaintext values/Helm release history). Unlike the bundled
-  redis password, `SECRET_KEY` is **never auto-generated** — it must be
+  doesn't live in plaintext values/Helm release history). Like the redis
+  password, `SECRET_KEY` is **never auto-generated** — it must be
   supplied explicitly, since a value that silently changed between renders
   would invalidate every session and break decryption of stored OIDC client
   secrets. `SECRET_KEY` is wired into `backend`, `worker` (parity — it
@@ -295,10 +334,11 @@ access path). Wiring:
   externally visible hostname differs from the ingress host configured here
   (e.g. a separate DNS/load-balancer front-end), or OIDC login redirects will
   target the wrong host.
-- **First run**: visit `/setup` on the frontend to bootstrap the first admin
-  account. `GET /auth/setup-status` reports whether setup is still needed;
-  `POST /auth/setup` is allowed exactly once and permanently rejects further
-  attempts once an admin exists.
+- **First run**: set `backend.bootstrapAdmin.username`, `.email` and
+  `.passwordSecret.name` (an existing Secret); the backend creates that admin
+  once while no user exists. There is no anonymous setup page.
+- **Behind an ingress**: set `backend.trustedProxyIps` to the ingress
+  controller's pod CIDR, or every client shares one rate-limit bucket.
 - **Upgrading an existing install**: after upgrading to an auth-enabled
   version, every previously existing job has no owner and is visible to
   admins only until an admin explicitly bulk-assigns ownership
@@ -333,7 +373,19 @@ database:
   passwordSecret:
     name: "weave-ingest-db-secret"
     key: "password"
+  sslMode: verify-full
+  caSecret:
+    name: ""
+    key: ca.crt
 ```
+
+The connection is always encrypted: `database.sslMode` is
+`verify-full` (default; certificate chain and hostname checked against the
+system CAs via `sslrootcert=system`, libpq >= 16) or `require` (encryption
+only). For a server with a private CA, put its root certificate (PEM) into a
+Secret you manage and set `database.caSecret.name` (and `key`, default
+`ca.crt`): it is mounted read-only at `/etc/weave/pg-ca` into backend, worker
+and migration job, and `sslrootcert` points at it instead of the system CAs.
 
 Example secret:
 
@@ -405,7 +457,7 @@ The following list contains all configurable parameters currently supported by t
 | `worker.podSecurityContext` | map | `{runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: {type: RuntimeDefault}}` |
 | `worker.containerSecurityContext` | map | `{allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}` |
 | `worker.modelCache.enabled` | bool | `true` |
-| `worker.modelCache.sizeLimit` | string | `""` |
+| `worker.modelCache.sizeLimit` | string | `10Gi` |
 | `worker.modelCache.persistence.enabled` | bool | `false` |
 | `worker.modelCache.persistence.storageClassName` | string | `""` |
 | `worker.modelCache.persistence.accessModes` | list | `[ReadWriteOnce]` |
@@ -439,6 +491,9 @@ The following list contains all configurable parameters currently supported by t
 | `database.user` | string | `weave_ingest` |
 | `database.passwordSecret.name` | string | `""` |
 | `database.passwordSecret.key` | string | `password` |
+| `database.sslMode` | string | `verify-full` |
+| `database.caSecret.name` | string | `""` |
+| `database.caSecret.key` | string | `ca.crt` |
 | `redis.enabled` | bool | `true` |
 | `redis.image.repository` | string | `redis` |
 | `redis.image.tag` | string | `7` |
@@ -451,7 +506,7 @@ The following list contains all configurable parameters currently supported by t
 | `redis.auth.password` | string | `""` |
 | `redis.resources` | map | `{}` |
 | `redis.podSecurityContext` | map | `{runAsNonRoot: true, runAsUser: 999, runAsGroup: 999, seccompProfile: {type: RuntimeDefault}}` |
-| `redis.containerSecurityContext` | map | `{allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}` |
+| `redis.containerSecurityContext` | map | `{allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}` |
 | `autoscaling.backend.enabled` | bool | `false` |
 | `autoscaling.backend.minReplicas` | int | `1` |
 | `autoscaling.backend.maxReplicas` | int | `5` |
@@ -468,7 +523,7 @@ The following list contains all configurable parameters currently supported by t
 | `ingress.backend.enabled` | bool | `false` |
 | `ingress.backend.className` | string | `""` |
 | `ingress.backend.annotations` | map | `{}` |
-| `ingress.backend.hosts` | list | `[{host: api.weave-ingest.local, paths:[{path:/, pathType:Prefix}]}]` |
+| `ingress.backend.hosts` | list | `[{host: api.weave-ingest.local}]` (no `paths`: the public API paths) |
 | `ingress.backend.tls` | list | `[]` |
 
 ## Full Values Example
@@ -573,7 +628,7 @@ worker:
       drop: ["ALL"]
   modelCache:
     enabled: true
-    sizeLimit: ""
+    sizeLimit: 10Gi
 
 migrationJob:
   enabled: false
@@ -610,6 +665,10 @@ database:
   passwordSecret:
     name: ""
     key: password
+  sslMode: verify-full
+  caSecret:
+    name: ""
+    key: ca.crt
 
 redis:
   enabled: true
@@ -628,6 +687,7 @@ redis:
       type: RuntimeDefault
   containerSecurityContext:
     allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
     capabilities:
       drop: ["ALL"]
 
@@ -660,8 +720,5 @@ ingress:
     annotations: {}
     hosts:
       - host: api.weave-ingest.local
-        paths:
-          - path: /
-            pathType: Prefix
     tls: []
 ```

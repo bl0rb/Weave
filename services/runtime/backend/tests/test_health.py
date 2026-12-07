@@ -16,7 +16,7 @@ def test_health_is_healthy_and_reports_the_real_bot_roster():
     # validate against BotConfig for this to be 2, not merely "the directory
     # has 2 files in it".
     assert body['bots'] == 2
-    assert body['detail'] is None
+    assert body['invalid_bot_configs'] == 0
 
 
 def test_health_is_degraded_when_bots_dir_is_missing(monkeypatch, tmp_path):
@@ -25,8 +25,8 @@ def test_health_is_degraded_when_bots_dir_is_missing(monkeypatch, tmp_path):
     assert resp.status_code == 200
     body = resp.json()
     assert body['status'] == 'degraded'
-    assert body['bots'] == 0
-    assert 'not readable' in body['detail']
+    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 0}
+    assert 'does-not-exist' not in resp.text
 
 
 def test_health_is_degraded_when_a_bot_yaml_is_malformed(monkeypatch, tmp_path):
@@ -40,8 +40,7 @@ def test_health_is_degraded_when_a_bot_yaml_is_malformed(monkeypatch, tmp_path):
     assert resp.status_code == 200
     body = resp.json()
     assert body['status'] == 'degraded'
-    assert body['bots'] == 0
-    assert 'broken.yaml' in body['detail']
+    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 1}
 
 
 def test_health_is_degraded_when_a_bot_yaml_fails_schema_validation(monkeypatch, tmp_path):
@@ -52,8 +51,20 @@ def test_health_is_degraded_when_a_bot_yaml_fails_schema_validation(monkeypatch,
     resp = client.get('/health')
     assert resp.status_code == 200
     body = resp.json()
-    assert body['status'] == 'degraded'
-    assert 'incomplete.yaml' in body['detail']
+    # Only the count -- never the validation error, which echoes the
+    # file's own values.
+    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 1}
+    assert 'incomplete' not in resp.text
+
+
+def test_health_counts_every_invalid_bot_config(monkeypatch, tmp_path):
+    (tmp_path / 'broken.yaml').write_text('name: [unclosed\n', encoding='utf-8')
+    (tmp_path / 'incomplete.yaml').write_text('id: secret-value\n', encoding='utf-8')
+    monkeypatch.setattr(settings, 'bots_dir', str(tmp_path))
+
+    resp = client.get('/health')
+    assert resp.json() == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 2}
+    assert 'secret-value' not in resp.text
 
 
 def test_health_reflects_only_the_real_bots_dir_again_after_override(monkeypatch):
@@ -72,3 +83,9 @@ def test_health_stays_healthy_when_managed_bot_control_plane_is_unavailable(monk
     assert resp.status_code == 200
     assert resp.json()['status'] == 'healthy'
     assert resp.json()['bots'] == 2
+
+
+def test_api_docs_are_not_served():
+    # Internal service: Swagger UI, ReDoc and the OpenAPI schema are off.
+    for path in ('/docs', '/redoc', '/openapi.json'):
+        assert client.get(path).status_code == 404, path

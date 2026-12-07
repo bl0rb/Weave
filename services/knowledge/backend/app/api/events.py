@@ -9,13 +9,13 @@ document-shaped payload at all).
 mirrors the contract's own "Idempotenz"/"Signaturverfahren" sections
 exactly:
 
-1. HMAC-SHA256 verify the RAW request body against
-   settings.weave_ingest_webhook_secret, constant-time
-   (hmac.compare_digest) -- 401 on a missing/wrong signature, 503 when
-   the secret itself is unset (fail closed: an unsigned-by-default ingress
-   would let anyone write into the index). Applies identically
-   to BOTH event types below -- there is only one signing secret and one
-   verification step for this whole route.
+1. Verify the contract-v2 signature (see _verify_signature): HMAC-SHA256
+   with settings.weave_ingest_webhook_secret over a fixed context, the
+   send timestamp, a per-delivery event id and the RAW body, constant-time
+   -- 401 on a missing/wrong/stale signature, 409 on a replayed event id,
+   503 when the secret or the shared replay store is unavailable (fail
+   closed: an unsigned-by-default ingress would let anyone write into the
+   index). Applies identically to every event type below.
 2. Parse the envelope. `event == 'collection.updated'` is handled by
    _handle_collection_updated (immediate registry resync, see its
    docstring) and returns before any document-specific steps below run.
@@ -80,12 +80,15 @@ import hashlib
 import hmac
 import json
 import logging
+import re
+import time
 from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
+from redis import Redis
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -103,7 +106,17 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/api/v1/events')
 
 _SIGNATURE_HEADER = 'X-Weave-Ingest-Signature'
-_SIGNATURE_PREFIX = 'sha256='
+_TIMESTAMP_HEADER = 'X-Weave-Ingest-Timestamp'
+_EVENT_ID_HEADER = 'X-Weave-Ingest-Event-Id'
+_SIGNATURE_PREFIX = 'v2='
+# Contract v2 (contracts/events/document.released.md, "Signatur"): the
+# context separates this signature from every other use of the same key
+# (app/api/indexing.py); the window bounds a replay, the event id closes it.
+_SIGNATURE_CONTEXT = b'weave.ingest-event.v2\n'
+_MAX_SKEW_SECONDS = 60
+_EVENT_ID_TTL_SECONDS = 300
+_EVENT_ID_RE = re.compile(r'^[0-9a-f]{32}$')
+_TIMESTAMP_RE = re.compile(r'^[0-9]{1,12}$')
 _RELEASE_ID_KEY = '_weave_release_id'
 _MARKDOWN_SHA256_KEY = '_weave_markdown_sha256'
 _RELEASE_METADATA_KEYS = {_RELEASE_ID_KEY, _MARKDOWN_SHA256_KEY}
@@ -112,12 +125,14 @@ _RELEASE_METADATA_KEYS = {_RELEASE_ID_KEY, _MARKDOWN_SHA256_KEY}
 # few denormalized out of `frontmatter` -- see app/models/models.py's
 # Document docstring for why team/department/tags get their own columns.
 _EVENT_FIELDS = (
-    'content_sha256', 'document_version', 'previous_job_id', 'original_filename',
+    'content_sha256', 'document_version', 'previous_job_id', 'lineage_id', 'original_filename',
     'markdown_url', 'engine',
 )
 
 
-def _verify_signature(raw_body: bytes, signature_header: str | None) -> None:
+def _verify_signature(
+    raw_body: bytes, signature_header: str | None, timestamp_header: str | None, event_id_header: str | None,
+) -> None:
     secret = settings.weave_ingest_webhook_secret
     if not secret:
         # Fail closed, exactly like Weave-Tools' delegation-secret check.
@@ -132,12 +147,39 @@ def _verify_signature(raw_body: bytes, signature_header: str | None) -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail='service misconfigured',
         )
-    if not signature_header or not signature_header.startswith(_SIGNATURE_PREFIX):
+    if (
+        not signature_header or not signature_header.startswith(_SIGNATURE_PREFIX)
+        or not timestamp_header or not _TIMESTAMP_RE.fullmatch(timestamp_header)
+        or not event_id_header or not _EVENT_ID_RE.fullmatch(event_id_header)
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='missing or malformed signature')
     provided = signature_header[len(_SIGNATURE_PREFIX):]
-    expected = hmac.new(secret.encode('utf-8'), raw_body, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(provided, expected):
+    message = _SIGNATURE_CONTEXT + f'{timestamp_header}\n{event_id_header}\n'.encode('ascii') + raw_body
+    expected = hmac.new(secret.encode('utf-8'), message, hashlib.sha256).hexdigest()
+    # Bytes, not str: compare_digest raises TypeError on a non-ASCII str
+    # header, which would surface as a 500 instead of this 401.
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='signature mismatch')
+    if abs(time.time() - int(timestamp_header)) > _MAX_SKEW_SECONDS:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='signature expired')
+    _reserve_event_id(event_id_header)
+
+
+def _replay_store() -> Redis:
+    return Redis.from_url(settings.redis_url, socket_timeout=5, socket_connect_timeout=5)
+
+
+def _reserve_event_id(event_id: str) -> None:
+    """Record an authentic event id once, atomically for every API replica
+    (SET NX EX, longer than the accepted time window). A second delivery of
+    the same signed request is a replay (409). No store, no acceptance."""
+    try:
+        reserved = _replay_store().set(f'weave:knowledge:ingest-event:{event_id}', '1', nx=True, ex=_EVENT_ID_TTL_SECONDS)
+    except Exception as exc:  # noqa: BLE001 - any store failure fails closed
+        logger.warning('ingest event replay store unavailable: %s', type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='replay protection unavailable') from None
+    if not reserved:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='event already received')
 
 
 def _ensure_collection_known(slug: str) -> None:
@@ -294,11 +336,16 @@ def _upsert_document(db: Session, event: DocumentReleasedEvent, frontmatter: dic
     source_job_id's unique constraint, since it doesn't insert a new row).
     """
     document = db.execute(select(Document).where(Document.source_job_id == event.job_id)).scalar_one_or_none()
+    _check_lineage(db, event, frontmatter.get('collection'), document)
     is_new = document is None
     if is_new:
         document = Document(source_job_id=event.job_id)
         db.add(document)
     else:
+        if document.status == DocumentStatus.SUPERSEDED:
+            # A newer version of this lineage is live; an older version never
+            # becomes indexable again (one head per lineage).
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='document version is superseded')
         try:
             stored = _stored_release_metadata(document)
         except ValueError as exc:
@@ -346,6 +393,28 @@ def _upsert_document(db: Session, event: DocumentReleasedEvent, frontmatter: dic
     # own db.commit() has released that lock.
 
     return document, is_new
+
+
+def _check_lineage(db: Session, event: DocumentReleasedEvent, collection_slug: str | None, document: Document | None) -> None:
+    """Refuse a release whose lineage contradicts what this service holds
+    Weave-Ingest owns the lineage identity, so a mismatch is a
+    producer defect and is never repaired here."""
+    if document is not None and document.lineage_id != event.lineage_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='job already belongs to a different lineage')
+    if event.previous_job_id is not None:
+        previous = db.execute(
+            select(Document.lineage_id, Document.collection_slug).where(Document.source_job_id == event.previous_job_id)
+        ).one_or_none()
+        if previous is not None and previous.collection_slug == collection_slug and previous.lineage_id != event.lineage_id:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='previous version belongs to a different lineage')
+    same_slot = select(Document.id).where(
+        Document.lineage_id == event.lineage_id,
+        Document.document_version == event.document_version,
+        Document.source_job_id != event.job_id,
+        Document.collection_slug.is_(None) if collection_slug is None else Document.collection_slug == collection_slug,
+    )
+    if db.scalar(same_slot.limit(1)) is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='version already held by another job of this lineage')
 
 
 def _lock_source_job(db: Session, job_id: str) -> None:
@@ -403,9 +472,11 @@ def _handle_withdrawal(db: Session, raw_payload: dict, raw_body: bytes) -> Respo
 def ingest_event(
     raw_body: bytes = Depends(_read_raw_body),
     signature_header: str | None = Header(default=None, alias=_SIGNATURE_HEADER),
+    timestamp_header: str | None = Header(default=None, alias=_TIMESTAMP_HEADER),
+    event_id_header: str | None = Header(default=None, alias=_EVENT_ID_HEADER),
     db: Session = Depends(get_db),
 ) -> Response:
-    _verify_signature(raw_body, signature_header)
+    _verify_signature(raw_body, signature_header, timestamp_header, event_id_header)
 
     try:
         raw_payload = json.loads(raw_body)
@@ -477,7 +548,7 @@ def ingest_event(
         # "Neu indizieren" is not a way to bypass that gate.
         if (
             document is not None
-            and document.status != DocumentStatus.BLOCKED
+            and document.status not in (DocumentStatus.BLOCKED, DocumentStatus.SUPERSEDED)
             and (document.status == DocumentStatus.PENDING or event.reindex)
         ):
             # The previous delivery may have committed the Document and then
@@ -510,6 +581,7 @@ def ingest_event(
         db.rollback()
         if not is_new:
             raise
+        _lock_source_job(db, event.job_id)
         db.add(IngestEvent(event_key=event_key, event_type=event.event, payload_sha256=payload_sha256))
         try:
             document, _ = _upsert_document(db, event, frontmatter, recommendation)

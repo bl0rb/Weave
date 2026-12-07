@@ -2,9 +2,9 @@
 settings (mode, LLM endpoint, rebuild limits) and its metrics.
 
 Same split as app/api/retrieval_provider.py: an admin resource, an internal
-projection for Weave-Knowledge (Bearer CHAT_CONFIG_SERVICE_TOKEN), and
-maintenance actions proxied to Knowledge with the shared webhook secret, so
-the browser never talks to Knowledge directly. Runtime receives the mode
+projection for Weave-Knowledge (its own Bearer KNOWLEDGE_INGEST_API_TOKEN),
+and maintenance actions proxied to Knowledge with Bearer
+KNOWLEDGE_ADMIN_TOKEN, so the browser never talks to Knowledge directly. Runtime receives the mode
 with every chat-provider snapshot (app/api/chat_provider.py).
 """
 
@@ -12,8 +12,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
-from app.api.deps import origin_guard, require_admin
-from app.api.retrieval_provider import _require_internal
+from app.api.deps import origin_guard, require_admin, require_service_caller
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import ChatProviderConfig, KnowledgeMemoryConfig, User
@@ -24,6 +23,7 @@ from app.schemas.knowledge_memory import (
     KnowledgeMemoryRebuildResponse,
     KnowledgeMemoryUpdateRequest,
 )
+from app.services.knowledge_admin import knowledge_admin_headers
 from app.services.security import enforce_rate_limit
 
 router_admin = APIRouter(prefix='/api/v1/auth/admin/knowledge-memory', dependencies=[Depends(require_admin), Depends(origin_guard)])
@@ -57,7 +57,7 @@ def _knowledge(method: str, path: str, error_detail: str, **kwargs) -> dict:
     try:
         result = httpx.request(
             method, f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/memory/{path}',
-            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret}, timeout=5, **kwargs,
+            headers=knowledge_admin_headers(), timeout=5, trust_env=False, **kwargs,
         )
         result.raise_for_status()
         return result.json()
@@ -116,7 +116,9 @@ def knowledge_memory_rebuild(payload: KnowledgeMemoryRebuildRequest, request: Re
     )
 
 
-@router_internal.get('', response_model=KnowledgeMemoryInternalResponse, dependencies=[Depends(_require_internal)])
+@router_internal.get(
+    '', response_model=KnowledgeMemoryInternalResponse, dependencies=[Depends(require_service_caller('knowledge'))]
+)
 def internal_knowledge_memory(response: Response, db: Session = Depends(get_db)) -> KnowledgeMemoryInternalResponse:
     response.headers['Cache-Control'] = 'no-store'
     row = db.get(KnowledgeMemoryConfig, 'default')

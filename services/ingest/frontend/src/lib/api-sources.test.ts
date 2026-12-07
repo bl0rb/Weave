@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { bodyKeyNames, looksLikeSecretName, validateEndpointConfig } from './api-sources';
+import { bodyKeyNames, connectionConfigHasSecretName, looksLikeSecretName, validateEndpointConfig } from './api-sources';
+import type { ApiRequest } from './imports';
 
 // Same cases as the backend's test_api_source_import_api.py (looks_like_secret_name).
 describe('looksLikeSecretName', () => {
@@ -52,5 +53,25 @@ describe('validateEndpointConfig request bodies', () => {
       query: 'password', fields: ['token'], sort: [{ property: 'id', direction: 'ASC' }], useDictionary: false,
       keywords: 'x', searchKey: 'x', sortKey: 'x', start: 0, limit: 10,
     }))).toBeNull();
+  });
+});
+
+// Same rule as ApiConnectionConfig in the backend (test_api_source_import_api.py).
+describe('connectionConfigHasSecretName', () => {
+  const login = (request: Partial<ApiRequest>) => ({ token_login: { request: { method: 'POST' as const, path: '/login', ...request }, token_path: 'token' } });
+
+  it('refuses secret-looking names in the test request', () => {
+    expect(connectionConfigHasSecretName({ test_request: { method: 'GET', path: '/ping', headers: { 'X-Api-Key': 'x' } } })).toBe(true);
+    expect(connectionConfigHasSecretName({ test_request: { method: 'GET', path: '/ping', query: { access_token: 'x' } } })).toBe(true);
+    expect(connectionConfigHasSecretName({ test_request: { method: 'GET', path: '/ping?api_key=x' } })).toBe(true);
+    expect(connectionConfigHasSecretName({ test_request: { method: 'GET', path: '/ping', query: { q: 'x' } } })).toBe(false);
+  });
+
+  it('allows the login placeholders but no literal secret in the login request', () => {
+    expect(connectionConfigHasSecretName(login({ body: { login: '{username}', key: '{password}' } }))).toBe(false);
+    expect(connectionConfigHasSecretName(login({ query: { user: '{username}', password: '{password}' } }))).toBe(false);
+    expect(connectionConfigHasSecretName(login({ query: { password: 'hunter2' } }))).toBe(true);
+    expect(connectionConfigHasSecretName(login({ body: { key: 'hunter2' } }))).toBe(true);
+    expect(connectionConfigHasSecretName(login({ headers: { 'X-Session': '{password}' } }))).toBe(true);
   });
 });

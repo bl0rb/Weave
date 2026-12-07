@@ -1,4 +1,4 @@
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Accepted VECTOR_BACKEND values (see Settings.vector_backend below).
@@ -6,7 +6,7 @@ VECTOR_BACKENDS = ('pgvector', 's3vectors')
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore', hide_input_in_errors=True)
 
     app_name: str = 'Weave Knowledge'
 
@@ -23,11 +23,6 @@ class Settings(BaseSettings):
     # service its own logical DB on the same shared Redis instance so
     # broker/result-backend traffic never collides across services.
     redis_url: str = 'redis://localhost:6379/1'
-
-    # Signs/encrypts whatever this service persists at rest. Mirrors
-    # Weave-Ingest's SECRET_KEY (see its app/core/config.py), but per ADR-0003
-    # every service holds its own -- never shared across services.
-    secret_key: str = 'dev-only-insecure-secret-key-do-not-use-in-production'
 
     # --- Service token for this service's own read API (app/core/auth.py,
     # app/api/routes.py). `GET /documents`, `/documents/{id}` and
@@ -49,7 +44,7 @@ class Settings(BaseSettings):
     # download route requires the same auth as any other Weave-Ingest API
     # call, so this service needs a real service-user token, not just a URL.
     weave_ingest_base_url: str = 'http://localhost:8000'
-    weave_ingest_api_token: str = ''
+    weave_ingest_api_token: str = Field(min_length=1, pattern=r'\S')
     # HMAC-SHA256 shared secret used to verify the
     # X-Weave-Ingest-Signature header on an inbound document event or the
     # dedicated collection.updated notification (see contracts/events/).
@@ -59,8 +54,14 @@ class Settings(BaseSettings):
     # collection slug its sender picks. Must match Weave-Ingest's
     # PORTAL_KNOWLEDGE_WEBHOOK_SECRET.
     # Also authenticates the narrow indexing/status lookup with a separate
-    # HMAC context. It never grants access to the corpus read API above.
+    # HMAC context. It never grants access to the corpus read API above and
+    # is never accepted as a bearer or header value.
     weave_ingest_webhook_secret: str = ''
+    # `Authorization: Bearer` on the internal admin routes Weave-Ingest
+    # proxies (reindex, documents, stats, memory -- app/core/auth.py
+    # `require_admin_token`). Must match Weave-Ingest's KNOWLEDGE_ADMIN_TOKEN;
+    # empty answers those routes with 503.
+    knowledge_admin_token: str = ''
 
     # --- Collection registry sync (app/services/collection_sync.py,
     # app/workers/collection_sync_tasks.py). Pulls Weave-Ingest's
@@ -81,7 +82,10 @@ class Settings(BaseSettings):
     # permissions system even as a fallback, hence the lower default here;
     # see contracts/chunk-store.md's "Sync-Richtung" section for the
     # documented worst case.
-    collection_sync_tick_seconds: int = 60
+    # Bounded well below Weave-Retrieval's fixed mirror age limit (15 min,
+    # its app/services/collections.py MIRROR_MAX_AGE): a slower tick would
+    # leave the mirror stale and every space unreadable.
+    collection_sync_tick_seconds: int = Field(default=60, ge=1, le=300)
 
     # --- Embedding provider (see app/services -- filled in a later stage).
     # 'fake' is a deterministic, dependency-free provider so local dev and
@@ -115,13 +119,15 @@ class Settings(BaseSettings):
     # Both the knowledge API and its worker read it, so set it on both.
     reindex_stale_seconds: int = 300
     reindex_heartbeat_seconds: int = 30
+    # Weave-Ingest's control plane (embedding settings, knowledge-memory
+    # settings, memory LLM): called with weave_ingest_api_token above, the
+    # one token Ingest accepts from this service.
     chat_config_base_url: str = ''
-    chat_config_service_token: str = ''
 
     # --- Knowledge memory (ADR-0009, app/services/memory.py): condensed
     # summaries per document and collection. 'off' (default) builds nothing;
     # 'extractive' needs no LLM; 'llm' uses the central chat provider read
-    # through chat_config_base_url/chat_config_service_token above and falls
+    # through chat_config_base_url/weave_ingest_api_token above and falls
     # back to extractive per entry whenever that model is missing or fails.
     knowledge_memory_mode: str = 'off'
     # Named central LLM endpoint (Weave-Ingest › Chat & LLM) for mode 'llm'.

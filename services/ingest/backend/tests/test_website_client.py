@@ -19,6 +19,8 @@ START = 'https://docs.example.com/handbuch/index.html'
 @pytest.mark.parametrize('raw, expected', [
     ('HTTPS://Docs.Example.com:443/a/b?utm_source=x&id=2#frag', 'https://docs.example.com/a/b?id=2'),
     ('http://host:8080/x', 'http://host:8080/x'),
+    ('http://[fd00::5]:8080/x', 'http://[fd00::5]:8080/x'),
+    ('http://host:0/x', None),
     ('mailto:someone@example.com', None),
     ('javascript:void(0)', None),
     ('https://user:pw@host/x', None),

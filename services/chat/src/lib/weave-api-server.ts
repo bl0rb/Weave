@@ -48,7 +48,7 @@ import type { SessionCredential } from '@/lib/session';
  * see /api/auth/sso/callback's own docstring) is a Weave-API `Session`
  * row instead, which that same `get_current_user` only ever resolves from
  * its OWN cookie jar (`_authenticate_session_cookie`, keyed on
- * `weave_api_session` — see `GATEWAY_SESSION_COOKIE_NAME` below), never
+ * `weave_api_session` — see `gatewaySessionCookieName` below), never
  * from an `Authorization` header. Sending an SSO session token as a
  * Bearer credential (or a Personal-API-Token as a `Cookie` header) would
  * both just 401 — Weave-API never accepts either credential via the
@@ -76,6 +76,11 @@ export class GatewayError extends Error {
   }
 }
 
+// The JSON proxies relay user data (conversations, answers) and
+// freshly created Personal-API-Tokens; no browser or intermediary cache may
+// keep a copy.
+export const NO_STORE_HEADERS = { 'Cache-Control': 'no-store' } as const;
+
 export function resolveWeaveApiBaseUrl(): string {
   const configured = process.env.WEAVE_API_BASE_URL?.trim();
   const base = configured && configured.length > 0 ? configured : 'http://localhost:8004';
@@ -83,21 +88,27 @@ export function resolveWeaveApiBaseUrl(): string {
 }
 
 // The exact cookie name Weave-API's own `get_current_user` reads a browser
-// session from (backend/app/core/auth.py's `SESSION_COOKIE_NAME`) — taken
-// over verbatim, not re-derived, since a mismatch here would silently 401
-// every SSO-derived request. This is Weave-API's OWN cookie name on ITS
-// origin; it has nothing to do with this app's own cookie
-// (session.ts's `SESSION_COOKIE_NAME`, `weave_api_token`) beyond the
+// session from (backend/app/core/auth.py's `session_cookie_name`), since a
+// mismatch here would silently 401 every SSO-derived request. Weave-API
+// decides it from its OWN `WEAVE_API_PUBLIC_BASE_URL` alone
+// (https -> `__Host-` prefix), so this reads that same variable raw —
+// deliberately NOT `resolveWeaveApiPublicBaseUrl`'s fallback to
+// `WEAVE_API_BASE_URL`, which Weave-API never consults. This is Weave-API's
+// OWN cookie name on ITS origin; it has nothing to do with this app's own
+// cookie (session.ts's `sessionCookieName`, `weave_api_token`) beyond the
 // coincidence that both services picked a similar name for their own,
 // separate credential.
-const GATEWAY_SESSION_COOKIE_NAME = 'weave_api_session';
+function gatewaySessionCookieName(): string {
+  const publicBase = process.env.WEAVE_API_PUBLIC_BASE_URL?.trim().toLowerCase() ?? '';
+  return publicBase.startsWith('https://') ? '__Host-weave_api_session' : 'weave_api_session';
+}
 
 /** The one place a `SessionCredential` (session.ts) becomes the header
  * Weave-API expects it back as — see this module's docstring for why the
  * two kinds cannot be sent interchangeably. */
 function credentialHeaders(credential: SessionCredential): Record<string, string> {
   if (credential.kind === 'session') {
-    return { Cookie: `${GATEWAY_SESSION_COOKIE_NAME}=${credential.value}` };
+    return { Cookie: `${gatewaySessionCookieName()}=${credential.value}` };
   }
   return { Authorization: `Bearer ${credential.value}` };
 }
@@ -251,7 +262,7 @@ export async function gatewayLogout(sessionToken: string): Promise<void> {
   try {
     await fetch(url, {
       method: 'POST',
-      headers: { Cookie: `${GATEWAY_SESSION_COOKIE_NAME}=${sessionToken}` },
+      headers: { Cookie: `${gatewaySessionCookieName()}=${sessionToken}` },
       cache: 'no-store',
     });
   } catch {

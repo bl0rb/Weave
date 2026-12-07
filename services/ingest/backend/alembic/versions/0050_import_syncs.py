@@ -11,7 +11,10 @@ knowledge space + options + schedule, and runs point at it (`sync_id`).
 Backfill: one sync per distinct (source, scope, space) of the existing runs,
 options from the group's newest run. The group the old scheduler would have
 re-run (the source's newest finished run) inherits the source's schedule;
-every other one starts disabled. The `refresh_*` columns stay for downgrade.
+every other one starts disabled. If that newest finished run went into a
+since-deleted space, the old scheduler failed on it every time, so no sync
+inherits the schedule. The `refresh_*` columns stay for
+downgrade.
 
 The backfill is a frozen copy of app/services/import_syncs.py at this
 revision (migrations do not import app code). sqlite-compatible on purpose
@@ -94,12 +97,14 @@ def _backfill(conn) -> None:
         if run.source_id not in sources:
             continue
         collection_id = _options(run.options).get('collection_id') or None
-        if collection_id is not None and collection_id not in collections:
-            continue
         key = (run.source_id, run.scope_type, run.scope_value, collection_id)
-        groups.setdefault(key, []).append(run)
+        # Before the deleted-space skip: a template in a deleted space is
+        # never a group, so no surviving group inherits its schedule.
         if str(run.status).lower() == 'finished':
             newest_finished[run.source_id] = key
+        if collection_id is not None and collection_id not in collections:
+            continue
+        groups.setdefault(key, []).append(run)
 
     now = datetime.now(timezone.utc)
     for key, runs in groups.items():

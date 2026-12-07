@@ -72,6 +72,7 @@ from app.models.models import (
     ReingestRunStatus,
     User,
 )
+from app.services import document_freshness
 from app.services.publications import (
     PublicationValidationError,
     _parse_frontmatter,
@@ -371,16 +372,17 @@ def active_run(db) -> ReingestRun | None:
 
 
 def _backup_import_running(db) -> bool:
-    # Same staleness cutoff as app/api/backup._fail_stale_runs: a restore
-    # whose pod died must not block re-ingests until the next backup action.
-    cutoff = _now() - timedelta(seconds=settings.backup_run_stale_seconds)
-    return db.scalar(
+    # Same liveness rule as app/api/backup._fail_stale_runs: a restore whose
+    # pod died (no run holder any more) must not block re-ingests.
+    from app.services.backup import run_is_live
+
+    run_ids = db.scalars(
         select(BackupRun.id).where(
             BackupRun.kind == BackupRunKind.IMPORT,
             BackupRun.status.in_((BackupRunStatus.QUEUED, BackupRunStatus.RUNNING)),
-            BackupRun.created_at >= cutoff,
         )
-    ) is not None
+    ).all()
+    return any(run_is_live(db, run_id) for run_id in run_ids)
 
 
 def start_run(
@@ -848,7 +850,8 @@ def _new_version(db, job: Job) -> Job:
 
 
 def _has_successor(db, job_id: str) -> bool:
-    return db.scalar(select(Job.id).where(Job.previous_job_id == job_id).limit(1)) is not None
+    job = db.get(Job, job_id)
+    return job is not None and document_freshness.has_newer_version(db, job)
 
 
 def _profile_unavailable(db, job: Job) -> bool:
@@ -1019,11 +1022,12 @@ def _discard_version(db, job: Job, item: ReingestItem | None = None) -> bool:
 
 def _release(db, run: ReingestRun, job: Job, previous: DocumentRelease | None) -> tuple[bool, str | None]:
     """Release `job` through the portal's own release path (every check
-    applies). Acts as the person who released the previous version, so
-    'freigegeben von' stays theirs; falls back to the admin who started the
-    run when that person can no longer release it. Grade C needs the admin's
-    explicit choice (or an earlier explicit confirmation on the previous
-    release). Commits on success."""
+    applies) as the admin who started the run: the re-release, its grade-C
+    confirmation (only the run's explicit accept_quality_warnings) and
+    'freigegeben von' are theirs, never the person who released the previous
+    version. A conversion is not a content review: the previous
+    version's review state carries over instead of being stamped anew.
+    Commits on success."""
     from app.api.portal import _collection_for_job, release_portal_document
     from app.schemas.portal import PortalReleaseRequest
     from fastapi import HTTPException
@@ -1039,29 +1043,29 @@ def _release(db, run: ReingestRun, job: Job, previous: DocumentRelease | None) -
         digest = canonical_snapshot(db, job, collection)[1]
     except PublicationValidationError as exc:
         return False, _short(exc)
-    frozen = previous.payload if previous is not None and isinstance(previous.payload, dict) else {}
-    accept = bool(run.options.get('accept_quality_warnings')) or bool(frozen.get('quality_override'))
-    releasers: list[User] = []
-    for user_id in (previous.owner_id if previous is not None else None, run.created_by):
-        user = db.get(User, user_id) if user_id else None
-        if user is not None and user.is_active and all(user.id != known.id for known in releasers):
-            releasers.append(user)
-    if not releasers:
+    releaser = db.get(User, run.created_by) if run.created_by else None
+    if releaser is None or not releaser.is_active:
         return False, 'Keine berechtigte Person für die Freigabe'
+    accept = bool(run.options.get('accept_quality_warnings'))
+    previous_job = db.get(Job, previous.job_id) if previous is not None else None
+    review_state = (
+        (previous_job.review_due_at, previous_job.last_reviewed_at, previous_job.last_reviewed_by_id)
+        if previous_job is not None else None
+    )
     job_id = job.id
-    for index, user in enumerate(releasers):
-        try:
-            release_portal_document(job_id, PortalReleaseRequest(markdown_sha256=digest, accept_quality_warning=accept), db, user)
-            return True, None
-        except HTTPException as exc:
-            db.rollback()
-            if exc.status_code in (403, 404) and index < len(releasers) - 1:
-                continue
-            return False, _short(exc.detail)
-        except PublicationValidationError as exc:
-            db.rollback()
-            return False, _short(exc)
-    return False, None
+    try:
+        release_portal_document(job_id, PortalReleaseRequest(markdown_sha256=digest, accept_quality_warning=accept), db, releaser)
+    except HTTPException as exc:
+        db.rollback()
+        return False, _short(exc.detail)
+    except PublicationValidationError as exc:
+        db.rollback()
+        return False, _short(exc)
+    if review_state is not None:
+        released = db.get(Job, job_id)
+        released.review_due_at, released.last_reviewed_at, released.last_reviewed_by_id = review_state
+        db.commit()
+    return True, None
 
 
 def _keep_previous_state(db, job: Job, marker: dict, *, read_markdown: bool = True) -> None:

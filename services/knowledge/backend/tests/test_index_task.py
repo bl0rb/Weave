@@ -81,7 +81,7 @@ def _cleanup_tables():
 
 def _make_document(db, **overrides) -> Document:
     defaults = dict(
-        source_job_id=str(uuid.uuid4()),
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
         content_sha256='a' * 64,
         engine='paddleocr',
         frontmatter={},
@@ -256,7 +256,7 @@ def test_index_document_supersedes_previous_version_in_same_transaction():
     db = TestingSessionLocal()
     try:
         v1 = _make_document(
-            db, source_job_id='job-v1', frontmatter=SAMPLE_FRONTMATTER,
+            db, source_job_id='job-v1', lineage_id='lineage-1', frontmatter=SAMPLE_FRONTMATTER,
             status=DocumentStatus.INDEXED, chunk_count=2, indexed_at=datetime.now(timezone.utc),
         )
         db.add(Chunk(document_id=v1.id, chunk_index=0, text='old chunk 0', heading_path=[], char_count=11, meta={}))
@@ -264,7 +264,8 @@ def test_index_document_supersedes_previous_version_in_same_transaction():
         db.commit()
 
         v2 = _make_document(
-            db, source_job_id='job-v2', previous_job_id='job-v1', frontmatter=SAMPLE_FRONTMATTER,
+            db, source_job_id='job-v2', previous_job_id='job-v1', lineage_id='lineage-1', document_version=2,
+            frontmatter=SAMPLE_FRONTMATTER,
         )
         v1_id, v2_id = v1.id, v2.id
     finally:
@@ -306,20 +307,21 @@ def test_index_document_never_supersedes_a_previous_version_in_another_space():
     db = TestingSessionLocal()
     try:
         previous = _make_document(
-            db, source_job_id='job-s2', collection_slug='space-two', frontmatter=SAMPLE_FRONTMATTER,
+            db, source_job_id='job-s2', lineage_id='lineage-s', collection_slug='space-two',
+            frontmatter={**SAMPLE_FRONTMATTER, 'collection': 'space-two'},
             status=DocumentStatus.INDEXED, chunk_count=1, indexed_at=datetime.now(timezone.utc),
         )
         db.add(Chunk(document_id=previous.id, chunk_index=0, text='s2 chunk', heading_path=[], char_count=8, meta={}))
         db.commit()
         current = _make_document(
-            db, source_job_id='job-s1', previous_job_id='job-s2', collection_slug='space-one',
-            frontmatter=SAMPLE_FRONTMATTER,
+            db, source_job_id='job-s1', previous_job_id='job-s2', lineage_id='lineage-s', document_version=2,
+            collection_slug='space-one', frontmatter={**SAMPLE_FRONTMATTER, 'collection': 'space-one'},
         )
         previous_id, current_id = previous.id, current.id
     finally:
         db.close()
 
-    markdown = _sample_markdown(SAMPLE_FRONTMATTER)
+    markdown = _sample_markdown({**SAMPLE_FRONTMATTER, 'collection': 'space-one'})
     with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown):
         index_document(str(current_id))
 
@@ -332,23 +334,111 @@ def test_index_document_never_supersedes_a_previous_version_in_another_space():
         db.close()
 
 
-def test_index_document_with_unknown_previous_job_id_is_a_noop_for_supersede():
+def test_index_document_supersedes_by_lineage_across_a_gap_in_the_received_chain():
+    """v2 was never released to this service (withdrawn or never
+    approved), so v3's previous_job_id resolves to nothing here. The lineage
+    identity still retires v1 -- before, both stayed searchable."""
     db = TestingSessionLocal()
     try:
-        document = _make_document(
-            db, source_job_id='job-v2', previous_job_id='no-such-job', frontmatter=SAMPLE_FRONTMATTER,
+        v1 = _make_document(
+            db, source_job_id='job-v1', lineage_id='lineage-gap', frontmatter=SAMPLE_FRONTMATTER,
+            status=DocumentStatus.INDEXED, chunk_count=1, indexed_at=datetime.now(timezone.utc),
         )
+        db.add(Chunk(document_id=v1.id, chunk_index=0, text='v1', heading_path=[], char_count=2, meta={}))
+        db.commit()
+        v3 = _make_document(
+            db, source_job_id='job-v3', previous_job_id='no-such-job', lineage_id='lineage-gap',
+            document_version=3, frontmatter=SAMPLE_FRONTMATTER,
+        )
+        v1_id, v3_id = v1.id, v3.id
     finally:
         db.close()
 
     markdown = _sample_markdown(SAMPLE_FRONTMATTER)
     with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown):
-        index_document(str(document.id))  # must not raise
+        index_document(str(v3_id))
 
     db = TestingSessionLocal()
     try:
-        refreshed = db.get(Document, document.id)
-        assert refreshed.status == DocumentStatus.INDEXED
+        assert db.get(Document, v3_id).status == DocumentStatus.INDEXED
+        assert db.get(Document, v1_id).status == DocumentStatus.SUPERSEDED
+        assert db.query(Chunk).filter_by(document_id=v1_id).count() == 0
+    finally:
+        db.close()
+
+
+def test_late_older_version_never_becomes_live_next_to_a_newer_one():
+    """Out-of-order delivery: v2 is already live when v1's index task runs.
+    v1 is retired without fetching; exactly one version stays searchable."""
+    db = TestingSessionLocal()
+    try:
+        v2 = _make_document(
+            db, source_job_id='job-v2', lineage_id='lineage-late', document_version=2,
+            frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.INDEXED, chunk_count=1,
+            indexed_at=datetime.now(timezone.utc),
+        )
+        v1 = _make_document(db, source_job_id='job-v1', lineage_id='lineage-late', frontmatter=SAMPLE_FRONTMATTER)
+        v1_id, v2_id = v1.id, v2.id
+    finally:
+        db.close()
+
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown') as mock_fetch:
+        index_document(str(v1_id))
+    mock_fetch.assert_not_called()
+
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Document, v1_id).status == DocumentStatus.SUPERSEDED
+        assert db.get(Document, v2_id).status == DocumentStatus.INDEXED
+    finally:
+        db.close()
+
+
+def test_worker_refuses_a_blocked_document_even_with_reindex():
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(db, frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.BLOCKED)
+    finally:
+        db.close()
+
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown') as mock_fetch:
+        index_document(str(document.id), reindex=True)
+    mock_fetch.assert_not_called()
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Document, document.id).status == DocumentStatus.BLOCKED
+    finally:
+        db.close()
+
+
+def test_snapshot_metadata_wins_and_a_foreign_space_is_refused():
+    """team/department/tags come from the hash-checked snapshot;
+    a snapshot naming another knowledge space than the event is refused."""
+    db = TestingSessionLocal()
+    try:
+        matching = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, team='Fremd', department='Fremd', tags=['fremd'],
+        )
+        foreign = _make_document(db, frontmatter=SAMPLE_FRONTMATTER, collection_slug='space-one')
+    finally:
+        db.close()
+
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown',
+               return_value=_sample_markdown(SAMPLE_FRONTMATTER)):
+        index_document(str(matching.id))
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown',
+               return_value=_sample_markdown({**SAMPLE_FRONTMATTER, 'collection': 'space-two'})):
+        index_document(str(foreign.id))
+
+    db = TestingSessionLocal()
+    try:
+        indexed = db.get(Document, matching.id)
+        assert indexed.status == DocumentStatus.INDEXED
+        assert (indexed.team, indexed.department, indexed.tags) == ('Kundenservice', 'Support', ['important'])
+        refused = db.get(Document, foreign.id)
+        assert refused.status == DocumentStatus.FAILED
+        assert refused.collection_slug == 'space-one'
+        assert db.query(Chunk).filter_by(document_id=foreign.id).count() == 0
     finally:
         db.close()
 
@@ -357,14 +447,15 @@ def test_failed_release_fetch_leaves_previous_version_active():
     db = TestingSessionLocal()
     try:
         previous = _make_document(
-            db, source_job_id=str(uuid.uuid4()), status=DocumentStatus.INDEXED, chunk_count=1,
-            indexed_at=datetime.now(timezone.utc),
+            db, source_job_id=str(uuid.uuid4()), lineage_id='lineage-fail', status=DocumentStatus.INDEXED,
+            chunk_count=1, indexed_at=datetime.now(timezone.utc),
         )
         db.add(Chunk(
             document_id=previous.id, chunk_index=0, text='previous', heading_path=[], char_count=8, meta={},
         ))
         current = _make_document(
             db, source_job_id=str(uuid.uuid4()), previous_job_id=previous.source_job_id,
+            lineage_id='lineage-fail', document_version=2,
         )
         previous_id, current_id = previous.id, current.id
         db.commit()
@@ -399,12 +490,10 @@ def test_index_document_never_fetches_the_stored_markdown_url_uses_job_id(monkey
     (see app/models/models.py's docstring) -- even if it somehow ended up
     containing a foreign host or a path-traversal segment (e.g. a
     pre-FINDING-2 event, or any future bug upstream), index_document must
-    still only ever fetch the URL THIS service builds from the document's
-    own source_job_id (see app/services/ingest_client.py's
-    fetch_markdown/build_markdown_url), never the stored markdown_url value
-    itself. Unlike the old SSRF-guard test this replaces, this one mocks
-    httpx.get directly (not fetch_markdown) so it actually observes which
-    URL gets requested."""
+    still only ever fetch the URL THIS service builds itself (see
+    app/services/ingest_client.py's build_released_markdown_url), never the
+    stored markdown_url value. This mocks httpx.get directly so it observes
+    which URL gets requested."""
     monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
     job_id = str(uuid.uuid4())
     markdown = _sample_markdown(SAMPLE_FRONTMATTER)
@@ -444,7 +533,7 @@ def test_index_document_legacy_without_release_metadata_is_a_noop(monkeypatch):
     db = TestingSessionLocal()
     try:
         document = Document(
-            source_job_id=str(uuid.uuid4()), content_sha256='a' * 64, engine='paddleocr',
+            source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()), content_sha256='a' * 64, engine='paddleocr',
             frontmatter={}, tags=[], processed_at=datetime.now(timezone.utc),
             status=DocumentStatus.INDEXED,
         )
@@ -687,6 +776,42 @@ def test_transient_embedding_error_reenqueues_with_backoff_and_bumps_embedding_a
         db.close()
 
 
+def test_unloaded_control_plane_retries_instead_of_indexing_with_env_defaults(monkeypatch):
+    """A cold worker whose control-plane fetch fails must not
+    embed with (and label chunks as) the environment's fake model."""
+    import httpx
+
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'https://ingest.local')
+    monkeypatch.setattr(settings, 'weave_ingest_api_token', 'svc')
+    monkeypatch.setattr(embeddings_module, '_control_plane_loaded', False)
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(db, frontmatter=SAMPLE_FRONTMATTER)
+    finally:
+        db.close()
+
+    with (
+        patch(
+            'app.workers.tasks.ingest_client.fetch_released_markdown',
+            return_value=_sample_markdown(SAMPLE_FRONTMATTER),
+        ),
+        patch('app.services.embeddings.httpx.get', side_effect=httpx.ConnectError('down')),
+        patch.object(tasks_module.celery_app, 'send_task') as mock_send_task,
+    ):
+        index_document(str(document.id))
+
+    mock_send_task.assert_called_once()
+    assert mock_send_task.call_args.kwargs['countdown'] == tasks_module._EMBEDDING_BACKOFF_SECONDS[0]
+    db = TestingSessionLocal()
+    try:
+        refreshed = db.get(Document, document.id)
+        assert refreshed.status == DocumentStatus.PENDING
+        assert refreshed.embedding_attempts == 1
+        assert db.query(Chunk).filter_by(document_id=document.id).count() == 0
+    finally:
+        db.close()
+
+
 def test_transient_embedding_error_exhausts_retries_and_marks_failed():
     db = TestingSessionLocal()
     try:
@@ -849,10 +974,11 @@ def test_successful_index_marks_the_collection_memory_for_a_rebuild(monkeypatch)
     monkeypatch.setattr(settings, 'knowledge_memory_mode', 'extractive')
     db = TestingSessionLocal()
     try:
-        document = _make_document(db, frontmatter=SAMPLE_FRONTMATTER, collection_slug='handbuecher')
+        frontmatter = {**SAMPLE_FRONTMATTER, 'collection': 'handbuecher'}
+        document = _make_document(db, frontmatter=frontmatter, collection_slug='handbuecher')
     finally:
         db.close()
-    with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=_sample_markdown(SAMPLE_FRONTMATTER)):
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=_sample_markdown(frontmatter)):
         index_document(str(document.id))
     db = TestingSessionLocal()
     try:

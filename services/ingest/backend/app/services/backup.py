@@ -1,6 +1,7 @@
 """Disaster-recovery export/import engine for all of Ingest's persisted data.
 
-Produces and consumes a single `.weave-backup.tar.gz` archive: every table
+Produces and consumes a single `.weave-backup` archive (format 2, see
+"Archive format" below): every table
 in `app.models.models.Base.metadata` except a short, named exclusion list of
 transient state (see `EXCLUDED_TABLES`), every `*_encrypted` column
 re-encrypted under a passphrase-derived key instead of the server's own
@@ -49,27 +50,56 @@ superuser rights on Postgres and cannot be toggled mid-transaction on
 SQLite), self-referential columns are nulled on first insert and fixed up
 with a second UPDATE pass once every row of that table exists -- see
 `_self_referential_columns`.
+
+Archive format 2 (hard cut, format 1
+`.weave-backup.tar.gz` archives are refused, never rewritten or deleted):
+the whole archive is encrypted and authenticated. A short clear prefix --
+magic `WEAVEBK2`, a 4-byte big-endian length and a JSON header with the
+fixed parameters, the random salt and nonce prefix and a key check value --
+is followed by the STREAM construction over AES-256-GCM (`cryptography`'s
+AESGCM): the plaintext is cut into 1 MiB segments, each sealed with nonce
+= nonce prefix (7 bytes) || segment counter (4 bytes) || final flag (1
+byte) and the whole prefix as associated data, so reordering, dropping,
+truncating, appending or editing anything -- header included -- fails
+authentication. Keys come from PBKDF2-HMAC-SHA256 (600,000 iterations,
+fixed) over the passphrase, split by HKDF into the archive key, the key
+check value and the Fernet key of the secret columns. The plaintext is an
+uncompressed tar: manifest.json first, gzip-compressed table JSONL members,
+raw blob/object members. A restore first decrypts and authenticates the
+WHOLE archive into a private temp file (`decrypt_archive`) and only then
+touches the database, reading that seekable plain tar with direct member
+access (no repeated decompression).
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
+import gzip
+import hmac
 import io
 import json
 import logging
 import os
+import struct
 import tarfile
 import tempfile
+import threading
 import uuid
+import zlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from collections.abc import Iterator
-from typing import Callable
+from typing import BinaryIO, Callable
 
+from cryptography.exceptions import InvalidTag
 from cryptography.fernet import Fernet, InvalidToken
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from sqlalchemy import DateTime, LargeBinary, Table, delete, func, select, text
+from sqlalchemy import DateTime, LargeBinary, Table, and_, delete, func, select, text, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -77,7 +107,6 @@ from app.api.deps import aware_utc
 from app.core.config import settings
 from app.models.models import (
     Base,
-    BackupRun,
     BotGrant,
     BotRole,
     Collection,
@@ -91,21 +120,59 @@ from app.models.models import (
     User,
     UserRole,
 )
-from app.services import object_store, security
+from app.services import document_freshness, object_store, security
 from app.services.collection_access import backfill_legacy_grants
 from app.services.import_syncs import backfill_import_syncs
 from app.workers import publication_tasks
 
 logger = logging.getLogger(__name__)
 
-FORMAT_VERSION = 1
-PBKDF2_ITERATIONS = 200_000
-# Encrypted (never stored in plaintext, never logged) and compared byte-for-
-# byte against the decrypted `manifest.passphrase_check` value -- the only
-# purpose of this constant is that comparison, its content is not meaningful.
-PASSPHRASE_CHECK_PLAINTEXT = b'weave-ingest-disaster-recovery-passphrase-check-v1'
+FORMAT_VERSION = 2
+ARCHIVE_SUFFIX = '.weave-backup'
+# Fixed parameters of format 2 (see the module docstring). An archive whose
+# header names anything else is refused -- they are never read as settings.
+_MAGIC = b'WEAVEBK2'
+_CIPHER = 'aes-256-gcm-stream'
+_SEGMENT_BYTES = 1024 * 1024
+_TAG_BYTES = 16
+_KDF_ALGORITHM = 'pbkdf2-hmac-sha256'
+PBKDF2_ITERATIONS = 600_000
+_SALT_BYTES = 16
+_NONCE_PREFIX_BYTES = 7
+_KEY_CHECK_BYTES = 32
+_MAX_HEADER_BYTES = 4096
+_MAX_SEGMENTS = 2**32  # the 4-byte segment counter of the nonce
+# Same minimum as BackupExportRequest (app/schemas/backup.py) and the UI.
+MIN_PASSPHRASE_LENGTH = 12
+
+# Fixed advisory-lock keys (PostgreSQL). _IMPORT_LOCK_KEY: transaction lock
+# of a running restore, whoever started it (API on any pod, CLI).
+# RUN_HOLDER_LOCK_KEY: session lock held by the process executing the one
+# active backup run, see "Run liveness" below.
+_IMPORT_LOCK_KEY = 7302000103
+RUN_HOLDER_LOCK_KEY = 7302000102
+
+_V1_DETAIL = (
+    'Das Archiv hat nicht das Sicherungsformat 2. Archive im alten Format (.weave-backup.tar.gz) werden '
+    'nicht mehr eingespielt; sie lassen sich nur mit dem vorherigen Release wiederherstellen (siehe '
+    'docs/betrieb.md, Abschnitt Sicherung und Wiederherstellung).'
+)
+_TAMPERED_DETAIL = (
+    'Das Archiv ist beschädigt oder wurde verändert und wird nicht eingespielt. Es wurden keine Daten geändert.'
+)
 
 _ROW_BATCH_SIZE = 500
+
+# Reading budgets. They still apply after authentication (an
+# archive is only as trustworthy as whoever knew its passphrase), and members
+# are read whole: the member count, the manifest, every single member and
+# every (decompressed) JSONL line are capped; object metadata from the archive is checked before it drives
+# a loop (chunk_bytes 0 never ended rechunk).
+_MAX_ARCHIVE_MEMBERS = 200_000
+_MAX_MANIFEST_BYTES = 1024 * 1024
+# Above any object chunk or blob (mail originals are capped by the upload limit).
+_MAX_MEMBER_BYTES = 256 * 1024 * 1024
+_MIN_CHUNK_BYTES = 64 * 1024  # object_store never writes smaller chunks
 
 
 class BackupError(Exception):
@@ -126,6 +193,10 @@ class WrongPassphraseError(BackupError):
 
 
 class IncompatibleArchiveError(BackupError):
+    pass
+
+
+class ArchiveTooLargeError(BackupError):
     pass
 
 
@@ -204,25 +275,301 @@ def backups_dir() -> Path:
     return settings.backup_dir
 
 
-# --- Passphrase-derived encryption ---------------------------------------
+# --- Archive encryption (format 2) -----------------------------------------
 
-def _derive_export_fernet_key(passphrase: str, salt: bytes) -> bytes:
-    key_material = PBKDF2HMAC(
+@dataclass(frozen=True)
+class _ArchiveKeys:
+    archive: bytes
+    check: bytes
+    secret_columns: Fernet
+
+
+def _derive_keys(passphrase: str, salt: bytes) -> _ArchiveKeys:
+    master = PBKDF2HMAC(
         algorithm=hashes.SHA256(), length=32, salt=salt, iterations=PBKDF2_ITERATIONS,
     ).derive(passphrase.encode('utf-8'))
-    return base64.urlsafe_b64encode(key_material)
+
+    def expand(info: bytes) -> bytes:
+        return HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=info).derive(master)
+
+    return _ArchiveKeys(
+        archive=expand(b'weave-backup-v2 archive'),
+        check=expand(b'weave-backup-v2 key check'),
+        secret_columns=Fernet(base64.urlsafe_b64encode(expand(b'weave-backup-v2 secret columns'))),
+    )
+
+
+def _segment_nonce(nonce_prefix: bytes, counter: int, final: bool) -> bytes:
+    return nonce_prefix + struct.pack('>IB', counter, 1 if final else 0)
+
+
+class _ArchiveEncryptor:
+    """STREAM over AES-256-GCM (module docstring). `prefix` goes first;
+    update() returns the sealed segments that are complete, finalize() the
+    final segment. A segment is only sealed once more data follows it, so
+    the final one -- possibly full-size, possibly empty -- carries the flag."""
+
+    def __init__(self, passphrase: str) -> None:
+        salt = os.urandom(_SALT_BYTES)
+        self._nonce_prefix = os.urandom(_NONCE_PREFIX_BYTES)
+        self.keys = _derive_keys(passphrase, salt)
+        header = {
+            'format_version': FORMAT_VERSION,
+            'cipher': _CIPHER,
+            'chunk_bytes': _SEGMENT_BYTES,
+            'kdf': {
+                'algorithm': _KDF_ALGORITHM,
+                'iterations': PBKDF2_ITERATIONS,
+                'salt': base64.b64encode(salt).decode('ascii'),
+            },
+            'nonce_prefix': base64.b64encode(self._nonce_prefix).decode('ascii'),
+            'key_check': base64.b64encode(self.keys.check).decode('ascii'),
+        }
+        header_bytes = json.dumps(header, separators=(',', ':')).encode('utf-8')
+        self.prefix = _MAGIC + struct.pack('>I', len(header_bytes)) + header_bytes
+        self._aead = AESGCM(self.keys.archive)
+        self._counter = 0
+        self._buffer = bytearray()
+
+    def _seal(self, data: bytes, final: bool) -> bytes:
+        if self._counter >= _MAX_SEGMENTS:
+            raise BackupError('Das Archiv ist zu groß.')
+        nonce = _segment_nonce(self._nonce_prefix, self._counter, final)
+        self._counter += 1
+        return self._aead.encrypt(nonce, data, self.prefix)
+
+    def update(self, data: bytes) -> bytes:
+        self._buffer += data
+        out = bytearray()
+        while len(self._buffer) > _SEGMENT_BYTES:
+            out += self._seal(bytes(self._buffer[:_SEGMENT_BYTES]), False)
+            del self._buffer[:_SEGMENT_BYTES]
+        return bytes(out)
+
+    def finalize(self) -> bytes:
+        sealed = self._seal(bytes(self._buffer), True)
+        self._buffer.clear()
+        return sealed
+
+
+def _read_exact(source: BinaryIO, size: int) -> bytes:
+    """Up to `size` bytes; fewer only at the end of the stream."""
+    parts = []
+    remaining = size
+    while remaining:
+        piece = source.read(remaining)
+        if not piece:
+            break
+        parts.append(piece)
+        remaining -= len(piece)
+    return b''.join(parts)
+
+
+class _CappedReader:
+    """Counts what is read; ArchiveTooLargeError above `limit` bytes."""
+
+    def __init__(self, source: BinaryIO, limit: int | None) -> None:
+        self._source = source
+        self._limit = limit
+        self.bytes_read = 0
+
+    def read(self, size: int) -> bytes:
+        data = self._source.read(size)
+        self.bytes_read += len(data)
+        if self._limit is not None and self.bytes_read > self._limit:
+            raise ArchiveTooLargeError('Das Archiv ist zu groß.')
+        return data
+
+
+def _b64_field(value, size: int) -> bytes:
+    if not isinstance(value, str):
+        raise ValueError(value)
+    raw = base64.b64decode(value.encode('ascii'), validate=True)
+    if len(raw) != size:
+        raise ValueError(value)
+    return raw
+
+
+def _read_prefix(source: BinaryIO, passphrase: str) -> tuple[bytes, _ArchiveKeys, bytes]:
+    """Read and check the clear prefix; the passphrase is checked against
+    its key check value. Returns (prefix bytes, keys, nonce prefix). The
+    prefix is authenticated later, as associated data of every segment."""
+    if _read_exact(source, len(_MAGIC)) != _MAGIC:
+        raise IncompatibleArchiveError(_V1_DETAIL)
+    raw_length = _read_exact(source, 4)
+    if len(raw_length) != 4:
+        raise IncompatibleArchiveError(_TAMPERED_DETAIL)
+    (length,) = struct.unpack('>I', raw_length)
+    if not 0 < length <= _MAX_HEADER_BYTES:
+        raise IncompatibleArchiveError(_TAMPERED_DETAIL)
+    header_bytes = _read_exact(source, length)
+    if len(header_bytes) != length:
+        raise IncompatibleArchiveError(_TAMPERED_DETAIL)
+    try:
+        header = json.loads(header_bytes.decode('utf-8'))
+        kdf = header['kdf']
+        if not (
+            isinstance(header, dict)
+            and set(header) == {'format_version', 'cipher', 'chunk_bytes', 'kdf', 'nonce_prefix', 'key_check'}
+            and header['format_version'] == FORMAT_VERSION and not isinstance(header['format_version'], bool)
+            and header['cipher'] == _CIPHER
+            and header['chunk_bytes'] == _SEGMENT_BYTES and not isinstance(header['chunk_bytes'], bool)
+            and isinstance(kdf, dict) and set(kdf) == {'algorithm', 'iterations', 'salt'}
+            and kdf['algorithm'] == _KDF_ALGORITHM
+            and kdf['iterations'] == PBKDF2_ITERATIONS and not isinstance(kdf['iterations'], bool)
+        ):
+            raise ValueError('parameters')
+        salt = _b64_field(kdf['salt'], _SALT_BYTES)
+        nonce_prefix = _b64_field(header['nonce_prefix'], _NONCE_PREFIX_BYTES)
+        key_check = _b64_field(header['key_check'], _KEY_CHECK_BYTES)
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError, binascii.Error) as exc:
+        raise IncompatibleArchiveError(
+            'Das Archiv hat einen ungültigen Kopf oder nicht unterstützte Verschlüsselungsparameter.'
+        ) from exc
+    keys = _derive_keys(passphrase, salt)
+    if not hmac.compare_digest(keys.check, key_check):
+        raise WrongPassphraseError('Die Passphrase ist falsch.')
+    return _MAGIC + raw_length + header_bytes, keys, nonce_prefix
+
+
+@dataclass
+class VerifiedArchive:
+    """The plaintext tar of a fully authenticated archive, in a private
+    temp file under backups_dir()/incoming. `discard()` removes it; every
+    caller does so once it is done with it, success or not."""
+
+    path: Path
+    manifest: dict
+    secret_fernet: Fernet
+    source_bytes: int
+
+    def discard(self) -> None:
+        self.path.unlink(missing_ok=True)
+
+
+def incoming_dir() -> Path:
+    return backups_dir() / 'incoming'
+
+
+def clear_incoming() -> int:
+    """Delete every leftover file in incoming/: it is per-pod
+    scratch, and in a freshly started process no run can still use one."""
+    removed = 0
+    directory = incoming_dir()
+    if not directory.is_dir():
+        return 0
+    for entry in directory.iterdir():
+        if entry.is_file() or entry.is_symlink():
+            entry.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def decrypt_archive(source: BinaryIO, passphrase: str, *, max_bytes: int | None = None) -> VerifiedArchive:
+    """Decrypt and authenticate a whole format-2 archive from `source` into
+    a private (0600) temp file, BEFORE anything else looks at its content.
+    Wrong passphrase -> WrongPassphraseError; any other format, a changed,
+    reordered, truncated or extended archive -> IncompatibleArchiveError;
+    more than `max_bytes` of input -> ArchiveTooLargeError. The temp file is
+    removed on every failure."""
+    reader = _CappedReader(source, max_bytes)
+    prefix, keys, nonce_prefix = _read_prefix(reader, passphrase)
+    aead = AESGCM(keys.archive)
+    directory = incoming_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f'{uuid.uuid4()}.tar'
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            sealed_size = _SEGMENT_BYTES + _TAG_BYTES
+            counter = 0
+            current = _read_exact(reader, sealed_size)
+            while True:
+                following = _read_exact(reader, sealed_size) if len(current) == sealed_size else b''
+                final = not following
+                if len(current) < _TAG_BYTES or counter >= _MAX_SEGMENTS:
+                    raise IncompatibleArchiveError(_TAMPERED_DETAIL)
+                try:
+                    out.write(aead.decrypt(_segment_nonce(nonce_prefix, counter, final), current, prefix))
+                except InvalidTag as exc:
+                    raise IncompatibleArchiveError(_TAMPERED_DETAIL) from exc
+                counter += 1
+                if final:
+                    break
+                current = following
+            if reader.read(1):
+                raise IncompatibleArchiveError(_TAMPERED_DETAIL)
+        try:
+            with tarfile.open(path, 'r:') as tar:
+                manifest = _read_manifest(tar)
+        except tarfile.TarError as exc:
+            raise IncompatibleArchiveError('Das Archiv ist kein gültiges Sicherungsarchiv.') from exc
+        _validate_format(manifest)
+        return VerifiedArchive(path=path, manifest=manifest, secret_fernet=keys.secret_columns, source_bytes=reader.bytes_read)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+
+
+def open_archive(path: Path, passphrase: str) -> VerifiedArchive:
+    """decrypt_archive for an archive file (CLI, tests)."""
+    with Path(path).open('rb') as source:
+        return decrypt_archive(source, passphrase)
+
+
+def _read_member(tar: tarfile.TarFile, name: str, limit: int | None = None) -> bytes | None:
+    """A whole member, refused above `limit` (default _MAX_MEMBER_BYTES);
+    None for a non-file entry, KeyError when absent (like tar.extractfile)."""
+    member = tar.getmember(name)
+    if member.size > (_MAX_MEMBER_BYTES if limit is None else limit):
+        raise IncompatibleArchiveError(f'Der Archiveintrag {name} ist zu groß.')
+    extracted = tar.extractfile(member)
+    return extracted.read() if extracted is not None else None
+
+
+def _jsonl_rows(fileobj) -> Iterator[dict]:
+    while True:
+        try:
+            raw_line = fileobj.readline(_MAX_MEMBER_BYTES + 1)
+        except (OSError, EOFError, zlib.error) as exc:  # gzip member damaged
+            raise IncompatibleArchiveError('Das Archiv enthält eine beschädigte Tabelle.') from exc
+        if not raw_line:
+            return
+        if len(raw_line) > _MAX_MEMBER_BYTES:
+            raise IncompatibleArchiveError('Das Archiv enthält eine zu große Tabellenzeile.')
+        line = raw_line.strip()
+        if line:
+            yield json.loads(line)
+
+
+def _table_member(tar: tarfile.TarFile, table_name: str):
+    """The gzip-compressed JSONL of one table as a line-readable stream, or
+    None when the archive has none."""
+    try:
+        raw = tar.extractfile(f'tables/{table_name}.jsonl.gz')
+    except KeyError:
+        return None
+    return gzip.GzipFile(fileobj=raw, mode='rb') if raw is not None else None
 
 
 def _read_manifest(tar: tarfile.TarFile) -> dict:
+    # The first lookup reads every member header anyway; counted here so a
+    # flood of tiny members fails before it fills memory.
+    for count, _member in enumerate(tar, start=1):
+        if count > _MAX_ARCHIVE_MEMBERS:
+            raise IncompatibleArchiveError(f'Das Archiv enthält mehr als {_MAX_ARCHIVE_MEMBERS} Einträge.')
     try:
-        member = tar.extractfile('manifest.json')
+        data = _read_member(tar, 'manifest.json', _MAX_MANIFEST_BYTES)
     except KeyError:
-        member = None
-    if member is None:
+        data = None
+    if data is None:
         raise IncompatibleArchiveError(
             'Das Archiv enthält keine manifest.json und ist kein gültiges Sicherungsarchiv.'
         )
-    return json.loads(member.read().decode('utf-8'))
+    manifest = json.loads(data.decode('utf-8'))
+    if not isinstance(manifest, dict):
+        raise IncompatibleArchiveError('Die manifest.json des Archivs ist ungültig.')
+    return manifest
 
 
 def _validate_format(manifest: dict) -> None:
@@ -231,21 +578,6 @@ def _validate_format(manifest: dict) -> None:
             f'Nicht unterstützte Archivversion: {manifest.get("format_version")!r} '
             f'(erwartet: {FORMAT_VERSION}).'
         )
-
-
-def _validate_passphrase(manifest: dict, passphrase: str) -> Fernet:
-    kdf = manifest.get('kdf') or {}
-    salt_b64 = kdf.get('salt')
-    if not salt_b64 or manifest.get('encryption') != 'passphrase-fernet-v1':
-        raise IncompatibleArchiveError('Das Archiv hat ein unbekanntes Verschlüsselungsformat.')
-    fernet = Fernet(_derive_export_fernet_key(passphrase, base64.b64decode(salt_b64)))
-    try:
-        plaintext = fernet.decrypt(str(manifest.get('passphrase_check', '')).encode('utf-8'))
-    except InvalidToken as exc:
-        raise WrongPassphraseError('Die Passphrase ist falsch.') from exc
-    if plaintext != PASSPHRASE_CHECK_PLAINTEXT:
-        raise WrongPassphraseError('Die Passphrase ist falsch.')
-    return fernet
 
 
 def _current_alembic_revision(db: Session) -> str | None:
@@ -440,12 +772,26 @@ _OBJECT_PARTS_KEY = '$object_parts'
 def _iter_object_parts(tar: tarfile.TarFile, object_id: str, parts: int) -> Iterator[bytes]:
     for seq in range(parts):
         try:
-            extracted = tar.extractfile(f'objects/{object_id}/{seq}.bin')
+            data = _read_member(tar, f'objects/{object_id}/{seq}.bin')
         except KeyError as exc:
             raise IncompatibleArchiveError(
                 'Das Archiv ist unvollständig oder beschädigt (fehlender Objekt-Eintrag).'
             ) from exc
-        yield extracted.read() if extracted is not None else b''
+        yield data or b''
+
+
+def _check_object_metadata(row: dict, parts) -> None:
+    """stored_objects values from the archive drive rechunk and every later
+    chunked read: they must be integers in range."""
+    def bounded(value, low: int, high: int) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool) and low <= value <= high
+
+    if not (
+        bounded(row.get('chunk_bytes'), _MIN_CHUNK_BYTES, _MAX_MEMBER_BYTES)
+        and bounded(row.get('size_bytes'), 0, 2**63 - 1)
+        and (parts is None or bounded(parts, 0, _MAX_ARCHIVE_MEMBERS))
+    ):
+        raise IncompatibleArchiveError('Das Archiv ist beschädigt (ungültige Objekt-Metadaten).')
 
 
 def _restore_s3_object(tar: tarfile.TarFile, row: dict, parts: int | None) -> Iterator[bytes] | None:
@@ -526,12 +872,11 @@ def _decode_row(
                 row[column.name] = None
             elif isinstance(raw, dict) and '$blob' in raw:
                 try:
-                    extracted = tar.extractfile(raw['$blob'])
+                    row[column.name] = _read_member(tar, raw['$blob'])
                 except KeyError as exc:
                     raise IncompatibleArchiveError(
                         'Das Archiv ist unvollständig oder beschädigt (fehlender Blob-Eintrag).'
                     ) from exc
-                row[column.name] = extracted.read() if extracted is not None else None
             else:
                 row[column.name] = None
             continue
@@ -620,7 +965,7 @@ def _iter_export_backup(
     progress_cb: Callable[[str, int], None] | None = None,
     manifest_out: dict | None = None,
 ) -> Iterator[bytes]:
-    """Generate an encrypted archive of every included table, piece by
+    """Generate an encrypted, authenticated archive of every included table, piece by
     piece, from one consistent snapshot (see _begin_consistent_snapshot).
     Nothing is stored: the caller streams the pieces to an HTTP response or
     a file. `manifest_out`, if given, receives the manifest written into the
@@ -633,7 +978,8 @@ def _iter_export_backup(
     needs to be held in memory as one block. The one bounded exception is a
     large-blob column's bytes (`stored_object_chunks.data`, at most one
     object chunk; `mail_messages.raw_content`): one row's blob is held in
-    memory for the duration of writing its own archive entry.
+    memory for the duration of writing its own archive entry. The encryptor
+    holds at most one 1 MiB segment.
     """
     _begin_consistent_snapshot(db)
     from app.services.reingest import active_run as active_reingest_run
@@ -647,9 +993,8 @@ def _iter_export_backup(
     progress_cb = progress_cb or (lambda table, rows_done: None)
     tables = _exported_tables()
 
-    salt = os.urandom(16)
-    export_fernet = Fernet(_derive_export_fernet_key(passphrase, salt))
-    passphrase_check = export_fernet.encrypt(PASSPHRASE_CHECK_PLAINTEXT).decode('utf-8')
+    encryptor = _ArchiveEncryptor(passphrase)
+    export_fernet = encryptor.keys.secret_columns
 
     manifest = {
         'format_version': FORMAT_VERSION,
@@ -659,27 +1004,25 @@ def _iter_export_backup(
             'instance_name': settings.app_name,
         },
         'tables': {table.name: (db.scalar(select(func.count()).select_from(table)) or 0) for table in tables},
-        'encryption': 'passphrase-fernet-v1',
-        'kdf': {
-            'algorithm': 'pbkdf2-hmac-sha256',
-            'iterations': PBKDF2_ITERATIONS,
-            'salt': base64.b64encode(salt).decode('ascii'),
-        },
-        'passphrase_check': passphrase_check,
     }
     if manifest_out is not None:
         manifest_out.update(manifest)
 
     sink = _ChunkSink()
+
+    def sealed() -> bytes:
+        return encryptor.update(sink.take())
+
+    yield encryptor.prefix
     with tempfile.TemporaryDirectory(prefix='weave-backup-export-') as stage_dir:
         stage = Path(stage_dir)
-        with tarfile.open(fileobj=sink, mode='w|gz') as tar:
+        with tarfile.open(fileobj=sink, mode='w|') as tar:
             _add_bytes(tar, 'manifest.json', json.dumps(manifest, indent=2).encode('utf-8'))
 
             for table in tables:
                 rows_done = 0
-                jsonl_path = stage / f'{table.name}.jsonl'
-                with jsonl_path.open('w', encoding='utf-8') as handle:
+                jsonl_path = stage / f'{table.name}.jsonl.gz'
+                with gzip.open(jsonl_path, 'wt', encoding='utf-8') as handle:
                     result = db.execute(select(table), execution_options={'yield_per': _ROW_BATCH_SIZE})
                     for mapping in result.mappings():
                         data = _encode_row(table, mapping, tar, export_fernet)
@@ -690,24 +1033,24 @@ def _iter_export_backup(
                             for part in object_store.s3_iter(mapping['storage_key'], mapping['chunk_bytes']):
                                 _add_bytes(tar, f"objects/{mapping['id']}/{parts}.bin", part)
                                 parts += 1
-                                if sink.size >= _STREAM_CHUNK_BYTES:
-                                    yield sink.take()
+                                if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
+                                    yield piece
                             data[_OBJECT_PARTS_KEY] = parts
                         handle.write(json.dumps(data, ensure_ascii=False))
                         handle.write('\n')
                         rows_done += 1
                         if rows_done % _ROW_BATCH_SIZE == 0:
                             progress_cb(table.name, rows_done)
-                        if sink.size >= _STREAM_CHUNK_BYTES:
-                            yield sink.take()
-                tar.add(str(jsonl_path), arcname=f'tables/{table.name}.jsonl')
+                        if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
+                            yield piece
+                tar.add(str(jsonl_path), arcname=f'tables/{table.name}.jsonl.gz')
                 jsonl_path.unlink(missing_ok=True)
                 progress_cb(table.name, rows_done)
-                if sink.size >= _STREAM_CHUNK_BYTES:
-                    yield sink.take()
-    # Closing the tar above flushed the last blocks and the gzip trailer.
-    if sink.size:
-        yield sink.take()
+                if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
+                    yield piece
+    # Closing the tar above flushed its last blocks; the final segment
+    # seals the rest (always present, possibly empty).
+    yield sealed() + encryptor.finalize()
 
 
 def export_backup(
@@ -732,14 +1075,11 @@ def export_backup(
 # --- Inspect (validate without importing) ------------------------------------
 
 def inspect_backup(path: Path, passphrase: str) -> dict:
-    """Validate an archive's format and passphrase WITHOUT importing
-    anything -- the fast-fail check the API runs synchronously before it
-    even starts a background import run."""
-    with tarfile.open(path, 'r:gz') as tar:
-        manifest = _read_manifest(tar)
-        _validate_format(manifest)
-        _validate_passphrase(manifest, passphrase)
-    return manifest
+    """Decrypt and authenticate an archive file WITHOUT importing anything
+    and return its manifest; the temp plaintext is removed again."""
+    archive = open_archive(path, passphrase)
+    archive.discard()
+    return archive.manifest
 
 
 # --- Admin identity policy ---------------------------------------------------
@@ -772,29 +1112,39 @@ def _reset_running_import_runs(db: Session) -> None:
     )
 
 
-def _restamp_backup_run_creators(db: Session, orphaned_creators: dict[str, str], final_admin_id: str) -> None:
-    """Re-point `backup_runs.created_by` for every HISTORICAL run (not the
-    one currently executing, which is not written until after this returns
-    -- see this module's API/CLI callers) whose original creator id did not
-    survive the users-table wipe-and-reinsert this import just performed.
-
-    `backup_runs` is excluded from every export/import cycle (see
-    `EXCLUDED_TABLES`), so its rows are never themselves deleted or
-    reinserted here -- but its `created_by` FK (`ondelete='SET NULL'`)
-    still gets nulled by the database the moment step 1 deletes the `users`
-    row it pointed at, for every prior run, not just the run this import is
-    part of. Left alone, that would silently erase the audit trail of who
-    performed every earlier export/import on this target across a routine
-    re-import (a repeat DR drill, a rollback). Re-pointing every such
-    orphaned row to the importing admin's own post-import id keeps that
-    history attributable instead of quietly turning to NULL.
-    """
-    table = BackupRun.__table__
-    surviving_ids = {row[0] for row in db.execute(select(User.__table__.c.id))}
-    for run_id, original_creator_id in orphaned_creators.items():
-        if original_creator_id in surviving_ids:
-            continue  # untouched by the cascade -- still points at a real row
-        db.execute(table.update().where(table.c.id == run_id).values(created_by=final_admin_id))
+def _backfill_legacy_job_lineage(db: Session) -> None:
+    """Archive from before 0068_job_lineage: same derivation as that
+    migration (lineage = first version of the previous_job_id chain), and the
+    same refusal of an ambiguous chain -- a cycle or one version held by
+    several jobs of a lineage -- instead of guessing a head."""
+    rows = db.execute(select(Job.id, Job.previous_job_id, Job.document_version)).all()
+    children: dict[str, list[str]] = {}
+    roots = []
+    for job_id, previous_job_id, _version in rows:
+        if previous_job_id is None:
+            roots.append(job_id)
+        else:
+            children.setdefault(previous_job_id, []).append(job_id)
+    lineage: dict[str, str] = {}
+    for root in roots:
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            lineage[current] = root
+            stack.extend(children.get(current, ()))
+    versions: dict[tuple[str, int], int] = {}
+    for job_id, _previous, version in rows:
+        if job_id in lineage:
+            versions[(lineage[job_id], version)] = versions.get((lineage[job_id], version), 0) + 1
+    if len(lineage) != len(rows) or any(count > 1 for count in versions.values()):
+        raise IncompatibleArchiveError(
+            'Die Versionsketten der Dokumente im Archiv sind nicht eindeutig (Zyklus oder doppelte '
+            'Versionsnummer in einer Kette). Bitte die Ketten in der Quellinstallation korrigieren '
+            '(docs/betrieb.md Abschnitt 6.3) und erneut sichern.'
+        )
+    for job_id, root in lineage.items():
+        if job_id != root:
+            db.execute(update(Job).where(Job.id == job_id).values(lineage_id=root))
 
 
 def requeue_releases_for_index_rebuild(db: Session) -> int:
@@ -828,7 +1178,10 @@ def requeue_releases_for_index_rebuild(db: Session) -> int:
     releases = DocumentRelease.__table__
     db.execute(releases.update().values(lease_token=None, lease_until=None))
     withdrawn_job_ids = select(KnowledgeWithdrawal.job_id)
-    eligible = releases.c.job_id.not_in(withdrawn_job_ids)
+    # Only the version Knowledge should serve: a release whose lineage has a
+    # newer release is superseded and never delivered again.
+    superseded_job_ids = select(Job.id).where(document_freshness.newer_release_exists())
+    eligible = and_(releases.c.job_id.not_in(withdrawn_job_ids), releases.c.job_id.not_in(superseded_job_ids))
 
     collection_slugs: set[str] = set()
     for (payload,) in db.execute(select(releases.c.payload).where(eligible)):
@@ -886,7 +1239,11 @@ def requeue_collection_releases_for_reindex(db: Session, collection_id: str) -> 
     releases = db.scalars(
         select(DocumentRelease)
         .join(Job, Job.id == DocumentRelease.job_id)
-        .where(collection_id_expr == collection_id, DocumentRelease.job_id.not_in(withdrawn_job_ids))
+        .where(
+            collection_id_expr == collection_id,
+            DocumentRelease.job_id.not_in(withdrawn_job_ids),
+            ~document_freshness.newer_release_exists(),
+        )
     ).all()
     now = datetime.now(timezone.utc)
     for release in releases:
@@ -914,47 +1271,60 @@ def requeue_collection_releases_for_reindex(db: Session, collection_id: str) -> 
 def import_backup(
     db: Session,
     *,
-    path: Path,
-    passphrase: str,
+    archive: VerifiedArchive,
     importing_admin_id: str,
     force: bool = False,
     progress_cb: Callable[[str, int], None] | None = None,
 ) -> dict:
-    """See _import_backup. Holds object_store.s3_deletion_lock (shared) while
-    it uploads restored objects, whose rows stay uncommitted until the
-    caller commits, so `storage sweep` cannot take them for orphans."""
+    """Restore an authenticated archive (decrypt_archive) onto `db` in ONE
+    transaction and commit it; any failure rolls everything back, so a
+    failed restore leaves the target exactly as it was. The commit happens
+    while object_store.s3_deletion_lock (shared) is still held: restored S3
+    objects belong to rows that are not committed yet, and `storage sweep`
+    must not take them for orphans until they are. The caller
+    still discards `archive`."""
     with object_store.s3_deletion_lock(db, shared=True):
-        return _import_backup(
-            db, path=path, passphrase=passphrase, importing_admin_id=importing_admin_id,
-            force=force, progress_cb=progress_cb,
-        )
+        try:
+            report = _import_backup(
+                db, archive=archive, importing_admin_id=importing_admin_id, force=force, progress_cb=progress_cb,
+            )
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+    return report
+
+
+def _lock_import(db: Session) -> None:
+    """At most one restore at a time, whoever runs it (API on any pod, CLI):
+    a transaction-level advisory lock, released by the commit/rollback."""
+    if db.get_bind().dialect.name != 'postgresql':
+        return  # SQLite (tests, local development): one writer anyway
+    if not db.scalar(text('SELECT pg_try_advisory_xact_lock(:key)'), {'key': _IMPORT_LOCK_KEY}):
+        raise BackupError('Es läuft bereits eine Wiederherstellung.')
 
 
 def _import_backup(
     db: Session,
     *,
-    path: Path,
-    passphrase: str,
+    archive: VerifiedArchive,
     importing_admin_id: str,
     force: bool = False,
     progress_cb: Callable[[str, int], None] | None = None,
 ) -> dict:
-    """Validate, then restore, `path` onto `db`. See this module's docstring
-    for the admin-identity and session-invalidation rules, and
+    """Restore `archive` onto `db`. See this module's docstring for the
+    admin-identity and session-invalidation rules, and
     `_requeue_releases_for_index_rebuild` for the index-rebuild step.
-
-    Everything from "wipe" onward runs inside the caller's transaction --
-    the caller (API background thread / CLI) is expected to call
-    `db.commit()` only after this returns successfully, and to roll back on
-    any raised `BackupError`, so a failed import never leaves the target
-    half-wiped.
+    Everything runs inside the caller's transaction (import_backup).
     """
     progress_cb = progress_cb or (lambda table, rows_done: None)
+    _lock_import(db)
 
-    with tarfile.open(path, 'r:gz') as tar:
+    # A plain, seekable tar: every member is read directly at its offset.
+    with tarfile.open(archive.path, 'r:') as tar:
         manifest = _read_manifest(tar)
         _validate_format(manifest)
-        archive_fernet = _validate_passphrase(manifest, passphrase)
+        archive_fernet = archive.secret_fernet
 
         target_revision = _current_alembic_revision(db)
         _check_alembic_compatible(manifest.get('source', {}).get('alembic_revision'), target_revision)
@@ -1008,18 +1378,6 @@ def _import_backup(
                     'wurde übersprungen.'
                 )
 
-        # Snapshot pre-wipe backup_runs creator ids (see
-        # `_restamp_backup_run_creators`): the users wipe below cascades
-        # `SET NULL` onto every one of these, not just the row for the run
-        # currently executing, so the attribution has to be captured before
-        # step 1 touches `users`.
-        backup_runs_table = BackupRun.__table__
-        orphaned_creators = {
-            row.id: row.created_by
-            for row in db.execute(select(backup_runs_table.c.id, backup_runs_table.c.created_by))
-            if row.created_by is not None
-        }
-
         # Archives from before 0035_collection_grants carry access rights as
         # `owner_id`/`read_teams`/`read_users` on each collection row; keep
         # them aside and convert them into grants once users/teams exist.
@@ -1036,6 +1394,9 @@ def _import_backup(
         # And Confluence import configurations before 0050_import_syncs: one
         # sync per distinct scope of the restored runs (see import_syncs.py).
         legacy_import_syncs = 'import_syncs' not in manifest.get('tables', {})
+        # And jobs before 0068_job_lineage: no lineage_id; derived from the
+        # restored version chains once every job exists.
+        legacy_job_lineage = False
 
         # 1. Wipe every included table in reverse dependency order. A no-op
         # set of DELETEs when the target is already fresh, so the force and
@@ -1045,13 +1406,8 @@ def _import_backup(
 
         # 2. Import each table forward, in dependency order.
         admin_row_written = False
-        final_admin_id = importing_admin_snapshot['id']
         for table in tables:
-            member_name = f'tables/{table.name}.jsonl'
-            try:
-                fileobj = tar.extractfile(member_name)
-            except KeyError:
-                fileobj = None
+            fileobj = _table_member(tar, table.name)
 
             rows_done = 0
             self_fk_columns = _self_referential_columns(table)
@@ -1069,11 +1425,7 @@ def _import_backup(
                 # archive order; any other matching row keeps its own
                 # archived role/hash unmodified.
                 decoded_rows = []
-                for raw_line in fileobj:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    data = json.loads(line)
+                for data in _jsonl_rows(fileobj):
                     decoded_rows.append(_decode_row(table, data, tar, archive_fernet, report['warnings']))
 
                 matched_indices = [
@@ -1107,7 +1459,6 @@ def _import_backup(
                         row['locked_until'] = None
                         row['failed_login_count'] = 0
                         admin_row_written = True
-                        final_admin_id = row['id']
                     for column_name in self_fk_columns:
                         if row.get(column_name) is not None:
                             deferred_updates.append((_pk_values(table, row), {column_name: row[column_name]}))
@@ -1117,11 +1468,7 @@ def _import_backup(
                     if rows_done % _ROW_BATCH_SIZE == 0:
                         progress_cb(table.name, rows_done)
             elif fileobj is not None:
-                for raw_line in fileobj:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    data = json.loads(line)
+                for data in _jsonl_rows(fileobj):
                     if table.name == 'collections' and legacy_collection_acl is not None:
                         legacy_collection_acl[data.get('id')] = {
                             key: data.pop(key, None) for key in ('owner_id', 'read_teams', 'read_users')
@@ -1133,6 +1480,8 @@ def _import_backup(
                     object_parts = data.pop(_OBJECT_PARTS_KEY, None)
                     row = _decode_row(table, data, tar, archive_fernet, report['warnings'])
                     restore_chunks = None
+                    if table.name == 'stored_objects':
+                        _check_object_metadata(row, object_parts)
                     if table.name == 'stored_objects' and row.get('backend') == 's3':
                         restore_chunks = _restore_s3_object(tar, row, object_parts)
                     if table.name == 'collections' and 'visibility' not in row:
@@ -1143,6 +1492,10 @@ def _import_backup(
                         row['visibility'] = 'restricted' if legacy_acl.get('read_teams') else 'public'
                     if table.name == 'import_page_states' and 'collection_id' not in row:
                         legacy_page_states = True
+                    if table.name == 'jobs' and not row.get('lineage_id'):
+                        # Placeholder until _backfill_legacy_job_lineage below.
+                        row['lineage_id'] = row['id']
+                        legacy_job_lineage = True
                     for column_name in self_fk_columns:
                         if row.get(column_name) is not None:
                             deferred_updates.append((_pk_values(table, row), {column_name: row[column_name]}))
@@ -1190,16 +1543,85 @@ def _import_backup(
             _scope_legacy_page_states(db)
         if legacy_import_syncs:
             backfill_import_syncs(db.connection())
+        if legacy_job_lineage:
+            _backfill_legacy_job_lineage(db)
 
-        # 3. Restore the on-disk upload/result trees.
-
-    # 4. Reset transient/lease state that must not resume unattended,
-    # re-attribute any backup_runs rows the users wipe just orphaned, and
-    # re-queue index delivery -- all after the tar is closed, they only
-    # touch the database.
+    # 3. Reset transient/lease state that must not resume unattended and
+    # re-queue index delivery -- after the tar is closed, they only touch
+    # the database. backup_runs rows whose creator the users wipe removed
+    # keep created_by NULL (FK ON DELETE SET NULL): the history is never
+    # re-attributed to the importing admin; the audit log (app/api/backup.py)
+    # keeps who ran what.
     _reset_running_import_runs(db)
-    if orphaned_creators:
-        _restamp_backup_run_creators(db, orphaned_creators, final_admin_id)
     report['requeued_releases'] = _requeue_releases_for_index_rebuild(db)
 
     return report
+
+
+# --- Run liveness -----------------------------------------------------------------
+
+# Which backup run (export or import, at most one at a time) is still being
+# executed. On PostgreSQL the executing process holds the
+# session-level advisory lock RUN_HOLDER_LOCK_KEY on a connection detached
+# from the pool for the run's whole duration: when the process (pod) dies,
+# its server session ends and the lock with it, so a QUEUED/RUNNING row
+# without a holder is a lost run -- no time-based staleness, no heartbeat
+# writes. SQLite (tests, local development) has one process: the in-process
+# set below is the holder.
+_live_runs: set[str] = set()
+_live_runs_lock = threading.Lock()
+
+
+class RunHolder:
+    def __init__(self, run_id: str, connection) -> None:
+        self.run_id = run_id
+        self._connection = connection
+
+    def release(self) -> None:
+        """Idempotent. Closing the detached connection ends its server
+        session, which releases the advisory lock."""
+        with _live_runs_lock:
+            _live_runs.discard(self.run_id)
+        connection, self._connection = self._connection, None
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001 -- the lock goes with the session anyway
+                logger.warning('closing the backup run holder connection failed', exc_info=True)
+
+
+def acquire_run_holder(db: Session, run_id: str) -> RunHolder | None:
+    """Become the executing process of `run_id`; None if another process
+    already executes a run (PostgreSQL)."""
+    connection = None
+    bind = db.get_bind()
+    if bind.dialect.name == 'postgresql':
+        connection = bind.connect()
+        connection.detach()  # never back into the pool: close() must end the session
+        try:
+            held = bool(connection.scalar(text('SELECT pg_try_advisory_lock(:key)'), {'key': RUN_HOLDER_LOCK_KEY}))
+            connection.commit()
+        except BaseException:
+            connection.close()
+            raise
+        if not held:
+            connection.close()
+            return None
+    with _live_runs_lock:
+        _live_runs.add(run_id)
+    return RunHolder(run_id, connection)
+
+
+def run_is_live(db: Session, run_id: str) -> bool:
+    """Whether a QUEUED/RUNNING run is still executed by some process. On
+    PostgreSQL that is "the holder lock is taken" -- there is only ever one
+    active run, so the lock answers for it."""
+    with _live_runs_lock:
+        if run_id in _live_runs:
+            return True
+    if db.get_bind().dialect.name != 'postgresql':
+        return False
+    if db.scalar(text('SELECT pg_try_advisory_lock(:key)'), {'key': RUN_HOLDER_LOCK_KEY}):
+        db.execute(text('SELECT pg_advisory_unlock(:key)'), {'key': RUN_HOLDER_LOCK_KEY})
+        return False
+    return True

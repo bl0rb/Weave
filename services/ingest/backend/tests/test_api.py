@@ -1513,6 +1513,37 @@ def test_download_folder_markdown_non_latin1_folder_name(tmp_path):
     )
 
 
+def test_download_folder_markdown_flattens_unsafe_upload_filenames(tmp_path):
+    """A backslash, '..' or a control character in the upload's
+    file name never reaches the archive entry name (zip-slip on extractors
+    that treat '\\' as a separator)."""
+    db = TestingSessionLocal()
+    for job_id, original_filename in (
+        ('job-zip-slip-a', '..\\..\\evil.pdf'),
+        ('job-zip-slip-b', 'bad\x07name\r\n.pdf'),
+        ('job-zip-slip-c', '..'),
+    ):
+        db.add(Job(
+            id=job_id,
+            original_filename=original_filename,
+            upload_path=str(tmp_path / f'{job_id}.pdf'),
+            upload_object_id=stored_upload(b'x'),
+            upload_mime_type='application/pdf',
+            upload_size_bytes=1,
+            status=JobStatus.FINISHED,
+            result_markdown=f'# {job_id}',
+            processing_info={'settings': {'folder': 'zip-slip', 'storage_folder': f'zip-slip/{job_id}'}},
+        ))
+    db.commit()
+    db.close()
+
+    response = client.get('/api/v1/folders/zip-slip/download')
+    assert response.status_code == 200
+
+    names = sorted(zipfile.ZipFile(io.BytesIO(response.content)).namelist())
+    assert names == ['bad_name-job-zip-slip-b.md', 'evil-job-zip-slip-a.md', 'job-zip-slip-c-job-zip-slip-c.md']
+
+
 def test_jobs_pagination_limit_offset(tmp_path):
     db = TestingSessionLocal()
     db.query(Job).filter(Job.id.like('page-%')).delete(synchronize_session=False)
@@ -1752,6 +1783,7 @@ def test_paddle_status_reports_queue_when_probe_degraded(monkeypatch, tmp_path):
     db.commit()
     db.close()
 
+    monkeypatch.setattr(routes, '_paddle_probe_cached', None)
     monkeypatch.setattr(routes, 'get_paddle_status', lambda: ('stopped', 'Worker unavailable or Paddle probe timed out', None))
 
     response = client.get('/api/v1/paddle/status')
@@ -1760,6 +1792,50 @@ def test_paddle_status_reports_queue_when_probe_degraded(monkeypatch, tmp_path):
     assert payload['status'] == 'running'
     assert payload['queue_total'] >= 1
     assert payload['pending_jobs'] >= 1
+
+
+def test_paddle_status_requires_admin(monkeypatch):
+    from app.api import routes
+
+    def fail():
+        raise AssertionError('probe without admin')
+
+    monkeypatch.setattr(routes, 'get_paddle_status', fail)
+    app.dependency_overrides[get_current_user] = lambda: User(
+        id='paddle-user', username='paddle-user', email='paddle-user@example.com', role=UserRole.USER, is_active=True
+    )
+    assert client.get('/api/v1/paddle/status').status_code == 403
+
+
+def test_paddle_status_hides_raw_errors_and_caches_the_probe(monkeypatch):
+    from app.api import routes
+
+    secret = 'redis://:hunter2@internal-redis.example:6379/0 refused'
+    probes: list[int] = []
+
+    class _Inspect:
+        def ping(self):
+            probes.append(1)
+            return {'celery@worker-host-1': {'ok': 'pong'}}
+
+    class _BrokenRedis:
+        def ping(self):
+            raise ConnectionError(secret)
+
+    monkeypatch.setattr(routes, '_paddle_probe_cached', None)
+    monkeypatch.setattr(routes, 'get_paddle_status', lambda: ('running', None, None))
+    monkeypatch.setattr(routes.celery_app.control, 'inspect', lambda timeout: _Inspect())
+    monkeypatch.setattr(routes.Redis, 'from_url', lambda *args, **kwargs: _BrokenRedis())
+
+    first = client.get('/api/v1/paddle/status')
+    second = client.get('/api/v1/paddle/status')
+    assert first.status_code == second.status_code == 200
+    assert secret not in first.text and 'hunter2' not in first.text
+    assert 'worker-host-1' not in first.text
+    containers = {item['name']: item for item in first.json()['containers']}
+    assert containers['redis'] == {'name': 'redis', 'state': 'stopped', 'detail': 'Redis nicht erreichbar'}
+    assert first.json()['running_workers'] == 1
+    assert len(probes) == 1  # second call served from the cache
 
 
 def test_worker_restart_requeues_running_jobs(monkeypatch, tmp_path):

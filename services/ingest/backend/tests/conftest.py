@@ -16,19 +16,24 @@ test_auth_api.py exercises the real cookie-based login flow against this
 same client.
 """
 
+import os
+import secrets
 import time
 
+# Configuration has no insecure fallbacks (app/core/config.py): the suite
+# names its database and a per-run SECRET_KEY before the app is imported.
+os.environ.setdefault('DATABASE_URL', 'sqlite:///./weave_ingest.db')
+os.environ.setdefault('SECRET_KEY', secrets.token_hex(32))
+
 import pytest
-from fastapi import Depends
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
-from app.api.deps import get_current_user, require_knowledge_access
 from app.core.config import settings
 from app.database.session import get_db
 from app.main import app
-from app.models.models import Base, Collection, User, UserRole
+from app.models.models import Base, Collection, CollectionGrant, CollectionRole, User, UserRole
 from app.services.collection_access import backfill_legacy_grants
 from app.services import object_store
 from app.services import security as security_module
@@ -176,19 +181,6 @@ def override_get_db():
 app.dependency_overrides[get_db] = override_get_db
 
 
-def _knowledge_access_granted(user: User = Depends(get_current_user)) -> User:
-    return user
-
-
-@pytest.fixture(autouse=True)
-def _grant_knowledge_access():
-    """The portal routers sit behind deps.require_knowledge_access (no
-    explicit knowledge-space grant -> 403 for a non-admin browser session).
-    Tests about other behaviour skip that gate -- authentication itself still
-    runs; tests/test_knowledge_access.py removes this override to cover it."""
-    app.dependency_overrides[require_knowledge_access] = _knowledge_access_granted
-    yield
-    app.dependency_overrides.pop(require_knowledge_access, None)
 
 # Browsers always send Origin on a state-changing request; origin_guard now
 # relies on that (a cookie-carrying POST without Origin or Referer is treated
@@ -237,10 +229,17 @@ def create_test_user(
     role: UserRole = UserRole.USER,
     team_id: str | None = None,
     is_active: bool = True,
+    knowledge_access: bool = True,
 ) -> User:
     """Persist a user directly (bypassing /auth/setup and /auth/admin/users)
     for test setup. Returns a detached instance safe to read after the
-    session that created it is closed."""
+    session that created it is closed.
+
+    The portal access gate (deps.require_knowledge_access) stays active in
+    the whole suite: a non-admin test user gets a real
+    reader grant on a space of its own (`access-<username>`, see
+    `grant_knowledge_access`) unless `knowledge_access=False` -- the state
+    the gate tests need."""
     db = TestingSessionLocal()
     try:
         user = User(
@@ -255,7 +254,23 @@ def create_test_user(
         db.commit()
         db.refresh(user)
         db.expunge(user)
-        return user
+    finally:
+        db.close()
+    if knowledge_access and role != UserRole.ADMIN:
+        grant_knowledge_access(user.id, slug=f'access-{username}')
+    return user
+
+
+def grant_knowledge_access(user_id: str, *, slug: str) -> None:
+    """An explicit reader grant for `user_id` on a restricted space of its
+    own -- the least that passes the access gate."""
+    db = TestingSessionLocal()
+    try:
+        collection = Collection(slug=slug, name=f'Zugang {slug}')
+        db.add(collection)
+        db.flush()
+        db.add(CollectionGrant(collection_id=collection.id, user_id=user_id, role=CollectionRole.READER))
+        db.commit()
     finally:
         db.close()
 
@@ -281,3 +296,73 @@ def add_legacy_collection(db, *, owner_id=None, read_teams=None, read_users=None
         db, {collection.id: {'owner_id': owner_id, 'read_teams': read_teams or [], 'read_users': read_users or []}}
     )
     return collection
+
+
+# --- Real PostgreSQL -------------------------------------------------
+#
+# Everything above runs on SQLite. Tests whose claim only holds on the
+# database this service is deployed against (migrations, locking, pgvector,
+# JSONB, full text) are marked `@pytest.mark.postgres` and take the
+# `postgres_url` fixture below. They need WEAVE_TEST_DATABASE_URL: an admin
+# URL of a local, throwaway server (deploy/test/docker-compose.test.yml).
+# Without it they are skipped locally and FAIL under CI -- a PostgreSQL test
+# that did not run never counts as passed. The plain suite deselects them
+# with `-m "not postgres"`; CI runs them in their own step with `-m postgres`.
+# Same block in services/{ingest,knowledge}/backend/tests/conftest.py (only the database prefix differs).
+
+POSTGRES_URL_ENV = 'WEAVE_TEST_DATABASE_URL'
+_LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def pytest_configure(config):
+    config.addinivalue_line('markers', f'postgres: needs a real PostgreSQL server via {POSTGRES_URL_ENV}')
+
+
+@pytest.fixture
+def postgres_url(monkeypatch):
+    """URL of a fresh, empty PostgreSQL database created for this one test
+    and dropped afterwards. `settings.database_url` points at it, so Alembic
+    (alembic/env.py) migrates exactly this database. The schema is whatever
+    the test builds -- normally `alembic upgrade <revision>`, never
+    `create_all`. lock_timeout/statement_timeout turn a lock wait in a
+    race test into an error instead of a hung run."""
+    import os
+    import uuid
+
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import OperationalError
+
+    raw = os.environ.get(POSTGRES_URL_ENV)
+    if not raw:
+        message = (
+            f'{POSTGRES_URL_ENV} is not set: start deploy/test/docker-compose.test.yml and export '
+            f'{POSTGRES_URL_ENV}=postgresql+psycopg://weave_test:weave_test@127.0.0.1:55432/postgres'
+        )
+        if os.environ.get('CI'):
+            pytest.fail(message)
+        pytest.skip(message)
+    admin_url = make_url(raw)
+    if admin_url.get_backend_name() != 'postgresql' or admin_url.host not in _LOCAL_HOSTS:
+        pytest.fail(f'{POSTGRES_URL_ENV} must be a postgresql URL on {sorted(_LOCAL_HOSTS)}, got {admin_url!r}')
+
+    name = f'weave_test_ingest_{uuid.uuid4().hex[:12]}'
+    admin = create_engine(admin_url, isolation_level='AUTOCOMMIT', future=True)
+    try:
+        with admin.connect() as connection:
+            connection.exec_driver_sql(f'CREATE DATABASE "{name}"')
+            # On the database, not in the URL: Alembic's ini parser rejects
+            # the '%' an encoded `options=` query parameter needs.
+            connection.exec_driver_sql(f'ALTER DATABASE "{name}" SET lock_timeout = \'10s\'')
+            connection.exec_driver_sql(f'ALTER DATABASE "{name}" SET statement_timeout = \'120s\'')
+    except OperationalError as exc:
+        admin.dispose()
+        pytest.fail(f'PostgreSQL at {admin_url!r} ({POSTGRES_URL_ENV}) is not reachable: {exc}')
+
+    url = admin_url.set(database=name).render_as_string(hide_password=False)
+    monkeypatch.setattr(settings, 'database_url', url)
+    try:
+        yield url
+    finally:
+        with admin.connect() as connection:
+            connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        admin.dispose()

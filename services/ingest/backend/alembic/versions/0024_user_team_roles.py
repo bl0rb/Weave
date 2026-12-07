@@ -14,4 +14,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Without the column every membership is a full member again: refuse
+    # instead of silently promoting readers.
+    readers = op.get_bind().execute(sa.text("SELECT COUNT(*) FROM user_teams WHERE role <> 'member'")).scalar()
+    if readers:
+        raise RuntimeError(
+            f'{readers} team memberships are not plain member; downgrading below 0024_user_team_roles '
+            'would promote them to members. Change or remove them first.'
+        )
     op.drop_column('user_teams', 'role')

@@ -87,20 +87,25 @@ WARUM ES "rename" GIBT
 
 weave.yaml benennt eine Variable so, wie der Schluessel in der .env heisst.
 Das ist NICHT immer der Name, unter dem der Container sie liest: die
-Compose-Datei benennt beim Durchreichen um, damit drei Dienste je einen
+Compose-Datei benennt beim Durchreichen um, damit zwei Dienste je einen
 eigenen .env-Schluessel fuer ihr jeweils eigenes SECRET_KEY haben koennen
-(ADR-0003) und trotzdem alle drei im Container SECRET_KEY lesen. Genau
+(ADR-0003) und trotzdem beide im Container SECRET_KEY lesen. Genau
 diese Umbenennungen muss auch das Chart machen -- sonst startet der Dienst
 und findet seine Pflichtwerte nicht.
 
 Vollstaendige Liste, aus deploy/docker-compose.weave.yml abgeglichen:
 
   knowledge / knowledgeWorker (secretEnv):
-      WEAVE_KNOWLEDGE_SECRET_KEY        -> SECRET_KEY
       WEAVE_KNOWLEDGE_INGEST_API_TOKEN  -> WEAVE_INGEST_API_TOKEN
       WEAVE_KNOWLEDGE_WEBHOOK_SECRET    -> WEAVE_INGEST_WEBHOOK_SECRET
   api (secretEnv):
       WEAVE_API_SECRET_KEY              -> SECRET_KEY
+  runtime (secretEnv):
+      WEAVE_RUNTIME_RETRIEVAL_TOKEN     -> RETRIEVAL_API_TOKEN
+  toolsBackend / toolsBackend.mcp (secretEnv):
+      WEAVE_TOOLS_RETRIEVAL_TOKEN       -> RETRIEVAL_API_TOKEN
+      (je Aufrufer ein eigenes Retrieval-Token, gelesen unter dem
+      bisherigen Namen; api behaelt RETRIEVAL_API_TOKEN)
   chat (env):
       CHAT_APP_BASE_URL                 -> APP_BASE_URL
   knowledge / knowledgeWorker (env):
@@ -149,9 +154,10 @@ Cluster nicht gibt.
     secretEnv service "ingest"   (REDIS_PASSWORD muss dabei sein: REDIS_URL
              enthaelt $(REDIS_PASSWORD) und Kubernetes ersetzt das nur aus
              einem Eintrag DERSELBEN env-Liste)
-    Der Worker bekommt bewusst dieselbe Umgebung wie das Backend: beide
-    laden dasselbe Settings-Modul, ein Zuviel schadet nicht, ein Zuwenig
-    laesst den Import scheitern.
+    Der Worker (beide Pools) bekommt davon nur "only" [POSTGRES_PASSWORD,
+    REDIS_PASSWORD, SECRET_KEY, S3_SECRET_ACCESS_KEY,
+    PORTAL_KNOWLEDGE_WEBHOOK_SECRET] -- was Worker-Code liest, wie
+    weave-ingest-worker in der Compose-Datei. Kein Dienst-Token.
 
   ingestFrontend
     env      service "ingest", only [WEAVE_INGEST_PUBLIC_API_URL]
@@ -423,8 +429,16 @@ Usage (secretEnv IMMER zuerst, siehe den Abschnitt zur Reihenfolge oben):
 {{- $only := default (list) .only -}}
 {{- $except := concat (default (list) $ctx.Values.env.exclude) (default (list) .except) -}}
 {{- $out := dict -}}
+{{/* Betreiberwerte sind woertlich: Kubernetes ersetzt $(VAR) in einem
+     env-Wert durch eine weiter oben stehende Variable desselben Containers
+     -- auch durch einen Signaturschluessel, der dann unter einem anderen Namen
+     weiterginge. Keine config-Variable braucht das; nur
+     die chart-eigenen URLs (weave.databaseUrl/redisUrl, als overrides)
+     tragen $(VAR). "$$" ist die Kubernetes-Maskierung fuer ein woertliches
+     "$". */}}
 {{- range $var, $val := $config -}}
 {{- if and (or (empty $only) (has $var $only)) (not (has $var $except)) -}}
+{{- if not (kindIs "invalid" $val) -}}{{- $val = toString $val | replace "$" "$$" -}}{{- end -}}
 {{- $_ := set $out $var $val -}}
 {{- end -}}
 {{- end -}}
@@ -446,7 +460,8 @@ Usage (secretEnv IMMER zuerst, siehe den Abschnitt zur Reihenfolge oben):
      sonst reisst jedes `| nindent` eine Leerzeile ins Manifest. */}}
 {{- $lines := list -}}
 {{- range $var := (keys $out | sortAlpha) -}}
-{{- $lines = append $lines (printf "- name: %s\n  value: %s" $var (get $out $var | quote)) -}}
+{{- include "weave.requireEnvName" (list (printf "weave.env (%s)" $service) $var) -}}
+{{- $lines = append $lines (printf "- name: %s\n  value: %s" ($var | quote) (get $out $var | quote)) -}}
 {{- end -}}
 {{- join "\n" $lines -}}
 {{- end -}}
@@ -500,6 +515,9 @@ Usage:
 {{- if $ctx.Values.secrets.optional -}}
 {{- $optional = "\n      optional: true" -}}
 {{- end -}}
+{{/* Datenbank- und Redis-Passwort nie optional: ohne Schluessel liefe
+     Redis sonst mit dem woertlichen Passwort "$(REDIS_PASSWORD)". */}}
+{{- $neverOptional := list "POSTGRES_PASSWORD" "INGEST_DB_PASSWORD" "KNOWLEDGE_DB_PASSWORD" "API_DB_PASSWORD" "RETRIEVAL_DB_PASSWORD" "REDIS_PASSWORD" -}}
 {{/* Wie bei weave.env: ohne fuehrenden und abschliessenden Zeilenumbruch,
      damit `| nindent` keine Leerzeile erzeugt. */}}
 {{- $rename := default dict .rename -}}
@@ -513,7 +531,9 @@ Usage:
 {{- if hasKey $rename $var -}}
 {{- $envName = get $rename $var -}}
 {{- end -}}
-{{- $lines = append $lines (printf "- name: %s\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s%s" $envName ($secretName | quote) ($var | quote) $optional) -}}
+{{- include "weave.requireEnvName" (list (printf "weave.secretEnv (%s)" $service) $var) -}}
+{{- include "weave.requireEnvName" (list (printf "weave.secretEnv (%s)" $service) $envName) -}}
+{{- $lines = append $lines (printf "- name: %s\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s%s" ($envName | quote) ($secretName | quote) ($var | quote) (ternary "" $optional (has $var $neverOptional))) -}}
 {{- end -}}
 {{- end -}}
 {{- join "\n" $lines -}}
@@ -535,6 +555,123 @@ templates/secret.yaml und von NOTES/Pruefungen.
 {{- end -}}
 {{- end -}}
 {{- toYaml ($names | uniq | sortAlpha) -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Delegations- und n8n-Webhook-Schluessel (docs/betrieb.md 9.0)
+===========================================================================
+
+Beide Schluessel sind FEST und gehoeren nicht zur generischen Konfiguration:
+sie stehen weder in weave.yaml noch in den
+Namenslisten von values.generated.yaml. Feste Namen, feste Quelle (der
+Eintrag gleichen Namens im Plattform-Secret: secrets.values bzw.
+secrets.existingSecret), feste Empfaenger:
+
+  runtime  (Runtime)               WEAVE_DELEGATION_SECRET, WEAVE_N8N_WEBHOOK_SECRET
+  tools    (Tools REST und MCP)    WEAVE_DELEGATION_SECRET
+  jeder andere Dienst              keiner
+  n8n und seine Runner             nur WEAVE_N8N_WEBHOOK_SECRET -- nicht Teil
+                                   dieses Charts, dort gilt 9.0
+
+runtime-deployment.yaml und tools-deployment.yaml geben sie per
+weave.signingKeyEnv aus: secretKeyRef unter eigenem Namen, nie optional. Kein
+Template bietet envFrom oder frei waehlbare Zusatz-Umgebungen an. Die einzige
+Regel fuer die generischen Wege ist weave.requireReservedNames: die zwei
+Namen sind dort reserviert. Ein Kubernetes-Administrator, der Manifeste oder
+das Secret selbst aendert, bleibt ausserhalb dessen, was ein Template
+verhindern kann (docs/betrieb.md 9.0, "Vertrauensgrenze").
+
+Meldungen: feste Texte, Pfade des
+Chart-Schemas, chartbekannte Namen, Positionen. Kein Wert und kein frei
+eingegebener Name erscheint in einer Meldung.
+*/}}
+{{- define "weave.signingKeyRecipients" -}}
+runtime: [WEAVE_DELEGATION_SECRET, WEAVE_N8N_WEBHOOK_SECRET]
+tools: [WEAVE_DELEGATION_SECRET]
+{{- end -}}
+
+{{/*
+Die festen secretKeyRef-Eintraege eines Empfaengers. Parameter: ctx,
+service (runtime oder tools). Wie weave.secretEnv ohne fuehrenden und
+abschliessenden Zeilenumbruch.
+*/}}
+{{- define "weave.signingKeyEnv" -}}
+{{- $secretName := include "weave.secretName" .ctx -}}
+{{- $lines := list -}}
+{{- range $k := get (include "weave.signingKeyRecipients" .ctx | fromYaml) .service -}}
+{{- $lines = append $lines (printf "- name: %s\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s" $k ($secretName | quote) $k) -}}
+{{- end -}}
+{{- join "\n" $lines -}}
+{{- end -}}
+
+{{/*
+Jeder Variablenname, den weave.env/weave.secretEnv ausgeben, und jeder
+Eintrag einer secrets.<dienst>-Liste muss ein schlichter Bezeichner sein. Ein
+Name mit Leer-, Steuer- oder Nicht-ASCII-Zeichen koennte erst beim
+YAML-Parsen (Trimmen) oder im Dienst (Kleinschreibung) zu einem
+Signaturschluessel werden oder per Zeilenumbruch weitere env-Eintraege
+einschleusen. Die Meldung nennt die Position, nicht den Namen.
+*/}}
+{{- define "weave.requireEnvName" -}}
+{{- $where := index . 0 -}}
+{{- $name := index . 1 -}}
+{{- if not (and (kindIs "string" $name) (regexMatch "^[A-Za-z_][A-Za-z0-9_]*$" $name)) -}}
+{{- fail (printf "%s: ein Variablenname ist ungueltig (erlaubt: A-Z, a-z, 0-9, _; nicht mit Ziffer beginnend). Der Name wird nicht ausgegeben." $where) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "weave.isSigningKeyName" -}}
+{{- if has (upper .) (list "WEAVE_DELEGATION_SECRET" "WEAVE_N8N_WEBHOOK_SECRET") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+R-Name: die zwei Namen sind an jeder generischen Namensposition reserviert,
+in jeder Schreibweise -- in den zusammengefuehrten secrets.<dienst>-Listen
+(Schluessel im Secret und Variablenname zugleich), als Schluessel in
+config.<dienst> (Klartext-Umgebung) und in den wertgesteuerten
+secretKeyRef-Schluesseln von DB-Bootstrap-Job und CNPG-Backup. Damit kann
+kein generischer Weg einen der Schluessel an einen weiteren Container geben;
+weave.signingKeyEnv ist der einzige.
+*/}}
+{{- define "weave.requireReservedNames" -}}
+{{- $generated := include "weave.generated" . | fromYaml -}}
+{{- $knownSecrets := keys ((get $generated "secrets") | default dict) -}}
+{{- $knownConfig := keys ((get $generated "config") | default dict) -}}
+{{- $reserved := list "existingSecret" "create" "values" "optional" -}}
+{{- range $service, $names := (include "weave.mergedSecrets" . | fromYaml) -}}
+{{- if and (not (has $service $reserved)) (kindIs "slice" $names) -}}
+{{- $where := ternary (printf "secrets.%s" $service) "secrets.<weiterer Dienst>" (has $service $knownSecrets) -}}
+{{- range $i, $n := $names -}}
+{{- include "weave.requireEnvName" (list (printf "%s[%d]" $where $i) $n) -}}
+{{- if include "weave.isSigningKeyName" $n -}}
+{{- fail (printf "%s[%d]: %s ist reserviert -- die Signaturschluessel gehen fest und nur an ihre Empfaenger, nie ueber secrets.<dienst> (docs/betrieb.md 9.0)." $where $i (upper $n)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $service, $cfg := (include "weave.mergedConfig" . | fromYaml) -}}
+{{- if kindIs "map" $cfg -}}
+{{- $where := ternary (printf "config.%s" $service) "config.<weiterer Dienst>" (has $service $knownConfig) -}}
+{{- range $var, $_ := $cfg -}}
+{{- if include "weave.isSigningKeyName" $var -}}
+{{- fail (printf "%s: %s ist reserviert -- Signaturschluessel nie als Klartextwert, sie kommen fest per secretKeyRef aus dem Secret (docs/betrieb.md 9.0)." $where (upper $var)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $cnpg := .Values.postgresql.cnpg -}}
+{{- $refs := dict
+      "dbBootstrap.superuser.passwordSecret.key" .Values.dbBootstrap.superuser.passwordSecret.key
+      "postgresql.cnpg.backup.s3CredentialsSecret.accessKeyIdKey" $cnpg.backup.s3CredentialsSecret.accessKeyIdKey
+      "postgresql.cnpg.backup.s3CredentialsSecret.secretAccessKeyKey" $cnpg.backup.s3CredentialsSecret.secretAccessKeyKey
+      "postgresql.cnpg.barmanCloudPlugin.s3CredentialsSecret.accessKeyIdKey" $cnpg.barmanCloudPlugin.s3CredentialsSecret.accessKeyIdKey
+      "postgresql.cnpg.barmanCloudPlugin.s3CredentialsSecret.secretAccessKeyKey" $cnpg.barmanCloudPlugin.s3CredentialsSecret.secretAccessKeyKey -}}
+{{- range $path := (keys $refs | sortAlpha) -}}
+{{- if include "weave.isSigningKeyName" (trim (toString (get $refs $path))) -}}
+{{- fail (printf "%s verweist auf einen Signaturschluessel -- den duerfen nur Runtime und Tools lesen (docs/betrieb.md 9.0)." $path) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -572,17 +709,17 @@ values.yaml unter postgresql.databases.
 {{- end -}}
 
 {{/*
-Die Read-only-Rolle, mit der Weave-Retrieval in weave_knowledge liest
-(ADR-0005, contracts/chunk-store.md). Steht als RETRIEVAL_DB_USER in
-weave.yaml.
+Die Dienstrollen haben feste Namen, wie im Compose-Stack
+(deploy/postgres-init/01-create-databases.sh): weave_ingest,
+weave_knowledge, weave_api, weave_retrieval_ro, weave_keda_ro. Angelegt
+werden sie vom db-bootstrap-Job; config.postgres.POSTGRES_USER ist nur noch
+die Verwaltungsrolle des Servers, mit der kein Dienst verbindet.
 */}}
-{{- define "weave.retrievalDbUser" -}}
-{{- $r := get (include "weave.mergedConfig" . | fromYaml) "retrieval" | default dict -}}
-{{- $user := get $r "RETRIEVAL_DB_USER" -}}
-{{- if not $user -}}
-{{- fail "config.retrieval.RETRIEVAL_DB_USER fehlt -- values.generated.yaml wurde nicht mit -f uebergeben." -}}
-{{- end -}}
-{{- $user -}}
+
+{{/* "true", wenn der KEDA-Trigger auf Postgres gerendert wird. */}}
+{{- define "weave.kedaEnabled" -}}
+{{- $auto := .Values.autoscaling.ingestWorker -}}
+{{- if and .Values.ingestWorker.enabled $auto.enabled (eq ($auto.engine | default "hpa") "keda") -}}true{{- end -}}
 {{- end -}}
 
 {{/*
@@ -640,7 +777,71 @@ Parameter: ctx, database, user, passwordVar.
 {{- $user := required "weave.databaseUrl: 'user' fehlt" .user -}}
 {{- $db := required "weave.databaseUrl: 'database' fehlt" .database -}}
 {{- $var := required "weave.databaseUrl: 'passwordVar' fehlt" .passwordVar -}}
-{{- printf "postgresql+psycopg://%s:$(%s)@%s:%v/%s" $user $var (include "weave.postgresHost" .ctx) (include "weave.postgresPort" .ctx) $db -}}
+{{- printf "postgresql+psycopg://%s:$(%s)@%s:%v/%s%s" $user $var (include "weave.postgresHost" .ctx) (include "weave.postgresPort" .ctx) $db (include "weave.postgresSslQuery" .ctx) -}}
+{{- end -}}
+
+{{/*
+TLS zum Datenbankserver. Nur im Modus external: dort laeuft die
+Verbindung ueber ein Netz, das dieses Chart nicht kennt. verify-full prueft
+Zertifikat UND Hostnamen gegen die System-CAs (libpq >= 16:
+sslrootcert=system); require verschluesselt nur. Ein Server mit privater CA
+gibt ihr Wurzelzertifikat ueber postgresql.external.caSecret: das Secret
+wird in jeden Pod mit DATABASE_URL (und den db-bootstrap-Job) read-only
+eingehaengt, sslrootcert zeigt dann auf diese Datei statt auf system.
+bundled und cnpg sprechen nur innerhalb des Namespace, hinter den
+NetworkPolicies dieses Charts.
+*/}}
+{{- define "weave.postgresSslMode" -}}
+{{- if eq .Values.postgresql.mode "external" -}}
+{{- $mode := .Values.postgresql.external.sslMode | default "verify-full" -}}
+{{- if not (has $mode (list "verify-full" "require")) -}}
+{{- fail "postgresql.external.sslMode: erlaubt sind verify-full (Vorgabe) und require. Eine unverschluesselte Verbindung zu einem fremden Server bietet dieses Chart nicht an." -}}
+{{- end -}}
+{{- $mode -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "weave.postgresSslQuery" -}}
+{{- $mode := include "weave.postgresSslMode" . -}}
+{{- if include "weave.postgresCaEnabled" . -}}?sslmode={{ $mode }}&sslrootcert={{ include "weave.postgresCaFile" . }}
+{{- else if eq $mode "verify-full" -}}?sslmode=verify-full&sslrootcert=system
+{{- else if $mode -}}?sslmode={{ $mode }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+"true", wenn postgresql.external.caSecret.name gesetzt ist (nur im Modus
+external; bundled und cnpg haben kein TLS nach aussen). Mit eigener CA prueft
+libpq auch bei sslmode=require die Zertifikatskette gegen diese Datei.
+*/}}
+{{- define "weave.postgresCaEnabled" -}}
+{{- $ca := .Values.postgresql.external.caSecret | default dict -}}
+{{- if and (eq .Values.postgresql.mode "external") $ca.name -}}true{{- end -}}
+{{- end -}}
+
+{{- define "weave.postgresCaFile" -}}/etc/weave/pg-ca/ca.crt{{- end -}}
+
+{{/*
+volumeMounts- bzw. volumes-Eintrag fuer das CA-Secret; leer ohne caSecret.
+Usage: {{- with include "weave.postgresCaVolumeMount" $ }} ... {{- end }}
+*/}}
+{{- define "weave.postgresCaVolumeMount" -}}
+{{- if include "weave.postgresCaEnabled" . -}}
+- name: pg-ca
+  mountPath: /etc/weave/pg-ca
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "weave.postgresCaVolume" -}}
+{{- if include "weave.postgresCaEnabled" . -}}
+- name: pg-ca
+  secret:
+    secretName: {{ .Values.postgresql.external.caSecret.name | quote }}
+    items:
+      - key: {{ .Values.postgresql.external.caSecret.key | default "ca.crt" | quote }}
+        path: ca.crt
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -721,7 +922,8 @@ Usage: {{ include "weave.internalUrl" (dict "ctx" $ "component" "retrieval") }}
 {{- end -}}
 {{- $override := get (default dict $ctx.Values.internalUrls) $key -}}
 {{- if $override -}}
-{{- $override -}}
+{{- /* woertlich, wie config-Werte in weave.env: jede Ausgabe landet in einem env-Wert */ -}}
+{{- toString $override | replace "$" "$$" -}}
 {{- else -}}
 {{- $workload := get $ctx.Values $key -}}
 {{- $port := 8000 -}}
@@ -733,6 +935,27 @@ Usage: {{ include "weave.internalUrl" (dict "ctx" $ "component" "retrieval") }}
 {{- end -}}
 {{- printf "http://%s:%v" (include "weave.componentName" (dict "ctx" $ctx "component" $slug)) $port -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+Die Werte, die weave.yaml mit den Docker-Compose-Namen fuellt und
+die im Cluster vom Release-Namen abhaengen. Gemeinsam fuer ingest-backend
+und beide Worker-Pools, damit sie nicht auseinanderlaufen.
+
+  RUNTIME_BOTS_BASE_URL           weave.internalUrl runtime
+  WEBHOOK_PRIVATE_HOST_ALLOWLIST  ["<knowledge-host>:<port>"] -- der einzige
+                                  private Webhook-Empfaenger (Weave-Knowledge)
+  SYSTEM_STATUS_TARGETS           weave.systemStatusTargets
+
+Gibt ein dict als YAML zurueck (fromYaml an der Aufrufstelle).
+*/}}
+{{- define "weave.ingestClusterAddresses" -}}
+{{- $knowledge := include "weave.internalUrl" (dict "ctx" . "component" "knowledge") -}}
+{{- $hostPort := regexReplaceAll "/.*$" (regexReplaceAll "^[a-zA-Z][a-zA-Z0-9+.-]*://" $knowledge "") "" -}}
+{{- toYaml (dict
+      "RUNTIME_BOTS_BASE_URL" (include "weave.internalUrl" (dict "ctx" . "component" "runtime"))
+      "WEBHOOK_PRIVATE_HOST_ALLOWLIST" (list $hostPort | toJson)
+      "SYSTEM_STATUS_TARGETS" (include "weave.systemStatusTargets" .)) -}}
 {{- end -}}
 
 {{/*
@@ -854,15 +1077,53 @@ stolpern -- ohne Hinweis darauf, dass schlicht eine Datei fehlt.
 {{- if and (not $s.existingSecret) (not $s.create) -}}
 {{- fail "Weder secrets.existingSecret noch secrets.create ist gesetzt. Ohne Geheimnisse startet kein einziger Dienst dieser Plattform. Entweder\n    --set secrets.existingSecret=weave-platform-secrets\n(das Secret muss existieren und je Eintrag aus secrets.<dienst> einen gleichnamigen Schluessel tragen), oder\n    --set secrets.create=true --set secrets.values.POSTGRES_PASSWORD=...\n(dann steht der Wert im Klartext in der Helm-Release-Historie -- fuer den Produktivbetrieb ist existingSecret der richtige Weg)." -}}
 {{- end -}}
+{{- if and $s.create $s.values (not (kindIs "map" $s.values)) -}}
+{{- fail "secrets.values ist keine Abbildung (NAME: wert). Der Wert wird nicht ausgegeben." -}}
+{{- end -}}
 {{- if and $s.create (not $s.values) -}}
 {{- fail "secrets.create=true, aber secrets.values ist leer. Die Schluessel heissen wie die VARIABLEN aus secrets.<dienst>, nicht wie die Eintraege in weave.yaml -- also POSTGRES_PASSWORD, REDIS_PASSWORD, SECRET_KEY, RETRIEVAL_API_TOKEN und so weiter." -}}
 {{- end -}}
 {{- end -}}
 
+{{/*
+Bytes einer Kubernetes-Mengenangabe (Ki/Mi/Gi/Ti, K/M/G/T, oder ganze
+Bytes). Andere Schreibweisen (Dezimalbrueche, Exponenten) brechen ab.
+*/}}
+{{- define "weave.quantityBytes" -}}
+{{- $q := toString . -}}
+{{- $m := regexFindAll "^([0-9]+)(Ki|Mi|Gi|Ti|K|M|G|T)?$" $q -1 -}}
+{{- if not $m -}}
+{{- fail (printf "'%s' ist keine ganzzahlige Mengenangabe (z.B. 6Gi)." $q) -}}
+{{- end -}}
+{{- $num := regexReplaceAll "[^0-9]" $q "" | int64 -}}
+{{- $unit := regexReplaceAll "^[0-9]+" $q "" -}}
+{{- $mult := get (dict "" 1 "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 "K" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000) $unit -}}
+{{- mul $num $mult -}}
+{{- end -}}
+
+{{/*
+/scratch von Weave-Ingest muss begrenzt sein UND eine
+Wiederherstellung fassen: Upload-Puffer plus geprueftes Klartext-Archiv,
+je hoechstens BACKUP_MAX_UPLOAD_BYTES (2 GiB, fest in
+services/ingest/backend/app/core/config.py), plus 1 GiB fuer gleichzeitige
+Dokument-Uploads. Gibt die Angabe zurueck.
+*/}}
+{{- define "weave.requireIngestScratch" -}}
+{{- $limit := .Values.ingestBackend.scratch.sizeLimit -}}
+{{- if not $limit -}}
+{{- fail "ingestBackend.scratch.sizeLimit ist leer. Ohne Grenze fuellt ein grosser Upload den fluechtigen Speicher des Knotens; mindestens 5Gi, Vorgabe 6Gi." -}}
+{{- end -}}
+{{- $min := mul 5 1073741824 -}}
+{{- if lt (include "weave.quantityBytes" $limit | int64) $min -}}
+{{- fail "ingestBackend.scratch.sizeLimit ist kleiner als 5Gi. Eine Wiederherstellung braucht dort bis zu 4 GiB (Upload-Puffer plus gepruefte Kopie, je bis BACKUP_MAX_UPLOAD_BYTES = 2 GiB) plus Platz fuer Dokument-Uploads; das Pod wuerde mitten in der Wiederherstellung verdraengt." -}}
+{{- end -}}
+{{- $limit -}}
+{{- end -}}
+
 {{- define "weave.requirePostgresMode" -}}
 {{- $mode := .Values.postgresql.mode -}}
 {{- if not (has $mode (list "cnpg" "external" "bundled")) -}}
-{{- fail (printf "postgresql.mode=%q ist unbekannt. Erlaubt sind cnpg (Produktivbetrieb, setzt den CloudNativePG-Operator im Cluster voraus), external (bestehender Server, nichts wird gerendert) und bundled (Evaluierungspfad, ein Deployment plus PVC, kein HA)." $mode) -}}
+{{- fail "postgresql.mode ist unbekannt (der Wert wird nicht ausgegeben). Erlaubt sind cnpg (Produktivbetrieb, setzt den CloudNativePG-Operator im Cluster voraus), external (bestehender Server, nichts wird gerendert) und bundled (Evaluierungspfad, ein Deployment plus PVC, kein HA)." -}}
 {{- end -}}
 {{- end -}}
 
@@ -882,7 +1143,7 @@ mitgelieferte Reranker ueberhaupt laeuft.
 {{- $max := get $k "RERANKER_MAX_DOCUMENTS" -}}
 {{- if and $top $max -}}
 {{- if gt (int $top) (int $max) -}}
-{{- fail (printf "config.retrieval.SEARCH_TOP_K (%v) ist groesser als config.reranker.RERANKER_MAX_DOCUMENTS (%v). Der Reranker antwortet dann mit 413, Weave-Retrieval faengt das ab und liefert die unrerankte Reihenfolge -- die Suche wird still schlechter. Beide Werte stehen in weave.yaml." $top $max) -}}
+{{- fail "config.retrieval.SEARCH_TOP_K ist groesser als config.reranker.RERANKER_MAX_DOCUMENTS. Der Reranker antwortet dann mit 413, Weave-Retrieval faengt das ab und liefert die unrerankte Reihenfolge -- die Suche wird still schlechter. Beide Werte stehen in weave.yaml." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -891,7 +1152,7 @@ mitgelieferte Reranker ueberhaupt laeuft.
 {{- define "weave.requireRedisMode" -}}
 {{- $mode := .Values.redis.mode -}}
 {{- if not (has $mode (list "bundled" "external")) -}}
-{{- fail (printf "redis.mode=%q ist unbekannt. Erlaubt sind bundled und external." $mode) -}}
+{{- fail "redis.mode ist unbekannt (der Wert wird nicht ausgegeben). Erlaubt sind bundled und external." -}}
 {{- end -}}
 {{- end -}}
 
@@ -907,6 +1168,110 @@ Usage: {{ include "weave.requireIngressHosts" (dict "ctx" $ "name" "api") }}
 {{- if and $ing $ing.enabled -}}
 {{- if not $ing.hosts -}}
 {{- fail (printf "ingress.%s.enabled=true, aber ingress.%s.hosts ist leer. Dieses Chart bringt bewusst keinen Vorgabe-Hostnamen mit -- ein Ingress ohne host faengt jede Anfrage dieses Controllers ab." .name .name) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Oeffentliche Pfade von ingest-backend: jedes /api/v1/<segment>,
+das Browser, Frontends und API-Clients aufrufen -- NICHT /api/v1/internal
+(Dienst-Token fuer chat, runtime, tools, knowledge) und NICHT
+/api/v1/quality (Qualitaetssignale per Service-Token), auch keine Doku-Pfade.
+Neue oeffentliche Router in services/ingest/backend/app/main.py muessen hier
+nachgetragen werden; services/ingest/backend/tests/test_ingress_allowlist.py
+vergleicht die Liste mit den Routen der App. Gleiche Liste im Chart
+services/ingest/charts/weave-ingest (weave-ingest.backendPublicPaths).
+*/}}
+{{- define "weave.ingestBackendPublicPaths" -}}
+- path: /api/v1/admin
+  pathType: Prefix
+- path: /api/v1/auth
+  pathType: Prefix
+- path: /api/v1/bots
+  pathType: Prefix
+- path: /api/v1/branding
+  pathType: Prefix
+- path: /api/v1/collections
+  pathType: Prefix
+- path: /api/v1/directory
+  pathType: Prefix
+- path: /api/v1/folders
+  pathType: Prefix
+- path: /api/v1/health
+  pathType: Exact
+- path: /api/v1/import
+  pathType: Prefix
+- path: /api/v1/jobs
+  pathType: Prefix
+- path: /api/v1/paddle
+  pathType: Prefix
+- path: /api/v1/portal
+  pathType: Prefix
+- path: /api/v1/ready
+  pathType: Exact
+- path: /api/v1/search
+  pathType: Prefix
+- path: /api/v1/source-catalog
+  pathType: Prefix
+- path: /api/v1/stats
+  pathType: Prefix
+- path: /api/v1/system-status
+  pathType: Prefix
+- path: /api/v1/upload
+  pathType: Prefix
+- path: /api/v1/vl-connections
+  pathType: Prefix
+- path: /api/v1/webhooks
+  pathType: Prefix
+{{- end -}}
+
+{{/*
+Eigene hosts[].paths duerfen die internen Routen nicht wieder freigeben
+Bei ingestBackend weder "/", "/api", "/api/v1" (ein Prefix
+darauf deckt /api/v1/internal mit ab) noch etwas unter /api/v1/internal oder
+/api/v1/quality; bei api weder "/" noch etwas unter /internal. Nur Prefix
+und Exact, weil ein ImplementationSpecific-Pfad (bei ingress-nginx ein
+regulaerer Ausdruck) sich so nicht pruefen laesst.
+Usage: {{ include "weave.requireIngressPaths" (dict "name" "api" "paths" $h.paths) }}
+*/}}
+{{- define "weave.requireIngressPaths" -}}
+{{- if has .name (list "ingestBackend" "api") -}}
+{{- range $p := .paths -}}
+{{- $path := default "/" $p.path -}}
+{{- $trimmed := trimSuffix "/" $path -}}
+{{- if not (has (default "Prefix" $p.pathType) (list "Prefix" "Exact")) -}}
+{{- fail (printf "ingress.%s.hosts[].paths: pathType muss Prefix oder Exact sein." $.name) -}}
+{{- end -}}
+{{- if eq $.name "ingestBackend" -}}
+{{- if or (has $trimmed (list "" "/api" "/api/v1")) (hasPrefix "/api/v1/internal" $path) (hasPrefix "/api/v1/quality" $path) -}}
+{{- fail (printf "ingress.ingestBackend.hosts[].paths: %q wuerde die internen Routen /api/v1/internal bzw. /api/v1/quality (nur per Service-Token) oeffentlich machen. Ohne paths gilt die Vorgabe-Liste der oeffentlichen Pfade." $path) -}}
+{{- end -}}
+{{- else if or (eq $trimmed "") (hasPrefix "/internal" $path) -}}
+{{- fail (printf "ingress.api.hosts[].paths: %q wuerde die internen Routen unter /internal oeffentlich machen. Ohne paths gelten /v1 und /health." $path) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Jeder oeffentliche Dienst braucht einen eigenen Hostnamen:
+Cookies gelten je Host, ohne Port und ohne Pfad. Teilen sich zwei Dienste
+einen Host, sieht jeder die Sitzungs-Cookies des anderen.
+Usage: {{ include "weave.requireDistinctIngressHosts" (dict "ctx" $ "keys" (list "api" "chat")) }}
+*/}}
+{{- define "weave.requireDistinctIngressHosts" -}}
+{{- $seen := dict -}}
+{{- range $key := .keys -}}
+{{- $ing := get $.ctx.Values.ingress $key -}}
+{{- if and $ing $ing.enabled -}}
+{{- range $h := $ing.hosts -}}
+{{- $host := lower (toString $h.host) -}}
+{{- $other := get $seen $host -}}
+{{- if and $other (ne $other $key) -}}
+{{- fail (printf "ingress.%s und ingress.%s teilen den Host %q. Cookies gelten je Host (ohne Port und Pfad); jeder oeffentliche Dienst braucht einen eigenen Hostnamen." $other $key $h.host) -}}
+{{- end -}}
+{{- $_ := set $seen $host $key -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -939,12 +1304,12 @@ frueher: beim helm template statt erst beim Apply.
 {{- $sync := $cnpg.synchronous -}}
 {{- if $sync -}}
 {{- if or (gt (int $cnpg.minSyncReplicas) 0) (gt (int $cnpg.maxSyncReplicas) 0) -}}
-{{- fail (printf "postgresql.cnpg.synchronous ist gesetzt, zugleich aber minSyncReplicas=%v/maxSyncReplicas=%v. Der CNPG-Webhook lehnt altes und neues API zusammen ab. Entweder minSyncReplicas und maxSyncReplicas auf 0 setzen (empfohlen) oder synchronous leeren." $cnpg.minSyncReplicas $cnpg.maxSyncReplicas) -}}
+{{- fail "postgresql.cnpg.synchronous ist gesetzt, zugleich aber minSyncReplicas/maxSyncReplicas ungleich 0. Der CNPG-Webhook lehnt altes und neues API zusammen ab. Entweder minSyncReplicas und maxSyncReplicas auf 0 setzen (empfohlen) oder synchronous leeren." -}}
 {{- end -}}
 {{- if hasKey $sync "number" -}}
 {{- $limit := add (int $cnpg.instances) (len (default list $sync.standbyNamesPre)) (len (default list $sync.standbyNamesPost)) -}}
 {{- if ge (int $sync.number) (int $limit) -}}
-{{- fail (printf "postgresql.cnpg.synchronous.number=%v, aber es gibt nur %v Kandidaten (instances=%v plus standbyNamesPre/Post). number muss kleiner sein, sonst lehnt der CNPG-Webhook den Cluster ab -- eine Instanz ist immer der Primary." $sync.number $limit $cnpg.instances) -}}
+{{- fail "postgresql.cnpg.synchronous.number ist nicht kleiner als die Zahl der Kandidaten (instances plus standbyNamesPre/Post). number muss kleiner sein, sonst lehnt der CNPG-Webhook den Cluster ab -- eine Instanz ist immer der Primary." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -968,7 +1333,7 @@ nirgendwohin schreibt, faellt erst auf, wenn eines gebraucht wird.
 {{- fail "postgresql.cnpg.barmanCloudPlugin.enabled=true mit inheritFromIAMRole=false, aber s3CredentialsSecret.name ist leer. Entweder inheritFromIAMRole=true setzen (Anmeldung ueber die IAM-Rolle des Cluster-ServiceAccounts, IRSA/Workload Identity) oder ein Secret mit Access-Key-ID und Secret-Access-Key hinterlegen. Dieses Chart legt dieses Secret nicht an." -}}
 {{- end -}}
 {{- if and $p.kmsKeyId (ne $p.encryption "aws:kms") -}}
-{{- fail (printf "postgresql.cnpg.barmanCloudPlugin.kmsKeyId ist gesetzt, encryption aber %q. Ein KMS-Key wirkt nur mit encryption: aws:kms." $p.encryption) -}}
+{{- fail "postgresql.cnpg.barmanCloudPlugin.kmsKeyId ist gesetzt, encryption aber nicht aws:kms. Ein KMS-Key wirkt nur mit encryption: aws:kms." -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -981,6 +1346,7 @@ Usage: {{- include "weave.validate" . }}
 {{- define "weave.validate" -}}
 {{- include "weave.requireGeneratedValues" . -}}
 {{- include "weave.requireSecrets" . -}}
+{{- include "weave.requireReservedNames" . -}}
 {{- include "weave.requirePostgresMode" . -}}
 {{- include "weave.requireRedisMode" . -}}
 {{- include "weave.requireRerankerLimits" . -}}
@@ -1026,7 +1392,7 @@ Pooler, dann postgresql.maxConnections auf dessen Client-Limit setzen.
       (dict "key" "retrieval"       "perPod" (add $v.retrieval.dbPool.size $v.retrieval.dbPool.maxOverflow))
       (dict "key" "api"             "perPod" (add $v.api.dbPool.size $v.api.dbPool.maxOverflow)) -}}
 {{- $total := int $v.postgresql.reservedConnections -}}
-{{- $lines := list (printf "  reserviert: %d" $total) -}}
+{{- $counted := list -}}
 {{- range $row := $rows -}}
 {{- $w := get $v $row.key -}}
 {{- if $w.enabled -}}
@@ -1034,11 +1400,12 @@ Pooler, dann postgresql.maxConnections auf dessen Client-Limit setzen.
 {{- $replicas := ternary $auto.maxReplicas $w.replicas $auto.enabled | int -}}
 {{- $sum := mul $replicas $row.perPod -}}
 {{- $total = add $total $sum -}}
-{{- $lines = append $lines (printf "  %s: %d Repliken x %d = %d" $row.key $replicas (int $row.perPod) $sum) -}}
+{{- $counted = append $counted $row.key -}}
 {{- end -}}
 {{- end -}}
 {{- if gt $total (int $v.postgresql.maxConnections) -}}
-{{- fail (printf "Verbindungsbudget ueberschritten: %d Verbindungen bei maximaler Replikenzahl, postgresql.maxConnections ist %d.\n%s\nmaxReplicas/replicas senken, dbPool verkleinern oder postgresql.maxConnections erhoehen (bzw. einen Pooler vorschalten)." $total (int $v.postgresql.maxConnections) (join "\n" $lines)) -}}
+{{- /* Nur feste Feldbezeichnungen, keine (abgeleiteten) Eingabewerte */ -}}
+{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl x Verbindungen je Pod von %s liegt ueber postgresql.maxConnections (Werte werden nicht ausgegeben; Rechnung in docs/betrieb.md). maxReplicas/replicas senken, dbPool verkleinern oder postgresql.maxConnections erhoehen (bzw. einen Pooler vorschalten)." (join ", " $counted)) -}}
 {{- end -}}
 {{- end -}}
 

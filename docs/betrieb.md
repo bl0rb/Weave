@@ -106,22 +106,32 @@ Die Service-Credentials werden vor dem ersten Start durch CI/CD oder einen
 Secret-Manager bereitgestellt. Ein persönlicher Admin-Token ist für Knowledge
 nicht mehr erforderlich.
 
-1. **Secrets einmalig erzeugen und speichern**, etwa mit `openssl rand -hex 32`.
-  `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` ist ein dediziertes Service-Credential.
-  `weave_config.py render` spiegelt es für Ingest nach
+1. **Secrets einmalig erzeugen und speichern**, etwa mit `openssl rand -hex 32`
+  — **jedes einzeln**: `render` und `check` lehnen denselben Wert für zwei
+  verschiedene Geheimnisse ab. Die Dienst-Token bilden eine feste
+  Matrix, ein Token je Aufrufer und Zieldienst, gültig nur auf dessen Routen
+  (`contracts/technical-identities.md`, Abschnitt „Dienst-Token-Matrix“).
+  `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` etwa ist das Token von Knowledge
+  gegenüber Ingest. `weave_config.py render` spiegelt es für Ingest nach
   `KNOWLEDGE_INGEST_API_TOKEN`; Knowledge erhält denselben Wert im Container
-  als `WEAVE_INGEST_API_TOKEN`. Es erlaubt ausschließlich Registry-Lesen und
-  freigegebene Snapshots, keine Benutzerverwaltung oder Entwürfe.
-2. **Erstadmin optional automatisieren:** `BOOTSTRAP_ADMIN_USERNAME`,
+  als `WEAVE_INGEST_API_TOKEN`. Es erlaubt ausschließlich Registry-Lesen,
+  freigegebene Snapshots, Widerspruchsmeldungen und die interne
+  Steuerungsebene (Embedding-, Gedächtnis- und Chat-Provider-Projektion),
+  keine Benutzerverwaltung oder Entwürfe.
+2. **Erstadmin anlegen:** `BOOTSTRAP_ADMIN_USERNAME`,
   `BOOTSTRAP_ADMIN_EMAIL` und die Secret-Quelle `WEAVE_BOOTSTRAP_ADMIN_PASSWORD`
   vor dem Rendern setzen. Im Container heißt das Passwort
   `BOOTSTRAP_ADMIN_PASSWORD`. Nach den Migrationen legt Ingest den ersten
   Admin an, sofern noch kein Benutzer existiert. Wiederholungen ändern weder
-  Benutzer noch Passwörter. Ohne diese Variablen bleibt die Setup-Seite verfügbar;
-  teilweise gesetzte Bootstrap-Werte führen zu einem Startfehler.
+  Benutzer noch Passwörter. Eine Setup-Seite gibt es nicht mehr:
+  ohne diese Variablen entsteht kein Admin; teilweise gesetzte Bootstrap-Werte
+  führen zu einem Startfehler.
 3. **Deployment starten.** Bei Helm `secrets.existingSecret` verwenden. Das
-  referenzierte Secret muss beide Schlüssel `KNOWLEDGE_INGEST_API_TOKEN` und
-  `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` mit identischem Inhalt enthalten.
+  referenzierte Secret enthält je Ziel-Variable einen Schlüssel (so wie
+  `render` sie in `deploy/.env` schreibt), z.B. `KNOWLEDGE_INGEST_API_TOKEN`
+  und `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` mit identischem Inhalt.
+  Die Ingest-Worker erhalten daraus nur Datenbank-, Redis-, S3-Passwort,
+  `SECRET_KEY` und den Veröffentlichungs-HMAC-Schlüssel, kein Dienst-Token.
   Secrets nicht als Build-Argumente oder in Helm-Werte im Git schreiben.
   Bei Rotation die betroffenen Pods/Container neu erzeugen; ein Compose-
   `restart` übernimmt keine geänderten Umgebungsvariablen. Alte Admin-PATs
@@ -252,31 +262,89 @@ curl -s -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: applic
   leere oder unvollständige Registry-Antwort würde sonst den Index
   unwiderruflich leeren. Zurückgezogen wird nur über Ingest.
 
+### 3.4 Upgrade-Hinweis: Team-IDs statt Teamnamen (harter Schnitt)
+
+Zwischen den Diensten steht für ein Team jetzt überall die stabile
+Weave-Ingest-Team-ID (`teams.id`), nie mehr der Name: `read_teams` der
+Registry, Team und Teams der Identität (Anmeldung, Weave-API, MCP-OAuth),
+`permissions.teams` der Bots, `team` im Dokument-Frontmatter, `team`/`teams`
+im Delegations-Token und die Team-Filter von Weave-Retrieval. Ein Team
+umzubenennen ändert damit an Rechten nichts mehr. Teamnamen werden nicht mehr
+als Team erkannt; es gibt keinen Parallelbetrieb.
+
+**Von selbst, innerhalb weniger Minuten:** der Registry-Spiegel in Knowledge
+(nächster Sync, spätestens nach `COLLECTION_SYNC_TICK_SECONDS`), die
+Identitäten in Weave-API (bei der nächsten Anfrage aus Ingest neu gelesen),
+die von Ingest verwalteten Bots samt Freigaben (Runtime liest sie je Anfrage)
+und Delegations-Tokens (laufen nach höchstens 300 s ab).
+
+**Nicht von selbst — Betreiber muss handeln:**
+
+- **Dokumente ohne Wissensbereich.** Bereits indizierte Dokumente ohne
+  Wissensbereich behalten in `documents.team` den alten Teamnamen. Für sie
+  zählt nur dieses Feld; es passt auf keine Team-ID mehr, also sind sie für
+  Teammitglieder ohne Administratorrechte unsichtbar, bis sie neu freigegeben
+  oder einem Wissensbereich zugeordnet werden. Gehört der Job in Ingest
+  bereits zu einem Bereich, ordnet `python -m app.cli reconcile-collections`
+  in Knowledge das Dokument ohne Neufreigabe zu (Abschnitt 3.2); ab dann
+  gelten die Freigaben des Bereichs. Sonst das Dokument in einen Bereich
+  hochladen und dort freigeben; eine neue Freigabe schreibt die Team-ID ins
+  Frontmatter.
+- **Dateibasierte Runtime-Bots** (`bots/*.yaml`): `permissions.teams` und
+  `retrieval.filters.team` (auch in Subagenten) auf Team-IDs umstellen.
+  Ein Teamname dort passt auf niemanden: Der Bot ist dann für Teams
+  geschlossen bzw. der Filter findet nichts. Die Bot-Verwaltung in Ingest
+  zeigt unbekannte IDs an, ordnet sie aber keinem Team zu.
+- **Team-Filter verwalteter Bots**: Ein in *Administration › Bots*
+  gespeicherter Filter „Team“ mit altem Namen wird unverändert angezeigt und
+  muss einmal neu ausgewählt werden.
+- **Lokal per CLI angelegte Weave-API-Konten** (`app.cli create-user
+  --team`): Der dort angegebene Wert muss eine Team-ID sein.
+- **n8n-Flows**, die `user.team`/`teams` oder Token-Felder mit Teamnamen
+  vergleichen (`contracts/n8n-flow.md`).
+
+Team-IDs liefert Weave-Ingest `GET /api/v1/directory/teams` (Admin oder
+Besitzer eines Bereichs bzw. Bots, z. B. mit persönlichem API-Token):
+
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$INGEST_URL/api/v1/directory/teams" | jq '.items[] | {id, name}'
+```
+
 ## 4. Pflichtwerte
 
 Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 
 | Dienst | Variable | Wofür |
 |---|---|---|
-| Ingest | `SECRET_KEY` | Verschlüsselt gespeicherte Zugangsdaten. Pflicht, sobald die DB nicht SQLite ist |
+| Ingest | `SECRET_KEY` | Verschlüsselt gespeicherte Zugangsdaten und signiert den OIDC-State. Immer Pflicht (mindestens 32 Zeichen, mindestens 8 verschiedene, kein Platzhalter), sonst startet Ingest nicht. Wechsel nur nach Abschnitt 12, „Schlüsselwechsel Ingest-SECRET_KEY“ |
 | Ingest | `REDIS_URL` | Celery-Broker für die OCR-Verarbeitung — logische DB `0` |
 | Ingest | `CORS_ORIGINS` | Erlaubte Frontend-Herkunft, zugleich CSRF-Schutz |
 | Knowledge | `WEAVE_INGEST_BASE_URL` | Woher Markdown und Registry geholt werden |
-| Ingest | `KNOWLEDGE_INGEST_API_TOKEN` | Service-Credential für Registry und freigegebene Snapshots |
+| Ingest | `KNOWLEDGE_INGEST_API_TOKEN` | Token von Knowledge: Registry, freigegebene Snapshots, Widerspruchsmeldungen, interne Steuerungsebene (Quelle `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
 | Knowledge | `WEAVE_INGEST_API_TOKEN` | Derselbe Wert wie Ingests `KNOWLEDGE_INGEST_API_TOKEN` |
-| Knowledge | `WEAVE_INGEST_WEBHOOK_SECRET` | Prüft eingehende Events. Ohne Wert: `503` — dieser Endpunkt schreibt in den Index |
+| Ingest | `API_INGEST_TOKEN` | Token von Weave-API: nur Release-Bilder und Qualitätssignale (Quelle `WEAVE_API_INGEST_TOKEN`) |
+| API | `INGEST_SERVICE_TOKEN` | Derselbe Wert wie Ingests `API_INGEST_TOKEN` |
+| Ingest | `RETRIEVAL_INGEST_TOKEN` | Token von Retrieval: nur `/internal/retrieval-provider` (Quelle `WEAVE_RETRIEVAL_INGEST_TOKEN`) |
+| Retrieval | `INGEST_API_TOKEN` | Derselbe Wert wie Ingests `RETRIEVAL_INGEST_TOKEN` |
+| Ingest + Knowledge | `KNOWLEDGE_ADMIN_TOKEN` | Bearer auf Knowledges internen Admin-Routen (Reindex, Inventar, Statistik, Gedächtnis). Ohne Wert: `503` (Quelle `WEAVE_KNOWLEDGE_ADMIN_TOKEN`) |
+| Knowledge | `WEAVE_INGEST_WEBHOOK_SECRET` | Prüft eingehende Events per HMAC. Ohne Wert: `503` — dieser Endpunkt schreibt in den Index. Nie als Header oder Bearer verwendet |
 | Knowledge *(sobald die Lese-API genutzt wird)* | `KNOWLEDGE_API_TOKEN` | Service-Auth für `/documents` und `/collections`. Ohne Wert: `503`; Indizierung, Webhook und `/health` laufen weiter |
-| Retrieval | `RETRIEVAL_API_TOKEN` | Service-Auth. Ohne Wert antwortet jeder Aufruf mit `503` |
-| Runtime | `RUNTIME_API_TOKEN` | Nimmt nur Aufrufe des Gateways an |
-| Runtime | `WEAVE_DELEGATION_SECRET` | Signiert Delegations-Token. Ohne Wert wird keines ausgestellt |
-| Ingest + Runtime | `CHAT_CONFIG_SERVICE_TOKEN` | Schützt die interne Projektion der zentralen Chat-Konfiguration samt entschlüsseltem Provider-Key (ADR-0007). Ein geteilter Wert: Ingest prüft, Runtime ruft |
+| Retrieval | `RETRIEVAL_API_TOKEN` | Token von Weave-API (alle Routen). Eine Route, für die kein Aufrufer-Token gesetzt ist, antwortet `503` |
+| Retrieval | `RUNTIME_RETRIEVAL_TOKEN` | Token von Runtime: `/search`, `/collections`, `/memory` (Quelle `WEAVE_RUNTIME_RETRIEVAL_TOKEN`) |
+| Retrieval | `TOOLS_RETRIEVAL_TOKEN` | Token von Tools: `/search`, `/collections` (Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
+| Runtime | `RUNTIME_API_TOKEN` | Nimmt nur Aufrufe des Gateways an, nicht auf `/internal/bot-configs` |
+| Ingest + Runtime | `INGEST_RUNTIME_TOKEN` | Token von Ingest: nur `GET /internal/bot-configs` (Quelle `WEAVE_INGEST_RUNTIME_TOKEN`) |
+| Runtime | `RETRIEVAL_API_TOKEN` | Runtimes eigenes Token gegenüber Retrieval (Quelle `WEAVE_RUNTIME_RETRIEVAL_TOKEN`) |
+| Runtime | `WEAVE_DELEGATION_SECRET` | Signiert Delegations-Token. Ohne Wert wird keines ausgestellt. Nie in n8n hinterlegen |
+| Runtime | `WEAVE_N8N_WEBHOOK_SECRET` | Signiert die Anfrage an n8n (`X-Weave-Signature`). Leer oder gleich `WEAVE_DELEGATION_SECRET`: kein n8n-Aufruf |
+| Ingest + Runtime | `CHAT_CONFIG_SERVICE_TOKEN` | Schützt die interne Projektion der zentralen Chat-Konfiguration samt entschlüsseltem Provider-Key (ADR-0007) und die verwalteten Bots. Ein geteilter Wert: Ingest prüft, nur Runtime ruft |
 | API | `INTROSPECTION_SERVICE_TOKEN` | Erlaubt anderen Diensten, Tokens prüfen zu lassen |
 | API | `SECRET_KEY` (`WEAVE_API_SECRET_KEY`) | Signiert den OIDC-Login-State. Zufällig, mindestens 32 Zeichen — sonst startet Weave-API nicht |
 | Tools | `TOOLS_API_TOKEN` | Service-Auth der REST-Oberfläche |
 | Tools | `WEAVE_DELEGATION_SECRET` | Prüft Delegations-Token. Ohne Wert: `503` |
 | Tools | `INTROSPECTION_SERVICE_TOKEN` | Fragt Weave-API, wem ein Token gehört |
 | Ingest + Tools | `TOOLS_INTROSPECTION_TOKEN` | Schützt Ingests Introspektion technischer Identitäten (`wti_…`-Token). Ein geteilter Wert: Ingest prüft, Tools weist vor |
-| Tools | `RETRIEVAL_API_TOKEN` | Sucht im Auftrag des Aufrufers |
+| Tools | `RETRIEVAL_API_TOKEN` | Sucht im Auftrag des Aufrufers — Tools' eigenes Token (Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
 | Weave-Embeddings *(sobald genutzt)* | `EMBEDDINGS_API_TOKEN` | Ohne Wert: `503` auf jeden `/v1/embeddings`-Aufruf, der Dienst selbst startet trotzdem |
 | Weave-Reranker *(sobald genutzt)* | `RERANKER_API_TOKEN` | Ohne Wert: `503` auf jeden `/rerank`-Aufruf, der Dienst selbst startet trotzdem |
 
@@ -292,9 +360,17 @@ Fehlerquelle beim Aufsetzen, und die Symptome zeigen selten auf die Ursache.
 | `WEAVE_DELEGATION_SECRET` | Runtime (stellt aus), Tools (prüft) | Jeder n8n- und MCP-Aufruf scheitert. Fehlt er ganz, verweigern beide Seiten hart statt unsigniert zu arbeiten |
 | `INTROSPECTION_SERVICE_TOKEN` | API (prüft), Tools (weist vor) | MCP kann niemanden identifizieren, jede Anfrage wird abgewiesen |
 | `TOOLS_INTROSPECTION_TOKEN` | Ingest (prüft), Tools (weist vor) | Technische Identitäten werden nicht aufgelöst — jede Integration mit `wti_…`-Token bekommt 401 |
-| `RETRIEVAL_API_TOKEN` | Retrieval (besitzt), Runtime, API, Tools | Retrieval antwortet 401, Aufrufer melden 502 — sieht aus wie ein Ausfall |
-| `RUNTIME_API_TOKEN` | Runtime (besitzt), API | Jeder Chat endet in 502 |
-| `WEAVE_INGEST_WEBHOOK_SECRET` | Ingest (Webhook-Verbindung), Knowledge | Events werden mit 401 abgewiesen — Dokumente erscheinen nie im Index |
+| `RETRIEVAL_API_TOKEN` | Retrieval (prüft), API | Retrieval antwortet 401, die API meldet 502 — sieht aus wie ein Ausfall |
+| `WEAVE_RUNTIME_RETRIEVAL_TOKEN` | Retrieval (`RUNTIME_RETRIEVAL_TOKEN`, prüft), Runtime (`RETRIEVAL_API_TOKEN`) | Chat-Antworten ohne Wissen, Runtime meldet Retrieval als nicht erreichbar |
+| `WEAVE_TOOLS_RETRIEVAL_TOKEN` | Retrieval (`TOOLS_RETRIEVAL_TOKEN`, prüft), Tools REST und MCP (`RETRIEVAL_API_TOKEN`) | Jede Tools-Suche scheitert mit 502 |
+| `RUNTIME_API_TOKEN` | Runtime (prüft), API | Jeder Chat endet in 502 |
+| `WEAVE_INGEST_RUNTIME_TOKEN` | Runtime (prüft), Ingest (weist vor), beide `INGEST_RUNTIME_TOKEN` | Die Bot-Verwaltung zeigt nur die in Ingest gepflegten Bots |
+| `CHAT_CONFIG_SERVICE_TOKEN` | Ingest (prüft), Runtime (weist vor) | Direkte Chats scheitern mit 503/502 |
+| `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | Ingest (`KNOWLEDGE_INGEST_API_TOKEN`, prüft), Knowledge und Knowledge-Worker (`WEAVE_INGEST_API_TOKEN`) | Keine Indizierung neuer Freigaben, Registry-Abgleich und Steuerungsebene stehen |
+| `WEAVE_API_INGEST_TOKEN` | Ingest (`API_INGEST_TOKEN`, prüft), API (`INGEST_SERVICE_TOKEN`) | Quellbilder im Chat fehlen, Qualitätssignale bleiben im Postausgang |
+| `WEAVE_RETRIEVAL_INGEST_TOKEN` | Ingest (`RETRIEVAL_INGEST_TOKEN`, prüft), Retrieval (`INGEST_API_TOKEN`) | Retrieval sucht mit den Umgebungs-Vorgaben statt der Admin-Einstellungen |
+| `WEAVE_KNOWLEDGE_ADMIN_TOKEN` | Knowledge (prüft), Ingest (weist vor), beide `KNOWLEDGE_ADMIN_TOKEN` | Reindex, Statistik, Wissensgedächtnis-Kennzahlen und Verwaisten-Bereinigung in der Ingest-Administration antworten 503 |
+| `WEAVE_INGEST_WEBHOOK_SECRET` | Ingest (Webhook-Verbindung), Knowledge | Events werden mit 401 abgewiesen — Dokumente erscheinen nie im Index. Nur HMAC-Schlüssel, nie Bearer |
 | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL` | Knowledge (indiziert), Retrieval (sucht) | **Kein Fehler.** Vektorsuche liefert kommentarlos nichts |
 | `EMBEDDING_DIMENSION` | Knowledge (Spaltenbreite), Retrieval | Ändern heißt: Migration *und* vollständiger Reindex |
 | `EMBEDDING_API_KEY` ↔ `EMBEDDINGS_API_TOKEN` | Knowledge/Retrieval (senden), Weave-Embeddings (prüft) | Nur relevant, wenn `EMBEDDING_BASE_URL` auf Weave-Embeddings zeigt — sonst `401` von jedem Embed-Aufruf |
@@ -369,6 +445,21 @@ zusammen setzen: `FRONTEND_PORT=3002 CORS_ORIGINS='["http://localhost:3002"]'`.
 Stimmt der Wert nicht mit der von außen erreichbaren Adresse überein, schlägt
 der OIDC-Login mit Redirect-Mismatch fehl und Download-Links in
 Webhook-Payloads zeigen falsch. Ingest selbst merkt nichts davon.
+
+**`TRUSTED_PROXY_IPS` — hinter einem Proxy teilen sich alle ein Limit.**
+Ingest liest `X-Forwarded-For`/`-Proto` nur, wenn die direkte TCP-Gegenstelle
+in `TRUSTED_PROXY_IPS` steht (IPs oder CIDR, z. B. der Pod-CIDR des
+Ingress-Controllers; `TRUSTED_PROXY_HOPS` = Anzahl anhängender Proxys,
+Standard 1). Leer heißt: hinter Ingress oder Load Balancer zählt jeder
+Anmeldeversuch auf **einen** gemeinsamen Ratelimit-Eimer — eine Flut von
+außen sperrt alle Anmeldungen. Nie weiter fassen als den
+Proxy-Bereich selbst: alles darin kann sich seine Client-IP aussuchen. Das
+Session-Cookie ist `Secure` und heißt `__Host-weave_ingest_session`, sobald
+`PUBLIC_API_URL` mit `https://` beginnt (Abschnitt 6.4).
+Weave-API nutzt dieselben Proxy-Einstellungen für die anonymen OIDC- und
+Ingest-Loginrouten. Login und Callback teilen je Client das Budget
+`RATE_LIMIT_PER_MINUTE`. Ein öffentliches HTTPS-`WEAVE_API_PUBLIC_BASE_URL`
+erzwingt dort zusätzlich sichere Cookies.
 
 **`OIDC_ISSUER` — SSO ist unsichtbar statt kaputt.**
 OIDC gilt genau dann als aktiviert, wenn Issuer *und* Client-ID gesetzt sind.
@@ -538,6 +629,171 @@ python -m app.cli storage sweep    # nur Schlüssel älter als 1 h unter dem Pr�
 
 Ein Downgrade der Datenbank unter `0052_markdown_objects` verweigert, solange
 Markdown in S3 liegt — vorher `storage migrate --to db`.
+
+### 6.2 Datenbank-Upgrades: Vorprüfung und kontrollierter Abbruch
+
+Ingest `0067_integrity_constraints` und Knowledge `0011_document_status_check`
+erzwingen Rollen, Status und Pflichtfelder in der Datenbank (CHECK, NOT NULL).
+Vorher prüfen sie den Bestand. Bricht die Prüfung ab, startet der Container
+nicht; das Log nennt Tabelle, Spalte, Anzahl und Beispielwerte, und die
+Datenbank bleibt **unverändert** auf der vorherigen Revision. Zeilen korrigieren
+oder entfernen, dann neu starten.
+
+- Automatisch korrigiert wird nur Eindeutiges: die andere Schreibweise
+  desselben Werts (alte Server-Defaults schrieben z. B. `user`/`pending`, die
+  Anwendung `USER`/`PENDING`) und `managed_bots.retrieval_filters` NULL → `{}`.
+- `0067` löscht die verwaisten Tabellen `openwebui_connections`/`openwebui_pushes`
+  samt verschlüsselter API-Keys. Wer die frühere Open-WebUI-Anbindung genutzt
+  hat: diese Keys in Open WebUI widerrufen.
+- Upgrades von vor v0.7 (`0043_stored_objects`) übernehmen Originale und
+  Artefakte aus den alten Blob-Spalten in `stored_objects`.
+- Downgrades verweigern, wenn sie Daten verlieren oder Rechte erweitern würden:
+  unter `0043` bei vorhandenen gespeicherten Objekten, unter `0036` bei
+  eingeschränkten Bots ohne Team-Freigabe, unter `0024` bei Team-Lesern.
+
+Bereits früher migrierte Installationen: Wer `0043` mit einer älteren Version
+durchlaufen hat, hat die Originale aus `jobs.upload_content` verloren (nur aus
+einer Sicherung von vor dem Upgrade oder dem alten Upload-Volume rettbar).
+Wer `0050` mit einer älteren Version durchlaufen hat, kann eine automatische
+Synchronisation haben, die der alte Planer nie ausgeführt hätte (ihre Vorlage
+lag in einem gelöschten Bereich). Prüfen und betroffene Synchronisationen in
+der Oberfläche abschalten:
+
+```sql
+SELECT s.id, s.source_id, s.scope_value, s.collection_id
+FROM import_syncs s
+WHERE s.enabled AND EXISTS (
+  SELECT 1 FROM import_runs r
+  WHERE r.source_id = s.source_id AND r.sync_id IS NULL AND r.status = 'FINISHED'
+    AND r.created_at < s.created_at
+    AND r.created_at > (SELECT max(r2.created_at) FROM import_runs r2
+                        WHERE r2.sync_id = s.id AND r2.created_at < s.created_at));
+```
+
+### 6.3 Dokument-Linien: Umstellung und manuelle Korrektur
+
+Ingest `0068_job_lineage` gibt jeder Dokumentversion die Linien-Identität
+`jobs.lineage_id` (Job-ID der ersten Version, eindeutig je Version). Knowledge
+`0012_document_lineage` übernimmt sie als `documents.lineage_id` und lässt je
+Linie und Wissensbereich nur eine durchsuchbare Version zu: Waren bisher mehrere
+Versionen einer Linie `INDEXED`, bleibt die höchste, die älteren werden
+`SUPERSEDED` (Chunks gelöscht). Mehrdeutiges wird **nicht** repariert:
+Die Migration bricht vor jeder Änderung ab und nennt die Zeilen.
+
+**Umstellung (ein Wartungsfenster, harter Schnitt, kein Parallelbetrieb):**
+
+1. Ingest-Worker und -Beat stoppen (keine Zustellung während des Fensters;
+   ein abgewiesenes Event wäre endgültig `failed`).
+2. Knowledge (API und Worker) aktualisieren. Die API braucht Redis
+   (`REDIS_URL`, wie der Worker) für den Replay-Schutz; ohne Redis antwortet
+   `/api/v1/events/ingest` mit `503`.
+3. Ingest (Backend, Worker, Beat) aktualisieren und starten.
+4. Kontrolle: `SELECT lineage_id, coalesce(collection_slug,''), count(*) FROM
+   documents WHERE status = 'INDEXED' GROUP BY 1, 2 HAVING count(*) > 1;`
+   liefert keine Zeile. Wer S3 Vectors nutzt: `python -m app.cli s3vectors sync
+   --prune` (Vektoren der in Schritt 2 ersetzten Versionen).
+
+Freigaben, die im Fenster dennoch `failed` wurden, im Portal erneut senden.
+
+**Ingest `0068` bricht ab** bei einer Gabelung (zwei Jobs mit derselben
+`document_version` in einer Linie) oder einer Kette ohne erste Version
+(Zyklus). Mit dem Eigentümer klären, welche Version gilt, dann genau die
+genannten Jobs korrigieren:
+
+```sql
+-- Gabelung: die nicht geltende Version wird eine eigene Linie (oder, falls nie
+-- freigegeben, in der Oberfläche gelöscht).
+UPDATE jobs SET previous_job_id = NULL, document_version = 1 WHERE id = '<job-id>';
+-- Zyklus: die älteste Version wird erste Version.
+UPDATE jobs SET previous_job_id = NULL WHERE id = '<job-id>';
+```
+
+**Knowledge `0012` bricht ab** bei einer Job-ID, die keine UUID ist, einer
+Job-ID in zwei Schreibweisen, einer Kette mit einem hier nie eingegangenen
+Vorgänger (nicht freigegebene oder zurückgezogene Zwischenversion: die erste
+Version kennt nur Ingest), einem Zyklus oder einer doppelten Version. Diese
+Dokumente nicht von Hand umschreiben, sondern aus Ingest neu zustellen lassen:
+
+```sql
+-- In weave_knowledge, je genannter Job-ID; die Freigabe-ID steht im Frontmatter.
+BEGIN;
+DELETE FROM ingest_events
+ WHERE event_key IN (SELECT 'release:' || (frontmatter->>'_weave_release_id')
+                       FROM documents WHERE source_job_id IN ('<job-id>', ...));
+DELETE FROM documents WHERE source_job_id IN ('<job-id>', ...);  -- Chunks per CASCADE
+COMMIT;
+```
+
+Danach Knowledge erneut starten (Upgrade läuft durch), Ingest aktualisieren und
+unter Administration den Wissensindex neu aufbauen
+(`POST /api/v1/admin/knowledge/rebuild`). Der Neuaufbau stellt nur aktuelle
+Freigaben zu -- keine zurückgezogenen und keine, zu denen eine neuere Version
+derselben Linie freigegeben ist.
+
+### 6.4 Öffentliche Hostnamen, Cookies und interner Transport
+
+**Jeder öffentliche Dienst braucht einen eigenen Hostnamen hinter TLS.**
+Öffentlich sind genau fünf: Ingest-Oberfläche, Ingest-API, Weave-API, Chat
+und MCP (`weave-tools-mcp`). Jeder bekommt einen eigenen Hostnamen, auf dem
+keine andere Anwendung läuft. Browser trennen Cookies nur nach Host, nicht
+nach Port oder Pfad: Zwei Dienste unter einem Hostnamen (auch auf
+verschiedenen Ports oder unter verschiedenen Pfaden) sehen gegenseitig ihre
+Sitzungs-Cookies. Das Helm-Chart verweigert das Rendern, wenn zwei
+eingeschaltete Ingresses denselben Host nennen.
+
+Mit `https://`-Adressen (`PUBLIC_API_URL` bei Ingest,
+`WEAVE_API_PUBLIC_BASE_URL` bei Weave-API, `APP_BASE_URL` beim Chat) tragen
+die Sitzungs-Cookies das Präfix `__Host-` und die kurzlebigen Flow-Cookies
+`__Secure-`; der Browser nimmt sie dann nur über TLS an, und ein
+Nachbar-Subdomain kann sie nicht setzen oder überdecken:
+
+| Dienst | Sitzung | Flow-Cookies |
+|---|---|---|
+| Ingest | `__Host-weave_ingest_session` | `__Secure-weave_ingest_oidc_state` |
+| Weave-API | `__Host-weave_api_session` | `__Secure-weave_api_oidc_state`, `__Secure-weave_api_ingest_state` |
+| Chat | `__Host-weave_api_token`, `__Host-weave_api_token_kind` | `__Secure-weave_sso_pkce`, `__Secure-weave_sso_conversation` |
+
+Mit reinen `http://`-Adressen heißen sie ohne Präfix (`weave_ingest_session`
+usw.). Das Sprach-Cookie der Ingest-Oberfläche heißt jetzt
+`weave_ingest_lang` (vorher teilte es sich den Namen mit dem Chat). Beim
+Update mit `https://`-Adressen gehen damit bestehende Sitzungen verloren
+(einmal neu anmelden), und eine nur im Browser-Cookie gespeicherte
+Sprachwahl der Ingest-Oberfläche greift einmal nicht mehr.
+
+**Compose mit einem Host und reinem HTTP** (Ports `3000`, `8000`, `8004`,
+`8008`, `3001`) ist nur für die lokale Evaluierung gedacht.
+
+**Ingest-API und Weave-API: nur öffentliche Routen nach außen.** Der
+Helm-Ingress der Ingest-API veröffentlicht nur eine feste Liste öffentlicher
+`/api/v1`-Präfixe; eigene `paths`, die `/api/v1/internal` oder
+`/api/v1/quality` (nur per Dienst-Token) wieder abdecken, bricht das Rendern
+ab. Der Ingress von Weave-API veröffentlicht nur `/v1` und `/health`. Compose
+dagegen veröffentlicht die Ports `8000` (Ingest-Backend) und `8004`
+(Weave-API) direkt mit **allen** Routen, auch den internen, nur per
+Dienst-Token geschützten. Restrisiko: Wer diese Ports erreicht, kann
+mitgelesene oder erratene Dienst-Tokens dort ausprobieren. In Produktion die
+beiden Ports an `127.0.0.1` binden oder per Firewall sperren und einen
+TLS-Reverse-Proxy mit Pfad-Allowlist davorsetzen.
+
+**Interner Transport: Klartext-HTTP mit statischen Tokens.** Die Dienste
+sprechen untereinander unverschlüsseltes HTTP und weisen sich mit statischen
+Bearer-Tokens ohne Ablauf aus (ADR-0002); mTLS oder ein Service-Mesh gibt es
+nicht. Wer Zugriff auf das interne Netz hat (in Compose `weave_netbridge`, dem
+auch andere Stacks per Name beitreten können; im Cluster jeder Pod, den keine
+NetworkPolicy aussperrt), kann Tokens und Daten im Transit mitlesen und die
+Tokens wiederverwenden, bis sie von Hand gewechselt werden (Abschnitt 12).
+Begrenzt wird das durch die Netzwerk-Isolation, die Token-Matrix (ein Token
+öffnet nur die Routen eines Aufrufers bei einem Ziel) und die
+NetworkPolicies des Charts — die nur wirken, wenn das CNI-Plugin sie
+durchsetzt. Dieses Restrisiko ist **nur unter Bedingungen** tragbar
+(ADR-0002, Abschnitt „Restrisiko“): wirksam
+isolierte interne Netze, keine unnötig öffentlich erreichbaren internen
+Dienste, dienstbezogene Secrets nach geringsten Rechten und ein
+funktionsfähiger manueller Schlüsselwechsel (Abschnitt 12). Kein
+Service-Mesh, kein zusätzliches mTLS, keine automatische Rotation. Die
+tatsächliche Netzwerk-Isolation ist eine verbindliche Abnahmevoraussetzung
+je Installation; ist eine Bedingung nicht erfüllt, gilt die Akzeptanz für
+diese Installation nicht.
 
 ---
 
@@ -709,8 +965,9 @@ Auf `warm: true` warten, statt den reinen HTTP-Status zu vertrauen — beide
 `/health`-Antworten sind während des ersten Modell-Downloads trotzdem `200`:
 
 ```bash
-watch -n5 curl -s http://localhost:8006/health   # weave-embeddings
-watch -n5 curl -s http://localhost:8007/health   # weave-reranker
+# kein Host-Port: im eigenen Container fragen (Python, kein curl im Image)
+get() { docker compose -f deploy/docker-compose.weave.yml exec "$1" python -c "import sys,urllib.request as u; print(u.urlopen(sys.argv[1], timeout=5).read().decode())" http://localhost:8000/health; }
+while sleep 5; do get weave-embeddings; get weave-reranker; done   # Strg+C beendet
 ```
 
 `weave-embeddings` lädt beim allerersten Start ~448 MiB, `weave-reranker`
@@ -718,7 +975,8 @@ watch -n5 curl -s http://localhost:8007/health   # weave-reranker
 `/health` lesen, nicht hart eintragen:**
 
 ```bash
-curl -s http://localhost:8006/health
+docker compose -f deploy/docker-compose.weave.yml exec weave-embeddings \
+  python -c "import sys,urllib.request as u; print(u.urlopen(sys.argv[1], timeout=5).read().decode())" http://localhost:8000/health
 # {"status":"ok","model":"intfloat/multilingual-e5-small","dimension":384,"threads":10,"warm":true}
 ```
 
@@ -871,9 +1129,10 @@ prüfbar, siehe `services/knowledge/backend/app/cli.py`.
 ### 7.6 Gegenprobe
 
 ```bash
-curl -s -X POST http://localhost:8002/api/v1/search \
-  -H "Authorization: Bearer $RETRIEVAL_API_TOKEN" -H 'Content-Type: application/json' \
-  -d '{"query": "<ein Satz aus einem bereits indizierten Dokument>"}'
+# kein Host-Port: aus weave-runtime, mit dessen eigenem Retrieval-Token
+docker compose -f deploy/docker-compose.weave.yml exec \
+  -e Q="<ein Satz aus einem bereits indizierten Dokument>" weave-runtime \
+  python -c "import json,os,urllib.request as u; r=u.Request('http://weave-retrieval:8000/api/v1/search', data=json.dumps({'query': os.environ['Q']}).encode(), headers={'Authorization': 'Bearer ' + os.environ['RETRIEVAL_API_TOKEN'], 'Content-Type': 'application/json'}); print(u.urlopen(r, timeout=30).read().decode())"
 ```
 
 Erwartet: mindestens ein Treffer mit `scores.vector` als Zahl ungleich `null`
@@ -1069,9 +1328,10 @@ einmalig, eine Minute gültig, ohne Secret nicht einlösbar.
 Zwei Dinge, die still schiefgehen:
 
 - **Das Team entscheidet über die Collections.** Weave-API liest bei jeder
-  Anmeldung Team und Admin-Rechte neu aus Ingest. Der Teamname muss
-  *zeichengleich* in `read_teams` der Collection stehen — sonst meldet sich
-  jemand erfolgreich an und findet nichts.
+  Anmeldung Team und Admin-Rechte neu aus Ingest. Dienstübergreifend zählt
+  die Team-ID (`teams.id`), nicht der Name: Die Team-ID muss in
+  `read_teams` der Collection stehen — sonst meldet sich jemand erfolgreich
+  an und findet nichts. Freigaben in der Oberfläche setzen die ID von selbst.
 - **Der Anzeigename folgt einer Umbenennung nicht.** Verknüpft wird über die
   Ingest-Benutzer-ID; existiert in `weave_api` schon ein Konto mit demselben
   Namen (etwa aus `app.cli create-user`), bekommt das neue einen Zähler
@@ -1094,7 +1354,6 @@ Ingest erben.
 | `OIDC_ISSUER` | Basis-URL des Providers. Zusammen mit der Client-ID schaltet sie OIDC frei |
 | `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET` | Zugangsdaten der registrierten Anwendung |
 | `OIDC_REDIRECT_URL` | Muss beim Provider zeichengleich hinterlegt sein |
-| `OIDC_TEAM_CLAIM` | Aus welchem Claim das Team gelesen wird. Leer heißt: Nutzer ohne Team und damit ohne lesbare Collections |
 | `OIDC_POST_LOGIN_ALLOWED_URLS` | Erlaubte Rücksprungziele |
 
 Nach erfolgreichem Login hängt das Gateway einen **einmaligen Übergabe-Code** an
@@ -1247,11 +1506,661 @@ kurzlebiges, signiertes Delegations-Token mit eingebettetem Collection-Umfang.
 
 | Variable | Dienst | Bedeutung |
 |---|---|---|
-| `WEAVE_DELEGATION_SECRET` | Runtime, Tools | Signiert und prüft das Token. Zeichengleich, sonst geht nichts |
+| `WEAVE_DELEGATION_SECRET` | Runtime, Tools | Signiert und prüft das Token. Zeichengleich, sonst geht nichts. Nie in n8n |
+| `WEAVE_N8N_WEBHOOK_SECRET` | Runtime, n8n-Flows | Signiert bzw. prüft die Anfrage an n8n. Eigener Wert, nie gleich dem Delegations-Schlüssel |
 | `DELEGATION_TOKEN_TTL_SECONDS` | Runtime | Gültigkeit, Vorgabe 300 Sekunden |
 | `TOOLS_BASE_URL` | Runtime | Wird dem Flow mitgegeben, damit er zurückfindet |
 | `N8N_ALLOWED_BASE_URLS` | Runtime | Erlaubte Webhook-Adressen. Leer heißt: n8n-Bots abgeschaltet |
 | `TOOLS_API_TOKEN` | Tools | Muss im Flow als eigene Zugangsdaten hinterlegt werden — ein Service-Geheimnis gehört nicht in einen Payload |
+
+### 9.0 Schlüsseltrennung n8n (harter Schnitt)
+
+Früher signierte `WEAVE_DELEGATION_SECRET` auch die Anfrage an n8n — wer den
+Wert in n8n lesen konnte, konnte sich Delegations-Token für beliebige Teams
+ausstellen. Seit der Schlüsseltrennung gibt es zwei unabhängige Signaturschlüssel:
+
+| Schlüssel | Dürfen ihn kennen | Niemals |
+|---|---|---|
+| `WEAVE_DELEGATION_SECRET` | Runtime, Tools REST, Tools MCP | n8n, Task-Runner, jeder andere Dienst |
+| `WEAVE_N8N_WEBHOOK_SECRET` | Runtime, n8n samt Task-Runnern | Tools, jeder andere Dienst |
+
+Es gibt keinen Übergangsmodus, keine automatische Migration, keine
+Schlüsselhistorie und keinen Rückweg zu alten Schlüsseln. Ein Upgrade ist ein
+kontrollierter Ausfall mit vollständiger Neukonfiguration nach dem Ablauf unten.
+
+**Vertrag v3.** Mit demselben Schnitt gilt nur noch Vertrag v3
+(`contracts/n8n-flow.md`): Runtime signiert jede n8n-Anfrage mit Zeitstempel,
+Event-ID und Bot-ID (`X-Weave-Signature: v3=…`), Tools nimmt nur
+Delegations-Token im Format v2 mit `typ`, `iss`, `aud`, `iat` und höchstens
+`DELEGATION_TOKEN_TTL_SECONDS` Laufzeit an. Ältere Signaturen und Token werden
+abgelehnt, ohne Umschalter. Zusätzlich gilt für den Schnitt:
+
+- `DELEGATION_TOKEN_TTL_SECONDS` ist bei Runtime und Tools gleich und liegt
+  zwischen 1 und 300; sonst startet der Dienst nicht.
+- Runtime, Tools, n8n und alle n8n-Worker haben synchronisierte Uhren (NTP);
+  n8n nimmt Anfragen nur im Fenster ±60 s an.
+- Vor Schritt 8 prüft jeder Flow nach Vertrag v3 und reserviert die Event-ID
+  atomar in einem Speicher, den alle n8n-Worker teilen (Referenz:
+  `docs/integrations/n8n-rag-openai.workflow.json`, Redis `INCR`). Ein Flow
+  ohne diese Prüfung bleibt deaktiviert. Weave kann das in n8n nicht prüfen.
+
+**Feste Schlüssel.** Beide Schlüssel gehören nicht zur
+generischen Konfiguration. Namen, Quelle und Empfänger sind im Code fest:
+
+| | Quelle | Empfänger |
+|---|---|---|
+| Compose | `render` liest genau `WEAVE_DELEGATION_SECRET` und `WEAVE_N8N_WEBHOOK_SECRET` aus der Shell und schreibt sie als zwei feste Zeilen in `deploy/.env`; die Compose-Datei verlangt sie per `${NAME:?}` | `weave-runtime` beide, `weave-tools-backend` und `weave-tools-mcp` nur den Delegations-Schlüssel |
+| Helm | der Eintrag gleichen Namens im Plattform-Secret (`secrets.values` bzw. `secrets.existingSecret`) | Runtime beide, Tools REST und MCP nur den Delegations-Schlüssel, per festem `secretKeyRef` (`weave.signingKeyEnv`), nie `optional` |
+| n8n | außerhalb von Weave | n8n samt Workern und Task-Runnern nur `WEAVE_N8N_WEBHOOK_SECRET` |
+
+`weave.yaml` nennt keinen der beiden Namen und darf es nicht: Als Eintrag,
+Ziel (`targets[].var`) oder Eingabe (`env_var`) lehnen `render`, `check` und
+`helm-values` sie ab. Ebenso sind sie im Chart an jeder generischen Stelle
+reserviert, in jeder Schreibweise: in `secrets.<dienst>`, als Schlüssel in
+`config.<dienst>` und in den wertgesteuerten `secretKeyRef`-Schlüsseln von
+DB-Bootstrap und CNPG-Backup. Jeder Variablenname aus `config.<dienst>` und
+`secrets.<dienst>` muss ein schlichter Bezeichner sein (`A–Z a–z 0–9 _`, nicht
+mit Ziffer beginnend). Kein Template bietet `envFrom` oder frei wählbare
+Zusatz-Umgebungen an. Werte aus `config.<dienst>` und `internalUrls` gibt das
+Chart wörtlich weiter: Ein `$(NAME)` darin löst Kubernetes nicht auf (das Chart
+schreibt `$$(NAME)`), sonst könnte ein generisches Feld einen Schlüssel aus
+derselben Container-Umgebung unter anderem Namen weiterreichen, etwa als
+Tools-Adresse in jedem Webhook an n8n.
+
+**Unterstützte Produktivwege** sind genau drei: `deploy/.env` (Compose), die
+Helm-Werte (`secrets.create`) und die vollständige Quelldatei eines
+`existingSecret`. Dienste, die einzeln mit eigenen `.env`-Dateien laufen, sind
+Entwicklerbetrieb: `check --service-env …` prüft dann die Signaturschlüssel
+nicht und sagt das in der Ausgabe; eine solche Prüfung ist keine Freigabe.
+
+**Was technisch abgelehnt wird.** `render`, `check` und das Helm-Template
+lehnen ab: einen fehlenden, leeren oder nur aus Leerzeichen bestehenden
+Schlüssel, einen kürzeren als 32 Zeichen, einen Platzhalter (`changeme`,
+`placeholder`, `example`), andere Zeichen als `A–Z a–z 0–9 _ - + / = . : , @ %`
+und zwei gleiche oder einander enthaltende Schlüssel. Helm nimmt für beide nur
+Strings an (YAML-`null`, Zahl oder Liste: Abbruch). Jeder vorhandene Wert wird
+geprüft, auch ein alter oder ungültiger, und auch wenn Runtime und Tools aus
+sind. Pflicht ist ein Schlüssel in Helm, sobald ein Empfänger läuft (Runtime:
+beide, Tools: Delegations-Schlüssel); `render` verlangt immer beide.
+
+`check` liest die Datei, aus der die Schlüssel kommen (`deploy/.env` bzw.
+`--env-file`), und akzeptiert sie nur in **einer unterstützten Form**: jede
+Zeile ist leer, ein Kommentar mit `#` in Spalte 1 oder `NAME=wert` ab Spalte 1
+— der Wert einzeilig, ohne führendes Anführungszeichen oder Leerzeichen. Nur so
+lesen Compose, pydantic-settings (Runtime, Tools) und `kubectl create secret
+--from-env-file` jede Zeile gleich. Alles andere (Anführungszeichen um Wert oder
+Namen, mehrzeilige Werte, `export`, Einrückung, `\r`, kein UTF-8) meldet `check`
+als **nicht überprüfbar**. Außerdem meldet `check`:
+
+- jede Schlüsselzeile, die nicht genau `NAME=wert` ist, Kleinschreibung,
+  doppelte Definitionen, einen fehlenden Schlüssel;
+- einen in der Shell exportierten abweichenden Wert (Compose zieht ihn der
+  Datei vor), auch einen leeren;
+- einen Schlüsselwert in einer anderen Zeile der Datei oder in einem weiteren
+  Export dieser Shell, gleich in welchem Format — jeder Leser dieses Namens
+  erhielte den Schlüssel.
+
+`render` schreibt nichts, wenn die fertige Datei diese Prüfung nicht bestünde;
+die letzte gültige Datei bleibt dann Byte für Byte unverändert. Mit
+`secrets.create` bricht das Helm-Rendern ab, wenn ein Schlüsselwert irgendwo
+sonst in den Werten steht, etwa unter `secrets.values.RETRIEVAL_API_TOKEN` oder
+in einem `config.<dienst>`-Wert. Bei `existingSecret` sieht das Chart keine
+Werte: Kopien unter anderem Namen deckt dort nur `check --keys-only` an der
+Quelle aller Einträge auf (Schritt 4).
+
+`check --keys-only --env-file <datei>` prüft nur diesen Signaturschlüssel-Teil der einen
+Datei, braucht keine `weave.yaml` und nennt bei Erfolg den geprüften Umfang.
+
+**Meldungen.** Keine Meldung von `render`, `check`, `helm-values` oder des
+Charts gibt einen Wert oder einen frei eingegebenen Namen aus — auch keinen
+alten, ungültigen oder an falscher Stelle eingetragenen. Sie nennen feste
+Texte, die beiden festen Namen, Pfade des Chart-Schemas, Dateipfade,
+Zeilennummern (bei `weave.yaml` und geprüften Dateien) und Fingerabdrücke.
+
+**Vertrauensgrenze.** Was nicht geprüft werden kann: Ob ein Wert früher n8n
+bekannt war, sieht man ihm nicht an; zwei verschiedene Werte beweisen keinen
+Wechsel. Dass beide Schlüssel neu sind, stellt allein dieser Ablauf sicher. Den
+Inhalt eines `existingSecret` oder externen Stores, n8n-Credentials, Task-Runner
+und die Umgebung laufender Prozesse sieht kein Weave-Werkzeug — dafür gelten
+Schritte 3, 4 und 6 an der Quelle bzw. im Prozess. Bei `existingSecret` sieht
+das Chart auch keinen Schlüsselwert, der versehentlich als `config.*`-Wert
+eingetragen wurde (Schritt 6, Fingerabdrücke je Replikat). Wer im Cluster Secrets,
+Deployments oder Pods direkt ändern darf (`kubectl edit`, `patch`, eigene
+Manifeste, Mutating Webhooks), kann jede Verteilung umgehen. Das Chart verhindert
+nur Fehlkonfigurationen über seine eigenen Werte. Solche Rechte gehören zu den
+Personen, die diesen Ablauf verantworten.
+
+**Prüfskript.** Schritt 7 verwendet ein Skript, das nur die
+Standardbibliothek braucht. Es läuft in den Containern, nie mit Werten auf der
+Kommandozeile. Es stellt Prüftoken für eine Testidentität ohne Sammlungen aus und
+gibt Token nur über eine Pipe direkt an den prüfenden Container weiter. Es gibt
+weder Token noch Schlüssel aus, nur das Ergebnis. Einmal in der Shell setzen, die
+den Ablauf ausführt:
+
+```bash
+KEYCHECK=$(cat <<'PY'
+import base64, hashlib, hmac, json, os, secrets, sys, time, urllib.error, urllib.request
+def tok(key, now, ttl):
+    body = {'v': 2, 'typ': 'delegation', 'iss': 'weave-runtime', 'aud': 'weave-tools', 'sub': 'schluessel-abnahme',
+            'username': 'schluessel-abnahme', 'team': None, 'teams': [], 'subject': None, 'collections': [], 'bot': None,
+            'iat': now, 'exp': now + ttl}
+    b64 = lambda raw: base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+    p = b64(json.dumps(body, sort_keys=True, separators=(',', ':')).encode())
+    return p + '.' + b64(hmac.new(key.encode(), p.encode(), hashlib.sha256).digest())
+mode, base = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else 'http://127.0.0.1:8000')
+need = {'neu', 'webhook', 'fremd'}
+if mode == 'mint':
+    now = int(time.time())
+    ttl = int(os.environ.get('DELEGATION_TOKEN_TTL_SECONDS', '300'))
+    if not 1 <= ttl <= 300:
+        sys.exit('ungueltige Delegations-TTL')
+    print('webhook', tok(os.environ['WEAVE_N8N_WEBHOOK_SECRET'], now, ttl))
+    print('fremd', tok(secrets.token_urlsafe(48), now, ttl))
+    # Identische Claims, Positivkontrolle zuletzt: Ablauf waehrend der Serie macht die Abnahme ungueltig.
+    print('neu', tok(os.environ['WEAVE_DELEGATION_SECRET'], now, ttl)); sys.exit()
+def call(url, token, body=None):
+    h = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json, text/event-stream'}
+    if mode == 'rest':
+        h['X-Tools-Service-Token'] = os.environ.get('TOOLS_API_TOKEN', '')
+    else:
+        h['Content-Type'] = 'application/json'
+    req = urllib.request.Request(url, data=body and json.dumps(body).encode(), headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+ok, seen = True, set()
+for line in sys.stdin:
+    name, token = line.split()
+    seen.add(name)
+    if mode == 'rest':
+        status, _ = call(base + '/api/v1/tools/collections', token)
+        accepted, refused, detail = status == 200, status == 401, f'HTTP {status}'
+    else:
+        status, raw = call(base + '/mcp', token, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call',
+                                                  'params': {'name': 'list_collections', 'arguments': {}}})
+        result = json.loads(raw).get('result', {}) if status == 200 else {}
+        accepted = status == 200 and result.get('isError') is False
+        # MCP meldet eine Ablehnung nur als generischen Tool-Fehler ohne Daten;
+        # zuordenbar ist er, weil 'neu' im selben Lauf angenommen werden muss.
+        refused = status == 401 or (result.get('isError') is True and len(result.get('content', [])) == 1
+                                    and 'structuredContent' not in result)
+        detail = f'HTTP {status}, isError={result.get("isError")}'
+    # neu: angenommen; webhook/fremd: als ungueltiges Token abgelehnt.
+    # Alles andere (503, Retrieval-Fehler, ...) ist keine Abnahme.
+    good = accepted if name == 'neu' else refused
+    ok = ok and good
+    print(f'{mode} {name}: {"angenommen" if accepted else "abgelehnt" if refused else "unklar"} ({detail})'
+          f' -> {"OK" if good else "FEHLER"}')
+if seen != need:
+    ok = False
+    print(f'{mode}: unvollstaendig -- erwartet {sorted(need)}; erhalten {sorted(seen)} -> FEHLER')
+sys.exit(0 if ok else 1)
+PY
+)
+FP='import hashlib, os, sys; v = os.environ.get(sys.argv[1]); print(sys.argv[1], "sha256:" + hashlib.sha256(v.encode()).hexdigest()[:12] if v else "(fehlt)")'
+```
+
+`$FP` gibt je Variable nur einen Fingerabdruck aus (12 Hex-Zeichen von SHA-256),
+nie den Wert.
+
+**Ablauf (Compose und Helm).** Die Sperre aus Schritt 1 gilt durchgehend bis
+Schritt 8. Schlägt eine Prüfung fehl, **bleibt der Verkehr gesperrt**: Ursache
+beheben und ab dem betroffenen Schritt wiederholen — sobald Schritt 5 gelaufen
+ist, immer ab Schritt 2. Nur ein in Schritt 2 entfernter bzw. auf null skalierter Dienst
+wird in Schritt 5 sicher neu erzeugt; Helm startet Pods bei geänderten
+Secret-Daten nicht von selbst neu. Ist unklar, welcher Wert wo gilt, ab Schritt 2 wiederholen und in
+Schritt 3 zwei frische Schlüssel erzeugen. Reconciler, die
+Deployments zurücksetzen könnten (Argo CD Auto-Sync, Flux, CI-Deployjobs, ein
+zweites `render`), für die gesamte Dauer anhalten.
+
+**Compose: Zielprojekt festlegen (vor Schritt 1).** Alle Docker-Befehle unten
+wählen Container über das Projekt-Label, einzelne Dienste zusätzlich über das
+Dienst-Label; ein anderes
+Compose-Projekt mit gleich benannten Diensten auf demselben Docker-Kontext
+bleibt so unberührt. Voraussetzung: Die Installation ist genau ein
+Compose-Projekt. Standardname ist `weave-ingest` (`name:` in der
+Compose-Datei), `-p` bzw. `COMPOSE_PROJECT_NAME` beim ersten `up` ersetzen ihn.
+
+```bash
+docker context show   # der Kontext dieser Installation
+docker compose ls -a  # Zeile, deren CONFIG FILES auf .../deploy/docker-compose.weave.yml zeigt
+PROJ=<NAME aus dieser Zeile>; PF="label=com.docker.compose.project=${PROJ:?}"
+CF=<CONFIG FILES aus dieser Zeile>   # kommagetrennt, samt jeder Override-Datei
+docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}} {{.Names}}' | sort
+# Zielinventar: genau die Container dieser Installation, sonst nicht weiter
+```
+
+`PROJ`, `PF` und `CF` gelten bis Schritt 8; jeder Befehl bricht ohne sie ab
+(`${…:?}`). In einer neuen Shell alle drei neu setzen. `CF` notieren: Nach
+Schritt 2 zeigt `docker compose ls` das Projekt nicht mehr. Schritt 5 und 8
+starten mit genau diesen Dateien; eine Override-Datei, die etwa `pgdata` auf
+einen Host-Pfad legt, gilt so auch für die neu erzeugten Container.
+
+**Unterstützter Betriebsvertrag.** Dieser Ablauf gilt für die dokumentierten
+Standardinstallationen: Compose mit `deploy/docker-compose.weave.yml` und
+Helm mit `deploy/charts/weave`. Er stoppt, startet und prüft nur deren
+Dienste. Eigene Overrides mit zusätzlichen Diensten, Sidecars, externe Clients,
+n8n und von Hand verwaltete Ressourcen verantwortet der Betreiber: Er sperrt
+sie vor Schritt 1, Schritt 5 startet sie nicht, und er nimmt sie erst nach
+Schritt 8 wieder in Betrieb. Weave erkennt solche Abweichungen nicht
+automatisch. Kein Befehl dieses Ablaufs löscht ein Volume, eine PVC oder
+Daten, und keiner wählt Container außerhalb des Zielprojekts bzw. der
+Ziel-Release.
+
+**Voraussetzung Redis-Persistenz (vor Schritt 1).** Läuft Redis noch ohne
+AOF, etwa mit älterer Konfiguration und nur `dump.rdb` auf dem Volume, startet
+es nach dem Stopp mit der aktuellen Konfiguration leer. Deshalb
+am laufenden Redis prüfen. Steht `aof_enabled:0`, beginnt der
+Schnitt **nicht**. Zuerst die Migration AV-02 aus `deploy/README.md` am
+laufenden Redis ausführen, dann so lange prüfen, bis die Erwartung gilt.
+Dieselbe Funktion `RDS` prüft in Schritt 5 den Bestand nach dem Start.
+
+```bash
+# Compose: Passwort per stdin, nie als Argument; alter Redis-Container hat es nicht in der Umgebung
+RDS() { printf 'AUTH %s\nINFO persistence\nINFO keyspace\n' "$(sed -n 's/^REDIS_PASSWORD=//p' deploy/.env)" \
+  | docker exec -i "$(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=redis)" redis-cli \
+  | tr -d '\r' | grep -E '^(aof_enabled|aof_rewrite_in_progress|aof_last_bgrewrite_status|aof_last_write_status):|^db[0-9]+:'; }
+RDS   # Ausgabe ins Abnahmeprotokoll
+# Helm mit redis.bundled.persistence.enabled=true (ohne Persistenz gibt es keinen Redis-Bestand zu erhalten):
+kubectl -n <namespace> exec "$(kubectl -n <namespace> get pods -o name \
+  -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=redis | head -n1)" -- \
+  sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli INFO persistence; REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli INFO keyspace' \
+  | tr -d '\r' | grep -E '^(aof_enabled|aof_rewrite_in_progress|aof_last_bgrewrite_status|aof_last_write_status):|^db[0-9]+:'
+```
+
+Erwartet: `aof_enabled:1`, `aof_rewrite_in_progress:0`,
+`aof_last_bgrewrite_status:ok`, `aof_last_write_status:ok`, dazu je befüllter
+Redis-Datenbank eine Zeile `dbN:keys=…`. Diese `db`-Zeilen notieren. Ein
+externes Redis (`redis.mode=external`) verantwortet der Betreiber.
+
+1. **Verkehr sperren.** Regulärer Verkehr darf Runtime, Tools REST und Tools MCP
+   nicht mehr erreichen, weder von außen noch intern:
+   - **n8n:** alle Workflows deaktivieren, die Weave aufrufen oder Tools nutzen.
+     n8n samt Workern und Task-Runnern anhalten oder vom Weave-Netz trennen
+     (Compose: `docker network disconnect weave_netbridge <n8n-container>`).
+     Deaktivierte Flows allein sperren keine direkten Tools-Clients.
+   - **Zugänge von außen:** Routen des Reverse-Proxys, Load-Balancers bzw. der
+     Firewall zu Chat/API (Runtime), Tools REST und MCP schließen (z. B.
+     Wartungsseite), ebenso direkt veröffentlichte Ports (Compose:
+     `TOOLS_MCP_PORT` — Runtime und Tools REST haben keinen
+     Host-Port mehr; Schritt 5 veröffentlicht ihn wieder. Docker-Portregeln umgehen Host-Firewalls wie ufw: dort in der Kette
+     `DOCKER-USER` oder vorgelagert sperren). Helm: die Route des
+     MCP-Ingress am Ingress-Controller bzw. Proxy schließen; die neuen Werte
+     aus Schritt 3 schalten `ingress.toolsMcp` bis Schritt 8 ab. Runtime und
+     Tools REST haben keinen Ingress, sie sperrt die NetworkPolicy unten.
+   - **Compose, intern:** Im Weave-Netz rufen `weave-api` (Chat) und
+     `weave-ingest-backend` (Bot-Verwaltung, Systemstatus) Runtime bzw. Tools
+     auf. Beide anhalten und entfernen: Wie jeder Dienst der Compose-Datei
+     haben sie `restart: always` und kämen mit einem Neustart des
+     Docker-Daemons zurück. Ihre Daten liegen in Postgres bzw. im benannten
+     Volume `backups` und bleiben erhalten; Schritt 8 erzeugt die Container
+     neu. Damit sind auch `API_PORT` und `BACKEND_PORT` zu. Eigene Clients im
+     Weave-Netz (Overrides, Sidecars) ebenso anhalten oder abtrennen. Schritt 5
+     startet sie nicht. Der Betreiber nimmt sie erst nach Schritt 8 wieder in
+     Betrieb (Betriebsvertrag oben).
+
+     ```bash
+     for s in weave-api weave-ingest-backend; do
+       for c in $(docker ps -aq --filter "${PF:?}" --filter "label=com.docker.compose.service=$s"); do
+         docker stop "$c" && docker rm "$c"
+       done
+     done
+     docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}}' | sort | uniq -c
+     # Inventar des Projekts: weave-api und weave-ingest-backend fehlen, die uebrigen Dienste sind da
+     ```
+   - **Helm, im Cluster:** zusätzlich jeden eingehenden Verkehr zu den
+     betroffenen Pods sperren. Die Prüfungen in Schritt 6/7 laufen per `exec`
+     über `127.0.0.1` und sind davon nicht betroffen. Die Policy wählt die Pods
+     über Labels aus und gilt deshalb auch für die in Schritt 5 neu erzeugten
+     Pods. Wirksam ist sie nur, wenn das Netzwerk-Plugin NetworkPolicies
+     durchsetzt. NetworkPolicies addieren sich: Die des Charts
+     (`networkPolicy.enabled`) lassen `weave-api` und `weave-ingest-backend` zu
+     Runtime und Tools REST durch, die Sperre allein hielte sie also nicht auf.
+     Deshalb vorher die beiden Chart-Policies löschen und in den Werten aus
+     Schritt 3 bis Schritt 8 `networkPolicy.enabled=false` setzen
+     (`kubectl -n <namespace> delete networkpolicy <release>-weave-runtime
+     <release>-weave-tools-backend`; bei abweichendem `fullnameOverride` die
+     Namen aus `kubectl get networkpolicy`). Verbindungen vom eigenen Knoten lässt Kubernetes immer zu
+     (Kubelet-Proben). Zugriffe, die mit der Knotenadresse ankommen
+     (Ingress-Controller mit `hostNetwork`, NodePort/LoadBalancer mit SNAT),
+     deshalb an ihrer Quelle schließen.
+
+     ```bash
+     kubectl -n <namespace> apply -f - <<'YAML'
+     apiVersion: networking.k8s.io/v1
+     kind: NetworkPolicy
+     metadata:
+       name: schluessel-cutover-sperre
+     spec:
+       podSelector:
+         matchExpressions:
+           - {key: app.kubernetes.io/instance, operator: In, values: ["<release>"]}
+           - {key: app.kubernetes.io/component, operator: In, values: [runtime, tools-backend, tools-mcp]}
+       policyTypes: [Ingress]
+     YAML
+     ```
+
+   - **Sperre prüfen:** von jeder Stelle aus, an der reguläre Clients sitzen
+     (Internet, n8n, MCP-Clients, andere Pods bzw. Container), darf keine
+     Verbindung zu Runtime, Tools REST oder MCP mehr zustande kommen. Kommt
+     eine zustande, wird nicht weitergemacht.
+   - Unter `umask 077` nur die Fingerabdrücke der bisherigen Schlüssel für den Vergleich in Schritt 6 notieren.
+2. **Die ganze Anwendung stoppen (Compose und Helm).** Kein Anwendungsprozess,
+   der je einen alten Schlüssel oder eine Kopie davon in einem anderen
+   Credential erhalten haben kann, läuft weiter — auch nicht Retrieval,
+   Knowledge, Worker oder Oberflächen.
+
+   Compose: **das ganze Projekt mit `docker compose down` entfernen,
+   einschließlich Postgres und Redis** — ein kontrollierter Ausfall der
+   gesamten Installation. Es gibt keine Einstufung
+   einzelner Container per `inspect` und damit keinen Fall, in dem ein
+   Lesefehler über das Schicksal eines Containers entscheidet. Bleibt ein
+   Container übrig, zeigt ihn das Inventar. `-p` ohne Compose-Datei: Compose
+   wählt dann jeden Container und das Netz über das Projekt-Label, auch
+   zusätzliche Replikate und Dienste, die die Datei nicht mehr kennt; die neue
+   Compose-Datei würde den neuen Webhook-Schlüssel verlangen und bei einer
+   Altinstallation scheitern. Damit Compose keine Datei findet, läuft der
+   Befehl in einem leeren Verzeichnis ohne `COMPOSE_FILE`. Entfernen statt nur
+   stoppen: `restart: always` startet gestoppte Container beim nächsten
+   Daemon-Neustart wieder. `down` ohne `-v` lässt alle benannten Volumes
+   (`pgdata`, `redisdata`, `backups`, `runtime_bots`, Modell-Caches) stehen;
+   jeder Dienst der Compose-Datei mit Daten hält sie dort, keiner nutzt ein
+   anonymes Volume. `-t 120` gibt Postgres und Redis Zeit für ein sauberes Herunterfahren.
+
+   Einmalcontainer desselben Projekts (`docker compose run`, Label
+   `com.docker.compose.oneoff=True`) übergeht `down`. Sie werden deshalb vorher
+   über Projekt- und Einmal-Label gestoppt und entfernt. Scheitert das bei
+   einem, läuft `down` nicht.
+
+   ```bash
+   ok=1
+   for c in $(docker ps -aq --filter "${PF:?}" --filter label=com.docker.compose.oneoff=True); do
+     docker stop -t 120 "$c" && docker rm "$c" || ok=
+   done
+   [ -n "$ok" ] && (D=$(mktemp -d) && cd "$D" && env -u COMPOSE_FILE docker compose -p "${PROJ:?}" down -t 120) \
+     || echo "FEHLER: down -- nicht weiter"
+   docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}} {{.Names}}'
+   # Erwartet: keine Zeile, sonst nicht weiter (Ursache klaeren, down wiederholen)
+   docker volume ls --filter "label=com.docker.compose.project=${PROJ:?}"   # unveraendert vorhanden
+   ```
+
+   Scheitert `down` (Exit ≠ 0) oder bleibt ein Container übrig, geht es nicht
+   weiter: Der Verkehr bleibt gesperrt, die Ursache wird geklärt und `down`
+   wiederholt. Ein Fehlschlag entfernt nie mehr als dieses Projekt; er kann
+   nur Container stehen lassen, und das zeigt das Inventar. Hängt noch ein
+   fremder Container im Netz `weave_netbridge` (Schritt 1: n8n und eigene
+   Clients abtrennen), meldet `down` das Netz als belegt: abtrennen und
+   wiederholen.
+
+   Helm: **die ganze Anwendung anhalten, ohne zu rendern** — `kubectl scale`,
+   kein `helm upgrade`, `helm template` oder `helm rollback` mit den alten
+   Werten. So wird kein alter Schlüssel erneut verteilt oder geprüft, und das
+   Chart muss keinen alten Wert annehmen. Postgres und Redis laufen weiter;
+   PVCs, Datenbank und Redis-Daten bleiben unberührt.
+
+   - **Reconciler zuerst anhalten:** Argo CD Auto-Sync bzw. Self-Heal, Flux
+     (`flux suspend helmrelease …`), CI-Deployjobs, Operatoren, die diese
+     Deployments verwalten. Sie würden die Replikate sonst zurücksetzen.
+   - **Autoscaler:** Ein HPA skaliert ein Deployment mit null Replikaten nicht
+     hoch. Ein KEDA-`ScaledObject` (`autoscaling.ingestWorker.engine=keda`)
+     schon — es wird pausiert.
+   - **Jobs:** ein laufender DB-Bootstrap-Job (`component=db-bootstrap`) hält
+     keinen Signaturschlüssel; er läuft zu Ende oder wird gelöscht.
+   - **Externes n8n** samt Workern und Task-Runnern bleibt nach Schritt 1
+     angehalten bzw. getrennt.
+
+   ```bash
+   NS=<namespace>; REL=<release>
+   kubectl config current-context   # der Cluster dieser Installation
+   helm -n "$NS" status "$REL"      # genau diese Release in genau diesem Namespace
+   APP="app.kubernetes.io/instance=$REL,app.kubernetes.io/component notin (postgres,redis,db-bootstrap)"
+   for so in $(kubectl -n "$NS" get scaledobjects.keda.sh -l "app.kubernetes.io/instance=$REL" -o name 2>/dev/null); do
+     kubectl -n "$NS" annotate "$so" autoscaling.keda.sh/paused-replicas=0 --overwrite
+   done
+   kubectl -n "$NS" scale deploy -l "$APP" --replicas=0
+   kubectl -n "$NS" wait pod -l "$APP" --for=delete --timeout=10m
+   kubectl -n "$NS" get deploy,pods -l "app.kubernetes.io/instance=$REL"
+   # Erwartet: jedes Deployment ausser postgres/redis mit 0/0, und
+   # ausschliesslich postgres- und redis-Pods (bei CNPG: die Cluster-Pods des Operators)
+   kubectl -n "$NS" get pvc -l "app.kubernetes.io/instance=$REL"   # alle "Bound", unveraendert
+   SEL="app.kubernetes.io/instance=$REL,app.kubernetes.io/component in (runtime,tools-backend,tools-mcp)"
+   ```
+
+   Laufen danach wieder Pods mit altem Schlüssel an, hat ein Reconciler,
+   Autoscaler oder Operator die Replikate zurückgesetzt: ihn anhalten und
+   diesen Schritt wiederholen. Die Wirksamkeit dieses Stopps in einem echten
+   Cluster ist eine eigene Abnahme (Live-Gate), kein Ergebnis der Tests.
+3. **Zwei neue, unabhängige Schlüssel erzeugen und konfigurieren.** Zwei
+   getrennte Aufrufe, nie ein alter Wert, nie einer aus dem anderen abgeleitet.
+   Die Werte erscheinen weder im Terminal noch in der Shell-Historie:
+
+   ```bash
+   export WEAVE_DELEGATION_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+   export WEAVE_N8N_WEBHOOK_SECRET="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+   ```
+
+   Von dort über stdin in den Secret-Speicher übernehmen, nie als Argument (z. B.
+   `printf %s "$WEAVE_DELEGATION_SECRET" | <store-cli> …`). Dann **beide alten
+   Werte in jeder Quelle ersetzen**, aus der ein Prozess sie lesen kann:
+   Secret-Speicher, CI-Variablen, jede Shell, die `render` oder `docker compose`
+   ausführt (auch `.envrc`/direnv), Einzeldienst-`.env`-Dateien des
+   Entwicklerbetriebs, `existingSecret`
+   bzw. externer Store, Helm-Werte-Dateien. Den alten Wert danach nirgends
+   aufbewahren, auch nicht als Backup. Verteilen:
+   - Compose: in dieser Shell `python3 scripts/weave_config.py render`. Die
+     Compose-Datei gibt den Webhook-Schlüssel nur an `weave-runtime`, den
+     Delegations-Schlüssel an `weave-runtime`, `weave-tools-backend` und
+     `weave-tools-mcp`.
+   - Helm `secrets.create`: eine Werte-Datei `<neue-werte.yaml>`, geschützt
+     abgelegt (0600, nicht im Repository) oder per Prozess-Substitution direkt
+     aus dem Secret-Speicher, nie per `--set`. Sie setzt `secrets.values` mit
+     beiden Schlüsseln als Strings; `ingress.toolsMcp.enabled` und
+     `networkPolicy.enabled` bleiben `false` bis Schritt 8. Helm legt jede Revision samt Werten als Release-Secret im
+     Namespace ab: Die alten Schlüssel bleiben dort für jeden lesbar, der
+     Secrets im Namespace lesen darf, bis die Revision verfällt
+     (`--history-max`). Kein Verifizierer nimmt sie nach dem Schnitt an; deshalb
+     nie `helm rollback` auf eine solche Revision (siehe „Fehlgeschlagene
+     Abnahme“).
+   - Helm `existingSecret`: beide Einträge im Secret bzw. externen Store
+     ersetzen. `<neue-werte.yaml>` enthält dann nur die Schalter.
+   - n8n: nur `WEAVE_N8N_WEBHOOK_SECRET`, in n8n und in jedem Worker, Task-Runner
+     bzw. jeder Credential, aus der ein Flow liest. `WEAVE_DELEGATION_SECRET`
+     darf dort unter keinem Namen vorkommen. Die Workflows bleiben aus.
+4. **Die geplante Konfiguration prüfen.** Erst bei „OK“ weiter.
+
+   ```bash
+   python3 scripts/weave_config.py check                                     # Compose: deploy/.env und diese Shell
+   python3 scripts/weave_config.py check --keys-only --env-file <quelle.env>  # Quelle eines existingSecret, mit allen Einträgen
+   # Helm: dieselben effektiven Werte wie `helm upgrade --reuse-values -f <neue-werte.yaml>`
+   # (`helm template` kennt --reuse-values nicht). Ausgabe verworfen, sie enthaelt
+   # bei secrets.create die Schluessel. Exit 0 = alle Pruefungen des Charts bestanden.
+   # Mit autoscaling.ingestWorker.engine=keda zusaetzlich
+   # --api-versions keda.sh/v1alpha1/ScaledObject (helm template sieht den Cluster nicht).
+   helm template <release> deploy/charts/weave -n <namespace> \
+     -f <(helm get values <release> -n <namespace> -o yaml) -f <neue-werte.yaml> > /dev/null && echo OK
+   ```
+
+5. **Alle betroffenen Dienste mit der neuen Konfiguration starten.** Der
+   reguläre Verkehr bleibt gesperrt. Jeder Container wird neu erzeugt; ein
+   `restart` übernimmt keine Umgebungsvariablen. Die Images der freigegebenen
+   Version mit Schlüsseltrennung müssen vorher bereitstehen (Compose: `pull` bzw. beim
+   Quellbau `build` mit denselben Dateien aus `CF`): `up` nimmt sonst ein
+   zwischengespeichertes älteres Image mit gleichem Tag.
+
+   Compose, zuerst die Datenhaltung: mit allen Dateien aus `CF` (Basis und
+   Overrides) auf denselben Volumes starten, auf „healthy“ warten und den
+   Redis-Bestand prüfen.
+
+   ```bash
+   COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="${CF:?}" docker compose -p "${PROJ:?}" --env-file deploy/.env \
+     up -d --wait --no-deps postgres redis && RDS
+   ```
+
+   Erwartet: `aof_enabled:1` und jede vor dem Schnitt notierte `dbN`-Zeile.
+   Die Schlüsselzahl darf durch Ablaufzeiten kleiner sein. Fehlt eine Zeile
+   oder scheitert der Start, geht es nicht weiter: Kein Anwendungsdienst
+   startet, der Verkehr bleibt gesperrt, die Ursache wird geklärt.
+
+   Dann **genau die Standard-Anwendungsdienste** der Compose-Datei. Die Liste
+   ist fest. Dienste aus eigenen Overrides startet dieser Ablauf nicht, ebenso
+   wenig die internen Aufrufer `weave-api` und `weave-ingest-backend` (erst
+   Schritt 8). `--no-deps` verhindert, dass sie als Abhängigkeiten mitstarten.
+
+   ```bash
+   COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="${CF:?}" docker compose -p "${PROJ:?}" --env-file deploy/.env \
+     up -d --force-recreate --no-deps weave-ingest-worker weave-ingest-frontend weave-knowledge \
+     weave-knowledge-worker weave-retrieval weave-embeddings weave-reranker weave-runtime \
+     weave-tools-backend weave-tools-mcp weave-tools-frontend
+   docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}}' | sort | uniq -c
+   # Erwartet: postgres, redis und genau diese elf Dienste, kein weiterer Container des Projekts
+   # Postgres und Redis laufen auf ihren bisherigen Volumes: Dokumente und Bots sind wieder da.
+   # Helm: rendert ausschliesslich die neuen Werte. Jedes Deployment des Charts
+   # setzt seine Replikatzahl selbst, der Upgrade hebt den Stopp aus Schritt 2 auf.
+   helm upgrade <release> deploy/charts/weave -n <namespace> --reuse-values -f <neue-werte.yaml>
+   for so in $(kubectl -n "$NS" get scaledobjects.keda.sh -l "app.kubernetes.io/instance=$REL" -o name 2>/dev/null); do
+     kubectl -n "$NS" annotate "$so" autoscaling.keda.sh/paused-replicas-
+   done
+   kubectl -n <namespace> get deploy -l "$SEL" -o name | xargs -n1 kubectl -n <namespace> rollout status
+   # Helm mit Redis-Persistenz: die Redis-Pruefung aus der Voraussetzung wiederholen, gleiche Erwartung
+   ```
+
+   Reconciler erst wieder einschalten, wenn ihre Quelle (Git, CI-Variablen) die
+   neuen Werte enthält — sonst stellen sie die alte Konfiguration wieder her.
+
+6. **Verteilung in jedem Replikat prüfen.** Gezählt wird jeder tatsächliche
+   Container bzw. Pod einzeln, auch skalierte und per Autoscaler hinzugekommene:
+
+   ```bash
+   # Compose
+   for s in weave-runtime weave-tools-backend weave-tools-mcp; do
+     for c in $(docker ps -q --filter "${PF:?}" --filter "label=com.docker.compose.service=$s"); do
+       for k in WEAVE_DELEGATION_SECRET WEAVE_N8N_WEBHOOK_SECRET; do
+         printf '%s %s ' "$s" "$c"; docker exec "$c" python -c "$FP" "$k"
+       done
+     done
+   done
+   # Helm
+   for comp in runtime tools-backend tools-mcp; do
+     for p in $(kubectl -n <namespace> get pods -o name -l "app.kubernetes.io/instance=<release>,app.kubernetes.io/component=$comp"); do
+       for k in WEAVE_DELEGATION_SECRET WEAVE_N8N_WEBHOOK_SECRET; do
+         printf '%s ' "$p"; kubectl -n <namespace> exec "$p" -c "$comp" -- python -c "$FP" "$k"
+       done
+     done
+   done
+   kubectl -n <namespace> get deploy,rs,hpa -l "$SEL"   # je Deployment genau ein ReplicaSet, READY = gewuenscht
+   ```
+
+   Inventar und Image-Identität (für das Abnahmeprotokoll):
+
+   ```bash
+   # Compose: jeder Container ist in Schritt 5 entstanden
+   docker ps -a --filter "${PF:?}" --format '{{.CreatedAt}}  {{.Label "com.docker.compose.service"}}  {{.Image}}' | sort
+   for c in $(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=weave-runtime) \
+            $(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=weave-tools-backend) \
+            $(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=weave-tools-mcp); do
+     docker image inspect -f '{{join .RepoDigests " "}}' "$(docker inspect -f '{{.Image}}' "$c")"
+   done
+   # Helm: Image-Digest je Pod
+   kubectl -n <namespace> get pods -l "$SEL" \
+     -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[*].imageID}{"\n"}{end}'
+   ```
+
+   Erwartet: Runtime zeigt beide neuen Fingerabdrücke, Tools und MCP den neuen
+   Delegations-Fingerabdruck und beim Webhook-Schlüssel „(fehlt)“. Kein Prozess
+   zeigt einen Fingerabdruck aus Schritt 1, und es läuft kein Container bzw.
+   Pod, der in der Liste fehlt. Die Image-Digests gehören zur freigegebenen
+   Version mit Schlüsseltrennung; ein anderer Digest ist ein Fehlschlag. In n8n, jedem Worker und Task-Runner: nur der
+   neue Webhook-Fingerabdruck, keine Variable oder Credential mit dem
+   Delegations-Fingerabdruck.
+7. **Token über REST und MCP prüfen**, je Runtime-Replikat gegen jedes Tools-
+   und MCP-Replikat:
+
+   ```bash
+   # Compose
+   for r in $(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=weave-runtime); do
+     for c in $(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=weave-tools-backend); do
+       docker exec "$r" python -c "$KEYCHECK" mint | docker exec -i "$c" python -c "$KEYCHECK" rest || echo "FEHLER $c"
+     done
+     for c in $(docker ps -q --filter "${PF:?}" --filter label=com.docker.compose.service=weave-tools-mcp); do
+       docker exec "$r" python -c "$KEYCHECK" mint | docker exec -i "$c" python -c "$KEYCHECK" mcp || echo "FEHLER $c"
+     done
+   done
+   # Helm
+   I='app.kubernetes.io/instance=<release>,app.kubernetes.io/component'
+   for r in $(kubectl -n <namespace> get pods -o name -l "$I=runtime"); do
+     for mode in rest:tools-backend mcp:tools-mcp; do
+       for p in $(kubectl -n <namespace> get pods -o name -l "$I=${mode#*:}"); do
+         kubectl -n <namespace> exec "$r" -c runtime -- python -c "$KEYCHECK" mint \
+           | kubectl -n <namespace> exec -i "$p" -c "${mode#*:}" -- python -c "$KEYCHECK" "${mode%%:*}" || echo "FEHLER $p"
+       done
+     done
+   done
+   ```
+
+   Erwartet in jeder Zeile `-> OK` und kein `FEHLER`. Ein legitim ausgestelltes
+   Token (`neu`) wird angenommen. Dieselben Claims mit dem Webhook-Schlüssel
+   (`webhook`) und mit einem zufälligen Testschlüssel (`fremd`) müssen abgelehnt werden. Über REST zeigt das
+   HTTP 401, jedes andere Ergebnis (503, `unklar`) ist keine Abnahme. Über MCP
+   kommt eine Ablehnung nur als generischer Tool-Fehler ohne Daten an
+   („Error executing tool …“; mit MCP-OAuth: HTTP 401). Beides allein beweist
+   keine Signaturprüfung — auch ein Fehler beim Auflösen des Umfangs endet als
+   401 bzw. Tool-Fehler. Auf das Token zurückführen lässt sich die Ablehnung,
+   weil `neu` mit derselben Identität im selben Lauf gegen dasselbe Replikat
+   als letzte Probe angenommen wird. Läuft es vorher ab, die Serie frisch
+   ausstellen und vollständig wiederholen. Den Austausch der produktiven
+   Altgeneration belegen die Fingerabdrücke aus Schritt 6.
+8. **Erst nach vollständiger Abnahme freigeben.** Stimmen Schritt 6 und 7 in
+   jeder Zeile, jeden Flow auf den Webhook-Schlüssel und die
+   v3-Prüfung mit gemeinsamem Replay-Speicher umstellen (Beispiel:
+   `docs/integrations/n8n-rag-openai.workflow.json`), n8n wieder
+   verbinden, Zugänge öffnen (Compose: `COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="${CF:?}"
+   docker compose -p "${PROJ:?}" --env-file deploy/.env up -d --no-deps
+   weave-api weave-ingest-backend`; Helm: `kubectl -n <namespace> delete
+   networkpolicy schluessel-cutover-sperre`, `ingress.toolsMcp.enabled` und
+   `networkPolicy.enabled` per `helm upgrade … --reuse-values` wieder
+   einschalten), Workflows aktivieren, mit einem
+   Bot-Turn prüfen. Danach Schritt 6 noch einmal ausführen, weil der
+   Autoscaler inzwischen Replikate ergänzt haben kann. Weicht etwas ab, sofort
+   wieder sperren (Schritt 1).
+
+**Unterbrochen oder unklar.** Es gibt keinen gespeicherten Zwischenstand und
+keine Wiederaufnahme. Die Sperre aus Schritt 1 bleibt bestehen; ein
+abgebrochener Ablauf wird ab Schritt 2 vollständig wiederholt. In einer neuen
+Shell vorher `umask 077` und bei Compose `PROJ`/`PF`/`CF` setzen und das Zielinventar erneut prüfen und den
+Block „Prüfskript“ (`KEYCHECK`, `FP`) sowie bei Compose die Funktion `RDS` aus der
+Voraussetzung erneut ausführen. Ist unklar,
+welcher Wert in welcher Quelle gilt — etwa weil nur ein Teil der Quellen
+umgestellt wurde —, dabei in Schritt 3 zwei frische Schlüssel erzeugen; nie
+einen Wert aus einem halben Lauf weiterverwenden.
+
+**Fehlgeschlagene Abnahme: kein Code-Rollback (Compose und Helm).** Für
+diesen ersten Schnitt der Schlüsseltrennung gibt es keinen Rollback auf eine
+frühere Version, weder automatisch noch von Hand. Jede
+frühere Version hat einen verwundbaren Verifizierer; der Schnitt geht nur
+vorwärts. Scheitert Schritt 4, 6 oder 7 oder die Prüfung nach Schritt 8:
+
+- Der reguläre Verkehr bleibt gesperrt (Schritt 1; nach Schritt 8 sofort
+  wieder sperren).
+- Die Anwendung bleibt gestoppt bzw. wird nach Schritt 2 vollständig
+  gestoppt (Compose: `down`, Helm: `kubectl scale`).
+- Beide neuen Schlüssel bleiben gültig, solange kein Verdacht besteht, dass
+  einer offengelegt wurde; Schritt 3 entfällt dann. Bei Verdacht ab Schritt 1
+  mit zwei frischen Schlüsseln.
+- Die Ursache wird behoben. Danach läuft der Ablauf mit der korrigierten
+  Version ab Schritt 2 erneut und wird mit Schritt 6 und 7 vollständig geprüft.
+- Nie wird eine Version von vor der Schlüsseltrennung oder eine frühere Version gestartet,
+  nie `helm rollback` (bei `secrets.create` stellt es die alten Secret-Daten
+  wieder her), nie ein alter Schlüssel, eine alte `deploy/.env`, ein
+  Secret-Backup oder eine Helm-Revision von vor dem Schnitt zurückgespielt
+  (falls doch: Ablauf ab Schritt 1 mit zwei frischen Schlüsseln), nie der
+  Delegations-Schlüssel nach n8n kopiert.
+
+Rollbacks künftiger regulärer Releases nach diesem Schnitt regelt dieser
+Abschnitt nicht.
+
+> Stand: Teil 1 und Teil 2 der Schlüsseltrennung sind implementiert. Die Freigabe setzt die erfolgreiche Live-Abnahme voraus.
 
 Die Regel dahinter: Der erlaubte Umfang wird immer serverseitig aus der
 Identität abgeleitet. Ein Collection-Name aus einem Tool-Argument oder einer
@@ -1308,8 +2217,13 @@ ergänzen; bis dahin können den Bot nur Besitzer und Administratoren nutzen
 
 ```bash
 # 1 — Alle Dienste erreichbar
-for p in 8001 8002 8003 8004 8005; do curl -s localhost:$p/health; done
+curl -s localhost:8004/health
 curl -s localhost:8000/api/v1/health   # Ingest hat einen eigenen Pfad
+# Knowledge, Retrieval, Runtime, Tools: kein Host-Port -- im Container fragen
+for s in weave-knowledge weave-retrieval weave-runtime weave-tools-backend; do
+  docker compose -f deploy/docker-compose.weave.yml exec "$s" \
+    python -c "import sys,urllib.request as u; print(u.urlopen(sys.argv[1], timeout=5).read().decode())" http://localhost:8000/health
+done
 
 # 2 — Gateway erreicht die Runtime (leere Liste = Bots werden nicht geladen)
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8004/v1/bots
@@ -1355,8 +2269,8 @@ Handarbeit bleibt: Handarbeit an der `.env`-Datei entfällt damit vollständig.
 Die Datei kennt zwei Blöcke:
 
 - **`shared`** — Werte, die mehrere Dienste **zeichengleich** brauchen: die
-  sieben aus Abschnitt 5 (Delegations-Secret, Introspection-Token,
-  Retrieval-Token, Runtime-Token, Webhook-Secret, sowie Embedding-Modell und
+  Einträge aus Abschnitt 5 (Delegations-Secret, Introspection-Token,
+  die Dienst-Token der Token-Matrix, Webhook-Secret, sowie Embedding-Modell und
   -Dimension als eigene Zeile), die zwei bedingten Paare
   (`EMBEDDING_API_KEY`/`EMBEDDINGS_API_TOKEN`,
   `RERANK_API_KEY`/`RERANKER_API_TOKEN`), plus die Postgres-/Redis-
@@ -1375,14 +2289,24 @@ selbst darf bedenkenlos committet werden.
 ```bash
 # Einmalig: jedes Pflicht-Geheimnis als Umgebungsvariable setzen (direnv,
 # Passwort-Manager, `export $(cat secrets.env | xargs)`, ein CI-Secret-Store
-# — wie, ist egal). Ohne einen der elf nennt `render` alle fehlenden
+# — wie, ist egal). Ohne einen dieser Pflichtwerte nennt `render` alle fehlenden
 # Variablen auf einmal und bricht ab, statt eine Teil-Datei zu schreiben:
 export WEAVE_POSTGRES_PASSWORD=... WEAVE_REDIS_PASSWORD=... \
-       WEAVE_RETRIEVAL_DB_PASSWORD=... WEAVE_DELEGATION_SECRET=... \
+       WEAVE_RETRIEVAL_DB_PASSWORD=... WEAVE_INGEST_DB_PASSWORD=... \
+       WEAVE_KNOWLEDGE_DB_PASSWORD=... WEAVE_API_DB_PASSWORD=... \
        INTROSPECTION_SERVICE_TOKEN=... RETRIEVAL_API_TOKEN=... \
        RUNTIME_API_TOKEN=... WEAVE_KNOWLEDGE_WEBHOOK_SECRET=... \
        WEAVE_INGEST_SECRET_KEY=... WEAVE_KNOWLEDGE_INGEST_API_TOKEN=... \
-       TOOLS_API_TOKEN=...
+       TOOLS_API_TOKEN=... \
+       WEAVE_API_INGEST_TOKEN=... WEAVE_RETRIEVAL_INGEST_TOKEN=... \
+       WEAVE_KNOWLEDGE_ADMIN_TOKEN=... WEAVE_INGEST_RUNTIME_TOKEN=... \
+       WEAVE_RUNTIME_RETRIEVAL_TOKEN=... WEAVE_TOOLS_RETRIEVAL_TOKEN=...
+# Jeder Wert einzeln erzeugt: `render` lehnt denselben Wert für zwei
+# verschiedene Geheimnisse ab (nennt nur Zeilen und Fingerabdruck).
+# Delegations- und n8n-Webhook-Schlüssel: zwei eigene, zufällige Werte
+# (je `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`, nie
+# gleich, mindestens 32 Zeichen -- Abschnitt 9.0):
+export WEAVE_DELEGATION_SECRET=... WEAVE_N8N_WEBHOOK_SECRET=...
 
 python scripts/weave_config.py render
 # -> schreibt deploy/.env. Jeder geteilte Wert wird genau einmal berechnet
@@ -1410,7 +2334,9 @@ einzelne, von Hand gepflegte `.env`-Dateien richten — für den Betrieb ohne
 docker compose (jeder Dienst als eigener `uvicorn`-Prozess mit seiner
 eigenen `.env`, siehe die `.env.example`-Kopfzeilen der einzelnen Dienste),
 wo Werte am ehesten unbemerkt auseinanderlaufen, weil jeder Prozess seine
-eigene Datei liest statt derselben `deploy/.env`.
+eigene Datei liest statt derselben `deploy/.env`. Das ist Entwicklerbetrieb: Die
+Signaturschlüssel prüft `check` in dieser Form nicht und sagt das in der Ausgabe
+(9.0).
 
 Tests unter `scripts/tests/` (reine Standardbibliothek + PyYAML + pytest,
 keine Abhängigkeit zu einem der neun Dienste):
@@ -1453,7 +2379,8 @@ API: `GET /api/v1/admin/config`, `POST /api/v1/admin/config/checks/{database|red
 
 Weave Ingest exportiert und importiert alle bestehenden Daten (Nutzer,
 Wissensbereiche, Aufträge, Verbindungen samt Zugangsdaten, Dateien) in ein
-einzelnes, passphrase-verschlüsseltes Archiv — über Admin →
+einzelnes Archiv, das als Ganzes mit einer Passphrase verschlüsselt und
+gegen Veränderung geschützt ist — über Admin →
 „Sicherung & Wiederherstellung" (als Download oder in einen S3-Bucket) oder
 gleichwertig per CLI
 (`python -m app.cli backup export|import`, siehe `app/cli.py`).
@@ -1467,6 +2394,50 @@ läuft danach von selbst, sobald ein Ingest-Worker läuft (ohne laufenden
 Worker bleibt sie ausstehend; der Wiederherstellungsbericht sagt das
 ausdrücklich).
 
+### Archivformat 2
+
+Ein Archiv (`<Zeitstempel>-<ID>.weave-backup`) ist vollständig
+verschlüsselt und authentisiert: Aus der Passphrase wird mit
+PBKDF2-HMAC-SHA256 (600.000 Iterationen, fest) ein Schlüssel abgeleitet;
+der Inhalt (eine unkomprimierte tar-Datei mit gzip-komprimierten
+Tabellen) liegt in 1-MiB-Abschnitten unter AES-256-GCM (STREAM-Konstruktion,
+Bibliothek `cryptography`). Jede Änderung — ein gekipptes Byte, ein
+fehlender, vertauschter oder angehängter Abschnitt, ein veränderter
+Archivkopf — lässt die Prüfung scheitern. Eine Wiederherstellung
+entschlüsselt und prüft deshalb **zuerst das ganze Archiv** in eine private
+Zwischendatei (`BACKUP_DIR/incoming`, Rechte 0600) und fasst die Datenbank
+erst danach an. Ein verändertes Archiv, eine falsche Passphrase oder ein
+Archiv im alten Format werden mit einer Fehlermeldung abgelehnt, ohne dass
+ein Lauf angelegt oder etwas geändert wird. Die eigentliche Einspielung läuft
+in einer einzigen Transaktion: Scheitert sie, bleibt der vorherige
+Datenbestand unverändert. Es läuft höchstens eine Wiederherstellung
+gleichzeitig (Datenbanksperre, gilt auch für die CLI und über alle Pods).
+
+**Harter Schnitt:** Archive im alten Format 1 (`*.weave-backup.tar.gz`, nur
+die Zugangsdaten verschlüsselt, ohne Integritätsschutz) werden nicht mehr
+eingespielt. Der Code löscht oder verändert vorhandene alte Archive nicht.
+Manuelle Schritte beim Update:
+
+1. Direkt nach dem Update eine neue Sicherung im Format 2 erstellen (Download
+   oder S3) und ihre Passphrase sicher ablegen.
+2. Alte Archive nur so lange aufbewahren wie nötig. Ein Archiv im Format 1
+   lässt sich nur noch mit dem vorherigen Release (vor diesem Update)
+   wiederherstellen: eine Installation dieses Releases aufsetzen, das
+   Archiv dort einspielen, die Installation aktualisieren und sofort eine
+   Sicherung im Format 2 erstellen.
+3. Die Passphrase muss mindestens 12 Zeichen lang sein — in der Oberfläche,
+   über die API und jetzt auch in der CLI (`backup export` bricht sonst ab).
+4. S3: Objekte mit der alten Endung `.weave-backup.tar.gz` unter
+   `<S3_KEY_PREFIX>backups/` erscheinen nicht mehr in der Liste „Sicherungen
+   in S3“ und lassen sich dort nicht mehr löschen; nicht mehr benötigte alte
+   Archive von Hand (bzw. per Lifecycle-Regel) entfernen.
+5. Platz für Wiederherstellungen über die Oberfläche: Während des Uploads
+   liegen das gepufferte Archiv (`TMPDIR`) und die geprüfte Zwischendatei
+   (kleiner als das Archiv) gleichzeitig auf dem flüchtigen Speicher des
+   Pods, also bis zu 2 × `BACKUP_MAX_UPLOAD_BYTES`; danach nur noch die
+   Zwischendatei. Die CLI braucht zusätzlich zur Archivdatei einmal deren
+   Größe unter `BACKUP_DIR/incoming`.
+
 ### Regelmäßige Sicherung
 
 In Admin → „Sicherung & Wiederherstellung" → Export eine Passphrase (zweimal,
@@ -1476,21 +2447,51 @@ aus einem einheitlichen Datenbankstand und bewahrt **keine** Kopie auf — die
 Liste darunter ist nur noch der Verlauf. **Die Passphrase wird
 nirgends auf dem Server gespeichert** — sie getrennt vom Archiv selbst
 aufbewahren (Passwort-Manager, Tresor), sonst ist das Archiv im Notfall
-wertlos. Die 12-Zeichen-Mindestlänge wird nur von der Web-Oberfläche
-durchgesetzt; über `python -m app.cli backup export` lässt sich auch eine
-kürzere Passphrase setzen — auch dort eine mindestens ebenso starke wählen.
+wertlos. Die Mindestlänge von 12 Zeichen gilt für Oberfläche, API und CLI.
+
+Sicherung und Wiederherstellung sind nur in einer Browser-Sitzung eines
+Administrators möglich (nicht mit API-Tokens). Einen Lauf starten (Export,
+Export nach S3, Wiederherstellung) verlangt eine Bestätigung der Identität:
+
+- **Konto mit lokalem Passwort:** höchstens 15 Minuten nach der Anmeldung
+  und mit erneuter Eingabe dieses Passworts (Fehleingaben zählen zur
+  Login-Sperre).
+- **Konto ohne lokales Passwort (nur OIDC):** eine erneute Anmeldung beim
+  Identitätsanbieter aus genau dieser Browser-Sitzung („Beim
+  Identitätsanbieter erneut anmelden" im Sicherungs-Tab), höchstens
+  5 Minuten vor dem Start. Weave fordert dazu
+  `prompt=login` und `max_age=0` an und wertet den Claim `auth_time` des
+  signierten ID-Tokens aus: Er muss nach dem Start dieser erneuten
+  Anmeldung liegen. Ein Identitätsanbieter, der `auth_time` nicht liefert
+  oder die Anforderung ignoriert und nur seine bestehende SSO-Sitzung
+  wiederverwendet, wird abgelehnt (Log: `oidc re-authentication refused`);
+  ein Ausweichweg existiert nicht. Solche Administratoren brauchen ein
+  Konto mit lokalem Passwort oder einen Identitätsanbieter, der `max_age`
+  unterstützt. Vor der Freigabe mit jedem eingesetzten Identitätsanbieter
+  prüfen.
+
+Jeder Start und jedes Ende eines Laufs sowie jedes
+Löschen eines Verlaufseintrags steht im Anwendungslog (Logger `app.audit`,
+Zeilen mit `backup_audit`: Aktion, Ergebnis, Lauf, Benutzer-ID und -Name,
+Ziel). Dieses Log ist der Prüfnachweis; der Verlauf in der Oberfläche ist nur
+eine Anzeige. Verlaufseinträge, deren Ersteller eine Wiederherstellung nicht
+mehr enthält, zeigen keinen Ersteller mehr (statt des importierenden
+Administrators).
 
 Über die Oberfläche lassen sich Archive bis `BACKUP_MAX_UPLOAD_BYTES`
 (Standard 2 GiB) wiederherstellen. Größere Archive — typisch beim Umzug
 zwischen Installationen — direkt im Backend-Container importieren:
 
 ```bash
-kubectl cp weave.weave-backup.tar.gz <namespace>/<ingest-backend-pod>:/scratch/
-kubectl exec -it -n <namespace> <ingest-backend-pod> -- sh -c 'read -rs WEAVE_BACKUP_PASSPHRASE && export WEAVE_BACKUP_PASSPHRASE && python -m app.cli backup import --file /scratch/weave.weave-backup.tar.gz --admin-username <admin>'
+kubectl cp weave.weave-backup <namespace>/<ingest-backend-pod>:/scratch/
+kubectl exec -it -n <namespace> <ingest-backend-pod> -- sh -c 'read -rs WEAVE_BACKUP_PASSPHRASE && export WEAVE_BACKUP_PASSPHRASE && python -m app.cli backup import --file /scratch/weave.weave-backup --admin-username <admin>'
 ```
 
 Der zweite Befehl wartet auf die Passphrase (Eingabe unsichtbar); sie landet
-so weder in der Shell-Historie noch in einer Prozessliste.
+so weder in der Shell-Historie noch in einer Prozessliste. `--admin-username`
+muss ein Administrator der Zielinstallation sein. Platzbedarf: Archiv plus
+einmal dessen Größe für die geprüfte Zwischendatei; beide danach entfernen
+(die Zwischendatei entfernt die CLI selbst).
 
 ### Sicherung in S3
 
@@ -1498,35 +2499,39 @@ Ist `S3_BUCKET` gesetzt (Abschnitt 6.1), lässt sich beim Erstellen statt
 „Als Datei herunterladen“ auch „In S3 speichern“ wählen — unabhängig davon,
 ob `OBJECT_STORAGE_BACKEND` `db` oder `s3` ist. Der Server erzeugt das
 Archiv im Hintergrund und lädt es direkt als mehrteiligen Upload nach
-`<S3_KEY_PREFIX>backups/<Zeitstempel>-<ID>.weave-backup.tar.gz`; auf dem
+`<S3_KEY_PREFIX>backups/<Zeitstempel>-<ID>.weave-backup`; auf dem
 Pod wird nichts zwischengespeichert. Fortschritt und Ablageort
 (`s3://…`) stehen im Verlauf. Es gelten dieselben S3-Einstellungen
 (Endpoint, Zugangsdaten, `S3_SSE`/`S3_KMS_KEY_ID`) und Rechte wie für den
-Objektspeicher. Das Archiv ist mit der Passphrase verschlüsselt wie ein
-heruntergeladenes; die Passphrase gehört auch hier nicht in denselben
-Bucket.
+Objektspeicher. Das Archiv ist mit der Passphrase verschlüsselt und
+geschützt wie ein heruntergeladenes; die Passphrase gehört auch hier nicht in
+denselben Bucket.
 
 Der Bereich „Sicherungen in S3“ listet die Archive direkt aus dem Bucket —
 also auch solche einer anderen Installation mit demselben Bucket und Präfix.
 Von dort lässt sich ein Archiv wiederherstellen (Passphrase, bei nicht
 frischem Ziel „Vorhandene Daten überschreiben“) oder endgültig löschen.
-Zum Wiederherstellen lädt der Pod das Archiv zuerst in sein
-Sicherungsverzeichnis (`BACKUP_DIR`); dafür gilt dieselbe Grenze
+Zum Wiederherstellen liest der Pod das Archiv aus dem Bucket, prüft es
+vollständig und legt nur die geprüfte Zwischendatei in sein
+Sicherungsverzeichnis (`BACKUP_DIR/incoming`); dafür gilt dieselbe Grenze
 `BACKUP_MAX_UPLOAD_BYTES` wie beim Hochladen. Größere Archive mit
 `aws s3 cp` holen und per CLI importieren (oben). Aufbewahrung und Löschung
 alter Archive regelt am besten eine Lifecycle-Regel auf
 `<S3_KEY_PREFIX>backups/`. Einen Eintrag im Verlauf zu löschen, entfernt
 das Archiv im Bucket nicht — das geht nur in der Liste „Sicherungen in S3“.
 
-Ein Sicherungs- oder Wiederherstellungslauf, dessen Pod unterwegs beendet
-wurde, gilt nach `BACKUP_RUN_STALE_SECONDS` (Standard 6 h) als abgebrochen und
-blockiert danach keine neuen Läufe mehr.
+Der Prozess, der einen Lauf ausführt, hält dafür eine PostgreSQL-Sitzungssperre.
+Wird sein Pod unterwegs beendet, endet die Sitzung und mit ihr die Sperre:
+Der Lauf gilt bei der nächsten Prüfung sofort als abgebrochen und blockiert
+keine neuen Läufe mehr; ein noch laufender Lauf gilt nie wegen seiner Dauer
+als abgebrochen. Zwischendateien abgebrochener Wiederherstellungen entfernt
+der Pod beim nächsten Start. (`BACKUP_RUN_STALE_SECONDS` gibt es nicht mehr.)
 
 ### Notfall: Neuinstallation und Wiederherstellung
 
 1. Weave Ingest frisch installieren (leere Datenbank, leerer Speicher-Ordner).
-2. Den ersten Administrator anlegen — über `POST /auth/setup` oder die
-   `BOOTSTRAP_ADMIN_*`-Variablen (Abschnitt 3). Das muss **nicht** dieselbe
+2. Den ersten Administrator über die `BOOTSTRAP_ADMIN_*`-Variablen anlegen
+   (Abschnitt 3). Das muss **nicht** dieselbe
    Person sein, die die ursprüngliche Sicherung erstellt hat.
 3. Als dieser Administrator zu Admin → „Sicherung & Wiederherstellung" →
    Wiederherstellung gehen. Eine frische Installation wird ohne weiteres
@@ -1568,11 +2573,109 @@ Ist die Passphrase bekannt, sind keine weiteren Geheimnisse neu zu
 vergeben — alle `*_encrypted`-Spalten (OIDC-Client-Secrets,
 Import-Zugangsdaten, API-Schlüssel der Modell-Provider, Webhook-Secrets,
 Bot-Auth-Token) werden mit der Passphrase entschlüsselt und unter dem neuen
-`SECRET_KEY` der frischen Installation wieder verschlüsselt. Ist die
+`SECRET_KEY` der frischen Installation wieder verschlüsselt (sie sind im
+Archiv zusätzlich zur Archivverschlüsselung mit einem eigenen, aus der
+Passphrase abgeleiteten Schlüssel verschlüsselt). Ist die
 Passphrase verloren, ist das Archiv nicht mehr entschlüsselbar — dann bleibt
 nur, alle darin enthaltenen Zugangsdaten (siehe obige Liste) auf den
 jeweiligen Gegenstellen neu auszustellen und in der frischen Installation
 erneut einzutragen.
+
+### Schlüsselwechsel Ingest-SECRET_KEY
+
+Weave-Ingest kennt genau einen `SECRET_KEY` (ADR-0003): keine Schlüsselliste,
+keine automatische Rotation, kein Umschlüsseln im laufenden Betrieb. Alle
+gespeicherten Zugangsdaten sind mit daraus abgeleiteten Schlüsseln
+verschlüsselt; mit einem neuen Schlüssel lassen sie sich nicht mehr lesen.
+Der Wechsel ist deshalb ein geplanter, manueller Vorgang mit Ausfallzeit.
+
+**Weg A — über eine Sicherung (empfohlen).** Befehle aus `deploy/`, Compose;
+in Kubernetes dieselben Befehle per `kubectl exec` im Ingest-Backend-Pod
+(Abschnitt „Regelmäßige Sicherung“); dort das Archiv vor Schritt 2 mit
+`kubectl cp` aus dem Pod holen und vor Schritt 5 wieder hineinkopieren, weil
+der Pod ersetzt wird:
+
+```bash
+# 1. Sicherung mit Passphrase (mindestens 12 Zeichen) -- Eingabe unsichtbar
+docker compose -f docker-compose.weave.yml exec weave-ingest-backend sh -c \
+  'read -rs WEAVE_BACKUP_PASSPHRASE && export WEAVE_BACKUP_PASSPHRASE && python -m app.cli backup export --out /app/backend/storage/backups/schluesselwechsel.weave-backup'
+# Das Archiv liegt im Volume `backups` und übersteht das Neuerstellen des
+# Containers; zusätzlich eine Kopie sicher ablegen (docker compose cp ...).
+# 2. Ingest stoppen (Backend und Worker): ab hier Ausfallzeit
+docker compose -f docker-compose.weave.yml stop weave-ingest-backend weave-ingest-worker
+# 3. Neuen Schlüssel setzen: WEAVE_INGEST_SECRET_KEY=$(openssl rand -hex 32),
+#    dann `python scripts/weave_config.py render` (Abschnitt 11). Helm: den
+#    Wert im Secret des Releases ersetzen.
+# 4. Ingest mit dem neuen Schlüssel starten
+docker compose -f docker-compose.weave.yml up -d weave-ingest-backend weave-ingest-worker
+# 5. Einspielen -- --force, weil das Ziel nicht frisch ist; <admin> ist ein Administrator der Installation
+docker compose -f docker-compose.weave.yml exec weave-ingest-backend sh -c \
+  'read -rs WEAVE_BACKUP_PASSPHRASE && export WEAVE_BACKUP_PASSPHRASE && python -m app.cli backup import --file /app/backend/storage/backups/schluesselwechsel.weave-backup --admin-username <admin> --force'
+```
+
+Die Wiederherstellung entschlüsselt die Zugangsdaten mit der Passphrase und
+verschlüsselt sie unter dem neuen `SECRET_KEY`. Folgen:
+
+- **Alle Sitzungen sind ungültig**; alle Nutzer melden sich neu an.
+- **Das Ziel wird vollständig aus dem Archiv überschrieben.** Was zwischen
+  Schritt 1 und Schritt 5 geändert wurde, ist verloren — deshalb Ingest
+  zwischen Sicherung und Stopp nicht mehr benutzen.
+- **Ausfallzeit** von Schritt 2 bis zum Ende von Schritt 5; danach baut sich
+  der Wissensindex aus den Freigaben neu auf (Abschnitt
+  „Notfall: Neuinstallation und Wiederherstellung“, Punkt 7).
+- Das Archiv danach löschen, wenn es nicht als reguläre Sicherung bleibt.
+
+**Weg B — ohne Sicherung.** Neuen Schlüssel setzen, Ingest neu starten und
+anschließend alle gespeicherten Zugangsdaten neu eintragen; alle Sitzungen
+sind ebenfalls ungültig. Betroffen sind:
+
+- Client-Secrets der OIDC-Verbindungen (Anmeldung),
+- Zugangsdaten der Import-Quellen (z. B. Confluence),
+- API-Schlüssel der VL-Verbindungen (Vision-Modelle),
+- der API-Schlüssel des zentralen Chat-Providers,
+- die API-Schlüssel für Embedding und Reranker in der zentralen
+  Such-Konfiguration,
+- die Auth-Tokens der verwalteten n8n-Bots,
+- die Secrets der Webhook-Verbindungen.
+
+Bis sie neu eingetragen sind, schlägt jede Funktion, die einen dieser Werte
+braucht, mit einem Entschlüsselungsfehler fehl.
+
+### Statisches Dienst-Token wechseln
+
+Jedes Ziel erwartet je Aufrufer genau einen Wert
+(`contracts/technical-identities.md`, „Dienst-Token-Matrix“); es nimmt nie
+alten und neuen Wert gleichzeitig an. Neuen Wert für die eine
+`weave.yaml`-Variable erzeugen
+(`python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`), rendern
+und **Aufrufer und Ziel gemeinsam** neu erstellen, z. B. für
+`WEAVE_RUNTIME_RETRIEVAL_TOKEN`:
+
+```bash
+python scripts/weave_config.py render && python scripts/weave_config.py check
+docker compose -f docker-compose.weave.yml up -d weave-runtime weave-retrieval
+```
+
+Bis beide Container mit dem neuen Wert laufen, antwortet das Ziel diesem
+Aufrufer kurz mit `401`. In Helm das Secret ändern und beide Deployments neu
+starten (`kubectl rollout restart`). Den Wechsel nach einem Verdacht auf
+mitgelesene Tokens für **alle** Zeilen der Matrix durchführen (Abschnitt 6.4).
+
+### REDIS_PASSWORD wechseln
+
+Ein Passwort für Redis, Ingest und Knowledge (ADR-0001). Neuen Wert für
+`REDIS_PASSWORD` in `weave.yaml` setzen, rendern und Redis samt allen
+Verbrauchern zusammen neu erstellen:
+
+```bash
+python scripts/weave_config.py render && python scripts/weave_config.py check
+docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-knowledge weave-knowledge-worker
+```
+
+Der Redis-Inhalt (Volume `redisdata`) bleibt erhalten. Bis alle Verbraucher
+neu gestartet sind, scheitern deren Redis-Zugriffe (Aufträge, Ratenbegrenzung)
+kurz mit Authentifizierungsfehlern. Helm: das Redis-Secret ändern und Redis
+sowie alle Ingest- und Knowledge-Deployments neu starten.
 
 ---
 
@@ -1597,8 +2700,8 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 Beim Rendern rechnet das Chart das **Verbindungsbudget** nach: Summe über
 alle Datenbank-Workloads aus maximaler Replikenzahl × Verbindungen je Pod
 plus `postgresql.reservedConnections`. Liegt die Summe über
-`postgresql.maxConnections`, bricht `helm template`/`helm upgrade` mit einer
-Aufstellung je Workload ab. Die Vorgaben passen in 200 Verbindungen; mehr
+`postgresql.maxConnections`, bricht `helm template`/`helm upgrade` ab und
+nennt die gezählten Workloads, aber keine Werte. Die Vorgaben passen in 200 Verbindungen; mehr
 Repliken erfordern ein höheres `maxConnections` (etwa 5–10 MB RAM je
 Verbindung am Datenbankserver) oder einen Pooler.
 

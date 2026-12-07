@@ -6,6 +6,7 @@ Run with any Python that has pytest + PyYAML, e.g.:
 
 from __future__ import annotations
 
+import secrets
 from pathlib import Path
 
 import pytest
@@ -125,10 +126,23 @@ services:
         required: false
 """
 
+# The two signing keys are fixed and not part of weave.yaml: `render`
+# reads them from these environment variables and always requires both.
+SIGNING_KEYS = {var: secrets.token_urlsafe(48) for var in wc.SIGNING_KEY_VARS}
+SIGNING_KEY_LINES = "".join(f"{var}={value}\n" for var, value in SIGNING_KEYS.items())
+
 REQUIRED_SECRET_ENV = {
-    "TEST_SHARED_SECRET": "shared-secret-value",
-    "TEST_ALPHA_ONLY_SECRET": "alpha-only-value",
+    "TEST_SHARED_SECRET": "shared-secret-value-" + "s" * 32,
+    "TEST_ALPHA_ONLY_SECRET": "alpha-only-value-" + "a" * 32,
+    **SIGNING_KEYS,
 }
+
+
+def _line(config_path: Path, name: str) -> int:
+    """weave.yaml line of the entry `name` -- what diagnostics name instead
+    of the name itself."""
+    lines = config_path.read_text(encoding="utf-8").splitlines()
+    return next(i for i, line in enumerate(lines, start=1) if line.strip() == f"{name}:")
 
 
 @pytest.fixture()
@@ -150,10 +164,9 @@ def test_render_writes_shared_value_once_and_mirrors_it(tmp_path, config_path):
     rendered = wc.parse_env_file(out)
     # Same variable name on both sides -> exactly one line in the file,
     # correctly holding the shared value.
-    assert rendered["SHARED_SECRET"] == "shared-secret-value"
-    assert list(out.read_text().splitlines()).count(
-        "SHARED_SECRET=shared-secret-value"
-    ) == 1
+    shared = REQUIRED_SECRET_ENV["TEST_SHARED_SECRET"]
+    assert rendered["SHARED_SECRET"] == shared
+    assert list(out.read_text().splitlines()).count(f"SHARED_SECRET={shared}") == 1
 
 
 def test_render_creates_secret_file_with_restrictive_permissions(tmp_path, config_path):
@@ -220,7 +233,8 @@ def test_check_flags_drifted_shared_secret(tmp_path, config_path):
 
     findings = wc.check(config_path, env_file, {"beta": other_file})
     messages = [f.message for f in findings]
-    assert any("SHARED_SECRET" in m and "auseinander" in m for m in messages)
+    where = f"{config_path}:{_line(config_path, 'SHARED_SECRET')})"
+    assert any(where in m and "auseinander" in m and "SHARED_SECRET" not in m for m in messages)
 
 
 def test_check_flags_drifted_cross_named_secret(tmp_path, config_path):
@@ -230,7 +244,8 @@ def test_check_flags_drifted_cross_named_secret(tmp_path, config_path):
     )
     findings = wc.check(config_path, env_file)
     messages = [f.message for f in findings]
-    assert any("CROSS_NAMED_SECRET" in m for m in messages)
+    where = f"{config_path}:{_line(config_path, 'CROSS_NAMED_SECRET')})"
+    assert any(where in m and "auseinander" in m and "TOKEN" not in m for m in messages)
 
 
 def test_check_passes_when_shared_values_match(tmp_path, config_path):
@@ -249,17 +264,18 @@ def test_check_passes_when_shared_values_match(tmp_path, config_path):
 
 def test_check_flags_missing_required_value(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
-    env_file.write_text("SHARED_SECRET=x\n", encoding="utf-8")  # ALPHA_ONLY_SECRET missing
+    env_file.write_text("SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\n", encoding="utf-8")  # ALPHA_ONLY_SECRET missing
 
     findings = wc.check(config_path, env_file)
     messages = [f.message for f in findings]
-    assert any("ALPHA_ONLY_SECRET" in m and "Pflichtwert fehlt" in m for m in messages)
+    where = f"{config_path}:{_line(config_path, 'ALPHA_ONLY_SECRET')} "
+    assert any(where in m and "Pflichtwert fehlt" in m and "ALPHA_ONLY" not in m for m in messages)
 
 
 def test_check_passes_when_all_required_values_present(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n", encoding="utf-8"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n", encoding="utf-8"
     )
     findings = wc.check(config_path, env_file)
     required_messages = [f.message for f in findings if "Pflichtwert fehlt" in f.message]
@@ -273,7 +289,7 @@ def test_check_passes_when_all_required_values_present(tmp_path, config_path):
 def test_check_flags_top_k_exceeding_max_documents_when_rerank_is_api(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
         "RERANK_PROVIDER=api\nSEARCH_TOP_K=100\nRERANKER_MAX_DOCUMENTS=50\n",
         encoding="utf-8",
     )
@@ -285,7 +301,7 @@ def test_check_flags_top_k_exceeding_max_documents_when_rerank_is_api(tmp_path, 
 def test_check_ignores_top_k_when_rerank_provider_is_not_api(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
         "RERANK_PROVIDER=none\nSEARCH_TOP_K=100\nRERANKER_MAX_DOCUMENTS=50\n",
         encoding="utf-8",
     )
@@ -297,7 +313,7 @@ def test_check_ignores_top_k_when_rerank_provider_is_not_api(tmp_path, config_pa
 def test_check_passes_when_top_k_within_max_documents(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
         "RERANK_PROVIDER=api\nSEARCH_TOP_K=20\nRERANKER_MAX_DOCUMENTS=50\n",
         encoding="utf-8",
     )
@@ -313,7 +329,7 @@ def test_check_passes_when_top_k_within_max_documents(tmp_path, config_path):
 def test_check_flags_dimension_mismatch_for_known_model(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
         "EMBEDDING_MODEL=intfloat/multilingual-e5-small\nEMBEDDING_DIMENSION=1536\n",
         encoding="utf-8",
     )
@@ -327,7 +343,7 @@ def test_check_flags_dimension_mismatch_for_known_model(tmp_path, config_path):
 def test_check_ignores_dimension_for_unknown_model(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
         "EMBEDDING_MODEL=fake-embed\nEMBEDDING_DIMENSION=42\n",
         encoding="utf-8",
     )
@@ -339,7 +355,7 @@ def test_check_ignores_dimension_for_unknown_model(tmp_path, config_path):
 def test_check_passes_dimension_matching_known_model(tmp_path, config_path):
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n"
         "EMBEDDING_MODEL=intfloat/multilingual-e5-small\nEMBEDDING_DIMENSION=384\n",
         encoding="utf-8",
     )
@@ -355,7 +371,7 @@ def test_check_passes_dimension_matching_known_model(tmp_path, config_path):
 def _cors_env(tmp_path: Path, body: str) -> Path:
     env_file = tmp_path / "deploy.env"
     env_file.write_text(
-        "SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n" + body, encoding="utf-8"
+        "SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n" + body, encoding="utf-8"
     )
     return env_file
 
@@ -422,7 +438,7 @@ COMPLETE_LOGIN_CHAIN = (
 
 def _chain_env(tmp_path: Path, body: str) -> Path:
     env_file = tmp_path / "deploy.env"
-    env_file.write_text("SHARED_SECRET=x\nALPHA_ONLY_SECRET=y\n" + body, encoding="utf-8")
+    env_file.write_text("SHARED_SECRET=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\nALPHA_ONLY_SECRET=yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\n" + SIGNING_KEY_LINES + body, encoding="utf-8")
     return env_file
 
 
@@ -535,7 +551,7 @@ def test_check_flags_an_unknown_vector_backend(tmp_path, config_path):
 
     messages = [f.message for f in wc.check(config_path, _chain_env(tmp_path, body))]
 
-    assert any("knowledge" in m and "'s3vector'" in m for m in messages)
+    assert any("knowledge" in m and "unbekannt" in m and "s3vector'" not in m for m in messages)
 
 
 def test_check_flags_half_a_static_s3vectors_key_pair(tmp_path, config_path):
@@ -597,7 +613,7 @@ def test_check_flags_a_max_top_k_below_top_k_times_overfetch(tmp_path, config_pa
 
     messages = [f.message for f in wc.check(config_path, _chain_env(tmp_path, body))]
 
-    assert any("S3VECTORS_MAX_TOP_K (50)" in m for m in messages)
+    assert any("S3VECTORS_MAX_TOP_K ist kleiner" in m for m in messages)
 
 
 def test_check_ignores_max_top_k_recall_while_retrieval_is_on_pgvector(tmp_path, config_path):
@@ -629,6 +645,19 @@ def test_check_reads_vector_backend_from_per_service_env_files(tmp_path, config_
     assert any("RETRIEVAL_VECTOR_BACKEND" in m for m in messages)
 
 
+def _real_yaml_environ() -> dict[str, str]:
+    """Placeholder secrets for the real weave.yaml -- except the two signing
+    keys, which `render` accepts only as two separate generated keys."""
+    items = wc.load_items(REPO_ROOT / "weave.yaml")
+    environ = {
+        item.env_var: secrets.token_hex(32)
+        for item in items
+        if item.secret and item.required
+    }
+    environ.update({var: secrets.token_urlsafe(48) for var in wc.SIGNING_KEY_VARS})
+    return environ
+
+
 def test_real_weave_yaml_s3vectors_is_off_and_shared_by_default():
     items = {i.key: i for i in wc.load_items(REPO_ROOT / "weave.yaml")}
 
@@ -649,12 +678,7 @@ def test_real_weave_yaml_s3vectors_is_off_and_shared_by_default():
 
 def test_real_weave_yaml_renders_s3vectors_switch_and_checks_clean(tmp_path):
     out = tmp_path / "deploy.env"
-    items = wc.load_items(REPO_ROOT / "weave.yaml")
-    environ = {
-        item.env_var: f"test-value-for-{item.env_var}"
-        for item in items
-        if item.secret and item.required
-    }
+    environ = _real_yaml_environ()
     environ.update(
         KNOWLEDGE_VECTOR_BACKEND="s3vectors",
         RETRIEVAL_VECTOR_BACKEND="s3vectors",
@@ -688,10 +712,12 @@ def test_check_passes_on_a_freshly_rendered_env(tmp_path, config_path):
 def test_check_flags_a_value_added_to_the_env_by_hand(tmp_path, config_path):
     env_file = _rendered_env(tmp_path, config_path)
     env_file.write_text(env_file.read_text() + "SOMETHING_NEW=1\n", encoding="utf-8")
+    lineno = len(env_file.read_text().splitlines())
 
     messages = [f.message for f in wc.check(config_path, env_file)]
 
-    assert any("Von Hand" in m and "SOMETHING_NEW" in m for m in messages)
+    # By line, not by name: an undeclared name is file content.
+    assert any("Von Hand" in m and f"Zeile {lineno}." in m and "SOMETHING_NEW" not in m for m in messages)
 
 
 def test_check_flags_an_env_older_than_weave_yaml(tmp_path, config_path):
@@ -712,7 +738,8 @@ def test_check_flags_an_env_older_than_weave_yaml(tmp_path, config_path):
 
     messages = [f.message for f in wc.check(config_path, env_file)]
 
-    assert any("aelter als" in m and "DELTA_LATER" in m for m in messages)
+    lineno = _line(config_path, "DELTA_LATER")
+    assert any("aelter als" in m and f"Zeile {lineno}." in m and "DELTA_LATER" not in m for m in messages)
 
 
 # ---------------------------------------------------------------------------
@@ -731,14 +758,19 @@ def test_check_never_prints_a_secret_value(tmp_path, config_path):
     assert "super-secret-value-one" not in all_text
     assert "super-secret-value-two" not in all_text
     # Fingerprints, not raw values, are what should show up instead.
-    assert "sha256:" in all_text
+    assert "fp:" in all_text
 
 
 def test_check_never_prints_secret_value_via_cli(tmp_path, config_path, capsys):
     env_file = tmp_path / "deploy.env"
-    env_file.write_text("SHARED_SECRET=terminal-leak-test-value\n", encoding="utf-8")
+    # A public field may hold a key by mistake -- its drift is
+    # shown by fingerprint as well.
+    env_file.write_text(
+        "SHARED_SECRET=terminal-leak-test-value\nEMBEDDING_MODEL=key-pasted-into-public-field\n",
+        encoding="utf-8",
+    )
     other_file = tmp_path / "beta.env"
-    other_file.write_text("SHARED_SECRET=another-secret-value\n", encoding="utf-8")
+    other_file.write_text("SHARED_SECRET=another-secret-value\nEMBEDDING_MODEL=fake-embed\n", encoding="utf-8")
 
     rc = wc.main([
         "--config", str(config_path),
@@ -746,10 +778,15 @@ def test_check_never_prints_secret_value_via_cli(tmp_path, config_path, capsys):
         "--env-file", str(env_file),
         "--service-env", f"beta={other_file}",
     ])
-    out = capsys.readouterr().out
+    out, err = capsys.readouterr()
     assert rc == 1
-    assert "terminal-leak-test-value" not in out
-    assert "another-secret-value" not in out
+    # The drift is named by weave.yaml line, not by name ...
+    assert f"{config_path}:{_line(config_path, 'SHARED_MODEL')})" in out
+    assert "SHARED_MODEL" not in out + err
+    # ... and with --service-env the signing keys are not checked.
+    assert "Signaturschluessel nicht geprueft" in out + err
+    for value in ("terminal-leak-test-value", "another-secret-value", "key-pasted-into-public-field"):
+        assert value not in out + err
 
 
 # ---------------------------------------------------------------------------
@@ -767,17 +804,20 @@ def test_real_weave_yaml_required_secrets_match_betrieb_md_section_4():
         item.env_var for item in items if item.secret and item.required
     }
     # docs/betrieb.md section 4 lists the Pflichtwert rows; those sharing one
-    # secret across services (WEAVE_DELEGATION_SECRET on runtime AND tools,
-    # CHAT_CONFIG_SERVICE_TOKEN on ingest AND runtime) collapse to one env
+    # secret across services (CHAT_CONFIG_SERVICE_TOKEN on ingest AND
+    # runtime) collapse to one env
     # var to export here. CORS_ORIGINS is not a secret and is checked
     # separately below; the WEAVE_INGEST_BASE_URL row is out of this file's
-    # scope, see weave.yaml's own header comment. Two infrastructure secrets
-    # (POSTGRES_PASSWORD, RETRIEVAL_DB_PASSWORD) come on top: betrieb.md does
+    # scope, see weave.yaml's own header comment. The database passwords
+    # (POSTGRES_PASSWORD and the per-service role passwords) come on top: betrieb.md does
     # not list them under "Pflichtwerte", but the stack cannot come up
     # without them.
     #
     # A new entry here means a new row in betrieb.md section 4 (and the
-    # handbook) -- that is what this test is for.
+    # handbook) -- that is what this test is for. The two signing keys
+    # (WEAVE_DELEGATION_SECRET, WEAVE_N8N_WEBHOOK_SECRET) are Pflichtwerte
+    # too, but fixed and outside weave.yaml: `render` requires them on
+    # its own, see test_key_separation_config.py.
     assert required_env_vars == {
         "WEAVE_INGEST_SECRET_KEY",
         "WEAVE_REDIS_PASSWORD",
@@ -786,10 +826,21 @@ def test_real_weave_yaml_required_secrets_match_betrieb_md_section_4():
         "WEAVE_KNOWLEDGE_WEBHOOK_SECRET",
         "RETRIEVAL_API_TOKEN",
         "RUNTIME_API_TOKEN",
-        "WEAVE_DELEGATION_SECRET",
+        # One token per caller x target service.
+        "WEAVE_API_INGEST_TOKEN",
+        "WEAVE_RETRIEVAL_INGEST_TOKEN",
+        "WEAVE_KNOWLEDGE_ADMIN_TOKEN",
+        "WEAVE_INGEST_RUNTIME_TOKEN",
+        "WEAVE_RUNTIME_RETRIEVAL_TOKEN",
+        "WEAVE_TOOLS_RETRIEVAL_TOKEN",
         "INTROSPECTION_SERVICE_TOKEN",
         "TOOLS_API_TOKEN",
         "WEAVE_RETRIEVAL_DB_PASSWORD",
+        # One database role per service, none of them the
+        # superuser -- infrastructure secrets like WEAVE_POSTGRES_PASSWORD.
+        "WEAVE_INGEST_DB_PASSWORD",
+        "WEAVE_KNOWLEDGE_DB_PASSWORD",
+        "WEAVE_API_DB_PASSWORD",
         # ADR-0007: Ingest holds the chat-provider configuration, Runtime
         # reads it per turn through this shared bearer.
         "CHAT_CONFIG_SERVICE_TOKEN",
@@ -810,12 +861,7 @@ def test_real_weave_yaml_cors_origins_is_required_non_secret():
 
 def test_real_weave_yaml_renders_and_then_checks_clean(tmp_path):
     out = tmp_path / "deploy.env"
-    items = wc.load_items(REPO_ROOT / "weave.yaml")
-    environ = {
-        item.env_var: f"test-value-for-{item.env_var}"
-        for item in items
-        if item.secret and item.required
-    }
+    environ = _real_yaml_environ()
     rc = wc.render(REPO_ROOT / "weave.yaml", out, environ=environ)
     assert rc == 0
 
@@ -931,13 +977,8 @@ def test_real_weave_yaml_helm_values_covers_every_service(tmp_path):
 def test_real_weave_yaml_helm_values_matches_the_env_render(tmp_path):
     """The chart and the compose stack must see identical non-secret values --
     that is the whole point of both reading weave.yaml."""
-    items = wc.load_items(REPO_ROOT / "weave.yaml")
     env_out = tmp_path / "deploy.env"
-    environ = {
-        item.env_var: f"test-value-for-{item.env_var}"
-        for item in items
-        if item.secret and item.required
-    }
+    environ = _real_yaml_environ()
     assert wc.render(REPO_ROOT / "weave.yaml", env_out, environ=environ) == 0
     rendered = wc.parse_env_file(env_out)
 
@@ -956,3 +997,161 @@ def test_real_weave_yaml_helm_values_leaks_no_required_secret(tmp_path):
     doc = yaml.safe_load(text)
     for settings in doc["config"].values():
         assert not (set(settings) & secret_vars)
+
+
+# ---------------------------------------------------------------------------
+# Signing key separation: distribution in the real configuration
+# (validation of the effective configuration: test_key_separation_config.py)
+# ---------------------------------------------------------------------------
+
+def test_real_weave_yaml_and_generated_helm_lists_name_no_signing_key(tmp_path):
+    # The keys are fixed, not generic configuration -- weave.yaml names
+    # neither of them, and so the generated chart name lists cannot hand
+    # one to a further service.
+    text = (REPO_ROOT / "weave.yaml").read_text(encoding="utf-8")
+    items = wc.load_items(REPO_ROOT / "weave.yaml")
+    named = {item.key for item in items} | {item.env_var for item in items if item.env_var}
+    named |= {var for item in items for _s, var in item.targets}
+    assert not named & set(wc.SIGNING_KEY_VARS)
+    assert not any(line.lstrip().startswith(tuple(f"{v}:" for v in wc.SIGNING_KEY_VARS)) for line in text.splitlines())
+
+    for doc in (
+        _helm_doc(tmp_path, REPO_ROOT / "weave.yaml"),
+        yaml.safe_load((REPO_ROOT / "deploy/charts/weave/values.generated.yaml").read_text(encoding="utf-8")),
+    ):
+        for names in doc["secrets"].values():
+            assert not set(names) & set(wc.SIGNING_KEY_VARS)
+        for settings in doc["config"].values():
+            assert not set(settings) & set(wc.SIGNING_KEY_VARS)
+
+
+def test_compose_passes_the_webhook_key_only_to_runtime():
+    compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text(encoding="utf-8"))
+    holders = {
+        name for name, svc in compose["services"].items()
+        if "WEAVE_N8N_WEBHOOK_SECRET" in (svc.get("environment") or {})
+    }
+    assert holders == {"weave-runtime"}
+    tools_env = compose["services"]["weave-tools-backend"]["environment"]
+    mcp_env = compose["services"]["weave-tools-mcp"]["environment"]
+    assert "WEAVE_DELEGATION_SECRET" in tools_env and "WEAVE_DELEGATION_SECRET" in mcp_env
+
+
+def test_compose_hands_each_service_token_only_to_its_caller_and_target():
+    """Each deploy/.env key of the service-token matrix reaches
+    exactly the caller and the target of its pair, always required (`:?`).
+    The ingest worker gets none of them."""
+    compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text(encoding="utf-8"))
+    expected = {
+        "CHAT_CONFIG_SERVICE_TOKEN": {"weave-ingest-backend", "weave-runtime"},
+        "KNOWLEDGE_INGEST_API_TOKEN": {"weave-ingest-backend"},
+        "WEAVE_KNOWLEDGE_INGEST_API_TOKEN": {"weave-knowledge", "weave-knowledge-worker"},
+        "API_INGEST_TOKEN": {"weave-ingest-backend"},
+        "INGEST_SERVICE_TOKEN": {"weave-api"},
+        "RETRIEVAL_INGEST_TOKEN": {"weave-ingest-backend"},
+        "INGEST_API_TOKEN": {"weave-retrieval"},
+        "KNOWLEDGE_ADMIN_TOKEN": {"weave-ingest-backend", "weave-knowledge"},
+        "RUNTIME_API_TOKEN": {"weave-runtime", "weave-api"},
+        "INGEST_RUNTIME_TOKEN": {"weave-ingest-backend", "weave-runtime"},
+        "RETRIEVAL_API_TOKEN": {"weave-retrieval", "weave-api"},
+        "RUNTIME_RETRIEVAL_TOKEN": {"weave-retrieval"},
+        "WEAVE_RUNTIME_RETRIEVAL_TOKEN": {"weave-runtime"},
+        "TOOLS_RETRIEVAL_TOKEN": {"weave-retrieval"},
+        "WEAVE_TOOLS_RETRIEVAL_TOKEN": {"weave-tools-backend", "weave-tools-mcp"},
+    }
+    holders: dict[str, set[str]] = {key: set() for key in expected}
+    for name, service in compose["services"].items():
+        for value in (service.get("environment") or {}).values():
+            for key in expected:
+                if f"${{{key}:" in str(value) or f"${{{key}}}" in str(value):
+                    assert f"${{{key}:?" in str(value), (name, key)
+                    holders[key].add(name)
+    assert holders == expected
+
+
+# ---------------------------------------------------------------------------
+# Render validates overrides, refuses values compose would rewrite,
+# names every override; check flags weak or placeholder secrets
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("var", "value"), [("BETA_LIST", "[http://x]"), ("BETA_LIST", "{}"), ("ALPHA_PORT", "invalid")])
+def test_render_validates_typed_overrides(tmp_path, config_path, var, value):
+    out = tmp_path / "deploy.env"
+    assert wc.render(config_path, out, environ={**REQUIRED_SECRET_ENV, var: value}) == 2
+    assert not out.exists()
+
+
+def test_render_names_the_overridden_settings_by_line(tmp_path, config_path, capsys):
+    out = tmp_path / "deploy.env"
+    assert wc.render(config_path, out, environ={**REQUIRED_SECRET_ENV, "ALPHA_PORT": "9100"}) == 0
+    stdout = capsys.readouterr().out
+    assert "Override" in stdout and f"{config_path}:" in stdout and "9100" not in stdout
+
+
+@pytest.mark.parametrize("value", ["pre$fix" + "a" * 32, "a" * 32 + " #comment", '"' + "a" * 32])
+def test_render_refuses_a_secret_compose_would_rewrite(tmp_path, config_path, capsys, value):
+    out = tmp_path / "deploy.env"
+    assert wc.render(config_path, out, environ={**REQUIRED_SECRET_ENV, "TEST_SHARED_SECRET": value}) == 1
+    assert not out.exists()
+    assert value not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value, reason", [
+    ("short", "kuerzer als"),
+    ("generate-me-with-openssl-rand-hex-32-xxxxxxxx", "Platzhalter"),
+])
+def test_check_flags_a_weak_or_placeholder_secret_without_printing_it(tmp_path, config_path, value, reason):
+    env_file = _chain_env(tmp_path, "")
+    env_file.write_text(env_file.read_text().replace("SHARED_SECRET=" + "x" * 32, f"SHARED_SECRET={value}"))
+    messages = [f.message for f in wc.check(config_path, env_file)]
+    assert any(reason in m for m in messages)
+    assert all(value not in m for m in messages)
+
+
+def test_render_refuses_one_value_for_two_secrets_without_printing_it(tmp_path, config_path, capsys):
+    """No secret value serves two trust purposes -- render names the
+    two weave.yaml positions and a fingerprint, never the value or a name."""
+    out = tmp_path / "deploy.env"
+    value = REQUIRED_SECRET_ENV["TEST_SHARED_SECRET"]
+    environ = {**REQUIRED_SECRET_ENV, "TEST_ALPHA_ONLY_SECRET": value}
+    assert wc.render(config_path, out, environ=environ) == 1
+    assert not out.exists()
+    err = capsys.readouterr().err
+    assert f"{config_path}:{_line(config_path, 'SHARED_SECRET')}" in err
+    assert f"{config_path}:{_line(config_path, 'ALPHA_ONLY_SECRET')}" in err
+    assert "fp:" in err and value not in err and "ALPHA_ONLY_SECRET" not in err
+
+
+def test_check_flags_one_value_for_two_secrets_without_printing_it(tmp_path, config_path):
+    value = "x" * 32
+    env_file = _chain_env(tmp_path, "")
+    env_file.write_text(env_file.read_text().replace("ALPHA_ONLY_SECRET=" + "y" * 32, f"ALPHA_ONLY_SECRET={value}"))
+    messages = [f.message for f in wc.check(config_path, env_file)]
+    reuse = [m for m in messages if "je Vertrauenszweck ein eigener" in m]
+    assert len(reuse) == 1
+    assert f"{config_path}:{_line(config_path, 'SHARED_SECRET')}" in reuse[0]
+    assert f"{config_path}:{_line(config_path, 'ALPHA_ONLY_SECRET')}" in reuse[0]
+    assert all(value not in m and "ALPHA_ONLY_SECRET" not in m for m in messages)
+
+
+def test_third_party_secrets_may_share_a_value_among_themselves():
+    items = [
+        wc.Item(key=key, secret=True, required=False, value_type="string", targets=[("x", key)], line=line)
+        for line, key in enumerate(("EMBEDDING_API_KEY", "RERANK_API_KEY", "RUNTIME_API_TOKEN"), start=1)
+    ]
+    assert wc.reused_secret_values([(items[0], "provider-key"), (items[1], "provider-key")]) == []
+    reused = wc.reused_secret_values([(items[0], "provider-key"), (items[2], "provider-key")])
+    assert [lines for lines, _fp in reused] == [[1, 3]]
+
+
+@pytest.mark.parametrize(("value", "kind"), [("truthy", "bool"), ("nan", "float")])
+def test_invalid_scalar_diagnostic_omits_the_value(value, kind):
+    with pytest.raises(ValueError) as error:
+        wc.serialize(value, kind)
+    assert value not in str(error.value)
+
+
+def test_check_rejects_insecure_tools_oauth_urls(tmp_path, config_path):
+    env_file = _chain_env(tmp_path, "MCP_OAUTH_ISSUER=http://id.example\nMCP_OAUTH_RESOURCE_URL=https://tools.example/wrong\n")
+    messages = [f.message for f in wc.check(config_path, env_file)]
+    assert all(any(f"tools.{var}" in m for m in messages) for var in ("MCP_OAUTH_ISSUER", "MCP_OAUTH_RESOURCE_URL"))

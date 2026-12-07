@@ -135,6 +135,25 @@ def test_success_cache_and_refresh(monkeypatch):
     assert len(calls) == 3
 
 
+def test_llm_calls_have_their_own_rate_limit(monkeypatch):
+    # Every refresh is one provider call; cached answers stay free.
+    from app.api import portal
+
+    _provider()
+    user = _user()
+    job = _job(user.id, _collection(user.id))
+    calls = _mock_fetch(monkeypatch, _answer(_GOOD))
+    authed = login_as(user.username)
+    url = f'/api/v1/portal/documents/{job.id}/analysis'
+    for _ in range(portal._ANALYSIS_LLM_CALLS_PER_MINUTE):
+        assert authed.post(url, json={'locale': 'en', 'refresh': True}).status_code == 200
+    limited = authed.post(url, json={'locale': 'en', 'refresh': True})
+    assert limited.status_code == 429, limited.text
+    assert len(calls) == portal._ANALYSIS_LLM_CALLS_PER_MINUTE
+    cached = authed.post(url, json={'locale': 'en'})
+    assert cached.status_code == 200 and cached.json()['cached'] is True
+
+
 @pytest.mark.parametrize(
     'reply',
     [

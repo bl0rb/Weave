@@ -19,18 +19,19 @@ def test_sqlite_url_gets_no_pool_kwargs() -> None:
     pool_recycle/pool_timeout at all -- passing them would break every
     sqlite-backed deployment (local dev, this entire pytest suite)."""
     kwargs = _engine_kwargs('sqlite:///./whatever.db')
-    assert kwargs == {'future': True, 'pool_pre_ping': True}
+    assert kwargs == {'future': True, 'pool_pre_ping': True, 'hide_parameters': True}
 
 
 def test_sqlite_memory_url_gets_no_pool_kwargs() -> None:
     kwargs = _engine_kwargs('sqlite:///:memory:')
-    assert kwargs == {'future': True, 'pool_pre_ping': True}
+    assert kwargs == {'future': True, 'pool_pre_ping': True, 'hide_parameters': True}
 
 
 def test_postgres_url_gets_explicit_pool_kwargs_from_settings() -> None:
     kwargs = _engine_kwargs('postgresql+psycopg://user:pass@localhost:5432/db')
     assert kwargs['pool_pre_ping'] is True
     assert kwargs['future'] is True
+    assert kwargs['hide_parameters'] is True  # no parameters in error texts
     assert kwargs['pool_size'] == settings.db_pool_size
     assert kwargs['max_overflow'] == settings.db_max_overflow
     assert kwargs['pool_recycle'] == settings.db_pool_recycle_seconds

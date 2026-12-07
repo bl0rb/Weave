@@ -347,7 +347,7 @@
           <li>Neun Dienste laufen — sechs Kern-, zwei Modelldienste, die Chat-Oberfläche — als ein Monorepo mit einer Konfiguration (<code>weave.yaml</code>)</li>
           <li>Bots sind YAML-Dateien, keine neuen Deployments</li>
           <li>Eigene Chat-Oberfläche (<code>services/chat</code>) mit Streaming, Quellen und Collection-Filter; generische OpenAI-kompatible Clients können optional dieselbe Weave-API nutzen</li>
-          <li>Wissenssammlungen sind benannte Collections — in Ingest „Wissensbereiche“ — mit <code>read_teams</code>; Administratoren pflegen sie in der Oberfläche, Knowledge spiegelt sie per Registry-Sync</li>
+          <li>Wissenssammlungen sind benannte Collections — in Ingest „Wissensbereiche“ — mit <code>read_teams</code> (Team-IDs aus Ingest); Administratoren pflegen sie in der Oberfläche, Knowledge spiegelt sie per Registry-Sync</li>
           <li>Anmeldung föderiert an Ingest (ADR-0006): eine Anmeldung für Portal und Chat. Weave-Tools als MCP-Dienst mit rechte-gebundener Suche vorhanden</li>
           <li>n8n-Bots werden zentral in Ingest verwaltet; Runtime liest die aktivierten Einträge pro Anfrage und schneidet ihren Umfang mit den Nutzerrechten. Lokale YAML-Bots bleiben als Fallback</li>
           <li>Offen: Aktions-Werkzeuge (E-Mail, CRM, Web) hinter dem Intent-Router — und eine Oberfläche für die YAML-Bots, die weiterhin nur als Dateien im Volume gepflegt werden</li>

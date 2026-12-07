@@ -1,6 +1,6 @@
 # Rechtsabteilungs-Assistent mit aktiviertem Retrieval, eingeschraenkt auf
 # Dokumente aus filters.department='legal', auf die Collection 'vertraege'
-# und auf die Teams 'legal' und 'management' -- das Beispiel aus dem
+# und auf zwei Teams (Rechtsabteilung, Geschaeftsfuehrung) -- das Beispiel aus dem
 # Weave-Konzept fuer einen permissions-eingeschraenkten, quellenpflichtigen,
 # collection-gebundenen Bot.
 id: legal-support
@@ -39,9 +39,14 @@ retrieval:
   rerank: true
 
 permissions:
+  # Weave-Ingest-Team-IDs, KEINE Teamnamen: Weave-Runtime
+  # vergleicht sie 1:1 mit den Team-IDs, die Weave-Ingest fuer den Nutzer
+  # liefert. Die beiden Eintraege unten sind PLATZHALTER und passen auf kein
+  # echtes Team -- vor dem Einsatz durch die echten IDs ersetzen
+  # (Weave-Ingest GET /api/v1/directory/teams liefert je Team id + name).
   teams:
-    - legal
-    - management
+    - PLATZHALTER-team-id-legal
+    - PLATZHALTER-team-id-management
 
 guard:
   require_sources: true

@@ -21,8 +21,12 @@ def _engine_kwargs(database_url: str) -> dict:
     see tests/conftest.py's own separate sqlite engine). Split out as its own
     function (rather than inlined below) so the pool-selection logic itself
     is unit-testable without constructing a real engine.
+
+    hide_parameters keeps bound values (passwords, tokens, document text) out
+    of the text of database exceptions, which ends up in logs and, through
+    str(exc), in error fields.
     """
-    kwargs: dict = {'future': True, 'pool_pre_ping': True}
+    kwargs: dict = {'future': True, 'pool_pre_ping': True, 'hide_parameters': True}
     if database_url.startswith('sqlite'):
         return kwargs
     kwargs.update(

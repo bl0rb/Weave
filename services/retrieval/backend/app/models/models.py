@@ -128,8 +128,9 @@ class Collection(Base):
     # readable_collections(), the one place this service actually evaluates
     # these fields rather than just mirroring them.
     visibility: Mapped[str] = mapped_column(String(20), default='restricted', nullable=False)
-    # Team slugs allowed to READ this collection when `visibility ==
-    # 'restricted'`; ignored entirely when the collection is public.
+    # Weave-Ingest team ids (opaque strings -- never team names)
+    # allowed to READ this collection when `visibility == 'restricted'`;
+    # ignored entirely when the collection is public.
     read_teams: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
     # Weave-Ingest user ids allowed to READ this collection when
     # `visibility == 'restricted'`, a person-level ACL alongside
@@ -175,6 +176,10 @@ class Document(Base):
     content_sha256: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     document_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     previous_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Weave-Ingest's lineage identity (contract v2); at most one INDEXED
+    # version per lineage and space -- enforced by Weave-Knowledge's
+    # uq_documents_live_lineage, see contracts/chunk-store.md.
+    lineage_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     markdown_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     engine: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -185,6 +190,7 @@ class Document(Base):
     # Denormalized filter columns Weave-Retrieval's metadata-based access
     # control (README's "Metadaten-basierte Zugriffskontrolle") filters on
     # directly -- see app/schemas/search.py's SearchFilters/allowed_teams.
+    # `team` holds the stamping Weave-Ingest team id, not a name.
     team: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     department: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
@@ -206,7 +212,7 @@ class Document(Base):
     status: Mapped[DocumentStatus] = mapped_column(
         Enum(DocumentStatus, name='document_status', native_enum=False, validate_strings=True),
         default=DocumentStatus.PENDING,
-        server_default=DocumentStatus.PENDING.value,
+        server_default=DocumentStatus.PENDING.name,
         nullable=False,
         index=True,
     )

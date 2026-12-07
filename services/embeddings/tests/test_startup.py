@@ -10,6 +10,7 @@ enough to keep this test fast.
 
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 import app.main as main_module
@@ -97,3 +98,55 @@ def test_startup_failure_is_reported_as_error_status(monkeypatch):
         assert body['warm'] is False
 
     reset_encoder_state()
+
+
+# --- Hugging Face revision pinning -----------------------------------------
+
+
+def _download_revisions(monkeypatch, settings):
+    """Run build_embedder up to (not including) tokenizer loading and return
+    the `revision` each hf_hub_download call received."""
+    import app.services.encoder as encoder_module
+
+    calls = []
+
+    def _fake_download(**kwargs):
+        calls.append(kwargs)
+        return '/nonexistent'
+
+    class _Stop(Exception):
+        pass
+
+    def _stop(path):
+        raise _Stop
+
+    monkeypatch.setattr(encoder_module, 'hf_hub_download', _fake_download)
+    monkeypatch.setattr(encoder_module.Tokenizer, 'from_file', _stop)
+    with pytest.raises(_Stop):
+        encoder_module.build_embedder(settings)
+    assert [call['filename'] for call in calls] == ['onnx/tokenizer.json', 'onnx/model.onnx']
+    return [call['revision'] for call in calls]
+
+
+def test_default_model_is_pinned_to_its_commit_sha(monkeypatch):
+    from app.core.config import DEFAULT_EMBEDDINGS_MODEL, DEFAULT_EMBEDDINGS_MODEL_REVISION, Settings
+
+    settings = Settings(_env_file=None, embeddings_model=DEFAULT_EMBEDDINGS_MODEL, embeddings_model_revision='')
+    assert _download_revisions(monkeypatch, settings) == [DEFAULT_EMBEDDINGS_MODEL_REVISION] * 2
+    assert len(DEFAULT_EMBEDDINGS_MODEL_REVISION) == 40
+
+
+def test_overridden_model_does_not_inherit_the_default_sha(monkeypatch):
+    from app.core.config import Settings
+
+    settings = Settings(_env_file=None, embeddings_model='intfloat/multilingual-e5-base', embeddings_model_revision='')
+    assert _download_revisions(monkeypatch, settings) == [None, None]
+
+
+def test_explicit_revision_wins(monkeypatch):
+    from app.core.config import Settings
+
+    settings = Settings(
+        _env_file=None, embeddings_model='intfloat/multilingual-e5-base', embeddings_model_revision='abc123'
+    )
+    assert _download_revisions(monkeypatch, settings) == ['abc123', 'abc123']

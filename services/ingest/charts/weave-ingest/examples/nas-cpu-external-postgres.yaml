@@ -58,6 +58,10 @@ database:
     name: weave-ingest-db-secret
     key: password
 
-# Keep bundled Redis for simpler NAS installs.
+# Keep bundled Redis for simpler NAS installs. Its password comes from a
+# Secret you manage (key "password") -- see the chart README's "Redis
+# authentication".
 redis:
   enabled: true
+  auth:
+    existingSecret: weave-ingest-redis-auth

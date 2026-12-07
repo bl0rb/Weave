@@ -1,12 +1,11 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { useRouter } from 'next/navigation';
 import { ExternalLink } from 'lucide-react';
 import { ApiError, apiJson } from '@/lib/api';
 import { resolveApiBaseUrl } from '@/lib/api-base';
 import { safeReturnTo } from '@/lib/return-to';
-import type { ListResponse, PublicProvider, SetupStatusResponse } from '@/lib/auth-types';
+import type { ListResponse, PublicProvider } from '@/lib/auth-types';
 import { Button } from '@/components/ui/button';
 import { AuthField, AuthPageSpinner, AuthShell, FormError } from '@/components/auth/auth-card';
 import { useI18n } from '@/i18n/provider';
@@ -28,7 +27,6 @@ interface Handoff {
 }
 
 export default function LoginPage() {
-  const router = useRouter();
   const { t } = useI18n();
   const [checking, setChecking] = useState(true);
   const [providers, setProviders] = useState<PublicProvider[]>([]);
@@ -50,7 +48,7 @@ export default function LoginPage() {
   const [checkError, setCheckError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
 
-  // First run must go through /setup instead; also load enabled OIDC providers.
+  // Also load enabled OIDC providers.
   useEffect(() => {
     let cancelled = false;
 
@@ -82,18 +80,6 @@ export default function LoginPage() {
         }
       }
 
-      try {
-        const status = await apiJson<SetupStatusResponse>('/api/v1/auth/setup-status', {
-          skipAuthRedirect: true,
-        });
-        if (cancelled) return;
-        if (status.needs_setup) {
-          router.replace('/setup');
-          return;
-        }
-      } catch {
-        // Backend unreachable — show the form; the POST will surface the error.
-      }
       if (!cancelled) setChecking(false);
       window.clearTimeout(timeout);
 
@@ -110,7 +96,7 @@ export default function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, [retry, router, t]);
+  }, [retry, t]);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -158,7 +144,7 @@ export default function LoginPage() {
     }
     const query = params.toString();
     window.location.assign(
-      `${resolveApiBaseUrl()}/api/v1/auth/oidc/${slug}/authorize${query ? `?${query}` : ''}`,
+      `${resolveApiBaseUrl()}/api/v1/auth/oidc/${encodeURIComponent(slug)}/authorize${query ? `?${query}` : ''}`,
     );
   }
 

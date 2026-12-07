@@ -277,6 +277,40 @@ def _load_bot_file(path: Path) -> BotConfig:
     return bot
 
 
+def _load_local_bots() -> list[BotConfig]:
+    """Every bot in BOTS_DIR. Two files with the same `id` fail the roster
+    Otherwise the alphabetically later file would silently
+    replace the other, e.g. an unrestricted copy of a restricted bot."""
+    bots: dict[str, Path] = {}
+    loaded = []
+    for path in _bot_files():
+        bot = _load_bot_file(path)
+        if bot.id in bots:
+            raise BotConfigError(f'{path.name}: duplicate bot id {bot.id!r} (also in {bots[bot.id].name})')
+        bots[bot.id] = path
+        loaded.append(bot)
+    return loaded
+
+
+def count_invalid_local_bots() -> int:
+    """How many BOTS_DIR files fail validation (unloadable, invalid or a
+    duplicate id) -- for GET /health, which reports only this number and
+    never the error text, since that echoes configuration values.
+    `_load_local_bots()` itself stops at the first error."""
+    seen: set[str] = set()
+    invalid = 0
+    for path in _bot_files():
+        try:
+            bot = _load_bot_file(path)
+        except (BotConfigError, OSError):
+            invalid += 1
+            continue
+        if bot.id in seen:
+            invalid += 1
+        seen.add(bot.id)
+    return invalid
+
+
 def _managed_bot(raw: dict) -> BotConfig:
     """Translate the Ingest control-plane projection into BotConfig."""
     bot_id = str(raw.get('id') or 'unknown')
@@ -388,11 +422,11 @@ def list_bots() -> list[BotConfig]:
     rejected override also hides the local YAML bot of the same id, which
     may be open to more people than the restricted override an admin saved.
     """
-    local = [_load_bot_file(path) for path in _bot_files()]
+    local = _load_local_bots()
     managed_raw = fetch_managed_bots()
     if managed_raw is None:
         return local
-    disabled_ids = {raw['id'] for raw in managed_raw if raw.get('enabled') is False}
+    disabled_ids = {raw.get('id') for raw in managed_raw if raw.get('enabled') is False}
     suppressed_ids = set(disabled_ids)
     managed = []
     for raw in managed_raw:
@@ -415,7 +449,7 @@ def list_local_bots() -> list[BotConfig]:
     authenticated roster endpoint still uses list_bots() and reports that
     dependency separately.
     """
-    return sorted((_load_bot_file(path) for path in _bot_files()), key=lambda bot: bot.id)
+    return sorted(_load_local_bots(), key=lambda bot: bot.id)
 
 
 def load_bot(bot_id: str) -> BotConfig:

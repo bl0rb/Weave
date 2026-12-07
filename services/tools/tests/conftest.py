@@ -60,6 +60,7 @@ def _configured_settings(monkeypatch):
     from app.services import scope as scope_module
 
     scope_module._technical_scope_cache.clear()
+    scope_module._rejected_token_cache.clear()
     monkeypatch.setattr(scope_module, '_currently_delegated_collections', lambda payload: list(payload['collections']))
 
 
@@ -90,6 +91,36 @@ def make_delegation_token(
     )
 
 
+def current_delegation_payload(**overrides) -> dict:
+    """A payload with every claim the current contract (v3, token v2)
+    requires, valid right now; `overrides` replace single claims."""
+    now = int(time.time())
+    payload = {
+        'v': 2,
+        'typ': 'delegation',
+        'iss': 'weave-runtime',
+        'aud': 'weave-tools',
+        'sub': 'user-1',
+        'username': 'alice',
+        'team': None,
+        'teams': [],
+        'subject': None,
+        'collections': ['handbuch'],
+        'bot': None,
+        'iat': now,
+        'exp': now + 300,
+    }
+    payload.update(overrides)
+    return payload
+
+
+def sign_delegation_payload(payload: dict) -> str:
+    """Sign an arbitrary payload with the configured delegation key, so a
+    test reaches the claim checks behind a valid signature."""
+    part1 = _b64url_encode(_canonical_json(payload))
+    return f'{part1}.{_b64url_encode(_scope_module._sign(part1))}'
+
+
 def forge_delegation_token_with_empty_secret_key(**payload_overrides) -> str:
     """Build a Delegations-Token exactly the way an attacker who has read
     app/services/scope.py's own documented wire format could, WITHOUT ever
@@ -100,20 +131,34 @@ def forge_delegation_token_with_empty_secret_key(**payload_overrides) -> str:
     the fail-closed fix for that specific security bug: an unset secret on
     the VERIFYING side must reject this, never resolve it into a Scope.
     """
-    now = int(time.time())
-    payload = {
-        'v': 1,
-        'sub': 'attacker-controlled',
-        'username': 'attacker-controlled',
-        'team': None,
-        'collections': ['streng-geheime-collection'],
-        'bot': None,
-        'iat': now,
-        'exp': now + 300,
-    }
+    payload = current_delegation_payload(
+        sub='attacker-controlled', username='attacker-controlled', collections=['streng-geheime-collection']
+    )
     payload.update(payload_overrides)
     part1 = _b64url_encode(_canonical_json(payload))
     part2 = _b64url_encode(hmac.new(b'', part1.encode('ascii'), hashlib.sha256).digest())
+    return f'{part1}.{part2}'
+
+
+def forge_delegation_token_with_key(key: bytes, **payload_overrides) -> str:
+    """Build a Delegations-Token the way a holder of `key` could, WITHOUT
+    issue_delegation_token -- e.g. someone who only knows an n8n flow's
+    webhook key (WEAVE_N8N_WEBHOOK_SECRET) and picks teams, subject,
+    collections and a far-future expiry at will. Used to prove that Weave-Tools
+    accepts no key but its own WEAVE_DELEGATION_SECRET.
+    """
+    # Every claim is valid for the current contract, so only the key decides.
+    payload = current_delegation_payload(
+        sub='attacker-controlled',
+        username='attacker-controlled',
+        team='vorstand',
+        teams=['vorstand', 'personal', 'finanzen'],
+        subject='ingest-person-of-someone-else',
+        collections=['streng-geheime-collection'],
+    )
+    payload.update(payload_overrides)
+    part1 = _b64url_encode(_canonical_json(payload))
+    part2 = _b64url_encode(hmac.new(key, part1.encode('ascii'), hashlib.sha256).digest())
     return f'{part1}.{part2}'
 
 

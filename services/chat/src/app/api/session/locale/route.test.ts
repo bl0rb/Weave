@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { PUT } from '@/app/api/session/locale/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 const TOKEN = 'wt_super_secret_personal_token';
 
@@ -10,7 +10,7 @@ function localeRequest({
   body = { locale: 'en' },
 }: { withCookie?: boolean; body?: unknown } = {}): NextRequest {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (withCookie) headers.cookie = `${SESSION_COOKIE_NAME}=${TOKEN}`;
+  if (withCookie) headers.cookie = `${sessionCookieName()}=${TOKEN}`;
   return new NextRequest('http://localhost/api/session/locale', {
     method: 'PUT',
     headers,

@@ -90,10 +90,12 @@ selbst erschließen:
   [Chunk-Store-Vertrag](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md#tabelle-collections)
   (Feld `read_teams`) und in
   [docs/wissensportal.md](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#wissensbereiche-administrieren).
-- **Der Gruppenname muss zeichengleich übereinstimmen.** Verglichen wird der
-  Name, nicht eine ID. Ein Tippfehler oder eine abweichende Schreibweise
-  führt nicht zu einer Fehlermeldung, sondern dazu, dass sich jemand
-  erfolgreich anmeldet und nichts findet (betrieb.md, Abschnitt 8).
+- **Verglichen wird die Gruppen-ID, nicht der Name.** Zwischen den Diensten
+  steht in der Liste die feste ID der Gruppe aus Weave-Ingest. Eine Gruppe
+  umzubenennen ändert deshalb an den Freigaben nichts. Wer Freigaben in der
+  Oberfläche setzt, muss sich darum nicht kümmern; nur in von Hand
+  gepflegten Bot-Dateien stehen IDs statt Namen (betrieb.md, Abschnitt 8 und
+  Upgrade-Hinweis „Team-IDs statt Teamnamen“).
 
 Wer keiner Gruppe zugeordnet ist, hat außer den offenen Bereichen keine
 lesbaren Wissensbereiche. Im Trace einer Chat-Antwort erscheint das als
@@ -187,8 +189,10 @@ ausformuliert und gilt ausdrücklich für jede Stufe der Kette.
   an n8n oder andere externe Ziele
   ([contracts/events/collection.updated.md](https://github.com/bl0rb/Weave/blob/main/contracts/events/collection.updated.md#dienstgrenze)).
 - **Der Registry-Sync selbst ist ein eigenes Service-Credential.** Knowledge
-  holt die Rechtematrix mit `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`, das nur die
-  Registry lesen und freigegebene Snapshots holen darf — kein persönlicher
+  holt die Rechtematrix mit `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`. Dieses Token
+  öffnet nur die Routen, die Knowledge braucht: Registry lesen, freigegebene
+  Snapshots holen, mögliche Widersprüche melden und die Embedding-, Memory- und
+  Chat-Provider-Projektionen lesen — kein persönlicher
   Admin-Token mehr, der nebenbei Benutzer verwalten könnte
   ([[Erste-Schritte]], Schritt 5).
 

@@ -9,6 +9,10 @@ isolated cookie jar -- session/OIDC-state cookies from one test must never
 leak into another.
 """
 
+import base64
+import hashlib
+import hmac
+import json
 import time
 import uuid
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -42,7 +46,7 @@ from app.models.models import (
 )
 from app.services.collection_access import registry_acl
 from app.services.security import encrypt_client_secret, hash_password, rate_limiter
-from conftest import BROWSER_HEADERS, TestingSessionLocal
+from conftest import BROWSER_HEADERS, TestingSessionLocal, grant_knowledge_access
 
 
 @pytest.fixture(autouse=True)
@@ -107,13 +111,15 @@ def test_handoff_identity_requires_service_secret_and_returns_current_membership
         member.team_id = teams[0].id
         member.memberships = teams
         db.commit()
+        team_ids = {team.id for team in teams}
     url = f'/api/v1/auth/handoff/identity/{user.id}'
     assert client.get(url).status_code == 401
     assert client.get(url, headers={'X-Weave-Handoff-Secret': 'wrong'}).status_code == 401
     headers = {'X-Weave-Handoff-Secret': 'identity-service-secret'}
     response = client.get(url, headers=headers)
     assert response.status_code == 200
-    assert set(response.json()['teams']) == {'identity-a', 'identity-b'}
+    # Team ids, never names.
+    assert set(response.json()['teams']) == team_ids
     with _db() as db:
         db.get(User, user.id).is_active = False
         db.commit()
@@ -122,7 +128,7 @@ def test_handoff_identity_requires_service_secret_and_returns_current_membership
     assert client.get(url, headers=headers).status_code == 503
 
 
-def test_deployment_admin_bootstrap_is_idempotent(monkeypatch):
+def test_deployment_admin_bootstrap_is_idempotent(monkeypatch, client):
     _wipe_users_and_sessions()
     monkeypatch.setattr(settings, 'bootstrap_admin_username', 'deployment-admin')
     monkeypatch.setattr(settings, 'bootstrap_admin_email', 'deployment@example.com')
@@ -137,6 +143,8 @@ def test_deployment_admin_bootstrap_is_idempotent(monkeypatch):
         db.refresh(admin)
         assert admin.password_hash == initial_hash
         assert len(db.scalars(select(User)).all()) == 1
+    login = _login(client, 'deployment-admin', 'DeploymentPassw0rd')
+    assert login.status_code == 200 and login.json()['role'] == 'admin'
     _wipe_users_and_sessions()
 
 
@@ -207,35 +215,22 @@ def _login(client: TestClient, identifier: str, password: str):
 
 # --- setup --------------------------------------------------------------------
 
-def test_setup_status_and_setup_flow_locks_after_first_admin(client: TestClient) -> None:
+def test_there_is_no_anonymous_setup_route(client: TestClient) -> None:
+    # While no user existed, anyone reaching the API first became
+    # admin. The first admin now comes only from BOOTSTRAP_ADMIN_*.
     _wipe_users_and_sessions()
 
-    status_resp = client.get('/api/v1/auth/setup-status')
-    assert status_resp.status_code == 200
-    assert status_resp.json() == {'needs_setup': True}
-
-    setup_resp = client.post(
+    assert client.get('/api/v1/auth/setup-status').status_code == 404
+    resp = client.post(
         '/api/v1/auth/setup',
         json={'username': 'RootAdmin', 'email': 'root@example.com', 'password': 'SetupPassw0rd'},
     )
-    assert setup_resp.status_code == 200
-    body = setup_resp.json()
-    assert body['username'] == 'rootadmin'  # stored lowercased
-    assert body['role'] == 'admin'
-    assert 'weave_ingest_session' in client.cookies
-
-    me_resp = client.get('/api/v1/auth/me')
-    assert me_resp.status_code == 200
-    assert me_resp.json()['role'] == 'admin'
-
-    second_setup = client.post(
-        '/api/v1/auth/setup',
-        json={'username': 'someoneelse', 'email': 'someone@example.com', 'password': 'AnotherPassw0rd'},
-    )
-    assert second_setup.status_code == 409
-
-    final_status = client.get('/api/v1/auth/setup-status')
-    assert final_status.json() == {'needs_setup': False}
+    assert resp.status_code in (404, 405)
+    db = _db()
+    try:
+        assert db.scalar(select(func.count()).select_from(User)) == 0
+    finally:
+        db.close()
 
 
 # --- local login ----------------------------------------------------------------
@@ -251,6 +246,87 @@ def test_login_success_sets_session_and_me_works(client: TestClient) -> None:
     me_resp = client.get('/api/v1/auth/me')
     assert me_resp.status_code == 200
     assert me_resp.json()['email'] == 'loginuser@example.com'
+
+
+def test_session_cookie_is_secure_when_the_public_url_is_https(client: TestClient, monkeypatch) -> None:
+    # Behind a TLS proxy that is not in TRUSTED_PROXY_IPS the
+    # request looks like plain http; an https deployment still gets Secure.
+    _create_user(username='httpscookieuser', email='httpscookie@example.com', password='CorrectHorse1')
+    monkeypatch.setattr(settings, 'public_api_url', 'https://ingest.example.com')
+
+    resp = _login(client, 'httpscookieuser', 'CorrectHorse1')
+
+    assert resp.status_code == 200
+    # The `__Host-` prefix pins it to Secure, Path=/, no Domain.
+    set_cookie = resp.headers['set-cookie']
+    assert set_cookie.startswith('__Host-weave_ingest_session=')
+    assert 'secure' in set_cookie.lower()
+    assert 'path=/;' in set_cookie.lower()
+    assert 'domain=' not in set_cookie.lower()
+
+    token = resp.cookies['__Host-weave_ingest_session']
+    logout = client.post('/api/v1/auth/logout', headers={'Cookie': f'__Host-weave_ingest_session={token}'})
+    assert logout.status_code == 200
+    cleared = logout.headers['set-cookie']
+    assert cleared.startswith('__Host-weave_ingest_session=')
+    assert 'secure' in cleared.lower()
+
+
+def test_session_cookie_is_not_secure_on_a_plain_http_deployment(client: TestClient, monkeypatch) -> None:
+    _create_user(username='plainhttpcookie', email='plainhttpcookie@example.com', password='CorrectHorse1')
+    monkeypatch.setattr(settings, 'public_api_url', 'http://localhost:8000')
+
+    resp = _login(client, 'plainhttpcookie', 'CorrectHorse1')
+
+    assert resp.status_code == 200
+    assert resp.headers['set-cookie'].startswith('weave_ingest_session=')
+    assert 'secure' not in resp.headers['set-cookie'].lower()
+
+
+def test_session_cookie_name_is_not_chosen_by_the_request(client: TestClient, monkeypatch) -> None:
+    # Only PUBLIC_API_URL decides; a request that merely looks
+    # like https (here: forwarded by a trusted proxy) keeps the plain name.
+    _create_user(username='forwardedcookie', email='forwardedcookie@example.com', password='CorrectHorse1')
+    monkeypatch.setattr(settings, 'public_api_url', 'http://localhost:8000')
+    monkeypatch.setattr(auth_module, 'is_trusted_proxy_peer', lambda peer_ip: True)
+
+    resp = client.post(
+        '/api/v1/auth/login',
+        json={'identifier': 'forwardedcookie', 'password': 'CorrectHorse1'},
+        headers={'X-Forwarded-Proto': 'https'},
+    )
+
+    assert resp.status_code == 200
+    assert resp.headers['set-cookie'].startswith('weave_ingest_session=')
+    assert 'secure' in resp.headers['set-cookie'].lower()
+
+
+def test_https_deployment_reads_only_the_prefixed_session_cookie(client: TestClient, monkeypatch) -> None:
+    _create_user(username='prefixedreader', email='prefixedreader@example.com', password='CorrectHorse1')
+    token = _login(client, 'prefixedreader', 'CorrectHorse1').cookies['weave_ingest_session']
+    monkeypatch.setattr(settings, 'public_api_url', 'https://ingest.example.com')
+    client.cookies.clear()
+
+    assert client.get('/api/v1/auth/me', headers={'Cookie': f'weave_ingest_session={token}'}).status_code == 401
+    assert client.get('/api/v1/auth/me', headers={'Cookie': f'__Host-weave_ingest_session={token}'}).status_code == 200
+
+
+def test_oidc_state_cookie_is_secure_prefixed_on_an_https_deployment(client: TestClient, monkeypatch) -> None:
+    _make_oidc_provider('test-oidc-state-prefix')
+    monkeypatch.setattr(settings, 'public_api_url', 'https://ingest.example.com')
+    monkeypatch.setattr(auth_module, 'get_discovery_document', lambda issuer_url: _DISCOVERY_DOCUMENT)
+
+    resp = client.get('/api/v1/auth/oidc/test-oidc-state-prefix/authorize', follow_redirects=False)
+
+    assert resp.status_code == 302
+    set_cookie = resp.headers['set-cookie']
+    assert set_cookie.startswith('__Secure-weave_ingest_oidc_state=')
+    assert 'secure' in set_cookie.lower()
+    assert 'path=/api/v1/auth/oidc' in set_cookie.lower()
+
+    monkeypatch.setattr(settings, 'public_api_url', 'http://localhost:8000')
+    plain = client.get('/api/v1/auth/oidc/test-oidc-state-prefix/authorize', follow_redirects=False)
+    assert plain.headers['set-cookie'].startswith('weave_ingest_oidc_state=')
 
 
 def test_login_by_email_case_insensitive(client: TestClient) -> None:
@@ -286,27 +362,6 @@ def test_login_oidc_only_account_rejected(client: TestClient) -> None:
 
     resp = _login(client, 'oidconlyuser', 'anything12')
     assert resp.status_code == 401
-
-
-def test_setup_writes_worker_log_entry(client: TestClient) -> None:
-    _wipe_users_and_sessions()
-    _wipe_worker_logs()
-
-    resp = client.post(
-        '/api/v1/auth/setup',
-        json={'username': 'FirstAdmin', 'email': 'first@example.com', 'password': 'SetupPassw0rd'},
-    )
-    assert resp.status_code == 200
-
-    db = _db()
-    try:
-        rows = db.scalars(select(WorkerLogEntry).where(WorkerLogEntry.logger_name == 'app.auth')).all()
-        assert len(rows) == 1
-        assert rows[0].level == 'INFO'
-        # the stored (lowercased) username, matching what the account got
-        assert rows[0].message == 'setup completed: first admin firstadmin created'
-    finally:
-        db.close()
 
 
 def test_login_failure_writes_worker_log_entry(client: TestClient) -> None:
@@ -401,6 +456,7 @@ def test_admin_password_change_revokes_target_sessions_and_api_tokens(client: Te
     suffix = uuid.uuid4().hex[:6]
     _create_user(username=f'pwadmin-{suffix}', email=f'pwadmin-{suffix}@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
     target = _create_user(username=f'pwtarget-{suffix}', email=f'pwtarget-{suffix}@example.com', password='CorrectHorse1')
+    grant_knowledge_access(target.id, slug=f'access-pwtarget-{suffix}')
     target_client = TestClient(app, headers=BROWSER_HEADERS)
     assert _login(target_client, target.username, 'CorrectHorse1').status_code == 200
     assert target_client.post('/api/v1/auth/tokens', json={'name': 'script'}).status_code == 201
@@ -435,7 +491,7 @@ def test_admin_own_password_change_keeps_current_session_only(client: TestClient
     assert other_device.get('/api/v1/auth/me').status_code == 401
 
 
-def test_renaming_team_updates_collection_and_bot_permissions(client: TestClient, monkeypatch) -> None:
+def test_renaming_team_keeps_collection_and_bot_permissions(client: TestClient, monkeypatch) -> None:
     _create_user(username='renameadmin', email='renameadmin@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
     with _db() as db:
         team = Team(name='Old Team')
@@ -457,10 +513,11 @@ def test_renaming_team_updates_collection_and_bot_permissions(client: TestClient
 
     assert response.status_code == 200
     with _db() as db:
-        assert registry_acl(db.get(Collection, collection.id))[0] == ['New Team']
-        # Bots name teams by id; Runtime gets the current name projected.
-        assert [grant.team.name for grant in db.get(ManagedBot, bot.id).grants] == ['New Team']
-    assert notified == ['rename-team-collection']
+        # Other services know the team by its id, so a rename
+        # changes nothing they see and needs no registry re-pull.
+        assert registry_acl(db.get(Collection, collection.id))[0] == [team_id]
+        assert [grant.team_id for grant in db.get(ManagedBot, bot.id).grants] == [team_id]
+    assert notified == []
 
 
 def test_deleting_team_removes_its_collection_grants(client: TestClient, monkeypatch) -> None:
@@ -476,6 +533,7 @@ def test_deleting_team_removes_its_collection_grants(client: TestClient, monkeyp
         db.add(collection)
         db.commit()
         team_id = team.id
+        other_id = other.id
     _login(client, 'deleteteamadmin', 'CorrectHorse1')
     notified: list[str] = []
     monkeypatch.setattr(auth_module.publication_tasks, 'publication_configured', lambda: True)
@@ -485,8 +543,16 @@ def test_deleting_team_removes_its_collection_grants(client: TestClient, monkeyp
 
     assert response.status_code == 200
     with _db() as db:
-        assert registry_acl(db.get(Collection, collection.id))[0] == ['Other Team']
+        assert registry_acl(db.get(Collection, collection.id))[0] == [other_id]
     assert notified == ['delete-team-collection']
+
+    # A new team under the deleted one's name is a different team: it does
+    # not inherit the old grant.
+    created = client.post('/api/v1/auth/admin/teams', json={'name': 'Doomed Team'})
+    assert created.status_code in (200, 201), created.text
+    assert created.json()['id'] != team_id
+    with _db() as db:
+        assert registry_acl(db.get(Collection, collection.id))[0] == [other_id]
 
 
 def test_admin_cannot_demote_or_delete_last_active_admin(client: TestClient) -> None:
@@ -626,7 +692,7 @@ def test_origin_guard_allows_configured_origin(client: TestClient) -> None:
 
 
 def test_origin_guard_ignores_get_requests(client: TestClient) -> None:
-    resp = client.get('/api/v1/auth/setup-status', headers={'Origin': 'https://evil.example'})
+    resp = client.get('/api/v1/auth/providers', headers={'Origin': 'https://evil.example'})
     assert resp.status_code == 200
 
 
@@ -638,7 +704,18 @@ def _rsa_keypair_and_jwks():
     return key, KeySet.import_key_set(jwks)
 
 
-def _sign_id_token(key: RSAKey, **claim_overrides) -> str:
+_OMIT = object()  # a claim override that drops the claim from the token
+
+
+def _segment(data: dict | bytes) -> str:
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b'=').decode()
+
+
+def _sign_id_token(key: RSAKey, *, header: dict | None = None, **claim_overrides) -> str:
+    """An RS256 ID token, or with `header` another algorithm: `HS256` is
+    signed with the RSA PUBLIC key as HMAC secret (algorithm confusion),
+    `none` stays unsigned. A claim set to `_OMIT` is left out."""
     now = int(time.time())
     claims = {
         'iss': 'https://idp.example.com',
@@ -650,7 +727,15 @@ def _sign_id_token(key: RSAKey, **claim_overrides) -> str:
         'preferred_username': 'newoidcuser',
     }
     claims.update(claim_overrides)
-    return joserfc_jwt.encode({'alg': 'RS256', 'kid': 'test-kid'}, claims, key)
+    claims = {name: value for name, value in claims.items() if value is not _OMIT}
+    header = header or {'alg': 'RS256', 'kid': 'test-kid'}
+    if header['alg'] == 'RS256':
+        return joserfc_jwt.encode(header, claims, key)
+    signing_input = f'{_segment(header)}.{_segment(claims)}'
+    signature = b''
+    if header['alg'] == 'HS256':
+        signature = hmac.new(key.as_pem(private=False), signing_input.encode(), hashlib.sha256).digest()
+    return f'{signing_input}.{_segment(signature) if signature else ""}'
 
 
 def _make_oidc_provider(slug: str = 'test-oidc', *, use_email_as_username: bool = False) -> AuthProvider:
@@ -683,6 +768,8 @@ def _oidc_login(
     userinfo_response: dict | None = None,
     userinfo_raises: bool = False,
     authorize_query: str = '',
+    id_token_key: RSAKey | None = None,
+    id_token_header: dict | None = None,
     **claim_overrides,
 ):
     """Drives the full authorize -> callback dance for `slug` and returns the
@@ -693,6 +780,9 @@ def _oidc_login(
     `userinfo_endpoint`). `userinfo_response`/`userinfo_raises` stub out
     `fetch_userinfo` for the userinfo-fallback tests; by default neither is
     set, so a callback that doesn't need userinfo never calls it.
+
+    `id_token_key`/`id_token_header` sign the ID token with another key or
+    header than the provider's published JWKS (see `_sign_id_token`).
     """
     signing_key, key_set = _rsa_keypair_and_jwks()
     monkeypatch.setattr(auth_module, 'generate_token', lambda length=30: 'fixed-oidc-test-token')
@@ -711,7 +801,9 @@ def _oidc_login(
     authorize_resp = client.get(authorize_url, follow_redirects=False)
     assert authorize_resp.status_code == 302
 
-    id_token = _sign_id_token(signing_key, nonce='fixed-oidc-test-token', **claim_overrides)
+    id_token = _sign_id_token(
+        id_token_key or signing_key, header=id_token_header, **{'nonce': 'fixed-oidc-test-token', **claim_overrides}
+    )
     monkeypatch.setattr(
         auth_module, 'exchange_code_for_tokens', lambda token_endpoint, **kw: {'id_token': id_token, 'access_token': 'at'}
     )
@@ -1041,7 +1133,7 @@ def test_oidc_callback_userinfo_fallback_supplies_email(
         email=None,
         preferred_username=None,
         discovery_extra={'userinfo_endpoint': 'https://idp.example.com/userinfo'},
-        userinfo_response={'email': 'fromuserinfo@example.com'},
+        userinfo_response={'sub': 'idp-subject-userinfo-email', 'email': 'fromuserinfo@example.com'},
     )
     assert resp.status_code == 302
 
@@ -1052,6 +1144,124 @@ def test_oidc_callback_userinfo_fallback_supplies_email(
         assert created.email == 'fromuserinfo@example.com'
     finally:
         db.close()
+
+
+@pytest.mark.parametrize('userinfo_sub', [None, 'someone-else'])
+def test_oidc_callback_discards_userinfo_of_another_subject(client, monkeypatch, userinfo_sub) -> None:
+    """UserInfo without the ID token's own
+    `sub` is never merged -- not its email, not its groups."""
+    slug = f'test-oidc-userinfo-sub-{userinfo_sub or "none"}'
+    _make_oidc_provider(slug)
+    userinfo = {'email': 'victim@example.com'}
+    if userinfo_sub is not None:
+        userinfo['sub'] = userinfo_sub
+    resp = _oidc_login(
+        client, monkeypatch, slug,
+        sub=f'idp-subject-{slug}', email=None, preferred_username=None,
+        discovery_extra={'userinfo_endpoint': 'https://idp.example.com/userinfo'},
+        userinfo_response=userinfo,
+    )
+    assert resp.status_code == 302
+    with _db() as db:
+        created = db.scalar(select(User).where(User.oidc_subject == f'idp-subject-{slug}'))
+        assert created.email == f'idp-subject-{slug}@{slug}.oidc.invalid'
+
+
+def test_oidc_callback_rejects_a_discovery_document_naming_another_issuer(client, monkeypatch) -> None:
+    """The provider's configured issuer is the trust anchor."""
+    _make_oidc_provider('test-oidc-issuer-mismatch')
+    resp = _oidc_login(
+        client, monkeypatch, 'test-oidc-issuer-mismatch',
+        sub='idp-subject-issuer-mismatch', iss='https://evil.example.com',
+        discovery_extra={'issuer': 'https://evil.example.com'},
+    )
+    assert resp.status_code == 502
+    with _db() as db:
+        assert db.scalar(select(User).where(User.oidc_subject == 'idp-subject-issuer-mismatch')) is None
+
+
+def test_oidc_callback_rejects_an_id_token_issued_to_another_client(client, monkeypatch) -> None:
+    _make_oidc_provider('test-oidc-azp')
+    resp = _oidc_login(client, monkeypatch, 'test-oidc-azp', sub='idp-subject-azp', azp='another-client')
+    assert resp.status_code == 502
+    with _db() as db:
+        assert db.scalar(select(User).where(User.oidc_subject == 'idp-subject-azp')) is None
+
+
+@pytest.mark.parametrize(
+    'case, token_options',
+    [
+        ('wrong-iss', {'iss': 'https://evil.example.com'}),
+        ('wrong-aud', {'aud': 'another-client'}),
+        ('list-aud-without-azp', {'aud': ['test-client-id', 'another-client']}),
+        ('expired', {'exp': int(time.time()) - 600, 'iat': int(time.time()) - 900}),
+        ('missing-exp', {'exp': _OMIT}),
+        ('wrong-nonce', {'nonce': 'another-nonce'}),
+        ('missing-nonce', {'nonce': _OMIT}),
+        ('foreign-key', {'id_token_key': 'foreign'}),
+        ('hs256', {'id_token_header': {'alg': 'HS256', 'kid': 'test-kid'}}),
+        ('alg-none', {'id_token_header': {'alg': 'none'}}),
+        ('missing-sub', {'sub': _OMIT}),
+    ],
+)
+def test_oidc_callback_rejects_an_invalid_id_token(client, monkeypatch, case, token_options) -> None:
+    """Every ID token check fails closed -- no account, no session."""
+    slug = f'test-oidc-invalid-{case}'
+    subject = f'idp-subject-invalid-{case}'
+    _make_oidc_provider(slug)
+    options = {'sub': subject, **token_options}
+    if options.get('id_token_key') == 'foreign':
+        options['id_token_key'] = RSAKey.generate_key(2048, parameters={'kid': 'test-kid'})
+    with _db() as db:
+        users_before = db.scalar(select(func.count()).select_from(User))
+
+    resp = _oidc_login(client, monkeypatch, slug, **options)
+
+    assert resp.status_code == 502
+    assert 'weave_ingest_session' not in resp.headers.get('set-cookie', '')
+    assert 'weave_ingest_session' not in client.cookies
+    with _db() as db:
+        assert db.scalar(select(func.count()).select_from(User)) == users_before
+
+
+def test_oidc_callback_does_not_leak_token_endpoint_errors_or_the_idp_error(client, monkeypatch) -> None:
+    """Upstream detail goes to the auth log, not to the
+    browser; the IdP's `error` query parameter is never echoed."""
+    _make_oidc_provider('test-oidc-leak')
+    monkeypatch.setattr(auth_module, 'generate_token', lambda length=30: 'fixed-oidc-test-token')
+    monkeypatch.setattr(auth_module, 'get_discovery_document', lambda issuer_url: _DISCOVERY_DOCUMENT)
+    assert client.get('/api/v1/auth/oidc/test-oidc-leak/authorize', follow_redirects=False).status_code == 302
+
+    def _failing_exchange(token_endpoint, **kw):
+        raise auth_module.OIDCError("token endpoint returned HTTP 400: b'secret-upstream-body'")
+
+    monkeypatch.setattr(auth_module, 'exchange_code_for_tokens', _failing_exchange)
+    callback_url = '/api/v1/auth/oidc/test-oidc-leak/callback'
+    resp = client.get(callback_url, params={'code': 'c', 'state': 'fixed-oidc-test-token'}, follow_redirects=False)
+    assert resp.status_code == 502
+    assert resp.json() == {'detail': 'OIDC login failed'}
+    with _db() as db:
+        assert db.scalar(
+            select(WorkerLogEntry.id).where(WorkerLogEntry.message.contains('secret-upstream-body'))
+        ) is not None
+
+    resp = client.get(
+        callback_url, params={'state': 'fixed-oidc-test-token', 'error': '<script>injected</script>'}, follow_redirects=False
+    )
+    assert resp.status_code == 400
+    assert 'injected' not in resp.text
+
+
+def test_oidc_authorize_does_not_leak_discovery_errors(client, monkeypatch) -> None:
+    _make_oidc_provider('test-oidc-discovery-leak')
+
+    def _failing_discovery(issuer_url):
+        raise auth_module.OIDCError(f'OIDC discovery failed for {issuer_url!r}: connection refused')
+
+    monkeypatch.setattr(auth_module, 'get_discovery_document', _failing_discovery)
+    resp = client.get('/api/v1/auth/oidc/test-oidc-discovery-leak/authorize', follow_redirects=False)
+    assert resp.status_code == 502
+    assert resp.json() == {'detail': 'OIDC login failed'}
 
 
 def test_oidc_callback_userinfo_failure_does_not_block_login(
@@ -1264,6 +1474,7 @@ def test_admin_worker_logs_filters_by_level_floor_and_worker(client: TestClient)
 
 HANDOFF_CALLBACK = 'http://weave-api.test/v1/auth/ingest/callback'
 HANDOFF_SECRET = 'shared-handoff-secret'
+HANDOFF_STATE = 'state-from-the-callers-signed-cookie'
 
 
 @pytest.fixture()
@@ -1282,13 +1493,13 @@ def _code_from_redirect(response) -> str:
 
 def _start_handoff(client: TestClient) -> str:
     return _code_from_redirect(
-        client.get('/api/v1/auth/handoff/start', follow_redirects=False)
+        client.get('/api/v1/auth/handoff/start', params={'state': HANDOFF_STATE}, follow_redirects=False)
     )
 
 
-def _exchange(client: TestClient, code: str, *, secret: str | None = HANDOFF_SECRET):
+def _exchange(client: TestClient, code: str, *, secret: str | None = HANDOFF_SECRET, state: str = HANDOFF_STATE):
     headers = {} if secret is None else {'X-Weave-Handoff-Secret': secret}
-    return client.post('/api/v1/auth/handoff/exchange', json={'code': code}, headers=headers)
+    return client.post('/api/v1/auth/handoff/exchange', json={'code': code, 'state': state}, headers=headers)
 
 
 def test_handoff_start_is_404_while_unconfigured(client: TestClient) -> None:
@@ -1339,8 +1550,9 @@ def test_handoff_round_trip_carries_username_email_team_and_admin_bit(
     assert body['subject'] == user.id
     assert body['username'] == 'handoffuser'
     assert body['email'] == 'handoff@example.com'
-    # the team NAME, because that is what a collection's read_teams matches
-    assert body['team'] == 'rechtsabteilung'
+    # the team ID, the same value a collection's read_teams carries
+    assert body['team'] == team_id
+    assert body['teams'] == [team_id]
     assert body['is_admin'] is True
 
 
@@ -1460,6 +1672,52 @@ def test_handoff_stores_only_the_hash_of_the_code(client: TestClient, handoff_en
     finally:
         db.close()
     assert code not in stored
+
+
+def test_handoff_code_is_bound_to_the_login_state(client: TestClient, handoff_enabled) -> None:
+    # A code redeemed with any other state than the one its login
+    # started with is worthless -- and the failed try does not burn it.
+    _create_user(username='bounduser', email='bound@example.com', password='CorrectHorse1')
+    _login(client, 'bounduser', 'CorrectHorse1')
+    code = _start_handoff(client)
+
+    assert _exchange(client, code, state='some-other-login').status_code == 401
+    assert _exchange(client, code).status_code == 200
+
+
+def test_handoff_start_without_state_is_refused(client: TestClient, handoff_enabled) -> None:
+    _create_user(username='statelessuser', email='stateless@example.com', password='CorrectHorse1')
+    _login(client, 'statelessuser', 'CorrectHorse1')
+
+    resp = client.get('/api/v1/auth/handoff/start', follow_redirects=False)
+
+    assert resp.status_code == 400
+    assert resp.json()['detail'] == 'Missing handoff state'
+
+
+def test_junk_exchanges_with_the_secret_do_not_exhaust_the_shared_rate_limit(
+    client: TestClient, handoff_enabled, monkeypatch
+) -> None:
+    # Weave-API relays every anonymous callback from one peer
+    # address. Junk codes it forwards must not use up that address's budget
+    # and block the next real login.
+    monkeypatch.setattr(settings, 'rate_limit_per_minute', 3)
+    rate_limiter.reset()
+    _create_user(username='floodvictim', email='flood@example.com', password='CorrectHorse1')
+    _login(client, 'floodvictim', 'CorrectHorse1')
+    rate_limiter.reset()
+    for _ in range(10):
+        assert _exchange(client, 'junk-code').status_code == 401
+    code = _start_handoff(client)
+    assert _exchange(client, code).status_code == 200
+
+
+def test_wrong_secret_is_still_rate_limited(client: TestClient, handoff_enabled, monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'rate_limit_per_minute', 3)
+    rate_limiter.reset()
+    statuses = [_exchange(client, 'junk-code', secret='wrong').status_code for _ in range(5)]
+    rate_limiter.reset()
+    assert 429 in statuses
 
 
 # --- per-user locale preference ------------------------------------------------
@@ -1599,18 +1857,25 @@ def test_oidc_group_sync_creates_teams_and_maintains_only_synced_memberships(cli
     suffix = uuid.uuid4().hex[:6]
     sales, legal, manual = f'Sales-{suffix}', f'Legal-{suffix}', f'Manual-{suffix}'
     with _db() as db:
-        db.add(Team(name=legal))  # an existing, not yet linked team is adopted
+        existing_legal = Team(name=legal)
+        db.add(existing_legal)
         db.add(Team(name=manual))
         db.commit()
+        existing_legal_id = existing_legal.id
+    synced_legal = f'{legal} (group-sync)'
 
     sub = f'group-sync-{suffix}'
     response = _oidc_login(client, monkeypatch, 'group-sync', sub=sub, email=f'{sub}@example.com', groups=[f'/{sales}', legal])
     assert response.status_code == 302
     with _db() as db:
         user = db.scalar(select(User).where(User.oidc_subject == sub))
-        assert _team_names(db, user.id) == {sales: provider.id, legal: provider.id}
-        legal_team = db.scalar(select(Team).where(Team.name == legal))
-        assert (legal_team.oidc_provider_id, legal_team.oidc_group) == (provider.id, legal)
+        # An existing team of the same name is never adopted --
+        # the group gets a team of its own, the old one stays unlinked.
+        assert _team_names(db, user.id) == {sales: provider.id, synced_legal: provider.id}
+        existing = db.get(Team, existing_legal_id)
+        assert (existing.oidc_provider_id, existing.oidc_group) == (None, None)
+        linked = db.scalar(select(Team).where(Team.name == synced_legal))
+        assert (linked.oidc_provider_id, linked.oidc_group) == (provider.id, legal)
         manual_id = db.scalar(select(Team.id).where(Team.name == manual))
         db.execute(user_teams.insert().values(user_id=user.id, team_id=manual_id, role='reader'))
         db.commit()
@@ -1619,12 +1884,12 @@ def test_oidc_group_sync_creates_teams_and_maintains_only_synced_memberships(cli
     # Dropped from a group: the synced membership goes, the manual one stays.
     _oidc_login(client, monkeypatch, 'group-sync', sub=sub, email=f'{sub}@example.com', groups=[legal])
     with _db() as db:
-        assert _team_names(db, user_id) == {legal: provider.id, manual: None}
+        assert _team_names(db, user_id) == {synced_legal: provider.id, manual: None}
 
     # A missing claim (e.g. Entra groups overage) changes nothing.
     _oidc_login(client, monkeypatch, 'group-sync', sub=sub, email=f'{sub}@example.com')
     with _db() as db:
-        assert _team_names(db, user_id) == {legal: provider.id, manual: None}
+        assert _team_names(db, user_id) == {synced_legal: provider.id, manual: None}
 
 
 def test_oidc_group_sync_off_ignores_groups_claim(client, monkeypatch) -> None:
@@ -1756,7 +2021,7 @@ def test_oidc_access_group_denies_outsiders_without_creating_a_user(client, monk
     # provider's own access_denied_message for `?denied=<slug>`.
     assert response.status_code == 302
     assert response.headers['location'].endswith(f'/login?denied={slug}')
-    assert auth_module.SESSION_COOKIE_NAME not in response.cookies
+    assert auth_module.session_cookie_name() not in response.cookies
     assert not _user_exists(sub)
 
 
@@ -1821,6 +2086,8 @@ def test_oidc_access_group_keeps_an_existing_user_out_without_touching_the_accou
     _access_provider('access-left')
     sub = f'access-left-{uuid.uuid4().hex[:6]}'
     assert _oidc_login(client, monkeypatch, 'access-left', sub=sub, email=f'{sub}@example.com', groups=['weave-users']).status_code == 302
+    with _db() as db:
+        grant_knowledge_access(db.scalar(select(User.id).where(User.oidc_subject == sub)), slug=f'access-{sub}')
     # A personal token minted while still a member ...
     created = client.post('/api/v1/auth/tokens', json={'name': 'script'})
     assert created.status_code == 201, created.text
@@ -1860,7 +2127,7 @@ def test_oidc_access_group_never_shuts_out_the_last_active_admin(client, monkeyp
         response = _oidc_login(client, monkeypatch, 'access-last', sub=sub, email=f'{sub}@example.com', groups=[])
         assert response.status_code == 302
         assert 'denied=' not in response.headers['location']
-        assert auth_module.SESSION_COOKIE_NAME in response.cookies
+        assert auth_module.session_cookie_name() in response.cookies
         assert _role_of(sub) == (UserRole.ADMIN, True)
     finally:
         with _db() as db:
@@ -1890,3 +2157,266 @@ def test_admin_provider_access_group_round_trips_and_empty_string_clears(client:
     cleared = client.patch(f'/api/v1/auth/admin/providers/{provider_id}', json={'access_group': ''})
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()['access_group'] is None
+
+
+@pytest.mark.parametrize('slug', ['a/b', 'a?b', 'a#b', 'a b', 'a_b', '..', 'ä'])
+def test_admin_provider_create_rejects_slugs_that_break_the_login_url(slug: str) -> None:
+    """The slug is a path segment of /auth/oidc/<slug>/authorize.
+    Only creation enforces the pattern (ProviderUpdateRequest has no slug),
+    so existing providers keep theirs."""
+    from pydantic import ValidationError
+
+    from app.schemas.auth import ProviderCreateRequest
+
+    base = {'display_name': 'Slug', 'issuer_url': 'https://idp.example.com', 'client_id': 'c', 'client_secret': 's'}
+    with pytest.raises(ValidationError):
+        ProviderCreateRequest(**base, slug=slug)
+    # Still normalized as create_provider did before (strip + lowercase).
+    assert ProviderCreateRequest(**base, slug=' Corp-IdP2 ').slug == 'corp-idp2'
+
+
+# --- identity lifecycle ----------------------------
+
+
+def _set_session_created_at(user_id: str, created_at) -> None:
+    with _db() as db:
+        for session in db.scalars(select(auth_module.SessionModel).where(auth_module.SessionModel.user_id == user_id)):
+            session.created_at = created_at
+        db.commit()
+
+
+def test_a_session_ends_twelve_hours_after_login(client: TestClient) -> None:
+    """Fixed lifetime, no sliding extension: a session older than 12 hours
+    is rejected and deleted even though it was in use the whole time."""
+    from datetime import datetime, timedelta, timezone
+
+    suffix = uuid.uuid4().hex[:6]
+    user = _create_user(username=f'lifetime-{suffix}', email=f'lifetime-{suffix}@example.com')
+    assert _login(client, user.username, 'CorrectHorse1').status_code == 200
+    assert client.get('/api/v1/auth/me').status_code == 200
+
+    _set_session_created_at(user.id, datetime.now(timezone.utc) - timedelta(hours=11, minutes=59))
+    assert client.get('/api/v1/auth/me').status_code == 200
+    _set_session_created_at(user.id, datetime.now(timezone.utc) - timedelta(hours=12, minutes=1))
+    assert client.get('/api/v1/auth/me').status_code == 401
+    with _db() as db:
+        assert db.scalar(
+            select(func.count()).select_from(auth_module.SessionModel).where(auth_module.SessionModel.user_id == user.id)
+        ) == 0
+
+
+def test_an_oidc_account_lapses_without_a_recent_idp_login(client, monkeypatch) -> None:
+    """A person removed at the IdP keeps nothing beyond the
+    revalidation window -- not the session, not a personal token, not the
+    chat's handoff identity. The next successful IdP login restores it."""
+    from datetime import datetime, timedelta, timezone
+
+    _make_oidc_provider('lapse')
+    monkeypatch.setattr(settings, 'handoff_secret', 'identity-service-secret')
+    sub = f'lapse-{uuid.uuid4().hex[:6]}'
+    assert _oidc_login(client, monkeypatch, 'lapse', sub=sub, email=f'{sub}@example.com').status_code == 302
+    with _db() as db:
+        user_id = db.scalar(select(User.id).where(User.oidc_subject == sub))
+        assert db.get(User, user_id).oidc_validated_at is not None
+    grant_knowledge_access(user_id, slug=f'access-{sub}')
+    raw_token = client.post('/api/v1/auth/tokens', json={'name': 'script'}).json()['token']
+    bearer = {'Authorization': f'Bearer {raw_token}'}
+    identity_url = f'/api/v1/auth/handoff/identity/{user_id}'
+    secret = {'X-Weave-Handoff-Secret': 'identity-service-secret'}
+    bare = TestClient(app, headers=BROWSER_HEADERS)
+    assert bare.get('/api/v1/auth/me', headers=bearer).status_code == 200
+    assert bare.get(identity_url, headers=secret).status_code == 200
+
+    with _db() as db:
+        db.get(User, user_id).oidc_validated_at = datetime.now(timezone.utc) - timedelta(hours=12, minutes=1)
+        db.commit()
+
+    assert client.get('/api/v1/auth/me').status_code == 401
+    assert bare.get('/api/v1/auth/me', headers=bearer).status_code == 401
+    assert bare.get(identity_url, headers=secret).status_code == 404
+
+    client.cookies.clear()
+    assert _oidc_login(client, monkeypatch, 'lapse', sub=sub, email=f'{sub}@example.com').status_code == 302
+    assert bare.get('/api/v1/auth/me', headers=bearer).status_code == 200
+
+
+def test_an_admin_api_token_cannot_administer_identities(client: TestClient) -> None:
+    """A token may not mint tokens, so it may not reach them
+    indirectly either -- no user creation, password reset or technical
+    identity through Bearer, even for an admin."""
+    suffix = uuid.uuid4().hex[:6]
+    admin = _create_user(username=f'patadmin-{suffix}', email=f'patadmin-{suffix}@example.com', role=UserRole.ADMIN)
+    target = _create_user(username=f'pattarget-{suffix}', email=f'pattarget-{suffix}@example.com')
+    assert _login(client, admin.username, 'CorrectHorse1').status_code == 200
+    raw_token = client.post('/api/v1/auth/tokens', json={'name': 'admin-script'}).json()['token']
+    bare = TestClient(app, headers=BROWSER_HEADERS)
+    bearer = {'Authorization': f'Bearer {raw_token}'}
+
+    created = bare.post('/api/v1/auth/admin/users', json={
+        'username': f'patnew-{suffix}', 'email': f'patnew-{suffix}@example.com', 'role': 'admin',
+    }, headers=bearer)
+    assert created.status_code == 403
+    reset = bare.patch(f'/api/v1/auth/admin/users/{target.id}', json={'password': 'Hijacked-Passw0rd'}, headers=bearer)
+    assert reset.status_code == 403
+    identity = bare.post('/api/v1/auth/admin/technical-identities', json={'name': f'pat-{suffix}'}, headers=bearer)
+    assert identity.status_code == 403
+    with _db() as db:
+        assert db.scalar(select(User).where(User.username == f'patnew-{suffix}')) is None
+
+    # The same admin in a browser session still can.
+    assert client.patch(f'/api/v1/auth/admin/users/{target.id}', json={'password': 'BrandNewHorse2'}).status_code == 200
+
+
+# --- OIDC re-authentication before backup export/import ------------
+
+_REAUTH_EXPORT = {'passphrase': 'a-decent-passphrase-1234'}
+
+
+@pytest.fixture
+def _backup_env(monkeypatch, tmp_path):
+    import app.api.backup as backup_api
+
+    monkeypatch.setattr(backup_api, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(settings, 'backup_dir', tmp_path / 'backups')
+
+
+def _oidc_admin(client: TestClient, monkeypatch: pytest.MonkeyPatch, slug: str, sub: str) -> str:
+    """An OIDC-only admin signed in through `slug` (ordinary login, no
+    re-authentication yet); returns the user id."""
+    _make_oidc_provider(slug)
+    assert _oidc_login(client, monkeypatch, slug, sub=sub, email=f'{sub}@example.com', preferred_username=sub).status_code == 302
+    with _db() as db:
+        user = db.scalar(select(User).where(User.oidc_subject == sub))
+        user.role = UserRole.ADMIN
+        db.commit()
+        return user.id
+
+
+def _reauth(client: TestClient, monkeypatch: pytest.MonkeyPatch, *, before_callback=None, **claim_overrides):
+    """Drives GET /oidc/reauth -> IdP -> callback; returns (authorize, callback)."""
+    authorize = client.get('/api/v1/auth/oidc/reauth', params={'return_to': '/admin?tab=backup'}, follow_redirects=False)
+    if authorize.status_code != 302:
+        return authorize, None
+    signing_key, key_set = _rsa_keypair_and_jwks()
+    claims = {'nonce': 'fixed-oidc-test-token', 'auth_time': int(time.time()), **claim_overrides}
+    id_token = _sign_id_token(signing_key, **claims)
+    monkeypatch.setattr(
+        auth_module, 'exchange_code_for_tokens', lambda token_endpoint, **kw: {'id_token': id_token, 'access_token': 'at'}
+    )
+    monkeypatch.setattr(auth_module, 'fetch_jwks', lambda jwks_uri, **_: key_set)
+    if before_callback is not None:
+        before_callback()
+    slug = parse_qs(urlsplit(authorize.headers['location']).query)['redirect_uri'][0].split('/oidc/')[1].split('/')[0]
+    callback = client.get(
+        f'/api/v1/auth/oidc/{slug}/callback',
+        params={'code': 'auth-code-reauth', 'state': 'fixed-oidc-test-token'},
+        follow_redirects=False,
+    )
+    return authorize, callback
+
+
+def _markers(user_id: str) -> list:
+    with _db() as db:
+        return [s.reauthenticated_at for s in db.scalars(select(SessionModel).where(SessionModel.user_id == user_id))]
+
+
+def test_oidc_reauth_marks_the_session_and_unlocks_backup(client, monkeypatch, _backup_env):
+    user_id = _oidc_admin(client, monkeypatch, 'reauth-ok', 'reauth-ok-sub')
+    session_cookie = client.cookies.get('weave_ingest_session')
+    # An ordinary OIDC login -- however recent -- is not the step-up.
+    assert client.post('/api/v1/admin/backup/exports', json=_REAUTH_EXPORT).status_code == 403
+
+    authorize, callback = _reauth(client, monkeypatch, sub='reauth-ok-sub')
+    query = parse_qs(urlsplit(authorize.headers['location']).query)
+    assert query['prompt'] == ['login'] and query['max_age'] == ['0']
+    assert callback.status_code == 302, callback.text
+    assert callback.headers['location'].endswith('/admin?tab=backup')
+    # No new session: the existing one carries the proof.
+    assert client.cookies.get('weave_ingest_session') == session_cookie
+    markers = _markers(user_id)
+    assert len(markers) == 1 and markers[0] is not None
+
+    resp = client.post('/api/v1/admin/backup/exports', json=_REAUTH_EXPORT)
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.parametrize(
+    'claims',
+    [
+        pytest.param({'auth_time': _OMIT}, id='auth_time-missing'),
+        pytest.param({'auth_time': 'now'}, id='auth_time-not-a-number'),
+        pytest.param({'auth_time': True}, id='auth_time-bool'),
+        # The IdP ignored prompt=login/max_age=0 and reused its SSO session.
+        pytest.param({'auth_time': int(time.time()) - 600}, id='auth_time-before-the-flow'),
+        pytest.param({'auth_time': int(time.time()) + 3600}, id='auth_time-in-the-future'),
+        # Another account at the same IdP.
+        pytest.param({'sub': 'someone-else'}, id='other-subject'),
+    ],
+)
+def test_oidc_reauth_refuses_without_valid_proof(client, monkeypatch, _backup_env, claims):
+    unique = uuid.uuid4().hex[:8]
+    user_id = _oidc_admin(client, monkeypatch, f'reauth-bad-{unique}', f'reauth-bad-sub-{unique}')
+    _, callback = _reauth(client, monkeypatch, **{'sub': f'reauth-bad-sub-{unique}', **claims})
+    assert callback.status_code == 403
+    assert callback.json()['detail'] == 'OIDC re-authentication failed'
+    assert _markers(user_id) == [None]
+    assert client.post('/api/v1/admin/backup/exports', json=_REAUTH_EXPORT).status_code == 403
+
+
+def test_oidc_reauth_is_bound_to_the_session_that_started_it(client, monkeypatch, _backup_env):
+    """The callback must arrive with the very session the flow started from:
+    a session ended in between (logout, expiry) is refused, and the proof
+    lands nowhere."""
+    user_id = _oidc_admin(client, monkeypatch, 'reauth-bound', 'reauth-bound-sub')
+
+    def end_session():
+        with _db() as db:
+            db.query(SessionModel).filter(SessionModel.user_id == user_id).delete()
+            db.commit()
+
+    _, callback = _reauth(client, monkeypatch, sub='reauth-bound-sub', before_callback=end_session)
+    assert callback.status_code == 403
+    assert _markers(user_id) == []
+
+
+def test_oidc_reauth_state_of_one_session_does_not_mark_another(client, monkeypatch, _backup_env):
+    """The state cookie names the session it was issued for: carried into
+    another session's browser (here: the same user signed in a second time),
+    the callback is refused for both."""
+    user_id = _oidc_admin(client, monkeypatch, 'reauth-swap', 'reauth-swap-sub')
+    second = TestClient(app, headers=BROWSER_HEADERS)
+    assert _oidc_login(second, monkeypatch, 'reauth-swap', sub='reauth-swap-sub').status_code == 302
+
+    def swap_session_cookie():
+        client.cookies.set('weave_ingest_session', second.cookies.get('weave_ingest_session'))
+
+    _, callback = _reauth(client, monkeypatch, sub='reauth-swap-sub', before_callback=swap_session_cookie)
+    assert callback.status_code == 403
+    assert _markers(user_id) == [None, None]
+
+
+def test_oidc_reauth_start_needs_an_oidc_admin_browser_session(client, monkeypatch):
+    # No session at all.
+    assert client.get('/api/v1/auth/oidc/reauth', follow_redirects=False).status_code == 401
+    # An API token of a re-authenticating admin cannot start it either.
+    _oidc_admin(client, monkeypatch, 'reauth-start', 'reauth-start-sub')
+    raw_token = client.post('/api/v1/auth/tokens', json={'name': 'reauth-script'}).json()['token']
+    bare = TestClient(app, headers={**BROWSER_HEADERS, 'Authorization': f'Bearer {raw_token}'})
+    assert bare.get('/api/v1/auth/oidc/reauth', follow_redirects=False).status_code == 403
+    # A local account has no identity provider to re-authenticate with.
+    local = TestClient(app, headers=BROWSER_HEADERS)
+    with _db() as db:
+        db.add(User(username='reauth-local', email='reauth-local@example.com', password_hash=hash_password('pw-reauth-local-1'),
+                    role=UserRole.ADMIN, is_active=True))
+        db.commit()
+    assert local.post('/api/v1/auth/login', json={'identifier': 'reauth-local', 'password': 'pw-reauth-local-1'}).status_code == 200
+    assert local.get('/api/v1/auth/oidc/reauth', follow_redirects=False).status_code == 403
+
+
+def test_api_token_of_a_reauthenticated_admin_cannot_start_a_backup(client, monkeypatch, _backup_env):
+    _oidc_admin(client, monkeypatch, 'reauth-pat', 'reauth-pat-sub')
+    raw_token = client.post('/api/v1/auth/tokens', json={'name': 'backup-script'}).json()['token']
+    _, callback = _reauth(client, monkeypatch, sub='reauth-pat-sub')
+    assert callback.status_code == 302
+    bare = TestClient(app, headers={**BROWSER_HEADERS, 'Authorization': f'Bearer {raw_token}'})
+    assert bare.post('/api/v1/admin/backup/exports', json=_REAUTH_EXPORT).status_code == 403

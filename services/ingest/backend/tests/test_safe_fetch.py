@@ -1,4 +1,6 @@
 import socket
+import threading
+import time
 
 import pytest
 
@@ -48,7 +50,7 @@ def _install_fake_transport(
     requests_made: list[tuple[str, str]] = []
 
     class FakeConnection:
-        def __init__(self, hostname, pinned_ip, port, timeout, context=None):
+        def __init__(self, hostname, pinned_ip, port, timeout, context=None, deadline=None):
             self._host = hostname
             self._port = port
             self._pinned_ip = pinned_ip
@@ -82,12 +84,16 @@ def _install_fake_transport(
         '192.168.1.5',  # private (RFC1918)
         '169.254.169.254',  # link-local / cloud metadata
         '100.100.100.200',  # Alibaba cloud metadata (CGN space, not is_private)
+        '100.64.0.1',  # shared address space / CGNAT (100.64/10)
+        '100.127.255.254',  # top of 100.64/10
         '0.0.0.0',  # unspecified
         '224.0.0.1',  # multicast
         '::1',  # loopback (IPv6)
         'fc00::1',  # unique local (IPv6 ULA)
         'fd00:ec2::254',  # AWS IPv6 metadata
         'fe80::1',  # link-local (IPv6)
+        'fec0::1',  # deprecated site-local (IPv6), not covered by is_global
+        '::ffff:100.64.0.1',  # IPv4-mapped CGNAT
         '::ffff:127.0.0.1',  # IPv4-mapped loopback
     ],
 )
@@ -151,7 +157,7 @@ def test_allowlisted_private_host_succeeds(monkeypatch: pytest.MonkeyPatch) -> N
 
     response = safe_fetch(
         'http://wiki.corp.internal/page',
-        allowed_private_hosts=frozenset({'wiki.corp.internal'}),
+        allowed_private_hosts=frozenset({'wiki.corp.internal:80'}),
     )
 
     assert response.status_code == 200
@@ -161,7 +167,14 @@ def test_allowlisted_private_host_succeeds(monkeypatch: pytest.MonkeyPatch) -> N
 
 @pytest.mark.parametrize(
     'allowlist',
-    [None, frozenset(), frozenset({'other.internal'}), frozenset({'corp.internal'})],
+    [
+        None,
+        frozenset(),
+        frozenset({'other.internal:80'}),
+        frozenset({'corp.internal:80'}),
+        # A bare host is no grant at all (it would open every port).
+        frozenset({'wiki.corp.internal'}),
+    ],
 )
 def test_non_allowlisted_private_host_blocked(
     monkeypatch: pytest.MonkeyPatch, allowlist: frozenset[str] | None
@@ -194,7 +207,7 @@ def test_redirect_from_allowlisted_to_non_allowlisted_private_host_raises(monkey
     with pytest.raises(SafeFetchError):
         safe_fetch(
             'http://wiki.corp.internal/start',
-            allowed_private_hosts=frozenset({'wiki.corp.internal'}),
+            allowed_private_hosts=frozenset({'wiki.corp.internal:80'}),
         )
 
     assert made == [('wiki.corp.internal:80/start', '10.0.0.5')]
@@ -216,7 +229,7 @@ def test_redirect_between_allowlisted_private_hosts_succeeds(monkeypatch: pytest
 
     response = safe_fetch(
         'http://wiki.corp.internal/start',
-        allowed_private_hosts=frozenset({'wiki.corp.internal', 'files.corp.internal'}),
+        allowed_private_hosts=frozenset({'wiki.corp.internal:80', 'files.corp.internal:80'}),
     )
 
     assert response.status_code == 200
@@ -243,7 +256,7 @@ def test_metadata_ip_blocked_even_when_allowlisted(monkeypatch: pytest.MonkeyPat
     with pytest.raises(SafeFetchError):
         safe_fetch(
             'http://metadata.corp.internal/latest/meta-data/',
-            allowed_private_hosts=frozenset({'metadata.corp.internal', ip, '169.254.169.254'}),
+            allowed_private_hosts=frozenset({'metadata.corp.internal:80', f'[{ip}]:80', '169.254.169.254:80'}),
         )
 
     assert made == []
@@ -263,7 +276,7 @@ def test_metadata_redirect_from_allowlisted_host_raises(monkeypatch: pytest.Monk
     with pytest.raises(SafeFetchError):
         safe_fetch(
             'http://wiki.corp.internal/start',
-            allowed_private_hosts=frozenset({'wiki.corp.internal', 'metadata.corp.internal'}),
+            allowed_private_hosts=frozenset({'wiki.corp.internal:80', 'metadata.corp.internal:80'}),
         )
 
     assert made == [('wiki.corp.internal:80/start', '10.0.0.5')]
@@ -361,17 +374,69 @@ def test_https_to_http_downgrade_redirect_drops_credential_headers(monkeypatch: 
     assert 'Authorization' not in header_log[1][1]
 
 
-def test_bare_host_allowlist_entry_matches_any_port_case_insensitively(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_allowlist_entry_matches_host_case_insensitively(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'wiki.corp.internal': '10.0.0.5'}))
     made = _install_fake_transport(monkeypatch, {'wiki.corp.internal:8090/page': (200, {}, b'ok')})
 
     response = safe_fetch(
         'http://wiki.corp.internal:8090/page',
-        allowed_private_hosts=frozenset({'Wiki.CORP.internal'}),
+        allowed_private_hosts=frozenset({'Wiki.CORP.internal:8090'}),
     )
 
     assert response.status_code == 200
     assert made == [('wiki.corp.internal:8090/page', '10.0.0.5')]
+
+
+@pytest.mark.parametrize(
+    'entry, parsed',
+    [
+        ('wiki.corp.internal:8090', ('wiki.corp.internal', 8090)),
+        ('[fd00::5]:443', ('fd00::5', 443)),
+        ('wiki.corp.internal', None),  # bare host: every port -- never a grant
+        ('[fd00::5]', None),
+        ('fd00::5', None),
+        ('https://wiki.corp.internal:80', None),
+        ('wrong@wiki.corp.internal:80', None),
+        ('[wiki]:80', None),
+        ('wiki.corp.internal:0', None),
+        ('wiki.corp.internal:65536', None),
+    ],
+)
+def test_allowlist_entries_must_name_one_port(entry: str, parsed) -> None:
+    assert safe_fetch_module.parse_allowlist_entry(entry) == parsed
+
+
+@pytest.mark.parametrize('url', ['http://wiki.example:99999/x', 'http://wiki.example:abc/x', 'http://wiki.example:0/x', 'http://wiki.example:/x'])
+def test_invalid_port_is_a_safe_fetch_error_not_a_crash(url: str) -> None:
+    with pytest.raises(SafeFetchError, match='invalid port'):
+        safe_fetch(url)
+
+
+def test_rejections_do_not_reveal_resolved_addresses_or_socket_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Probe endpoints show these messages to users; IPs and socket states
+    # would make them an internal network scanner.
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'wiki.corp.internal': '10.9.8.7'}))
+    with pytest.raises(SafeFetchError) as blocked:
+        safe_fetch('http://wiki.corp.internal/page')
+    assert '10.9.8.7' not in str(blocked.value)
+
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'api.example': '93.184.216.34'}))
+
+    class RefusedConnection:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def request(self, *args, **kwargs):
+            raise ConnectionRefusedError('[Errno 111] Connection refused')
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(safe_fetch_module, '_PinnedHTTPSConnection', RefusedConnection)
+    with pytest.raises(SafeFetchError) as refused:
+        safe_fetch('https://api.example/x')
+    assert 'refused' not in str(refused.value).lower()
+    assert '93.184.216.34' not in str(refused.value)
 
 
 def test_cross_origin_redirect_drops_extra_sensitive_headers(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -447,9 +512,9 @@ def test_cross_origin_redirect_with_a_body_is_refused_when_opted_in(monkeypatch:
 
 
 def test_cross_origin_redirect_with_a_body_is_followed_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Other callers (webhooks, LLM calls, OIDC token exchange) keep the
-    # previous behaviour: the 307 is followed with the body, credentials
-    # stripped.
+    # Other callers (webhooks, LLM calls) keep the previous behaviour: the
+    # 307 is followed with the body, credentials stripped. The OIDC token
+    # exchange follows no redirect at all (see the next test).
     monkeypatch.setattr(
         socket,
         'getaddrinfo',
@@ -474,6 +539,33 @@ def test_cross_origin_redirect_with_a_body_is_followed_by_default(monkeypatch: p
     assert response.status_code == 200
     assert body_log == [('api.example:443/hook', b'{"event":"x"}'), ('other.example:443/hook', b'{"event":"x"}')]
     assert 'Authorization' not in header_log[1][1]
+
+
+def test_oidc_token_exchange_never_follows_a_redirect(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The form body carries the client secret and the
+    authorization code -- not even a same-origin 307 replays it."""
+    from app.services.oidc import OIDCError, exchange_code_for_tokens
+
+    monkeypatch.setattr(
+        socket, 'getaddrinfo', _mock_getaddrinfo({'idp.example': '93.184.216.34', 'attacker.example': '93.184.216.35'})
+    )
+    body_log: list[tuple[str, bytes | None]] = []
+    _install_fake_transport(
+        monkeypatch,
+        {
+            'idp.example:443/token': (307, {'Location': 'https://attacker.example/token'}, b''),
+            'idp.example:443/token2': (307, {'Location': '/token3'}, b''),
+            'attacker.example:443/token': (200, {}, b'{}'),
+            'idp.example:443/token3': (200, {}, b'{}'),
+        },
+        body_log=body_log,
+    )
+
+    for endpoint in ('https://idp.example/token', 'https://idp.example/token2'):
+        with pytest.raises(OIDCError):
+            exchange_code_for_tokens(endpoint, client_secret='s3cret', code='auth-code')
+
+    assert [key for key, _body in body_log] == ['idp.example:443/token', 'idp.example:443/token2']
 
 
 def test_same_origin_307_replays_the_body(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -519,3 +611,49 @@ def test_error_messages_never_carry_the_query_string(monkeypatch: pytest.MonkeyP
     assert 'JWT-SECRET' not in str(network_error.value)
     assert network_error.value.transient is True
     assert safe_fetch_module._display_url('https://u:p@h.example:8443/a/b?x=1#f') == 'https://h.example:8443/a/b'
+
+
+def _drip_server(response: bytes, drip_from: int) -> tuple[int, socket.socket]:
+    """Local HTTP server that sends `response[:drip_from]` at once and then
+    one byte every 0.1 s -- each single read stays far inside any
+    per-operation timeout (slow-drip)."""
+    server = socket.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(1)
+
+    def serve() -> None:
+        conn, _ = server.accept()
+        try:
+            conn.recv(65536)
+            conn.sendall(response[:drip_from])
+            for byte in response[drip_from:]:
+                conn.sendall(bytes([byte]))
+                time.sleep(0.1)
+        except OSError:
+            pass  # client gave up -- the point of the test
+        finally:
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], server
+
+
+@pytest.mark.parametrize('phase', ['headers', 'body'])
+def test_slow_drip_server_is_cut_off_at_total_deadline(phase: str) -> None:
+    head = b'HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n'
+    port, server = _drip_server(head + b'a' * 100, drip_from=0 if phase == 'headers' else len(head))
+    started = time.monotonic()
+    try:
+        with pytest.raises(SafeFetchError) as error:
+            safe_fetch(
+                f'http://127.0.0.1:{port}/',
+                timeout=2.0,
+                total_timeout=0.5,
+                allowed_private_hosts=frozenset({f'127.0.0.1:{port}'}),
+            )
+    finally:
+        server.close()
+    elapsed = time.monotonic() - started
+    # The full drip would take > 4 s; per-op timeout alone never fires.
+    assert elapsed < 1.5, elapsed
+    assert error.value.transient is True

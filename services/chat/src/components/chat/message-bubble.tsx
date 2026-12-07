@@ -1,4 +1,4 @@
-import { useMemo, useState, type ImgHTMLAttributes } from 'react';
+import { useMemo, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSanitize from 'rehype-sanitize';
@@ -10,7 +10,7 @@ import { WeaveLogo } from '@/components/weave-logo';
 import { TracePanel } from '@/components/chat/trace-panel';
 import { GuardBanner } from '@/components/chat/guard-banner';
 import { ErrorBanner } from '@/components/chat/error-banner';
-import { toProxiedImageUrl } from '@/lib/portal-artifact-url';
+import { MarkdownImage } from '@/components/chat/markdown-image';
 import { useI18n } from '@/i18n/provider';
 import { answerSpaces, citedSourcesByRef, spaceColor } from '@/lib/knowledge-spaces';
 import { normalizeAnswerMarkdown, remarkChatBreaks, splitAnswerSources } from '@/lib/markdown';
@@ -19,23 +19,12 @@ import type { MessageKey } from '@/i18n/messages';
 import { AnswerFeedback } from '@/components/chat/answer-feedback';
 import type { MessageFeedback } from '@/types/weave-api';
 
-// Rewrites an inline `![alt](url)` image's src to this app's own proxy
-// route (see lib/portal-artifact-url.ts) before it ever reaches the DOM —
-// the model is instructed to keep source image markdown verbatim
-// (Weave-Runtime's `_context_block`), so an answer can contain a
-// Weave-Ingest release-artifact URL the browser must never fetch directly.
-function AnswerImage({ src, alt }: ImgHTMLAttributes<HTMLImageElement>) {
-  if (!src || typeof src !== 'string') return null;
-  // eslint-disable-next-line @next/next/no-img-element -- proxied, per-message remote image, not a static asset
-  return <img src={toProxiedImageUrl(src)} alt={alt ?? ''} className="max-w-full rounded-lg" />;
-}
-
 function AnswerMarkdown({ content, citedRefs, passages = true }: { content: string; citedRefs: Set<number>; passages?: boolean }) {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm, remarkChatBreaks]}
       rehypePlugins={[rehypeSanitize, [rehypeCitations, { refs: citedRefs, passages }]]}
-      components={{ img: AnswerImage, span: CitationSpan }}
+      components={{ img: MarkdownImage, span: CitationSpan }}
     >
       {content}
     </ReactMarkdown>
@@ -253,7 +242,7 @@ export function MessageBubble({
         {!isUser && !message.streaming && !message.error && typeof message.serverId === 'number' ? (
           <AnswerFeedback key={message.serverId} messageId={message.serverId} feedback={message.feedback} onChange={onFeedbackChange} />
         ) : null}
-        {!isUser && message.trace ? <TracePanel trace={message.trace} /> : null}
+        {!isUser && message.trace ? <TracePanel trace={message.trace} showSources={showSources} /> : null}
         {!isUser && message.viaFallback ? (
           <p className="mt-2 text-[11px] italic text-[var(--muted)]">{t('chat.messageBubble.viaFallback')}</p>
         ) : null}

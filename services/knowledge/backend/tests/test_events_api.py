@@ -12,6 +12,7 @@ app.api.webhook_routes.celery_app.send_task.
 import hashlib
 import hmac
 import json
+import time
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -104,9 +105,9 @@ def test_withdrawal_before_release_prevents_publication(monkeypatch):
     assert _post({'event': 'document.withdrawn', 'job_id': '../invalid'}).status_code == 400
 
 
-def _sign(body: bytes, secret: str) -> str:
-    mac = hmac.new(secret.encode('utf-8'), body, hashlib.sha256).hexdigest()
-    return f'sha256={mac}'
+def _sign(body: bytes, secret: str, timestamp: str, event_id: str) -> str:
+    message = b'weave.ingest-event.v2\n' + f'{timestamp}\n{event_id}\n'.encode() + body
+    return 'v2=' + hmac.new(secret.encode('utf-8'), message, hashlib.sha256).hexdigest()
 
 
 def _event_payload(**overrides) -> dict:
@@ -141,6 +142,7 @@ def _event_payload(**overrides) -> dict:
         'job_id': job_id,
         'document_version': 1,
         'previous_job_id': None,
+        'lineage_id': job_id,
         'content_sha256': content_sha256,
         'original_filename': 'report.pdf',
         'markdown_url': f'/api/v1/portal/releases/{release_id}/download',
@@ -155,16 +157,25 @@ def _event_payload(**overrides) -> dict:
     return payload
 
 
-def _post(payload: dict, *, secret: str | None = None, signature: str | None = '__auto__'):
+def _post(
+    payload: dict, *, secret: str | None = None, signature: str | None = '__auto__',
+    timestamp: str | None = None, event_id: str | None = None,
+):
     body = json.dumps(payload).encode('utf-8')
-    headers = {'Content-Type': 'application/json'}
+    timestamp = timestamp if timestamp is not None else str(int(time.time()))
+    event_id = event_id if event_id is not None else uuid.uuid4().hex
+    headers = {
+        'Content-Type': 'application/json',
+        events_module._TIMESTAMP_HEADER: timestamp,
+        events_module._EVENT_ID_HEADER: event_id,
+    }
     if signature == '__auto__':
         # Sign with whatever secret is configured unless the caller named one
         # explicitly. The route refuses unsigned events outright now, so an
         # unsigned default would only ever exercise the 503 path.
         effective = secret if secret is not None else settings.weave_ingest_webhook_secret
         if effective:
-            headers[events_module._SIGNATURE_HEADER] = _sign(body, effective)
+            headers[events_module._SIGNATURE_HEADER] = _sign(body, effective, timestamp, event_id)
     elif signature is not None:
         headers[events_module._SIGNATURE_HEADER] = signature
     return client.post(_URL, content=body, headers=headers)
@@ -189,7 +200,15 @@ def test_missing_signature_header_returns_401_when_secret_configured(monkeypatch
 
 def test_wrong_signature_returns_401(monkeypatch):
     monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
-    resp = _post(_event_payload(), signature='sha256=' + '0' * 64)
+    resp = _post(_event_payload(), signature='v2=' + '0' * 64)
+    assert resp.status_code == 401
+
+
+def test_non_ascii_signature_returns_401_not_500(monkeypatch):
+    """A non-ASCII signature is a plain mismatch (401). Compared as str,
+    `hmac.compare_digest` raised TypeError on it, which surfaced as a 500."""
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    resp = _post(_event_payload(), signature=('v2=' + '\u00e4' * 64).encode('utf-8'))
     assert resp.status_code == 401
 
 
@@ -205,6 +224,71 @@ def test_correct_signature_is_accepted(monkeypatch):
     resp = _post(payload, secret='top-secret')
     assert resp.status_code == 202
     assert resp.json()['status'] == 'accepted'
+
+
+# --- Body size ----------------------------------------------------
+
+
+def test_oversized_event_body_is_413_before_signature_check(monkeypatch):
+    """A declared oversized body is refused before the route buffers it or
+    computes the HMAC -- also for an unauthenticated sender."""
+    from app.main import MAX_REQUEST_BODY_BYTES
+
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    verify = MagicMock()
+    monkeypatch.setattr(events_module, '_verify_signature', verify)
+    resp = client.post(_URL, content=b'x' * (MAX_REQUEST_BODY_BYTES + 1), headers={'Content-Type': 'application/json'})
+    assert resp.status_code == 413
+    assert resp.json() == {'detail': 'Request body too large'}
+    verify.assert_not_called()
+
+
+def test_chunked_oversized_event_body_is_413(monkeypatch):
+    from app.main import MAX_REQUEST_BODY_BYTES
+
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    verify = MagicMock()
+    monkeypatch.setattr(events_module, '_verify_signature', verify)
+
+    def _chunks():
+        for _ in range(3):
+            yield b'x' * (MAX_REQUEST_BODY_BYTES // 2)
+
+    resp = client.post(_URL, content=_chunks(), headers={'Content-Type': 'application/json'})
+    assert 'content-length' not in resp.request.headers
+    assert resp.status_code == 413
+    verify.assert_not_called()
+
+
+def test_chunked_body_is_cut_off_while_streaming():
+    """The route never receives more than the limit, however long the
+    sender keeps streaming."""
+    import asyncio
+
+    from app.main import MAX_REQUEST_BODY_BYTES, BodySizeLimitMiddleware
+
+    seen, sent = [], []
+
+    async def app(scope, receive, send):
+        while True:
+            message = await receive()
+            seen.append(len(message['body']))
+            if not message.get('more_body'):
+                break
+
+    piece = MAX_REQUEST_BODY_BYTES // 4
+    chunks = [{'type': 'http.request', 'body': b'x' * piece, 'more_body': True} for _ in range(10)]
+
+    async def receive():
+        return chunks.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {'type': 'http', 'method': 'POST', 'path': _URL, 'headers': []}
+    asyncio.run(BodySizeLimitMiddleware(app)(scope, receive, send))
+    assert sum(seen) <= MAX_REQUEST_BODY_BYTES
+    assert sent[0]['type'] == 'http.response.start' and sent[0]['status'] == 413
 
 
 def test_unsigned_event_is_rejected(monkeypatch):
@@ -338,12 +422,15 @@ def test_collection_updated_event_does_not_write_an_ingest_event_row(monkeypatch
 def test_invalid_json_body_returns_400(monkeypatch):
     monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
     body = b'not json at all'
+    timestamp, event_id = str(int(time.time())), uuid.uuid4().hex
     resp = client.post(
         _URL,
         content=body,
         headers={
             'Content-Type': 'application/json',
-            events_module._SIGNATURE_HEADER: _sign(body, 'top-secret'),
+            events_module._TIMESTAMP_HEADER: timestamp,
+            events_module._EVENT_ID_HEADER: event_id,
+            events_module._SIGNATURE_HEADER: _sign(body, 'top-secret', timestamp, event_id),
         },
     )
     assert resp.status_code == 400
@@ -587,7 +674,7 @@ def test_concurrent_same_job_id_different_releases_returns_409(monkeypatch, _moc
             other = TestingSessionLocal()
             try:
                 other.add(Document(
-                    source_job_id=job_id, content_sha256='c' * 64, engine='paddleocr',
+                    source_job_id=job_id, lineage_id=job_id, content_sha256='c' * 64, engine='paddleocr',
                     frontmatter={
                         '_weave_release_id': winning_release_id,
                         '_weave_markdown_sha256': 'c' * 64,
@@ -913,3 +1000,94 @@ def test_unset_webhook_secret_refuses_events(monkeypatch):
     )
     assert resp.status_code == 503
     assert 'misconfigured' in resp.json()['detail']
+
+
+# --- Contract v2: signature context, freshness, replay -----------------
+
+
+def test_v1_body_signature_is_refused(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    payload = _event_payload()
+    body = json.dumps(payload).encode('utf-8')
+    v1 = 'sha256=' + hmac.new(b'top-secret', body, hashlib.sha256).hexdigest()
+    assert _post(payload, signature=v1).status_code == 401
+
+
+def test_foreign_secret_and_stale_timestamp_are_refused(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    assert _post(_event_payload(), secret='other-service-secret').status_code == 401
+    assert _post(_event_payload(), timestamp=str(int(time.time()) - 120)).status_code == 401
+    assert _post(_event_payload(), event_id='not-hex').status_code == 401
+
+
+def test_replayed_event_id_is_refused(monkeypatch, replay_store):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    payload, event_id = _event_payload(), uuid.uuid4().hex
+    assert _post(payload, event_id=event_id).status_code == 202
+    assert _post(payload, event_id=event_id).status_code == 409
+    assert replay_store.keys == {f'weave:knowledge:ingest-event:{event_id}': 300}
+    # An at-least-once redelivery is a NEW signed request with its own id.
+    assert _post(payload).json()['status'] == 'duplicate'
+
+
+def test_unavailable_replay_store_fails_closed(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+
+    class Down:
+        def set(self, *args, **kwargs):
+            raise ConnectionError('redis down')
+
+    monkeypatch.setattr(events_module, '_replay_store', lambda: Down())
+    payload = _event_payload()
+    assert _post(payload).status_code == 503
+    assert _get_document(payload['job_id']) is None
+
+
+# --- Lineage -------------------------------------------------------------
+
+
+def test_release_without_lineage_id_is_rejected(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    payload = _event_payload()
+    del payload['lineage_id']
+    assert _post(payload).status_code == 400
+
+
+def test_lineage_is_stored_canonically_and_contradictions_are_refused(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    v1 = _event_payload()
+    assert _post(v1).status_code == 202
+    lineage = v1['lineage_id']
+
+    v2_job = str(uuid.uuid4())
+    v2 = _event_payload(job_id=v2_job.upper(), document_version=2, previous_job_id=v1['job_id'], lineage_id=lineage.upper())
+    assert _post(v2).status_code == 202
+    assert _get_document(v2_job).lineage_id == lineage
+
+    # Predecessor known here, but the event names another lineage.
+    wrong = _event_payload(document_version=3, previous_job_id=v2_job, lineage_id=str(uuid.uuid4()))
+    assert _post(wrong).status_code == 409
+    # Same lineage and version, different job: a forked chain.
+    fork = _event_payload(document_version=2, previous_job_id=v1['job_id'], lineage_id=lineage)
+    assert _post(fork).status_code == 409
+    # A known job re-released under another lineage.
+    moved = _event_payload(job_id=v1['job_id'], release_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()))
+    assert _post(moved).status_code == 409
+    with TestingSessionLocal() as db:
+        assert db.query(Document).count() == 2
+
+
+def test_superseded_version_is_never_reset(monkeypatch, _mock_index_document_delay):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    payload = _event_payload()
+    assert _post(payload).status_code == 202
+    with TestingSessionLocal() as db:
+        document = db.query(Document).filter_by(source_job_id=payload['job_id']).one()
+        document.status = DocumentStatus.SUPERSEDED
+        db.query(IngestEvent).delete()  # a fresh delivery, not a dedup hit
+        db.commit()
+    _mock_index_document_delay.reset_mock()
+    assert _post(payload).status_code == 409
+    assert _post({**payload, 'reindex': True}).status_code == 409
+    assert _get_document(payload['job_id']).status == DocumentStatus.SUPERSEDED
+    _mock_index_document_delay.assert_not_called()

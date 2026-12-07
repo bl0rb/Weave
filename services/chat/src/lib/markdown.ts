@@ -39,8 +39,12 @@ export function remarkChatBreaks() {
 }
 
 // A line that is only a sources heading: "Quellen", "**Quellen:**", "### Sources" …
+// Matched against the trimmed line. Every inner `\s*` is followed by a
+// mandatory token, so no two whitespace quantifiers compete for the same run:
+// the former chain of optional `\s*` groups backtracked polynomially on
+// "Quellen" + a long run of spaces + one character and froze the tab.
 const SOURCES_HEADING =
-  /^\s*(?:#{1,6}\s+)?(?:\*\*|__)?\s*(Quellen(?:angaben)?|Belege|Referenzen|Sources|References)\s*:?\s*(?:\*\*|__)?\s*:?\s*$/i;
+  /^(?:#{1,6}\s+)?(?:(?:\*\*|__)\s*)?(Quellen(?:angaben)?|Belege|Referenzen|Sources|References)(?:\s*:)?(?:\s*(?:\*\*|__))?(?:\s*:)?$/i;
 
 export interface AnswerSourcesSplit {
   body: string;
@@ -64,7 +68,7 @@ export function splitAnswerSources(content: string): AnswerSourcesSplit {
     const line = lines[index];
     if (/^\s*(```|~~~)/.test(line)) fenced = !fenced;
     if (fenced) continue;
-    const match = SOURCES_HEADING.exec(line);
+    const match = SOURCES_HEADING.exec(line.trim());
     if (match) {
       headingIndex = index;
       label = match[1];

@@ -34,7 +34,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from app.database.session import SessionLocal
-from app.models.models import User
+from app.models.models import User, UserRole
 from app.services import backup, object_store, storage_migration
 
 _PASSPHRASE_ENV_VAR = 'WEAVE_BACKUP_PASSPHRASE'
@@ -56,6 +56,12 @@ def run_backup_export(*, out: str) -> int:
     passphrase = _require_passphrase()
     if passphrase is None:
         return 1
+    if len(passphrase) < backup.MIN_PASSPHRASE_LENGTH:
+        print(
+            f'error: {_PASSPHRASE_ENV_VAR} must be at least {backup.MIN_PASSPHRASE_LENGTH} characters long',
+            file=sys.stderr,
+        )
+        return 1
     db = SessionLocal()
     try:
         out_path = Path(out).resolve()
@@ -74,16 +80,20 @@ def run_backup_export(*, out: str) -> int:
 
 
 def run_backup_import(*, file: str, admin_username: str, force: bool) -> int:
-    """Restore `file` onto this database. `admin_username` must already
-    exist on this target (e.g. the bootstrap admin created by the normal
-    fresh-install flow, /auth/setup) -- it is the importing admin whose
+    """Restore `file` onto this database. `admin_username` must be an
+    existing ADMIN on this target (e.g. the admin created from
+    BOOTSTRAP_ADMIN_* on a fresh install) -- it is the importing admin whose
     identity the engine's admin-identity policy applies (see
-    app/services/backup.py's module docstring). Fails with exit code 1 on
-    any BackupError, including a non-fresh target without --force."""
+    app/services/backup.py's module docstring). The whole archive is first
+    decrypted and authenticated into a private temp file under
+    BACKUP_DIR/incoming (as large as the archive), removed afterwards. Fails
+    with exit code 1 on any BackupError, including a changed archive, a
+    format-1 archive or a non-fresh target without --force."""
     passphrase = _require_passphrase()
     if passphrase is None:
         return 1
     db = SessionLocal()
+    archive = None
     try:
         admin = db.scalar(select(User).where(User.username == admin_username))
         if admin is None:
@@ -93,15 +103,15 @@ def run_backup_import(*, file: str, admin_username: str, force: bool) -> int:
                 file=sys.stderr,
             )
             return 1
+        if admin.role != UserRole.ADMIN:
+            print(f'error: user {admin_username!r} is not an administrator', file=sys.stderr)
+            return 1
+        admin_id = admin.id
+        db.rollback()  # no transaction open across the decryption
 
-        report = backup.import_backup(
-            db,
-            path=Path(file).resolve(),
-            passphrase=passphrase,
-            importing_admin_id=admin.id,
-            force=force,
-        )
-        db.commit()
+        archive = backup.open_archive(Path(file).resolve(), passphrase)
+        # Commits itself, or rolls everything back.
+        report = backup.import_backup(db, archive=archive, importing_admin_id=admin_id, force=force)
 
         row_total = sum(report['tables'].values())
         print(
@@ -116,16 +126,16 @@ def run_backup_import(*, file: str, admin_username: str, force: bool) -> int:
         print(f'note: {report["indexing_note"]}')
         return 0
     except backup.TargetNotFreshError as exc:
-        db.rollback()
         print(f'error: {exc.detail}', file=sys.stderr)
         for reason in exc.reasons:
             print(f'  - {reason}', file=sys.stderr)
         return 1
     except backup.BackupError as exc:
-        db.rollback()
         print(f'error: {exc.detail}', file=sys.stderr)
         return 1
     finally:
+        if archive is not None:
+            archive.discard()
         db.close()
 
 
@@ -162,11 +172,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     backup_parser = subparsers.add_parser('backup', help='Disaster-recovery export/import (see app/services/backup.py)')
     backup_subparsers = backup_parser.add_subparsers(dest='backup_command', required=True)
 
-    export_parser = backup_subparsers.add_parser('export', help='Export all Ingest data to a .weave-backup.tar.gz archive')
+    export_parser = backup_subparsers.add_parser('export', help='Export all Ingest data to an encrypted .weave-backup archive')
     export_parser.add_argument('--out', required=True, help='Path to write the archive to')
 
     import_parser = backup_subparsers.add_parser('import', help='Import an archive, restoring all Ingest data')
-    import_parser.add_argument('--file', required=True, help='Path to a .weave-backup.tar.gz archive')
+    import_parser.add_argument('--file', required=True, help='Path to a .weave-backup archive (format 2)')
     import_parser.add_argument(
         '--admin-username',
         required=True,

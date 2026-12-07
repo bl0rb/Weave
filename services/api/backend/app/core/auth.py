@@ -44,7 +44,27 @@ _BEARER_PREFIX = 'Bearer '
 # (not in app/api/auth.py, which only WRITES it) so this module -- the one
 # every authenticated route already depends on -- has no import-time
 # dependency on the OIDC router module.
-SESSION_COOKIE_NAME = 'weave_api_session'
+#
+# The name is decided by configuration alone. Behind an https
+# public base URL the `__Host-` prefix makes the browser refuse the cookie
+# unless it is Secure, Path=/ and host-only, so a sibling subdomain or a
+# plain-HTTP response cannot plant or shadow it. Plain-HTTP dev keeps the
+# unprefixed name (a prefixed cookie could not be set there at all).
+def public_base_url_is_https() -> bool:
+    return settings.weave_api_public_base_url.lower().startswith('https://')
+
+
+def session_cookie_name() -> str:
+    return '__Host-weave_api_session' if public_base_url_is_https() else 'weave_api_session'
+
+
+# A session lives a fixed 12 hours (then the
+# person signs in again), and a direct-OIDC account's credentials are
+# honoured only within 12 hours of its last OIDC login (`User.
+# oidc_validated_at`). Weave-Ingest accounts are re-checked against
+# Weave-Ingest on every request instead, which applies the same window.
+SESSION_LIFETIME = timedelta(hours=12)
+IDENTITY_REVALIDATION_WINDOW = SESSION_LIFETIME
 
 # Bearer tokens touch last_used_at at most this often, to bound write volume
 # for a token used on every request of a hot integration (same threshold
@@ -86,13 +106,22 @@ def _aware_utc(value: datetime) -> datetime:
     return value
 
 
+def _direct_oidc_identity_current(user: User) -> bool:
+    """A direct-OIDC account counts only within the revalidation window
+    after its last login at the provider."""
+    if user.oidc_validated_at is None:
+        return False
+    return datetime.now(timezone.utc) - _aware_utc(user.oidc_validated_at) <= IDENTITY_REVALIDATION_WINDOW
+
+
 def _refresh_ingest_identity(db: Session, user: User) -> User | None:
     prefix = 'weave-ingest:'
     if not user.oidc_subject or not user.oidc_subject.startswith(prefix):
         if user.oidc_subject and settings.ingest_login_url and settings.ingest_api_url:
             # A direct-OIDC account next to the Ingest handoff (ADR 0006: one
-            # or the other): its IdP team names are never refreshed and would
-            # match Ingest team grants by name, so its credentials fail closed.
+            # or the other) fails closed.
+            return None
+        if user.oidc_subject and not _direct_oidc_identity_current(user):
             return None
         return user
     try:
@@ -194,7 +223,7 @@ def _authenticate_session_cookie(request: Request, db: Session) -> User:
     401 with a generic detail message, never distinguishing which for the
     caller (same non-enumeration discipline as `get_current_user` below).
     """
-    token = request.cookies.get(SESSION_COOKIE_NAME)
+    token = request.cookies.get(session_cookie_name())
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
@@ -203,7 +232,9 @@ def _authenticate_session_cookie(request: Request, db: Session) -> User:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
     now = datetime.now(timezone.utc)
-    if _aware_utc(session.expires_at) <= now:
+    # Also against created_at: a session issued under the former 7-day rule
+    # ends with the upgrade (hard cut).
+    if _aware_utc(session.expires_at) <= now or _aware_utc(session.created_at) + SESSION_LIFETIME <= now:
         # Lazy delete: this row is expired and can never become valid again.
         db.delete(session)
         db.commit()
@@ -338,5 +369,7 @@ def require_introspection_service_token(authorization: str | None = Header(defau
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='missing or malformed bearer token')
 
     provided = authorization[len(_BEARER_PREFIX):]
-    if not hmac.compare_digest(provided, settings.introspection_service_token):
+    # Bytes, not str: compare_digest raises TypeError on non-ASCII str
+    # input, which would surface as a 500 instead of this 401.
+    if not hmac.compare_digest(provided.encode(), settings.introspection_service_token.encode()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')

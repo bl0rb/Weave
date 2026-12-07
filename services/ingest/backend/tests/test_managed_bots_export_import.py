@@ -174,7 +174,7 @@ def test_unknown_collection_and_unknown_schema_version_block_the_import():
 
 def test_runtime_yaml_bot_is_exportable_and_counts_as_conflict(monkeypatch):
     admin_client, _team_name, collection_slug = _setup('runtime-export-admin')
-    monkeypatch.setattr(settings, 'runtime_api_token', 'runtime-token')
+    monkeypatch.setattr(settings, 'ingest_runtime_token', 'runtime-token')
     monkeypatch.setattr(settings, 'runtime_bots_base_url', 'http://runtime.test')
     runtime_bot = {
         'schema_version': 1, 'id': 'legal-support', 'name': 'Legal Support', 'description': None,
@@ -342,3 +342,71 @@ def test_bot_id_override_must_be_a_slug_and_unique_ids_are_normalised():
     upper = _import(admin_client, exported, bot_id='  Neuer-Bot ')
     assert upper.json()['bot_id'] == 'neuer-bot' and upper.json()['action'] == 'create'
     assert uuid.UUID is not None  # keeps the shared import pattern explicit
+
+
+def _alias_bomb(collections: int, references: int) -> bytes:
+    """One anchored subagent with a long collection list,
+    referenced again and again -- safe_load shares it, validation does not."""
+    lines = [
+        'schema_version: 1', 'id: alias-bomb', 'name: Bomb', 'system_prompt: x', 'model: {provider: fake, model: fake}',
+        'agent:', '  enabled: true', '  subagents:',
+        '  - &sub', '    id: s', '    name: S', '    mission: M', '    collections:',
+    ]
+    lines += [f'    - c{index}' for index in range(collections)]
+    lines += ['  - *sub'] * references
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def test_yaml_aliases_are_refused_fast_without_expanding_them(monkeypatch):
+    import time
+
+    from app.api import managed_bots
+
+    admin_client, _team_name, _collection_slug = _setup('alias-admin')
+    calls = []
+    original = managed_bots.run_in_threadpool
+
+    async def recording_threadpool(func, *args):
+        calls.append(func.__name__)
+        return await original(func, *args)
+
+    monkeypatch.setattr(managed_bots, 'run_in_threadpool', recording_threadpool)
+    bomb = _alias_bomb(collections=15_000, references=8_000)
+    assert len(bomb) <= 256 * 1024
+    started = time.monotonic()
+    dry = _import(admin_client, bomb)
+    elapsed = time.monotonic() - started
+    # Before the fix: 15,000 x 8,000 = 1.2e8 list items to validate (the
+    # scaled-down measurement was taken before the fix); now refused from
+    # the event stream alone.
+    assert elapsed < 5
+    assert dry.status_code == 200 and dry.json()['action'] == 'blocked'
+    assert 'Anker' in dry.json()['errors'][0]
+    assert _import(admin_client, bomb, dry_run=False).status_code == 422
+    # Parsing runs off the event loop.
+    assert calls and set(calls) == {'_parse_import_document'}
+
+    # An anchor without any alias is refused too: a document never needs one.
+    anchored = _alias_bomb(collections=1, references=0)
+    assert 'Anker' in _import(admin_client, anchored).json()['errors'][0]
+
+
+def test_subagent_and_collection_lists_are_bounded():
+    admin_client, team_name, collection_slug = _setup('bounded-admin')
+    payload = _llm_payload(team_name, collection_slug)
+    assert admin_client.post('/api/v1/auth/admin/bots', json=payload).status_code == 201
+    doc = yaml.safe_load(admin_client.get(f"/api/v1/auth/admin/bots/{payload['id']}/export").content)
+    doc = {**doc, 'id': 'bounded-bot'}
+    subagent = doc['agent']['subagents'][0]
+
+    too_many = {**doc, 'agent': {**doc['agent'], 'subagents': [{**subagent, 'id': f's{index}'} for index in range(51)]}}
+    # JSON round trip: no shared objects, so safe_dump writes no aliases.
+    report = _import(admin_client, yaml.safe_dump(json.loads(json.dumps(too_many))).encode()).json()
+    assert report['action'] == 'blocked' and any('subagents' in error for error in report['errors'])
+
+    long_scope = {**doc, 'retrieval': {**doc['retrieval'], 'collections': [f'c{index}' for index in range(1001)]}}
+    report = _import(admin_client, yaml.safe_dump(long_scope).encode()).json()
+    assert report['action'] == 'blocked' and any('collections' in error for error in report['errors'])
+
+    # The exported document itself still imports cleanly (dry run).
+    assert _import(admin_client, yaml.safe_dump(doc).encode()).json()['action'] == 'create'

@@ -20,7 +20,8 @@ retrieval:
   enabled: true
 
 permissions:
-  # Leer == jedes Team darf diesen Bot nutzen.
+  # Leer == jedes Team darf diesen Bot nutzen. Eintraege waeren
+  # Weave-Ingest-Team-IDs, keine Teamnamen.
   teams: []
 
 guard:

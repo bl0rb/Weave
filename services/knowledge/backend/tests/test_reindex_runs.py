@@ -20,13 +20,13 @@ from app.workers.tasks import reindex_all
 from tests.conftest import TestingSessionLocal, client
 
 SECRET = 'reindex-runs-secret'
-HEADERS = {'X-Weave-Reindex-Token': SECRET}
+HEADERS = {'Authorization': f'Bearer {SECRET}'}
 NEW = FakeEmbeddingProvider().model_name
 
 
 @pytest.fixture(autouse=True)
 def _setup(monkeypatch):
-    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', SECRET)
+    monkeypatch.setattr(settings, 'knowledge_admin_token', SECRET)
     monkeypatch.setattr('app.cli.SessionLocal', TestingSessionLocal)
     yield
     with TestingSessionLocal() as db:
@@ -53,7 +53,7 @@ def enqueued(monkeypatch):
 
 def _document(db, *, model='alt', status=DocumentStatus.INDEXED, slug='raum') -> Document:
     document = Document(
-        source_job_id=str(uuid.uuid4()), content_sha256='e' * 64, engine='paddleocr', frontmatter={}, tags=[],
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()), content_sha256='e' * 64, engine='paddleocr', frontmatter={}, tags=[],
         processed_at=datetime.now(timezone.utc), status=status, embedding_model=model, collection_slug=slug,
     )
     db.add(document)

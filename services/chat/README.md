@@ -234,7 +234,10 @@ authentifizierte Route — und setzt erst dann das Cookie. Ein Token, das
 Weave-API ablehnt, berührt nie ein Cookie.
 
 **Das Cookie** (`src/lib/session.ts`) heißt `weave_api_token`, mit einem
-Begleiter `weave_api_token_kind`, der zusammen mit ihm gesetzt und gelöscht
+Begleiter `weave_api_token_kind` — hinter einer https-`APP_BASE_URL`
+`__Host-weave_api_token` bzw. `__Host-weave_api_token_kind` (die
+SSO-Flow-Cookies dann `__Secure-weave_sso_pkce` und
+`__Secure-weave_sso_conversation`), der zusammen mit ihm gesetzt und gelöscht
 wird, nie unabhängig davon. Beide sind `httpOnly`, `sameSite=lax`, `path=/`,
 `Secure`, sofern die Verbindung es zulässt, und haben standardmäßig eine
 Lebensdauer von 30 Tagen für ein Personal-Token, das serverseitig kein bekanntes
@@ -248,7 +251,8 @@ eines stillen Lecks.
 ihren jeweils eigenen Transportweg akzeptiert
 (`src/lib/weave-api-server.ts:credentialHeaders`):
 ein Personal-Token geht als `Authorization: Bearer <token>` hinaus, ein per SSO
-erlangtes Sitzungs-Token als `Cookie: weave_api_session=<token>`. Eines von
+erlangtes Sitzungs-Token als `Cookie: weave_api_session=<token>` (bei https-
+`WEAVE_API_PUBLIC_BASE_URL` `__Host-weave_api_session`). Eines von
 beiden über den Transportweg des anderen zu schicken, ergäbe ein `401`.
 
 **Logout** (`POST /api/session/logout`) löscht immer das Cookie dieser App. Für

@@ -220,6 +220,7 @@ from dataclasses import dataclass, replace
 
 from pydantic import ValidationError
 
+from app.core.answer_images import filter_answer_images
 from app.core.config import settings
 from app.schemas.bot import BotConfig, ModelConfig, SubagentConfig
 from app.schemas.chat import (
@@ -913,7 +914,10 @@ def _context_block(chunks: list[RetrievedChunk]) -> str:
     # Leading instruction line, not starting with '[source' (case-insensitive)
     # so it never matches FakeLLM's `_SOURCE_MARKER_RE` (app/services/llm.py)
     # and inflates its context-source count in tests.
-    sections = [f'Keep any relevant image markdown (![alt](url)) from the context below verbatim in your answer. {_CITE_INSTRUCTION}']
+    sections = [
+        'Keep relevant image markdown (![alt](url)) from the context below only with its URL unchanged; '
+        f'never write any other image. {_CITE_INSTRUCTION}'
+    ]
     for index, chunk in enumerate(chunks, start=1):
         location = chunk.source or chunk.document_id
         if chunk.page_start is not None:
@@ -1578,10 +1582,9 @@ def _resolve_agent_scope(
     behavior byte-for-byte for every other caller.
     """
     if user_readable is None:
-        user_readable = [
-            collection.slug
-            for collection in retrieval_client.list_collections(user.teams if user.teams is not None else user.team, user=user.subject)
-        ]
+        # Same read authority as every other scope resolution, including the
+        # "Nur im Chat" rule for this turn's channel.
+        user_readable = [collection.slug for collection in _readable_collections(user)]
     combined_include_uncollected = bot.retrieval.include_uncollected and subagent.include_uncollected
 
     if subagent.collections:
@@ -1874,7 +1877,7 @@ def handle_chat(request: ChatRequest) -> ChatResponse:
 
     final_answer = final.get('final_answer')
     return ChatResponse(
-        answer=final_answer if final_answer is not None else final['answer'],
+        answer=filter_answer_images(final_answer if final_answer is not None else final['answer']),
         sources=final.get('sources') or [],
         trace=bot_graph._build_trace(final, model=final.get('answer_model')),
     )

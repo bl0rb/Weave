@@ -1,25 +1,27 @@
 """Admin CRUD, owner maintenance (ADR 0008) and Runtime-only projection
 for n8n-backed bots."""
 
-import hmac
 import httpx
 import logging
+import yaml
 from datetime import datetime, timezone
 from typing import Literal
 
 from pydantic import ValidationError
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import BOT_ADMIN_ROLES, get_current_user, origin_guard, require_bot_admin
+from app.api.deps import BOT_ADMIN_ROLES, get_current_user, origin_guard, require_bot_admin, require_service_caller
 from app.api.http_utils import _content_disposition
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import (
     BotGrant, BotRole, BotTombstone, ChatProviderConfig, Collection, ManagedBot, Team, User, UserRole,
 )
+from app.schemas.bot_document import BotDocument
 from app.schemas.managed_bots import (
     BotGrantInput,
     BotGrantResponse,
@@ -135,35 +137,16 @@ def _runtime_configs() -> list[dict] | None:
     unlike an empty roster, that says nothing about which managed bots
     Runtime rejected. The export route reads these directly; the admin
     list goes through `_runtime_roster`'s projection."""
-    if not settings.runtime_api_token:
+    if not settings.ingest_runtime_token:
         return None
     base_url = settings.runtime_bots_base_url.rstrip('/')
-    headers = {'Authorization': f'Bearer {settings.runtime_api_token}'}
+    # INGEST_RUNTIME_TOKEN opens /internal/bot-configs and no other Runtime
+    # route -- the complete validated roster in one request.
+    headers = {'Authorization': f'Bearer {settings.ingest_runtime_token}'}
     try:
-        # Runtime exposes the complete validated roster in one request. The
-        # old summary-plus-detail sequence made admin refreshes grow linearly
-        # with the number of bots and could time out as bots were added.
-        response = httpx.get(f'{base_url}/internal/bot-configs', headers=headers, timeout=5)
-        if getattr(response, 'status_code', 200) == 404:
-            # Keep admin compatibility while an older Runtime rolls forward.
-            response = httpx.get(f'{base_url}/internal/bots', headers=headers, timeout=5)
-            response.raise_for_status()
-            items = response.json()
-            configs = []
-            for item in items:
-                try:
-                    detail = httpx.get(
-                        f'{base_url}/internal/bots/{item["id"]}', headers=headers, timeout=5,
-                    )
-                    detail.raise_for_status()
-                    config = detail.json()
-                except (httpx.HTTPError, ValueError, KeyError, TypeError):
-                    config = item
-                configs.append(config if isinstance(config, dict) else item)
-            items = configs
-        else:
-            response.raise_for_status()
-            items = response.json()
+        response = httpx.get(f'{base_url}/internal/bot-configs', headers=headers, timeout=5, trust_env=False)
+        response.raise_for_status()
+        items = response.json()
         if not isinstance(items, list):
             return None
     except (httpx.HTTPError, ValueError, TypeError, ValidationError):
@@ -184,10 +167,11 @@ def _runtime_roster(db: Session | None = None) -> list[ManagedBotAdminResponse] 
     items = _runtime_configs()
     if items is None:
         return None
-    # YAML bots name teams. Known ones become ordinary user grants; unknown
-    # names are still shown (without an id) so the list doesn't claim the
-    # bot is closed, and are dropped once an admin saves an override.
-    teams_by_name = {team.name: team for team in db.scalars(select(Team)).all()} if db is not None else {}
+    # YAML bots name teams by id. Known ones become ordinary
+    # user grants; unknown ids are still shown (without a team_id, never
+    # matched by name) so the list doesn't claim the bot is closed, and are
+    # dropped once an admin saves an override.
+    teams_by_id = {team.id: team for team in db.scalars(select(Team)).all()} if db is not None else {}
     result = []
     for item in items:
         try:
@@ -213,8 +197,11 @@ def _runtime_roster(db: Session | None = None) -> list[ManagedBotAdminResponse] 
             public=not (permissions.get('teams') or permissions.get('users')) if permissions.get('public') is None
             else bool(permissions.get('public')),
             grants=[
-                BotGrantResponse(team_id=teams_by_name[name].id if name in teams_by_name else None, role=BotRole.USER, name=name)
-                for name in permissions.get('teams') or []
+                BotGrantResponse(
+                    team_id=team_id if team_id in teams_by_id else None, role=BotRole.USER,
+                    name=teams_by_id[team_id].name if team_id in teams_by_id else str(team_id),
+                )
+                for team_id in permissions.get('teams') or []
             ],
             collections=list(retrieval.get('collections') or []),
             require_sources=bool(guard.get('require_sources', True)), no_context_reply=guard.get('no_context_reply', ''),
@@ -230,16 +217,6 @@ def _runtime_roster(db: Session | None = None) -> list[ManagedBotAdminResponse] 
             created_at=datetime.now(timezone.utc), updated_at=datetime.now(timezone.utc), source='runtime', editable=True,
         ))
     return result
-
-
-def _require_runtime_token(request: Request) -> None:
-    expected = settings.chat_config_service_token
-    if not expected:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured')
-    authorization = request.headers.get('authorization', '')
-    scheme, _, token = authorization.partition(' ')
-    if scheme.lower() != 'bearer' or not token or not hmac.compare_digest(token, expected):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
 
 
 def _validated_grants(db: Session, grants: list[BotGrantInput]) -> list[BotGrantInput]:
@@ -470,6 +447,22 @@ def create_managed_bot(
     return _create(db, admin, payload)
 
 
+def _parse_import_document(raw: bytes, filename: str) -> BotDocument:
+    """parse_document behind a refusal of YAML anchors and aliases
+    safe_load expands every alias, so a 256 KiB file with one
+    anchored subagent referenced ~28,000 times becomes >10^9 elements to
+    validate. A bot document never needs them, and the bare event stream
+    shows them without constructing anything."""
+    if len(raw) <= MAX_DOCUMENT_BYTES:
+        try:
+            for event in yaml.parse(raw, Loader=yaml.SafeLoader):
+                if isinstance(event, yaml.AliasEvent) or getattr(event, 'anchor', None) is not None:
+                    raise BotDocumentError([f'{filename}: YAML-Anker und -Aliase (& und *) werden nicht unterstützt.'])
+        except yaml.YAMLError:
+            pass  # not parseable: parse_document below reports the syntax error itself
+    return parse_document(raw, filename)
+
+
 @router_admin.post('/import', response_model=BotImportReport)
 async def import_managed_bot(
     request: Request,
@@ -492,7 +485,8 @@ async def import_managed_bot(
     filename = file.filename or 'bot.yaml'
     raw = await file.read(MAX_DOCUMENT_BYTES + 1)
     try:
-        doc = parse_document(raw, filename)
+        # CPU-bound (YAML + validation): off the event loop.
+        doc = await run_in_threadpool(_parse_import_document, raw, filename)
     except BotDocumentError as exc:
         if not dry_run:
             response.status_code = status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -639,7 +633,9 @@ def delete_managed_bot(
     return {'status': 'deleted'}
 
 
-@router_internal.get('', response_model=ManagedBotInternalListResponse, dependencies=[Depends(_require_runtime_token)])
+@router_internal.get(
+    '', response_model=ManagedBotInternalListResponse, dependencies=[Depends(require_service_caller('runtime'))]
+)
 def internal_managed_bots(response: Response, db: Session = Depends(get_db)) -> ManagedBotInternalListResponse:
     response.headers['Cache-Control'] = 'no-store'
     rows = db.scalars(select(ManagedBot).where(ManagedBot.enabled.is_(True)).order_by(ManagedBot.id)).all()
@@ -671,7 +667,8 @@ def internal_managed_bots(response: Response, db: Session = Depends(get_db)) -> 
             streaming=row.streaming,
             auth_token=auth_token,
             timeout_seconds=row.timeout_seconds,
-            teams=sorted(grant.team.name for grant in row.grants if grant.team is not None),
+            # Team ids, never names.
+            teams=sorted(grant.team_id for grant in row.grants if grant.team_id is not None),
             users=sorted(grant.user_id for grant in row.grants if grant.user_id is not None),
             public=row.public,
             collections=list(row.collections or []),

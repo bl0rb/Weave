@@ -1,14 +1,12 @@
 import enum
+import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from app.models.models import UserRole
-
-
-class SetupStatusResponse(BaseModel):
-    needs_setup: bool
+from app.schemas.jobs import MAX_LIST_ITEMS
 
 
 class SetupRequest(BaseModel):
@@ -18,8 +16,10 @@ class SetupRequest(BaseModel):
 
 
 class LoginRequest(BaseModel):
-    identifier: str = Field(min_length=1)
-    password: str = Field(min_length=1)
+    # Reachable without a session: bounded like any other request text
+    # (320 = the longest valid e-mail address).
+    identifier: str = Field(min_length=1, max_length=320)
+    password: str = Field(min_length=1, max_length=1024)
 
 
 class UserResponse(BaseModel):
@@ -39,6 +39,9 @@ class UserResponse(BaseModel):
     # Set only on GET/PATCH /auth/me: false for a non-admin without any
     # explicit knowledge-space grant, who is turned away from the portal.
     knowledge_access: bool | None = None
+    # Set only on GET/PATCH /auth/me: whether the account has a local
+    # password, so the backup UI asks for it as step-up.
+    has_password: bool | None = None
 
     model_config = {'from_attributes': True}
 
@@ -73,8 +76,8 @@ class AdminUserCreateRequest(BaseModel):
     password: str | None = Field(default=None, min_length=8, max_length=200)
     role: UserRole = UserRole.USER
     team_id: str | None = None
-    team_ids: list[str] | None = None
-    team_roles: dict[str, str] | None = None
+    team_ids: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    team_roles: dict[str, str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     is_active: bool = True
 
 
@@ -83,8 +86,8 @@ class AdminUserUpdateRequest(BaseModel):
     password: str | None = Field(default=None, min_length=8, max_length=200)
     role: UserRole | None = None
     team_id: str | None = None
-    team_ids: list[str] | None = None
-    team_roles: dict[str, str] | None = None
+    team_ids: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    team_roles: dict[str, str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     # team_id=None is ambiguous ("unchanged" vs "clear it"); this makes
     # clearing explicit.
     clear_team: bool = False
@@ -153,6 +156,12 @@ class TeamUsageResponse(BaseModel):
 
 # --- Admin: OIDC providers ----------------------------------------------------
 
+# The admin form's own `pattern` (providers-tab.tsx): the slug becomes a
+# URL path segment (/auth/oidc/<slug>/...), so no '/', '?' or '#'. Enforced
+# only on creation; existing providers keep their slug.
+_PROVIDER_SLUG_RE = re.compile(r'^[a-z0-9-]+$')
+
+
 class ProviderCreateRequest(BaseModel):
     slug: str = Field(min_length=1, max_length=64)
     display_name: str = Field(min_length=1, max_length=255)
@@ -172,6 +181,15 @@ class ProviderCreateRequest(BaseModel):
     # See AuthProvider.access_group; empty = everyone may log in.
     access_group: str | None = Field(default=None, max_length=255)
     access_denied_message: str | None = Field(default=None, max_length=2000)
+
+    @field_validator('slug')
+    @classmethod
+    def _slug_is_url_safe(cls, value: str) -> str:
+        # Same normalization as create_provider, which stores it lowercased.
+        slug = value.strip().lower()
+        if not _PROVIDER_SLUG_RE.fullmatch(slug):
+            raise ValueError('slug may only contain lowercase letters, digits and hyphens')
+        return slug
 
 
 class ProviderUpdateRequest(BaseModel):
@@ -349,6 +367,8 @@ class ApiTokenListResponse(BaseModel):
 
 class HandoffExchangeRequest(BaseModel):
     code: str = Field(min_length=1, max_length=512)
+    # The `handoff_state` the caller's own login started with.
+    state: str = Field(min_length=1, max_length=256)
 
 
 class HandoffExchangeResponse(BaseModel):
@@ -359,10 +379,10 @@ class HandoffExchangeResponse(BaseModel):
     both of which an admin can change here without meaning to hand the
     account to somebody else.
 
-    `team` is the team's NAME, not its id: that is the exact string a
-    collection's `read_teams` entry is matched against (see
-    contracts/chunk-store.md), so passing anything else would silently
-    grant nothing.
+    `team` (the primary team) and `teams` (every membership) are team IDS,
+    never names: a collection's `read_teams`, a bot's
+    `permissions.teams` and a document's `team` all carry the same stable
+    id, so a renamed team keeps and a recreated namesake never gains access.
     """
 
     subject: str

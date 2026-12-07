@@ -1,6 +1,6 @@
 # Vertrag: n8n als Bot-Provider
 
-**Vertrag-Version:** 2
+**Vertrag-Version:** 3
 **Status:** angenommen (Weave-Runtime und Weave-Tools sind in diesem Monorepo implementiert; konkrete n8n-Flows werden vom jeweiligen Betreiber in n8n gepflegt)
 **Anbieter (Owner):** Weave-Runtime — ruft den Webhook auf (`backend/app/services/n8n_client.py`), entscheidet WELCHE Chat-Turns dorthin gehen (`backend/app/services/chat.py`s `_run_n8n_turn`), und stellt das Delegations-Token aus (`backend/app/services/delegation.py`).
 **Konsument (Caller dieses Vertrags, in der Gegenrichtung Anbieter der Token-Pruefung):** ein n8n-Agentenflow, adressiert ueber `bot.n8n.webhook_url` (`backend/app/schemas/bot.py`s `N8nConfig`; der Bot kann aus einer lokalen YAML-Datei oder aus der zentralen Ingest-Administration stammen) — und, sobald jener Flow das Delegations-Token gegen Weave-Tools einloest, Weave-Tools selbst als Token-Verifizierer.
@@ -9,9 +9,14 @@
 
 Ein Bot kann `model.provider: n8n` setzen, um seinen kompletten Chat-Turn an einen n8n-Agentenflow zu delegieren, statt ihn an ein direktes LLM zu schicken. Der n8n-Flow bekommt dabei — verpackt in ein kurzlebiges, signiertes **Delegations-Token** — GENAU den Lese-Umfang (Collections), den der gerade anfragende Mensch ohnehin schon hat, nie mehr. Damit kann der Flow selbststaendig gegen Weave-Tools (MCP oder REST) suchen und Aktionen ausfuehren, ohne dass Weave-Runtime selbst etwas ueber DIESE Suche/Aktion wissen muss — Weave-Runtime sieht am Ende nur `{answer, sources?}` zurueck.
 
-Zwei getrennte kryptographische Pruefungen stecken in diesem Vertrag, mit unterschiedlichem Zweck — beide nutzen `WEAVE_DELEGATION_SECRET`, aber fuer verschiedene Dinge:
+Zwei getrennte kryptographische Pruefungen stecken in diesem Vertrag, mit unterschiedlichem Zweck und **getrennten Schluesseln** (ab v3):
 
-1. **Anfrage-Signatur** (`X-Weave-Signature`-Header): beweist n8n, dass DIESER Webhook-Aufruf tatsaechlich von Weave-Runtime kommt, nicht von irgendwem, der nur die `webhook_url` kennt.
+- `WEAVE_N8N_WEBHOOK_SECRET` — haben Weave-Runtime und die n8n-Flows; signiert nur die Anfrage (1).
+- `WEAVE_DELEGATION_SECRET` — haben **ausschliesslich** Weave-Runtime und Weave-Tools; signiert nur das Delegations-Token (2). Er darf NIE in n8n, in einem Task-Runner oder in einem Flow hinterlegt werden: wer ihn kennt, kann sich Tokens mit beliebigen Teams und Laufzeiten ausstellen. n8n reicht das Token nur unveraendert weiter und muss es nie pruefen.
+
+Weave-Runtime verweigert das Signieren, wenn `WEAVE_N8N_WEBHOOK_SECRET` leer oder identisch mit `WEAVE_DELEGATION_SECRET` ist (kein Aufruf, kein Fallback).
+
+1. **Anfrage-Signatur** (`X-Weave-Signature: v3=…` samt Zeitstempel, Event-ID und Bot-ID): beweist n8n, dass DIESER Webhook-Aufruf frisch, einmalig und fuer diesen Bot von Weave-Runtime kommt, nicht von irgendwem, der nur die `webhook_url` kennt oder einen frueheren Aufruf mitgeschnitten hat.
 2. **Delegations-Token** (`delegation_token`-Feld im Body): beweist Weave-Tools, WELCHEN Lese-Umfang der Aufrufer (der n8n-Flow, im Auftrag des urspruenglichen Menschen) fuer DIESEN einen Turn tatsaechlich hat.
 
 ## Grundregel Rechte (gilt fuer jede Stufe dieser Kette)
@@ -38,7 +43,11 @@ Der Intent-Router (`backend/app/services/router.py`) läuft für einen n8n-Bot *
 | Header | Wert |
 |---|---|
 | `Content-Type` | `application/json` |
-| `X-Weave-Signature` | Hex-kodiertes HMAC-SHA256 ueber die ROHEN Body-Bytes, Schluessel `WEAVE_DELEGATION_SECRET` — siehe "Signatur-Pruefung" unten. |
+| `X-Weave-Timestamp` | Unix-Sekunden beim Signieren. |
+| `X-Weave-Event-Id` | 32 Hex-Zeichen (Kleinbuchstaben), zufaellig, neu fuer jeden Aufruf. Runtime sendet jeden Aufruf genau einmal (keine Wiederholung), eine bekannte Event-ID ist also immer ein Replay. |
+| `X-Weave-Bot-Id` | `BotConfig.id`, gleich `bot_id` im Body. |
+| `X-Weave-Signature` | `v3=` + hex(HMAC-SHA256(`WEAVE_N8N_WEBHOOK_SECRET`, `"v3\n" + Timestamp + "\n" + Event-ID + "\n" + Bot-ID + "\n" + <rohe Body-Bytes>`)) — siehe "Signatur-Pruefung" unten. Es gibt keine andere Version. |
+| `Authorization` | Optional: `Bearer <bot.n8n.auth_token>`, nur wenn am Bot ein `n8n.auth_token` hinterlegt ist (zweiter Faktor fuer n8n-Installationen, die ihren Webhook per Bearer-Token schuetzen; gilt fuer blockierende und gestreamte Aufrufe). Das Token ist ein Geheimnis des einzelnen Bots, wird von der Steuerungsebene verschluesselt gespeichert und nur an Runtime ausgeliefert; es ersetzt NICHT die Pruefung von `X-Weave-Signature`. Nicht zu verwechseln mit dem `delegation_token` im Body. |
 
 **Body** (`backend/app/services/n8n_client.py`s `run_flow`, kanonisch mit `sort_keys=True, separators=(',',':')` serialisiert — die exakten Bytes, ueber die die Signatur oben berechnet wird):
 
@@ -46,7 +55,7 @@ Der Intent-Router (`backend/app/services/router.py`) läuft für einen n8n-Bot *
 |---|---|---|
 | `message` | `string` | Die aktuelle Nutzer-Nachricht (`ChatRequest.message`, unveraendert). |
 | `history` | `list[{role, content}]` | Bisheriger Verlauf, aelteste zuerst, OHNE `message` selbst — identisch zu `ChatRequest.history` (`backend/app/schemas/chat.py`), nur zu Klartext-Dicts entpackt. |
-| `user` | `{id, username, team, teams}` | Propagierte Identitaet. `teams` ist die vollstaendige Mitgliederliste; `team` bleibt das primaere Team zur Abwaertskompatibilitaet. |
+| `user` | `{id, username, team, teams}` | Propagierte Identitaet. `teams` ist die vollstaendige Mitgliederliste; `team` bleibt das primaere Team zur Abwaertskompatibilitaet. Beide tragen Weave-Ingest-Team-IDs (`teams.id`), keine Teamnamen. |
 | `bot_id` | `string` | `BotConfig.id` — der n8n-Flow kann darueber (falls ein Flow mehrere Bots bedient) sein eigenes Prompting/Verhalten adressieren; der Bot-eigene `system_prompt` wird NICHT separat mitgeschickt (siehe "Warum kein `system_prompt`-Feld" unten). |
 | `allowed_collections` | `list[string]` | Der von `resolve_collection_scope` aufgeloeste Scope, UNVERAENDERT — kann den Sentinel `"__none__"` enthalten (Altbestand, siehe `contracts/internal-chat.md`). Eine bequeme, unsignierte Kopie desselben Scopes, der auch im `delegation_token` signiert steckt — siehe "Grundregel Rechte" oben: ein Flow, der SICH SELBST auf dieses Feld statt auf die Token-Pruefung verlaesst, verlaesst sich auf unsignierte Daten. |
 | `delegation_token` | `string` | Frisch fuer GENAU diesen Aufruf ausgestellt (siehe "Delegations-Token" unten) — niemals wiederverwendet, niemals gecacht. |
@@ -68,32 +77,41 @@ token = b64url(json(payload)) + "." + b64url(hmac_sha256(secret, b64url(json(pay
 
 | Feld | Typ | Bedeutung |
 |---|---|---|
-| `v` | `int` | Token-Format-Version, aktuell immer `1`. |
+| `v` | `int` | Token-Format-Version, immer `2` (ab Vertrag v3). |
+| `typ` | `string` | Immer `"delegation"`. |
+| `iss` | `string` | Immer `"weave-runtime"`. |
+| `aud` | `string` | Immer `"weave-tools"`. |
 | `sub` | `string` | `user.id`, oder `""` wenn nicht propagiert. |
 | `username` | `string` | `user.username`, faellt auf `user.id` zurueck, dann auf `""` — nie `null` (anders als `team`/`bot`). |
-| `team` | `string \| null` | `user.team`, unveraendert. |
-| `teams` | `list[string]` | Vollstaendige verifizierte Mitgliedschaften. Eine leere Liste erteilt keine Teamrechte; niemals auf `team` zurueckfallen, wenn `teams` vorhanden ist. |
+| `team` | `string \| null` | `user.team`, unveraendert — eine Weave-Ingest-Team-ID, kein Name. |
+| `teams` | `list[string]` | Vollstaendige verifizierte Mitgliedschaften als Weave-Ingest-Team-IDs. Eine leere Liste erteilt keine Teamrechte; niemals auf `team` zurueckfallen, wenn `teams` vorhanden ist. |
+| `subject` | `string \| null` | Weave-Ingest-ID fuer die erneute Pruefung von Personenfreigaben. |
 | `collections` | `list[string]` | Der von `resolve_collection_scope` aufgeloeste Scope — kann `"__none__"` (Altbestand-Sentinel) enthalten. **Das ist der eigentliche Umfang, den dieses Token gewaehrt.** |
 | `bot` | `string \| null` | `BotConfig.id` — bei jedem heutigen Aufrufer (`_run_n8n_turn`) immer gesetzt. |
 | `iat` | `int` | Ausstellungszeitpunkt, Unix-Sekunden. |
-| `exp` | `int` | `iat + DELEGATION_TOKEN_TTL_SECONDS` (Default 300). |
+| `exp` | `int` | Hoechstens `iat + DELEGATION_TOKEN_TTL_SECONDS` (Default 300, erlaubt 1–300, bei Runtime und Tools gleich); ein blockierender Aufruf kuerzt auf `timeout_seconds + 10`. |
 
 **Ausstellung (Weave-Runtime, `mint_delegation_token`):** `WEAVE_DELEGATION_SECRET` nicht konfiguriert → **harter Fehler** (`DelegationConfigError`), kein unsigniertes Token, kein Fallback. `collections` kommt unveraendert von `resolve_collection_scope` — diese Funktion selbst trifft KEINE eigene Zugriffsentscheidung, sie signiert nur, was ihr Aufrufer bereits aufgeloest hat (siehe `contracts/internal-chat.md`s Collections-Abschnitt fuer die volle `resolve_collection_scope`-Logik, hier unveraendert wiederverwendet).
 
 **Pruefung (Weave-Tools, der Verifizierer in `services/tools`):**
 
 1. Signatur pruefen mit `hmac.compare_digest` (konstante Zeit) — Schluessel: dasselbe `WEAVE_DELEGATION_SECRET`.
-2. `payload.v == 1`.
-3. `payload.exp > jetzt` — KEIN Toleranzfenster groesser als 60 Sekunden.
+2. Genau die Felder der Tabelle oben, keines fehlt, keines mehr; Typen wie angegeben. `v == 2`, `typ == "delegation"`, `iss == "weave-runtime"`, `aud == "weave-tools"`.
+3. `iat` und `exp` ganze Zahlen; `iat <= jetzt + 60`, `exp > jetzt` (ohne Toleranz), `0 < exp - iat <= DELEGATION_TOKEN_TTL_SECONDS`.
 4. Bei IRGENDEINEM Fehler in 1-3: EIN generischer Fehler zurueckgeben. Niemals unterscheiden, WORAN es lag (falsche Signatur vs. abgelaufen vs. falsche Version) — das wuerde einem Angreifer verraten, welcher Teil eines gefaelschten/manipulierten Tokens als naechstes zu reparieren waere.
-5. Der derart verifizierte `payload.collections` (plus `payload.team`, falls fuer eine feinere Pruefung noetig) ist der GESAMTE erlaubte Umfang fuer diesen Aufruf — jede Collection, die ein MCP-Tool-Argument oder ein REST-Body-Feld zusaetzlich nennt, ist wie in der Grundregel oben nur eine Einschraenkung DAVON, nie eine Erweiterung.
+5. Der derart verifizierte `payload.collections` (plus `payload.team`, falls fuer eine feinere Pruefung noetig) ist der GESAMTE erlaubte Umfang fuer diesen Aufruf, vor der Suche noch durch den Live-Abgleich der Collections eingeschraenkt (siehe unten) — jede Collection, die ein MCP-Tool-Argument oder ein REST-Body-Feld zusaetzlich nennt, ist wie in der Grundregel oben nur eine Einschraenkung DAVON, nie eine Erweiterung.
 
 **Geheimhaltung:** das Token ist ein Bearer-Geheimnis, exakt wie `RUNTIME_API_TOKEN`/`RETRIEVAL_API_TOKEN`. NIE in Logs, NIE in einer Fehlermeldung, NIE in einer Trace-Ausgabe — weder auf Weave-Runtime- noch auf n8n-/Weave-Tools-Seite. `backend/app/services/n8n_client.py` und `backend/app/services/delegation.py` halten sich beide explizit daran (siehe deren eigene Docstrings); ein n8n-Flow, der das Token in seinem eigenen Execution-Log mitschreibt (n8n tut das standardmaessig fuer JEDEN Node-Input/Output!), verletzt diesen Vertrag — ein produktiver Flow MUSS das Token-Feld vor dem Logging redigieren oder n8ns "Save Manual Executions"/Log-Level entsprechend einschraenken.
 
-Teamlisten werden vor Verwendung typgeprüft. Neue Tokens enthalten `teams`;
-alte Tokens ohne dieses Feld verwenden weiterhin das Einzelteam `team`.
-Bestehende Delegationstokens sind ein Snapshot der Rechte bis `exp`, keine
-Live-Abfrage der Mitgliedschaften. Der Standard-TTL beträgt 300 Sekunden.
+Teamlisten werden vor Verwendung typgeprüft; `teams` ist Pflicht, es gibt
+keinen Rückfall auf das Einzelteam `team`. Teammitgliedschaften (`teams`) und Personen-ID (`subject`) sind ein
+Snapshot bis `exp`, keine Live-Abfrage der Mitgliedschaften. Die Collections dagegen gleicht Weave-Tools bei jedem
+Aufruf live ab (`services/tools/app/services/scope.py`, `_currently_delegated_collections`): `payload.collections` wird
+auf die Collections eingeschraenkt, die diese `teams` und dieses `subject` laut Weave-Retrievals Registry
+(`GET /api/v1/collections`, einschliesslich „Nur im Chat"-Bereichen) in diesem Moment noch lesen duerfen. Ein danach
+entzogener Wissensbereich wirkt damit beim naechsten Tool-Aufruf, nicht erst nach Ablauf; erweitern kann der Abgleich
+den Umfang nie. Ist Weave-Retrieval nicht erreichbar, scheitert der Aufruf mit dem generischen Fehler (fail closed).
+Der Standard-TTL beträgt 300 Sekunden.
 
 ## Wie der n8n-Flow Weave-Tools damit aufruft (REST vs. MCP)
 
@@ -114,12 +132,17 @@ Ist `TOOLS_API_TOKEN` bei Weave-Tools selbst nicht konfiguriert: `503` (`service
 
 ## Signatur-Pruefung (n8n prueft Weave-Runtime)
 
-Beim EMPFANG des Webhook-Aufrufs prueft der n8n-Flow selbst (typischerweise als erster Schritt, vor jeder weiteren Verarbeitung):
+Beim EMPFANG des Webhook-Aufrufs prueft der n8n-Flow selbst, in dieser Reihenfolge und vor JEDEM anderen Schritt (Weave-Tools-Aufruf, LLM-Aufruf, Ticket, Nachricht — alles, was kostet oder Zustand aendert). Jede Ablehnung beendet den Lauf mit einer Fehlerantwort (z. B. HTTP 401 bzw. 409); es gibt keine zweite Signaturversion und keinen Rueckfall:
 
-1. Rohen Request-Body als Bytes lesen (nicht erst JSON-parsen und neu serialisieren — das koennte eine andere Byte-Reihenfolge erzeugen und die Signatur faelschlich als ungueltig erscheinen lassen).
-2. `hmac_sha256(WEAVE_DELEGATION_SECRET, <rohe Body-Bytes>)` berechnen, hex-kodieren.
-3. Mit dem `X-Weave-Signature`-Header vergleichen — konstante Zeit (`hmac.compare_digest`-Aequivalent in der jeweiligen n8n-Node-Umgebung, z. B. ueber eine Function-Node mit Node.js' `crypto.timingSafeEqual`).
-4. Bei Nichtuebereinstimmung: Aufruf ablehnen (z. B. HTTP 401 als Webhook-Antwort), NIE weiterverarbeiten.
+1. `X-Weave-Signature` hat die Form `v3=<64 Hex-Zeichen>`, `X-Weave-Timestamp` ist eine ganze Zahl, `X-Weave-Event-Id` hat 32 Hex-Zeichen, `X-Weave-Bot-Id` ist genau die Bot-ID, fuer die dieser Flow gebaut ist. Sonst ablehnen.
+2. `|jetzt - Timestamp| <= 60` Sekunden, sonst ablehnen.
+3. Rohen Request-Body als Bytes lesen (nicht erst JSON-parsen und neu serialisieren), `"v3\n" + Timestamp + "\n" + Event-ID + "\n" + Bot-ID + "\n"` davorsetzen, HMAC-SHA256 mit `WEAVE_N8N_WEBHOOK_SECRET`, `v3=` + Hex mit dem Header in konstanter Zeit vergleichen (z. B. Node.js' `crypto.timingSafeEqual`). Sonst ablehnen.
+4. `bot_id` im Body gleich `X-Weave-Bot-Id`, sonst ablehnen.
+5. **Event-ID atomar reservieren** in einem Speicher, den ALLE n8n-Instanzen, Worker und Webhook-Prozesse dieses Flows teilen, fuer mindestens 300 Sekunden (deckt das Fenster von ±60 s samt Uhrabweichung zwischen den Workern ab). Nur der erste Aufruf mit dieser Event-ID darf weiterlaufen; jeder weitere wird abgelehnt. Geeignet: Redis `INCR` (genau ein Aufrufer erhaelt `1`) mit Ablaufzeit oder `SET NX EX`, ein Unique-Insert in PostgreSQL. Nicht geeignet: Speicher im Prozess, n8n-"Static Data", alles, was nicht atomar ueber alle Worker gilt.
+   Der Referenzknoten setzt nach jedem `INCR` die Ablaufzeit mit einem separaten `EXPIRE` auf 300 Sekunden. Ein Duplikat verlaengert die Sperre. Die Eintraege muessen ueber das gesamte Fenster erhalten bleiben, auch bei Speicherknappheit und Failover. Nach der Reservierung die Gueltigkeitsfrist erneut pruefen, bevor Nutzdaten weiterverarbeitet werden.
+6. Ist der Speicher nicht erreichbar oder antwortet er fehlerhaft: ablehnen (fail closed), nie ohne Reservierung weiterlaufen.
+
+**Was Weave garantiert, was die n8n-Installation garantieren muss.** Weave-Runtime garantiert: jeder Aufruf traegt einen frischen Zeitstempel, eine neue, zufaellige Event-ID und die Bot-ID, alles zusammen mit dem Body signiert; ohne gueltige, getrennte Schluessel wird nichts gesendet; jeder Aufruf geht genau einmal raus. Den Replay-Schutz selbst — Zeitfenster, Bot-Bindung und die atomare Event-ID-Pruefung — leistet ausschliesslich der n8n-Flow; Weave kann ihn weder erzwingen noch beobachten. Verbindlich fuer jede n8n-Installation: Schritte 1–6 oben in jedem Flow, ein von allen Workern geteilter atomarer Speicher (Queue-Mode-Redis genuegt), per NTP synchronisierte Uhren bei Weave-Runtime, n8n und allen Workern. Ein Flow ohne diese Pruefung darf nicht aktiviert werden. Der Referenzflow `docs/integrations/n8n-rag-openai.workflow.json` setzt die Schritte 1–6 um (Code-Node "Signatur prüfen", Redis-Node "Event-ID einmalig reservieren" mit `INCR` und 300 s Ablaufzeit, danach "Event-ID neu?").
 
 ## Response: n8n-Webhook → Weave-Runtime
 
@@ -160,7 +183,7 @@ Ein n8n-Flow, der eine Collection ausserhalb seines eigenen, durch das Token bel
 
 ### Request-Erweiterung (additiv, `bot.n8n.streaming: true`)
 
-`run_flow_stream` sendet denselben Body wie `run_flow` (Abschnitt "Request" oben) mit EINEM zusaetzlichen Feld `"stream": true` — die Signatur wird wie gewohnt ueber die resultierenden kanonischen Bytes berechnet, es gibt keinen separaten Signierweg. Zusaetzlich setzt `run_flow_stream` einen erweiterten `Accept`-Header: `text/event-stream, application/json-lines, application/x-ndjson, application/json` — n8n (bzw. der jeweilige Trigger-Node) waehlt daraus sein bevorzugtes Antwortformat; Weave-Runtime erkennt das tatsaechlich gelieferte Format am `Content-Type` der Antwort (siehe unten), nicht an dem, was es angefragt hat.
+`run_flow_stream` sendet denselben Body wie `run_flow` (Abschnitt "Request" oben) mit EINEM zusaetzlichen Feld `"stream": true` — Signatur und die drei v3-Header werden wie gewohnt ueber die resultierenden kanonischen Bytes berechnet, es gibt keinen separaten Signierweg. Zusaetzlich setzt `run_flow_stream` einen erweiterten `Accept`-Header: `text/event-stream, application/json-lines, application/x-ndjson, application/json` — n8n (bzw. der jeweilige Trigger-Node) waehlt daraus sein bevorzugtes Antwortformat; Weave-Runtime erkennt das tatsaechlich gelieferte Format am `Content-Type` der Antwort (siehe unten), nicht an dem, was es angefragt hat.
 
 ### Response-Formate (unterschieden nach `Content-Type`)
 
@@ -191,13 +214,13 @@ Nicht-2xx-Antworten und Transportfehler (Verbindungsabbruch, DNS, TLS) werden be
 
 ## Beispiel-Ablauf
 
-1. Ein Mitarbeiter im Team `legal` fragt den Bot `legal-agent` (`model.provider: n8n`): *"Welche Vertraege laufen naechsten Monat aus, und lege dafuer ein Erinnerungs-Ticket an."*
-2. Weave-API loest Identitaet/Team auf (`{id: "u-42", username: "j.schmidt", team: "legal"}`) und ruft `POST /internal/chat` (oder `/stream`) bei Weave-Runtime auf.
-3. Weave-Runtime: `load_bot("legal-agent")` → Permissions-Check (`legal` ist erlaubt) → Router klassifiziert `complex` (Suche UND Aktion in einer Nachricht) → `bot.model.provider == 'n8n'` → `_run_n8n_turn`.
-4. `_run_n8n_turn` ruft `resolve_collection_scope(bot, user)` auf — exakt wie ein retrieval-gestuetzter Bot es taete — und erhaelt z. B. `["vertraege", "__none__"]` (das Team `legal` darf `vertraege` lesen, plus Altbestand).
-5. `mint_delegation_token(user, ["vertraege", "__none__"], "legal-agent")` signiert genau diesen Scope, mit `sub="u-42", username="j.schmidt", team="legal"`, `exp` 300 Sekunden in der Zukunft.
-6. Weave-Runtime POSTet an `bot.n8n.webhook_url` mit dem oben spezifizierten Body + `X-Weave-Signature`.
-7. Der n8n-Flow: prueft die Signatur (Abschnitt "Signatur-Pruefung" oben) → extrahiert `delegation_token`/`tools_base_url` → ruft Weave-Tools' Such-Tool auf (MCP: nur `Authorization: Bearer <delegation_token>`; REST: ZUSAETZLICH `X-Tools-Service-Token` aus den eigenen n8n-Zugangsdaten, siehe "Wie der n8n-Flow Weave-Tools damit aufruft" oben), mit einem Suchbegriff wie "Vertraege Laufzeit naechster Monat" und optional `collection: "vertraege"` als zusaetzlichem FILTER (siehe Grundregel Rechte: das grenzt nur innerhalb des Tokens ein, es erweitert nichts).
+1. Ein Mitarbeiter im Team „Legal“ (Weave-Ingest-Team-ID `9b2d6c1e-4f7a-4c33-9e21-0a5b7d8c1f42`, unten gekuerzt `9b2d…`; Teams werden ueberall per ID referenziert) fragt den Bot `legal-agent` (`model.provider: n8n`): *"Welche Vertraege laufen naechsten Monat aus, und lege dafuer ein Erinnerungs-Ticket an."*
+2. Weave-API loest Identitaet/Team auf (`{id: "u-42", username: "j.schmidt", team: "9b2d…", teams: ["9b2d…"]}`) und ruft `POST /internal/chat` (oder `/stream`) bei Weave-Runtime auf.
+3. Weave-Runtime: `load_bot("legal-agent")` → Permissions-Check (`9b2d…` steht in `permissions.teams`) → Router klassifiziert `complex` (Suche UND Aktion in einer Nachricht) → `bot.model.provider == 'n8n'` → `_run_n8n_turn`.
+4. `_run_n8n_turn` ruft `resolve_collection_scope(bot, user)` auf — exakt wie ein retrieval-gestuetzter Bot es taete — und erhaelt z. B. `["vertraege", "__none__"]` (die Team-ID `9b2d…` steht in `read_teams` von `vertraege`, plus Altbestand).
+5. `mint_delegation_token(user, ["vertraege", "__none__"], "legal-agent")` signiert genau diesen Scope, mit `sub="u-42", username="j.schmidt", team="9b2d…", teams=["9b2d…"]`, `exp` 300 Sekunden in der Zukunft.
+6. Weave-Runtime POSTet an `bot.n8n.webhook_url` mit dem oben spezifizierten Body und den v3-Headern.
+7. Der n8n-Flow: prueft Signatur, Zeitfenster, Bot-ID und reserviert die Event-ID (Abschnitt "Signatur-Pruefung" oben) → extrahiert `delegation_token`/`tools_base_url` → ruft Weave-Tools' Such-Tool auf (MCP: nur `Authorization: Bearer <delegation_token>`; REST: ZUSAETZLICH `X-Tools-Service-Token` aus den eigenen n8n-Zugangsdaten, siehe "Wie der n8n-Flow Weave-Tools damit aufruft" oben), mit einem Suchbegriff wie "Vertraege Laufzeit naechster Monat" und optional `collection: "vertraege"` als zusaetzlichem FILTER (siehe Grundregel Rechte: das grenzt nur innerhalb des Tokens ein, es erweitert nichts).
 8. Weave-Tools verifiziert das Token (Abschnitt "Delegations-Token" oben) und fuehrt die Suche NUR innerhalb `["vertraege", "__none__"]` aus — eine vom Flow (oder einem darin laufenden LLM) versehentlich oder absichtlich angefragte andere Collection liefert ein leeres Ergebnis, keinen Fehler, keinen Hinweis auf deren Existenz.
 9. Der n8n-Flow erhaelt die Treffer, ruft anschliessend ein zweites Tool auf, um das Erinnerungs-Ticket anzulegen (ausserhalb des Collections-Umfangs, aber innerhalb dessen, wofuer dieser Flow ueberhaupt gebaut wurde), und formuliert eine Antwort.
 10. Der Flow antwortet `200 OK` mit `{"answer": "Die folgenden drei Vertraege laufen im naechsten Monat aus: ... Ich habe dafuer Ticket LEGAL-482 angelegt.", "sources": [{"document_id": "doc-17", "chunk_id": 3, "source": "sharepoint", "score": 0.91}, ...]}`.
@@ -209,6 +232,8 @@ Dieselbe Disziplin wie `contracts/internal-chat.md`: additiv (ein neues optional
 
 ## Änderungsprotokoll
 
+- **v3, Werte-Umstellung (2026-12-07, harter Schnitt):** `user.team`/`teams` im Webhook-Body und `team`/`teams` im Delegations-Token tragen die stabile Weave-Ingest-Team-ID (`teams.id`) statt des Teamnamens. Kein neues Feld, keine Formatversion. Ein Flow, der Teamnamen vergleicht, muss auf IDs umgestellt werden (IDs: Weave-Ingest `GET /api/v1/directory/teams`). Bestehende Delegationstokens laufen nach hoechstens `DELEGATION_TOKEN_TTL_SECONDS` ab.
+- **v3 (Schluesseltrennung, harter Schnitt ohne Legacy-Modus; Ausrollen nur nach `docs/betrieb.md` 9.0 und den Live-Abnahmen):** breaking. **Teil 1 (umgesetzt):** getrennte Schluessel — `X-Weave-Signature` mit `WEAVE_N8N_WEBHOOK_SECRET`, Delegations-Token weiter mit `WEAVE_DELEGATION_SECRET` (neuer Wert, nur Runtime und Tools); beide Schluessel beim Upgrade von Hand neu erzeugt und ersetzt (harter Schnitt, `docs/betrieb.md` 9.0); n8n-Flows muessen den neuen Webhook-Schluessel verwenden und `WEAVE_DELEGATION_SECRET` entfernen. **Teil 2 (umgesetzt):** Replay-Schutz — `X-Weave-Signature: v3=…` ueber Version, Zeitstempel, Event-ID, Bot-ID und rohen Body, Fenster ±60 s, verpflichtende atomare Event-ID-Reservierung in einem von allen n8n-Workern geteilten Speicher (Referenzflow mit Redis `INCR`); ersetzt die Signatur ueber den reinen Body vollstaendig, sie wird nirgends mehr angenommen. Token-Haertung — Format `v: 2` mit Pflichtfeldern `typ`/`iss`/`aud`/`iat`, exakter Feldsatz, `exp - iat <= DELEGATION_TOKEN_TTL_SECONDS` (1–300 s, Runtime und Tools gleich), `iat` hoechstens 60 s in der Zukunft; Token `v: 1` und Tokens ohne `teams` werden abgelehnt.
 - **v2 (2026-09-18):** n8n-eigenes inkrementelles Antworten (`bot.n8n.streaming: true`, `run_flow_stream`) — additiv im Request (`stream: true`-Feld, erweiterter `Accept`-Header), aber ein neues Antwortformat auf der n8n-Seite (SSE, JSON-Lines/NDJSON, oder weiterhin `application/json`), deshalb Versionserhoehung statt rein additiver Aenderung. Abschnitt "Streaming" komplett neu gefasst: die drei Content-Type-Faelle, Pufferung fuer `require_sources`-Bots, Leerlauf- statt Gesamt-Timeout-Semantik, Fehlerabbildung auf ein terminales `error`-Frame statt eines Vor-Stream-HTTP-Fehlers. Siehe `contracts/internal-chat.md` fuer die Keepalive-Kommentarzeilen, die waehrend eines laufenden n8n-Aufrufs die SSE-Verbindung offen halten.
 - **v1 (2026-08-31):** Initialer Vertrag — n8n als Bot-Provider, Delegations-Token-Ausstellung (`backend/app/services/delegation.py`), Anfrage-Signatur und Webhook-Aufruf (`backend/app/services/n8n_client.py`), Routing-Entscheidung und Guard-Integration (`backend/app/services/chat.py`s `_run_n8n_turn`), SSRF-Allowlist fuer `webhook_url` (`backend/app/services/botconfig.py`). Die Weave-Tools-seitige Token-Pruefung ist in `services/tools` implementiert; nur der konkrete n8n-Flow liegt außerhalb von Weave.
 - **v1, Haertung (2026-08-31, Sicherheits-Review):** additiv, keine Versionserhoehung. (1) `sources[].collection` neu dokumentiert; Weave-Runtime prueft jede von n8n gemeldete Quelle nach dem Aufruf gegen den im Delegations-Token signierten Umfang und verwirft, was nicht passt (`_filter_n8n_sources_by_scope`, Abschnitt "Quellen sind eine Behauptung, keine Berechtigung") — `trace.n8n.dropped_sources` zaehlt mit. (2) Abschnitt "Wie der n8n-Flow Weave-Tools damit aufruft" ergaenzt: Weave-Tools' REST-Oberflaeche verlangt zusaetzlich zum `Authorization`-Delegations-Token einen `X-Tools-Service-Token`-Header (eigene n8n-Zugangsdaten, NIE von Weave-Runtime mitgeschickt); der MCP-Weg braucht diesen zweiten Header nicht. (3) `_validate_n8n_webhook_allowlist` (`backend/app/services/botconfig.py`) vergleicht `N8N_ALLOWED_BASE_URLS`-Eintraege jetzt scheme/host/port-EXAKT (`urllib.parse`) statt per rohem String-Praefix — schliesst Bypass-Varianten ueber angehaengte Domains/Ports oder `userinfo@`-Host-Smuggling.

@@ -1,8 +1,9 @@
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore', hide_input_in_errors=True)
 
     app_name: str = 'Weave Runtime'
 
@@ -15,11 +16,16 @@ class Settings(BaseSettings):
     # silently accepting an empty bearer token as a match (see auth.py's
     # docstring) -- a real deployment MUST set this.
     runtime_api_token: str = ''
+    # Weave-Ingest's own token: accepted on GET /internal/bot-configs
+    # only (app/core/auth.py `require_ingest_token`), where
+    # runtime_api_token above is refused.
+    ingest_runtime_token: str = ''
 
     # --- Outgoing call to Weave-Retrieval (see app/services -- filled in a
     # later stage, when the chat pipeline actually performs retrieval).
     # Weave-Runtime is the CALLER here: retrieval_api_token is the token
-    # THIS service presents to Weave-Retrieval's own require_service_token,
+    # THIS service presents to Weave-Retrieval (RUNTIME_RETRIEVAL_TOKEN
+    # there: /search, /collections, /memory only),
     # a completely different credential from runtime_api_token above (that
     # one authenticates callers OF this service; this one authenticates this
     # service AS a caller of another). Default host:port matches
@@ -109,7 +115,8 @@ class Settings(BaseSettings):
     # who is currently asking a question, for a short, signed window -- see
     # that module's own docstring for the full token contract. Must be
     # IDENTICAL to Weave-Tools' own WEAVE_DELEGATION_SECRET (the verifier
-    # side of this same shared secret) -- left empty, `mint_delegation_token`
+    # side of this same shared secret) and is held by NO other party -- never
+    # by n8n, see weave_n8n_webhook_secret below -- left empty, `mint_delegation_token`
     # refuses to issue a token at all (a hard failure, never a silently
     # unsigned one -- see that function's own docstring); there is no
     # request-time code path in this service that can turn an unconfigured
@@ -117,7 +124,29 @@ class Settings(BaseSettings):
     # RUNTIME_API_TOKEN, since minting only ever happens deep inside one
     # specific bot's n8n turn, not on every request.
     weave_delegation_secret: str = ''
-    delegation_token_ttl_seconds: int = 300
+    # Shared with Weave-Tools, which rejects tokens living longer (contract
+    # v3). Bounded to 1..300 s; anything else refuses to start.
+    delegation_token_ttl_seconds: int = Field(default=300, gt=0, le=300)
+
+    @field_validator('weave_delegation_secret')
+    @classmethod
+    def _delegation_secret_strength(cls, value: str) -> str:
+        # Empty stays a hard failure at minting time; a set value must be a
+        # generated key (weave_config.py MIN_KEY_LENGTH), not a guessable one.
+        if value and len(value.strip()) < 32:
+            raise ValueError('WEAVE_DELEGATION_SECRET must be at least 32 characters (openssl rand -hex 32)')
+        return value
+
+    # --- n8n webhook signature key (signing key separation,
+    # contracts/n8n-flow.md "Anfrage-Signatur"). Signs `X-Weave-Signature`
+    # on every request to an n8n flow -- and nothing else. Held ONLY by this
+    # service and by the receiving n8n flows; never by Weave-Tools. Must
+    # DIFFER from WEAVE_DELEGATION_SECRET: whoever can verify the webhook
+    # (every n8n flow) must not be able to mint a delegation token that
+    # Weave-Tools accepts. Empty or equal to the delegation secret ->
+    # `n8n_client._signature_headers` refuses to sign (DelegationConfigError, no
+    # request is sent) -- no fallback to the delegation secret.
+    weave_n8n_webhook_secret: str = ''
 
     # --- n8n bot provider (see app/services/n8n_client.py,
     # bots/n8n-agent.yaml.example, contracts/n8n-flow.md). A bot's

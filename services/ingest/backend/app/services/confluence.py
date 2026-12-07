@@ -761,6 +761,9 @@ def _probe(url: str, headers: dict[str, str], *, timeout: float, max_bytes: int,
         url,
         headers={'Accept': 'application/json', **headers},
         timeout=timeout,
+        # Interactive /test probe of a small JSON page: `timeout` is its
+        # whole budget, not just a per-socket-operation one.
+        total_timeout=timeout,
         max_bytes=max_bytes,
         allowed_private_hosts=allowed_private_hosts,
     )

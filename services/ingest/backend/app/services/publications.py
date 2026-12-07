@@ -11,7 +11,7 @@ from urllib.parse import quote, unquote
 import yaml
 
 from app.core.config import settings
-from app.models.models import Collection, Job, Team, User
+from app.models.models import Collection, Job, User
 from app.services.webhooks import build_document_processed_payload
 
 
@@ -41,6 +41,73 @@ def _json_compatible(value, path: str = 'frontmatter'):
             normalized[key] = _json_compatible(item, f'{path}.{key}')
         return normalized
     raise PublicationValidationError(f'Frontmatter contains a non-JSON value at {path}')
+
+
+# Field shapes of contracts/frontmatter.schema.json, enforced on every
+# portal snapshot -- preview digest, edit, release: an edited
+# `source: 1` or `pages: viele` must not reach Knowledge and Retrieval, which
+# rely on these types. The container ships no contracts/, so the table lives
+# here and tests/test_frontmatter_contract.py keeps it equal to the schema.
+# Required fields are not enforced: imported pages never carried the OCR
+# fields (pages, profile, engine, ...).
+_FRONTMATTER_FIELDS: dict[str, str] = {
+    'source': 'string', 'original_filename': 'string', 'pages': 'integer', 'profile': 'string',
+    'profile_id': 'string', 'mode': 'string', 'email': 'string', 'department': 'string', 'collection': 'string',
+    'collection_name': 'string', 'job_id': 'string', 'document_version': 'integer', 'content_sha256': 'string',
+    'previous_job_id': 'string', 'uploaded_by': 'string', 'uploaded_at': 'string', 'source_kind': 'string',
+    'source_url': 'string', 'team': 'string', 'tags': 'strings', 'processed_at': 'string', 'engine': 'string',
+    'used_fallback': 'true', 'title': 'string', 'confluence_page_id': 'string', 'confluence_version': 'integer',
+    'imported_at': 'string', 'import_run': 'string', 'site': 'string', 'fetched_at': 'string',
+    'api_source': 'string', 'external_id': 'string', 'external_version': 'string', 'content_hash': 'integer',
+    'review_due': 'string', 'legal_status': 'string', 'space': 'string', 'confluence_path': 'strings',
+    'parent_title': 'string', 'depth': 'integer', 'is_navigation': 'true',
+    # The schema describes an object of title lists, but the Confluence
+    # importer has always written a plain list of child titles
+    # (import_tasks.add_frontmatter_keys); the check follows the producer.
+    'children_titles': 'strings',
+}
+_FRONTMATTER_MINIMUM = {'pages': 1, 'document_version': 1, 'depth': 0}
+_FRONTMATTER_ENUMS: dict[str, tuple[str, ...]] = {
+    'mode': ('single', 'collection', 'import'),
+    'source_kind': ('upload', 'confluence', 'website', 'api', 'mail'),
+    # The contract's engines plus the text engines Ingest itself writes for
+    # .md/.xml/.vtt (paddle_service._TEXT_DOCUMENT_ENGINES), which the
+    # contract enum does not list yet.
+    'engine': (
+        'paddleocr', 'mail-eml', 'pypdf-fallback', 'spreadsheet-fallback', 'openai_vision',
+        'text-md', 'text-xml', 'text-vtt',
+    ),
+}
+
+
+def _has_shape(value, shape: str) -> bool:
+    if shape == 'string':
+        return isinstance(value, str)
+    if shape == 'integer':
+        return isinstance(value, int) and not isinstance(value, bool)
+    if shape == 'true':
+        return value is True
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def check_frontmatter_contract(frontmatter: dict) -> None:
+    """Raise PublicationValidationError for the first field that violates
+    the contract's type, const, minimum or enum."""
+    for key, shape in _FRONTMATTER_FIELDS.items():
+        if key not in frontmatter:
+            continue
+        value = frontmatter[key]
+        if not _has_shape(value, shape):
+            expected = {'strings': 'a list of strings', 'true': 'true'}
+            raise PublicationValidationError(
+                f'Frontmatter field {key!r} must be {expected.get(shape, f"a {shape}")}, got {value!r}'[:300]
+            )
+        if key in _FRONTMATTER_MINIMUM and value < _FRONTMATTER_MINIMUM[key]:
+            raise PublicationValidationError(f'Frontmatter field {key!r} must be at least {_FRONTMATTER_MINIMUM[key]}')
+        if key in _FRONTMATTER_ENUMS and value not in _FRONTMATTER_ENUMS[key]:
+            raise PublicationValidationError(
+                f'Frontmatter field {key!r} must be one of {", ".join(_FRONTMATTER_ENUMS[key])}, got {value!r}'[:300]
+            )
 
 
 def publication_configured() -> bool:
@@ -109,6 +176,11 @@ def canonical_snapshot(db, job: Job, collection: Collection) -> tuple[str, str, 
         raise PublicationValidationError('Document has no markdown result')
     frontmatter, body = _parse_frontmatter(markdown)
     frontmatter = _json_compatible(frontmatter)
+    # Confluence attachments are processed with the internal job mode
+    # 'import_attachment'; the contract (and its consumers) know them as
+    # 'import' -- also for results converted before that mapping existed.
+    if frontmatter.get('mode') == 'import_attachment':
+        frontmatter['mode'] = 'import'
     frontmatter['collection'] = collection.slug
     frontmatter['collection_name'] = collection.name
     frontmatter['job_id'] = job.id
@@ -161,18 +233,16 @@ def canonical_snapshot(db, job: Job, collection: Collection) -> tuple[str, str, 
             frontmatter['uploaded_by'] = owner.username
         else:
             frontmatter.pop('uploaded_by', None)
-        team_name = None
+        # The owner's primary team id, never its name.
         if owner.team_id:
-            team = db.get(Team, owner.team_id)
-            team_name = team.name if team is not None else None
-        if team_name:
-            frontmatter['team'] = team_name
+            frontmatter['team'] = owner.team_id
         else:
             frontmatter.pop('team', None)
     else:
         frontmatter.pop('uploaded_by', None)
         frontmatter.pop('team', None)
 
+    check_frontmatter_contract(frontmatter)
     dumped = yaml.safe_dump(frontmatter, default_flow_style=False, allow_unicode=True, sort_keys=False)
     snapshot = f'---\n{dumped}---\n{body}'
     digest = hashlib.sha256(snapshot.encode('utf-8')).hexdigest()
@@ -188,6 +258,7 @@ def build_release_payload(job: Job, release_id: str, snapshot_hash: str, frontma
     ):
         raise PublicationValidationError('Job has no valid content SHA-256')
     payload['event'] = 'document.released'
+    payload['lineage_id'] = job.lineage_id
     payload['release_id'] = release_id
     payload['markdown_sha256'] = snapshot_hash
     payload['markdown_url'] = publication_url(release_id)

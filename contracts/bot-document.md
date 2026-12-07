@@ -62,7 +62,13 @@ gespeichertes Token erhalten. Ein echtes Token in einer Importdatei wird
   weggelassen (leer) und beim Import ignoriert (`permissions_reset`): Freigaben
   sind lokale Zuordnungen zu Personen und Teams, kein Teil der Bot-Definition.
   `permissions.public` bleibt erhalten; ohne `public` gilt wie in Runtime:
-  Teams oder Personen genannt = geschlossen, sonst offen.
+  Teams oder Personen genannt = geschlossen, sonst offen. In einer von Hand
+  geschriebenen Runtime-YAML (`bots/*.yaml`) stehen in `permissions.teams`
+  Weave-Ingest-Team-IDs (`teams.id`), keine Teamnamen.
+- `retrieval.filters.team` (auch je Subagent) ist ebenfalls eine
+  Weave-Ingest-Team-ID und reist mit dem Dokument. Sie gilt nur in der
+  Installation, aus der exportiert wurde; nach einem Import in eine andere
+  Installation auf die dortige ID umstellen (IDs: `GET /api/v1/directory/teams`).
 - `model.provider`, `model.model` und `model.supports_tools` eines verwalteten
   Bots sind in Runtime fest (`fake`/`fake-chat` bzw. `n8n`/`n8n-agent-flow`);
   Ingest speichert sie nicht und meldet abweichende Werte als `dropped_field`.

@@ -51,10 +51,13 @@ from __future__ import annotations
 from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.concurrency import run_in_threadpool
 
+from app.core.body_limit import MAX_REQUEST_BODY_BYTES
 from app.core.config import settings
 from app.mcp_auth import MCPOAuthMiddleware, mcp_transport_security
-from app.schemas.tools import check_final_k
+from app.schemas.tools import SearchK, SearchQuery, check_final_k
 from app.services.scope import (
     Scope,
     ScopeConfigurationError,
@@ -103,11 +106,14 @@ def _resolve_scope(ctx: Context[Any, Any] | None) -> Scope:
     try:
         return resolve_scope(_authorization_from_context(ctx))
     except (ScopeConfigurationError, ScopeError) as exc:
-        # Re-raised as a plain ValueError: an uncaught exception from a tool
-        # function is what MCPServer's own dispatch turns into a
-        # CallToolResult(isError=True) carrying that exception's str() as
-        # the message (see mcp.server.mcpserver.tools.Tool.run) -- str(exc)
-        # here is already the raised exception's own single generic message
+        # Re-raised as the SDK's ToolError: only a ToolError reaches the
+        # client as CallToolResult(is_error=True) carrying its str(), logged
+        # at INFO without a traceback. Any other exception (e.g. ValueError)
+        # is treated as a crash -- the client sees only "Error executing
+        # tool <name>" and the server logs a full traceback (see
+        # mcp.server.mcpserver.exceptions.ToolError and
+        # MCPServer._handle_call_tool, mcp==2.3.0). str(exc) here is
+        # already the raised exception's own single fixed message
         # (see scope.py's module docstring), never anything that
         # distinguishes *why* resolution failed. MCP tool errors carry no
         # HTTP-style status code the way app/api/deps.py's REST surface
@@ -116,7 +122,7 @@ def _resolve_scope(ctx: Context[Any, Any] | None) -> Scope:
         # by their message text -- not by branching into two different
         # exception-handling paths, since there is no status code for a
         # second path to set.
-        raise ValueError(str(exc)) from None
+        raise ToolError(str(exc)) from None
 
 
 @mcp_server.tool()
@@ -126,16 +132,23 @@ async def list_collections(ctx: Context[Any, Any] | None = None) -> list[dict]:
     Takes no arguments beyond the implicit MCP context: there is no
     user/team override to accept.
     """
+    # Scope resolution and the tool itself do blocking HTTP (up to the
+    # upstream timeouts): the SDK awaits async tools on the event loop, so
+    # they run in a worker thread or one slow upstream stalls every MCP call.
+    return await run_in_threadpool(_list_collections_sync, ctx)
+
+
+def _list_collections_sync(ctx: Context[Any, Any] | None) -> list[dict]:
     scope = _resolve_scope(ctx)
     return [collection.model_dump() for collection in list_collections_for_scope(scope)]
 
 
 @mcp_server.tool()
 async def search(
-    query: str,
+    query: SearchQuery,
     collection: str | None = None,
-    top_k: int | None = None,
-    final_k: int | None = None,
+    top_k: SearchK | None = None,
+    final_k: SearchK | None = None,
     ctx: Context[Any, Any] | None = None,
 ) -> dict:
     """Hybrid search over THIS caller's own readable collections. Returns
@@ -156,7 +169,23 @@ async def search(
     carries its `rank`, per-stage `scores` and further source metadata
     (heading_path, document_version, ...); `trace` summarises the search.
     """
-    check_final_k(top_k, final_k)
+    try:
+        check_final_k(top_k, final_k)
+    except ValueError as exc:
+        # Fixed text ('final_k must be <= top_k'); a ToolError so the client
+        # sees it instead of a generic crash message -- see _resolve_scope.
+        raise ToolError(str(exc)) from None
+    # Blocking HTTP -- see list_collections.
+    return await run_in_threadpool(_search_sync, ctx, query, collection, top_k, final_k)
+
+
+def _search_sync(
+    ctx: Context[Any, Any] | None,
+    query: str,
+    collection: str | None,
+    top_k: int | None,
+    final_k: int | None,
+) -> dict:
     scope = _resolve_scope(ctx)
     response = search_for_scope(scope, query=query, collection=collection, top_k=top_k, final_k=final_k)
     return response.model_dump()
@@ -171,9 +200,14 @@ async def search(
 # "Session not found" on another replica). Nothing is lost: both tools are
 # plain request/response, and identity is resolved per call anyway.
 # json_response: answer each POST with a JSON body instead of an SSE stream.
+#
+# max_request_body_size: the SDK's own body limit (413 before parsing),
+# set to the REST app's limit instead of its 4 MiB default -- a tool call
+# is a small JSON-RPC message.
 mcp_app = mcp_server.streamable_http_app(
     stateless_http=True,
     json_response=True,
+    max_request_body_size=MAX_REQUEST_BODY_BYTES,
     transport_security=mcp_transport_security(),
 )
 mcp_app.add_middleware(MCPOAuthMiddleware)

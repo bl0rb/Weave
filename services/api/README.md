@@ -73,7 +73,7 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - PUT `/v1/me/locale`: `{ locale }` bei Erfolg; `422` bei ungültigem Wert; `503` (Wert bleibt lokal unverändert), wenn der Aufrufer über Weave-Ingest authentifiziert ist und Weave-Ingest nicht erreichbar/konfiguriert ist
 - POST `/internal/tokens/introspect`: `{ active: true, user_id, username, team, is_admin }` bei gültigem Token, sonst `{ active: false }` (immer HTTP 200)
 - GET `/v1/auth/oidc/login`: `302` zum Provider, setzt ein kurzlebiges signiertes State-Cookie
-- GET `/v1/auth/oidc/callback`: `302` nach `/` und setzt das Session-Cookie (`weave_api_session`, httpOnly) — bei gültigem `return_to` stattdessen `302` nach `<return_to>?code=<code>` (siehe unten), dann **ohne** Session-Cookie; ein `return_to` im State, das nicht mehr gegen die Allowlist validiert, liefert `400`
+- GET `/v1/auth/oidc/callback`: `302` nach `/` und setzt das Session-Cookie (`weave_api_session`, httpOnly; bei https-`WEAVE_API_PUBLIC_BASE_URL` `__Host-weave_api_session`, die Flow-Cookies dann `__Secure-weave_api_oidc_state`/`__Secure-weave_api_ingest_state`) — bei gültigem `return_to` stattdessen `302` nach `<return_to>?code=<code>` (siehe unten), dann **ohne** Session-Cookie; ein `return_to` im State, das nicht mehr gegen die Allowlist validiert, liefert `400`
 - POST `/v1/auth/session/exchange`: `{ session_token, expires_at }` bei gültigem, noch nicht verbrauchtem und nicht abgelaufenem Code, sonst generisch `400` (ununterscheidbar, ob unbekannt/abgelaufen/bereits verbraucht)
 - POST `/v1/auth/logout`: `{ "status": "ok" }`, löscht Session-Zeile und Cookie
 - GET `/v1/branding`: immer `200`, `{ primary_color, accent_color, palette: { light, dark } | null, logo, busy, updated_at }` (siehe "GET /v1/branding" unten)
@@ -143,7 +143,7 @@ Es gibt noch keine Selbstregistrierung -- Nutzer und ihre API-Tokens werden
 
 ```bash
 cd backend
-../.venv/bin/python -m app.cli create-user --username alice [--team Support]
+../.venv/bin/python -m app.cli create-user --username alice [--team <weave-ingest-team-id>]
 ../.venv/bin/python -m app.cli create-token --username alice [--expires-days 30]
 ```
 
@@ -152,7 +152,9 @@ gespeichert wird ausschließlich `sha256(token)` (`ApiToken.token_sha256`);
 ein verlorenes Token ist nicht wiederherstellbar, nur durch `create-token`
 ersetzbar.
 
-`--team` (optional, freier Text) ist die Team-Zugehörigkeit, die dieses
+`--team` (optional) ist die Weave-Ingest-Team-ID (`teams.id`, abrufbar über
+Weave-Ingests `GET /api/v1/directory/teams`; kein Teamname) und
+die Team-Zugehörigkeit, die dieses
 Gateway an jeder Stelle propagiert, an der Team-Kontext gebraucht wird:
 als `user.team` in `POST /v1/chat`s Aufruf an Weave-Runtimes eigene
 `allowed_teams`-Prüfung, und als `team`-Query-Parameter, den
@@ -185,8 +187,16 @@ OIDC_CLIENT_ID=weave-api
 OIDC_CLIENT_SECRET=...
 OIDC_REDIRECT_URL=https://api.weave.example.org/v1/auth/oidc/callback
 OIDC_SCOPES=openid email profile   # Default, meist ausreichend
-OIDC_TEAM_CLAIM=groups             # optional -- leer = team bleibt null
 ```
+
+Ein Team leitet Weave-API aus IdP-Gruppen **nicht** ab: gleich
+lautende Gruppennamen sind keine Weave-Teams. Ein Direkt-OIDC-Konto hat
+deshalb kein Team und -- außer als Admin -- keinen Wissenszugang; Team- und
+Bereichsrechte kommen nur über die Weave-Ingest-Anmeldung (ADR 0006). Eine
+Sitzung gilt fest 12 Stunden; Sitzungen und API-Tokens eines
+Direkt-OIDC-Kontos gelten nur bis 12 Stunden nach dessen letzter
+OIDC-Anmeldung. Offboarding sofort: `python -m app.cli disable-user
+--username <name>`.
 
 OIDC gilt als **aktiviert**, sobald `OIDC_ISSUER` UND `OIDC_CLIENT_ID`
 beide gesetzt sind -- ansonsten antworten `GET /v1/auth/oidc/login`,
@@ -212,13 +222,10 @@ ein Client-Secret erzeugen, `OIDC_ISSUER` auf
 `https://login.microsoftonline.com/<tenant-id>/v2.0` setzen. Entra
 v1.0-Tokens liefern `email`/`preferred_username` nicht immer verlässlich --
 für den Anzeigenamen genügt hier bereits ein beliebiger `preferred_username`/
-`upn`/`name`-Claim (siehe `app/api/auth.py`s `_username_base_from_claims`);
-für eine Team-Zuordnung über Gruppen `OIDC_TEAM_CLAIM=groups` setzen und die
-optionalen `groups`-Claims in der App-Registrierung aktivieren.
+`upn`/`name`-Claim (siehe `app/api/auth.py`s `_username_base_from_claims`).
 
 Ein Nutzer, der sich erstmals über OIDC anmeldet, wird automatisch
-angelegt (Benutzername aus der Claim-Kette, Team aus `OIDC_TEAM_CLAIM`
-falls konfiguriert) und über `oidc_subject` (die `sub`-Claim des
+angelegt (Benutzername aus der Claim-Kette, ohne Team) und über `oidc_subject` (die `sub`-Claim des
 ID-Tokens) dauerhaft mit diesem Provider-Konto verknüpft -- ein in der
 Datenbank deaktivierter Nutzer (`disabled=true`) wird bei jedem weiteren
 Login-Versuch abgewiesen, unabhängig vom Provider.
@@ -311,7 +318,7 @@ Die Antwort enthält `conversation_id` — bei einer Folgefrage in derselben Kon
 
 `POST /v1/chat/completions` ist ein optionaler OpenAI-kompatibler Shim (`app/api/openai_compat.py`) vor demselben `Weave-Runtime`-Backend wie `POST /v1/chat`. Er bindet Protokoll-kompatible Clients an, ohne dass Weave-API dafür eine eigene Konversation anlegt: jede Anfrage trägt ihren kompletten `messages`-Verlauf selbst und wird eigenständig verarbeitet, es gibt kein `conversation_id`-Äquivalent und **nichts** wird in `conversations`/`messages` persistiert. Für Menschen und persistente Gespräche ist `services/chat` über `/v1/chat` beziehungsweise `/v1/chat/stream` der vorgesehene Weg.
 
-Weil jede Anfrage den ganzen Verlauf mitschickt, kann ein langer Verlauf (oder ein großes eingefügtes Dokument) die Request-Body-Grenze `MAX_REQUEST_BODY_BYTES` (Default 1 MiB) überschreiten und mit `413` abgewiesen werden; für solche Clients diesen Wert in der Umgebung von Weave-API erhöhen.
+Weil jede Anfrage den ganzen Verlauf mitschickt, kann ein langer Verlauf (oder ein großes eingefügtes Dokument) die Request-Body-Grenze `MAX_REQUEST_BODY_BYTES` (Default 1 MiB) überschreiten und mit `413` abgewiesen werden; für solche Clients diesen Wert in der Umgebung von Weave-API erhöhen. Die aktuelle Nachricht ist wie bei `/v1/chat` auf `CHAT_MESSAGE_MAX_LENGTH` Zeichen begrenzt (sonst `422`), jede Nachricht im Verlauf auf 32.000 Zeichen und der Verlauf auf 200 Nachrichten; an Weave-Runtime gehen nur die letzten `HISTORY_MAX_MESSAGES` Nachrichten.
 
 Der Client erhält als Base-URL `http://<weave-api-host>:8004/v1` und als API-Key ein Personal-API-Token dieses Nutzers. `GET /v1/models` wird aus derselben Bot-Registry wie `GET /v1/bots` gespeist. Jeder Weave-Runtime-Bot erscheint als Modell; die Bot-ID ist dessen `id`.
 
@@ -500,7 +507,7 @@ curl -s http://localhost:8004/internal/tokens/introspect \
 Bei einem gültigen, nicht abgelaufenen Token eines aktiven Nutzers:
 
 ```json
-{"active": true, "user_id": "...", "username": "alice", "team": "Support", "is_admin": false}
+{"active": true, "user_id": "...", "username": "alice", "team": "<weave-ingest-team-id>", "is_admin": false}
 ```
 
 Bei jedem anderen Fall -- unbekanntes Token, abgelaufen, deaktivierter

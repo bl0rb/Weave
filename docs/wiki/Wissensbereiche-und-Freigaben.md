@@ -26,8 +26,8 @@ folgen daraus und erklären das meiste:
 
 - Der **Slug** ist die stabile Kennung. Er wandert bis in die Metadaten jedes
   einzelnen Textabschnitts, damit die Suche danach filtern kann.
-- Die **Leseberechtigung** (`read_teams`) wandert bewusst *nicht* mit in den
-  Index. Sie liegt in einer Registry, die Weave-Knowledge von Weave-Ingest
+- Die **Leseberechtigung** (`read_teams`, die IDs der berechtigten Gruppen)
+  wandert bewusst *nicht* mit in den Index. Sie liegt in einer Registry, die Weave-Knowledge von Weave-Ingest
   spiegelt. Deshalb kostet ein Rechteentzug kein Neuindizieren und wirkt sofort.
   Details dazu in [[Rechte-und-Sichtbarkeit]] sowie im Vertrag
   [collection.updated](https://github.com/bl0rb/Weave/blob/main/contracts/events/collection.updated.md).
@@ -99,6 +99,18 @@ Eine Freigabe ist ein unveränderlicher Snapshot. Pro Auftrag gibt es genau eine
 Auslösen darf sie nur der Dokument- oder Wissensbereichseigentümer oder ein
 Administrator; ein Qualitätsblock verweigert sie; bei Confluence muss der gesamte
 Import abgeschlossen sein, damit Links und Hierarchiemetadaten vollständig sind.
+
+**Ausnahme: automatische Freigabe.** Ein Import (Confluence, Website oder
+REST-API) kann ausdrücklich mit automatischer Freigabe gestartet werden
+(Importoption `auto_release`, Standard: aus). Dann gibt Weave-Ingest nach jedem
+abgeschlossenen Lauf und jeder Synchronisierung dieser Quelle alle fertigen
+Dokumente ohne Sichtung frei, so als hätte der Eigentümer des Laufs jedes
+einzeln bestätigt. Es gelten dieselben Prüfungen wie bei der manuellen Freigabe:
+Dokumente, die der Eigentümer nicht freigeben darf, die der Qualitätsblock
+sperrt oder die mit Qualitätsstufe C eine ausdrückliche Bestätigung brauchen,
+bleiben in der Prüfung. Inhalte, die Dritte im Quellsystem ändern, gelangen so
+aber ungeprüft in den Index; die Option ist deshalb eine bewusste
+Entscheidung pro Quelle.
 
 Mit der Bestätigung passiert Folgendes:
 

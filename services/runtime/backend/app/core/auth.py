@@ -53,8 +53,20 @@ def require_service_token(authorization: str | None = Header(default=None)) -> N
        (constant-time, so response latency can't be used to brute-force the
        token byte-by-byte) -> 401.
     """
-    if not settings.runtime_api_token:
-        logger.error('RUNTIME_API_TOKEN is not configured; refusing all service-authenticated requests')
+    _require_bearer(authorization, settings.runtime_api_token, 'RUNTIME_API_TOKEN')
+
+
+def require_ingest_token(authorization: str | None = Header(default=None)) -> None:
+    """`Authorization: Bearer <INGEST_RUNTIME_TOKEN>` -- Weave-Ingest's own
+    token, accepted on GET /internal/bot-configs only. Same order
+    as `require_service_token`; RUNTIME_API_TOKEN does not open that route
+    and this token opens no other."""
+    _require_bearer(authorization, settings.ingest_runtime_token, 'INGEST_RUNTIME_TOKEN')
+
+
+def _require_bearer(authorization: str | None, expected: str, name: str) -> None:
+    if not expected:
+        logger.error('%s is not configured; refusing its service-authenticated requests', name)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail='service token not configured',
@@ -64,5 +76,5 @@ def require_service_token(authorization: str | None = Header(default=None)) -> N
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='missing or malformed bearer token')
 
     provided = authorization[len(_BEARER_PREFIX):]
-    if not hmac.compare_digest(provided, settings.runtime_api_token):
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')

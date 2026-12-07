@@ -25,9 +25,9 @@ from __future__ import annotations
 import logging
 import re
 
-from sqlalchemy import Float, bindparam, select, text
+from sqlalchemy import Float, bindparam, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from app.core.config import settings
 from app.models.models import Collection, Document, KnowledgeCard, KnowledgeMemory
@@ -40,7 +40,7 @@ from app.schemas.memory import (
     MemoryResponse,
 )
 from app.schemas.search import SearchFilters, SearchRequest, SearchResponse
-from app.services.embeddings import embed_query
+from app.services.embeddings import EmbeddingProviderError, embed_query
 from app.services.search import (
     NO_COLLECTION_SENTINEL,
     _cosine_similarity,
@@ -75,16 +75,30 @@ def _named_in(query: str, *names: str | None) -> bool:
     return any(len(name) >= _MIN_NAME_CHARS and name in query for name in map(_normalize, names))
 
 
-def _document_rows(db: Session, request: MemoryRequest, *conditions):
-    """(summary, document) pairs the caller may read -- apply_filters() is
-    the boundary, exactly as for a chunk search with the same request."""
+def _visible(stmt, request: MemoryRequest, *conditions):
+    """`stmt` (selecting from knowledge_memory) restricted to the document
+    summaries the caller may read -- apply_filters() is the boundary,
+    exactly as for a chunk search with the same request."""
     filters = SearchFilters(collection=request.collection) if request.collection else None
     stmt = (
-        select(KnowledgeMemory, Document)
+        stmt.select_from(KnowledgeMemory)
         .join(Document, Document.id == KnowledgeMemory.document_id)
         .where(KnowledgeMemory.kind == KIND_DOCUMENT, *conditions)
     )
-    stmt = apply_filters(stmt, filters, request.allowed_teams, request.allowed_collections)
+    return apply_filters(stmt, filters, request.allowed_teams, request.allowed_collections)
+
+
+def _document_rows(db: Session, request: MemoryRequest, *conditions):
+    """(summary, document) pairs the caller may read, with only the columns
+    _to_document() needs (never e.g. documents.markdown_body)."""
+    stmt = _visible(select(KnowledgeMemory, Document), request, *conditions).options(
+        load_only(
+            KnowledgeMemory.title, KnowledgeMemory.document_type, KnowledgeMemory.summary,
+            KnowledgeMemory.key_points, KnowledgeMemory.generator, KnowledgeMemory.built_at,
+        ),
+        load_only(Document.collection_slug, Document.original_filename, Document.document_version,
+                  Document.frontmatter),
+    )
     return db.execute(stmt.order_by(KnowledgeMemory.title, Document.id)).all()
 
 
@@ -136,20 +150,32 @@ def _collections(db: Session, request: MemoryRequest, query: str) -> list[Memory
     }
     if not overviews:
         return []
-    live: dict[str, list[tuple[KnowledgeMemory, Document]]] = {}
-    for row, document in _document_rows(db, request, Document.collection_slug.in_(list(overviews))):
-        live.setdefault(document.collection_slug, []).append((row, document))
+    counts = dict(db.execute(
+        _visible(select(Document.collection_slug, func.count()), request,
+                 Document.collection_slug.in_(list(overviews)))
+        .group_by(Document.collection_slug)
+    ).all())
 
     result = []
     for slug, collection in chosen.items():
+        if len(result) >= request.limit:
+            break
         overview = overviews.get(slug)
-        if overview is None:
+        if overview is None or not counts.get(slug):
             continue
-        documents = live.get(slug, [])
-        if not documents:
-            continue
-        current = {str(document.id) for _, document in documents}
-        stale = not set(overview.source_document_ids or []) <= current
+        listed = db.execute(
+            _visible(select(Document.id, KnowledgeMemory.title, KnowledgeMemory.document_type), request,
+                     Document.collection_slug == slug)
+            .order_by(KnowledgeMemory.title, Document.id).limit(_MAX_LISTED_DOCUMENTS)
+        ).all()
+        # Fresh only while every source document is still a live, visible
+        # summary in this collection.
+        sources = {str(value) for value in overview.source_document_ids or []}
+        live_sources = db.scalar(
+            _visible(select(func.count()), request,
+                     Document.collection_slug == slug, Document.id.in_(_document_uuids(sorted(sources))))
+        ) if sources else 0
+        stale = live_sources != len(sources)
         result.append(MemoryCollection(
             collection=slug,
             name=collection.name,
@@ -157,15 +183,15 @@ def _collections(db: Session, request: MemoryRequest, query: str) -> list[Memory
             summary=None if stale else overview.summary,
             topics=[] if stale else (overview.topics or []),
             stale=stale,
-            document_count=len(documents),
+            document_count=counts[slug],
             documents=[
-                MemoryDocumentRef(document_id=str(document.id), title=row.title, document_type=row.document_type)
-                for row, document in documents[:_MAX_LISTED_DOCUMENTS]
+                MemoryDocumentRef(document_id=str(document_id), title=title, document_type=document_type)
+                for document_id, title, document_type in listed
             ],
             generator=overview.generator,
             built_at=overview.built_at,
         ))
-    return result[:request.limit]
+    return result
 
 
 def _search_request(request: MemoryRequest, **overrides) -> SearchRequest:
@@ -202,16 +228,30 @@ def _ranked_document_ids(db: Session, request: MemoryRequest, query_vec: list[fl
 def _documents(
     db: Session, request: MemoryRequest, query: str, query_vec: list[float] | None = None,
 ) -> list[MemoryDocument]:
-    rows = {str(document.id): (row, document) for row, document in _document_rows(db, request)}
-    if not rows:
+    # Name matching needs every visible summary, but only its id, title and
+    # filename; the full rows are loaded for the returned ones alone.
+    names = {
+        str(document_id): (title, filename)
+        for document_id, title, filename in db.execute(
+            _visible(select(Document.id, KnowledgeMemory.title, Document.original_filename), request)
+            .order_by(KnowledgeMemory.title, Document.id)
+        ).all()
+    }
+    if not names:
         return []  # nothing built yet: no embedding and no search, Runtime runs the chunk search itself
     named = [
-        document_id for document_id, (row, document) in rows.items()
-        if _named_in(query, row.title) or len(_stem(document.original_filename)) >= _MIN_NAME_CHARS
-        and _stem(document.original_filename) in query
+        document_id for document_id, (title, filename) in names.items()
+        if _named_in(query, title) or len(_stem(filename)) >= _MIN_NAME_CHARS and _stem(filename) in query
     ]
     ordered = list(dict.fromkeys([*named, *_ranked_document_ids(db, request, query_vec)]))
-    return [_to_document(*rows[document_id]) for document_id in ordered if document_id in rows][:request.limit]
+    chosen = [document_id for document_id in ordered if document_id in names][:request.limit]
+    if not chosen:
+        return []
+    rows = {
+        str(document.id): (row, document)
+        for row, document in _document_rows(db, request, Document.id.in_(_document_uuids(chosen)))
+    }
+    return [_to_document(*rows[document_id]) for document_id in chosen if document_id in rows]
 
 
 def _card_candidates(db: Session, request: MemoryRequest, query_vec: list[float]) -> list[tuple[KnowledgeCard, float]]:
@@ -288,7 +328,7 @@ def _cards(db: Session, request: MemoryRequest, query_vec: list[float]) -> list[
 
 def _chunk_search(
     db: Session, request: MemoryRequest, documents: list[MemoryDocument], cards: list[MemoryCard],
-    query_vec: list[float],
+    query_vec: list[float] | None,
 ) -> tuple[SearchResponse, list[str] | None]:
     """The chunk search focused on the memory's documents and card sources;
     a focused miss, or no focus at all, runs the plain search -- the very
@@ -354,9 +394,16 @@ def memory_search(db: Session, request: MemoryRequest) -> MemoryResponse:
     collections = _collections(db, request, query)
     if not (request.include_chunks or request.include_cards):
         return MemoryResponse(collections=collections, documents=_documents(db, request, query))
-    query_vec = embed_query(request.query)  # once, for every search below
+    try:
+        query_vec = embed_query(request.query)  # once, for every search below
+    except EmbeddingProviderError as exc:
+        # The searches below then answer from the fulltext leg (their own
+        # embed attempt fails fast during the provider's cooldown); cards
+        # need the vector.
+        logger.warning('memory: query embedding failed, serving no cards: %s', exc)
+        query_vec = None
     documents = _documents(db, request, query, query_vec)
-    cards = _safe_cards(db, request, query_vec) if request.include_cards else []
+    cards = _safe_cards(db, request, query_vec) if request.include_cards and query_vec is not None else []
     response = MemoryResponse(collections=collections, documents=documents, cards=cards)
     if request.include_chunks:
         response.search, response.focus_documents = _chunk_search(db, request, documents, cards, query_vec)

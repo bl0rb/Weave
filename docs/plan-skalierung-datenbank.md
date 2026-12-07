@@ -314,7 +314,7 @@ Abweichungen und Ergänzungen:
   - `POST /api/v1/admin/backup/exports` streamt das Archiv direkt in die Antwort, aus einer Transaktion `REPEATABLE READ, READ ONLY` (auf PostgreSQL). Der Download-Endpunkt entfällt; die Laufliste ist nur noch Verlauf.
   - Ein Import läuft weiter als Thread auf dem Pod, der das Archiv angenommen hat. Status und Bericht stehen in `backup_runs`; der Live-Fortschritt bleibt im Speicher, sichtbar nur, wenn die Abfrage diesen Pod trifft.
   - „Nur ein Lauf gleichzeitig“ gilt über eine Advisory-Sperre für alle Replikas.
-  - Läufe, deren Pod gestorben ist, gelten nach `BACKUP_RUN_STALE_SECONDS` (6 h) als abgebrochen.
+  - Läufe, deren Pod gestorben ist, erkennt die fehlende Sitzungssperre ihres Prozesses; sie gelten sofort als abgebrochen (früher: nach `BACKUP_RUN_STALE_SECONDS`, 6 h, entfernt).
   - UI-Uploads sind auf 2 GiB begrenzt; größere Archive per CLI im Pod, siehe `docs/betrieb.md` Abschnitt 12.
   - Frontend, Tests und `contracts/openapi.json` sind angepasst.
 

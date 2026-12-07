@@ -1,20 +1,30 @@
+import ipaddress
 import tempfile
 from pathlib import Path
 from typing import Literal
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.services.safe_fetch import parse_allowlist_entry
+
+MIN_SECRET_KEY_LENGTH = 32
+MIN_SECRET_KEY_DISTINCT_CHARS = 8
+# Fragments of the documented placeholders (.env.example, docs); a key
+# containing one was copied, not generated.
+_PLACEHOLDER_MARKERS = ('generate-me', 'change-me', 'changeme', 'replace-me', 'insecure', 'placeholder')
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore', hide_input_in_errors=True)
 
     app_name: str = 'Weave Ingest API'
     # Interactive API docs: Swagger UI (/docs), ReDoc (/redoc) and the
-    # OpenAPI schema (/openapi.json). On by default; false answers 404 on
-    # all three (app/main.py's api_docs_urls), e.g. for a public production
-    # host that should not list its routes.
-    api_docs_enabled: bool = True
+    # OpenAPI schema (/openapi.json). Off by default (404 on all three, see
+    # app/main.py's api_docs_urls) so a production host does not list its
+    # routes; true enables them, e.g. for local development.
+    api_docs_enabled: bool = False
 
     database_url: str = ''
     postgres_host: str = ''
@@ -41,7 +51,7 @@ class Settings(BaseSettings):
     # of the pod). The limiter reads the hop this many positions in from
     # the right of the comma-separated chain, not the leftmost (client-
     # supplied, spoofable) entry.
-    trusted_proxy_hops: int = 1
+    trusted_proxy_hops: int = Field(1, ge=1)
     # Per-pod scratch space for running tasks: one subdirectory per task,
     # removed when the task ends (app/workers/tasks.py). Durable data lives
     # in PostgreSQL or S3 (app/services/object_store.py); in Kubernetes this
@@ -103,7 +113,7 @@ class Settings(BaseSettings):
     job_max_recoveries: int = 3
     openai_api_base_url: str = ''
     openai_api_bearer_token: str = ''
-    # Hostnames ('host' or 'host:port') of private-network VL endpoints
+    # `host:port` entries of private-network VL endpoints
     # (self-hosted vLLM/Ollama/LiteLLM) that outbound benchmark and test
     # requests may reach. Same mechanism and parsing as
     # import_private_host_allowlist: passed into safe_fetch as
@@ -116,8 +126,11 @@ class Settings(BaseSettings):
     # endpoints must be named explicitly; safe_fetch still blocks metadata
     # targets and revalidates every redirect hop.
     chat_llm_private_host_allowlist: list[str] = []
-    # Shared bearer credential presented by Weave-Runtime when reading the
-    # decrypted effective configuration. Empty fails closed with 503.
+    # Service-to-service bearer tokens this service ACCEPTS (one per
+    # caller, app/api/deps.py `require_service_caller`; matrix in
+    # contracts/technical-identities.md). Each opens only its caller's
+    # routes; empty fails those routes closed with 503.
+    # Weave-Runtime: /internal/chat-provider (+ /endpoints), /internal/bots.
     chat_config_service_token: str = ''
     embedding_provider: str = 'fake'
     embedding_base_url: str = ''
@@ -132,7 +145,18 @@ class Settings(BaseSettings):
     rerank_max_documents: int = 50
     rerank_batch_size: int = 16
     rerank_threads: int = 4
+    # Weave-Knowledge: collection registry, release download, POST
+    # /quality/contradictions, /internal/{chat-provider, retrieval-provider,
+    # knowledge-memory}.
     knowledge_ingest_api_token: str = ''
+    # Weave-API: release artifacts and POST /quality/signals.
+    api_ingest_token: str = ''
+    # Weave-Retrieval: /internal/retrieval-provider only.
+    retrieval_ingest_token: str = ''
+    # Presented (never accepted) as `Authorization: Bearer` on Weave-
+    # Knowledge's internal admin routes (reindex, documents, stats, memory),
+    # app/services/knowledge_admin.py. Not the publication webhook secret.
+    knowledge_admin_token: str = ''
     # Service-to-service credential for POST /api/v1/internal/technical-
     # identities/introspect (app/api/technical_identities.py): the SAME
     # value Weave-Tools presents as its own TOOLS_INTROSPECTION_TOKEN
@@ -150,7 +174,9 @@ class Settings(BaseSettings):
     bootstrap_admin_email: str = ''
     bootstrap_admin_password: str = ''
     runtime_bots_base_url: str = 'http://weave-runtime:8000'
-    runtime_api_token: str = ''
+    # Presented to Weave-Runtime's GET /internal/bot-configs, the only
+    # Runtime route that accepts it. Not Runtime's RUNTIME_API_TOKEN.
+    ingest_runtime_token: str = ''
     # System status (app/services/system_status.py): one "component=base URL"
     # entry per Weave service Weave-Ingest probes for the portal sidebar and
     # the admin page. A component left out is not part of this installation
@@ -179,11 +205,12 @@ class Settings(BaseSettings):
     worker_log_db_pool_size: int = 1
     worker_log_db_max_overflow: int = 0
 
-    # Session-cookie signing, OIDC state HMAC, and the key material Fernet
-    # client-secret encryption is derived from (see app/services/security.py).
-    # Required in any real (postgres) deployment -- see
-    # _resolve_secret_key below, which fails fast rather than silently
-    # running with a guessable key.
+    # OIDC state cookie HMAC and the key material every purpose-bound Fernet
+    # key for stored credentials is derived from (see app/services/security.py;
+    # session cookies are opaque DB-backed tokens and do not use it).
+    # Always required, whatever the database -- see _resolve_secret_key
+    # below, which fails fast rather than silently running with a guessable
+    # key. Changing it is a manual procedure (docs/betrieb.md, ADR-0003).
     secret_key: str = ''
     # Base URL the API is publicly reachable at; used to build the OIDC
     # redirect_uri (`{public_api_url}/api/v1/auth/oidc/{slug}/callback`).
@@ -231,7 +258,7 @@ class Settings(BaseSettings):
     # client-supplied values can only lower them, never raise them.
     # Kill-switch: when False the /import API surface returns 404s.
     import_enabled: bool = True
-    # Hostnames ('host' or 'host:port') of private-network Confluence servers
+    # `host:port` entries of private-network Confluence servers
     # outbound import fetches may reach. Passed into safe_fetch as
     # allowed_private_hosts and enforced per redirect hop; cloud-metadata IPs
     # remain blocked unconditionally, allowlist or not. JSON list env value
@@ -294,7 +321,7 @@ class Settings(BaseSettings):
     # Cap on pending WebhookDelivery rows per user, enforced by POST
     # /webhooks/send so one unreachable receiver cannot queue unbounded work.
     webhook_max_pending_deliveries_per_user: int = 50
-    # Hostnames ('host' or 'host:port') of private-network webhook receivers
+    # `host:port` entries of private-network webhook receivers
     # outbound deliveries may reach. Passed into safe_fetch as
     # allowed_private_hosts and re-checked per redirect hop; cloud-metadata
     # IPs stay blocked unconditionally. JSON list env value
@@ -346,14 +373,13 @@ class Settings(BaseSettings):
     db_pool_timeout_seconds: int = 10
 
     # --- Disaster recovery (app/services/backup.py, app/api/backup.py).
-    # Upload cap for an import through the admin UI. The archive is spooled
-    # to the pod's scratch space first, so this also bounds what that
-    # emptyDir must hold. Larger archives (migrations between installations)
-    # go through the CLI instead (python -m app.cli backup import).
+    # Upload cap for an import through the admin UI (and from S3). A restore
+    # needs up to 2 x this on the pod's scratch space: the upload spool plus
+    # the decrypted, verified plaintext. Larger archives (migrations between
+    # installations) go through the CLI instead (python -m app.cli backup
+    # import). Lost runs are recognised by their missing run holder, not by
+    # age (app/services/backup.py, "Run liveness").
     backup_max_upload_bytes: int = 2 * 1024 * 1024 * 1024
-    # A backup run still QUEUED/RUNNING after this long is taken as lost
-    # (its pod died) and marked failed, so it stops blocking new runs.
-    backup_run_stale_seconds: int = 6 * 3600
 
     # --- Admin re-ingest (app/services/reingest.py). Documents being
     # re-converted at the same time: the OCR queue is FIFO and shared with
@@ -362,6 +388,44 @@ class Settings(BaseSettings):
     # Lease of one advance step of a run; a step that dies keeps the run
     # blocked at most this long before the publication tick resumes it.
     reingest_lease_seconds: int = 300
+
+    @field_validator(
+        'vl_private_host_allowlist',
+        'chat_llm_private_host_allowlist',
+        'import_private_host_allowlist',
+        'webhook_private_host_allowlist',
+    )
+    @classmethod
+    def _host_port_entries(cls, value: list[str]) -> list[str]:
+        # A grant names exactly one port; a bare host would open every
+        # service on it (app/services/safe_fetch.py).
+        invalid = [entry for entry in value if parse_allowlist_entry(entry) is None]
+        if invalid:
+            raise ValueError('entries must be host:port or [ipv6]:port')
+        return value
+
+    @field_validator('cors_origins')
+    @classmethod
+    def _explicit_origins(cls, value: list[str]) -> list[str]:
+        # Credentialed CORS: only explicit http(s) origins, never '*'/'null'.
+        for origin in value:
+            parts = urlsplit(origin)
+            if (parts.scheme not in ('http', 'https') or not parts.hostname or parts.port == 0
+                    or parts.netloc.endswith(':') or '*' in parts.hostname or parts.username is not None
+                    or parts.path or '?' in origin or '#' in origin or any(c.isspace() for c in origin)):
+                raise ValueError('CORS origins must be scheme://host[:port]')
+        return value
+
+    @field_validator('trusted_proxy_ips')
+    @classmethod
+    def _proxy_addresses(cls, value: list[str]) -> list[str]:
+        # A typo was skipped silently before, leaving the proxy untrusted.
+        for entry in value:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                raise ValueError(f'TRUSTED_PROXY_IPS entries must be IPs or CIDR ranges, got {entry!r}') from None
+        return value
 
 
 def _build_database_url(settings: Settings) -> str:
@@ -378,26 +442,29 @@ def _build_database_url(settings: Settings) -> str:
             auth = user
         return f'postgresql+psycopg://{auth}@{settings.postgres_host}:{settings.postgres_port}/{db}'
 
-    return 'sqlite:///./weave_ingest.db'
+    raise RuntimeError('DATABASE_URL or POSTGRES_HOST/POSTGRES_DB/POSTGRES_USER is required')
 
 
-# NOT a real secret -- deterministic placeholder so sqlite-backed local dev
-# and the pytest suite work with zero setup. Never used when database_url
-# resolves to postgres (see _resolve_secret_key).
-_DEV_ONLY_SQLITE_SECRET_KEY = 'dev-only-insecure-secret-key-do-not-use-in-production'
+def insecure_secret_key_reason(key: str) -> str | None:
+    """Why `key` must not be SECRET_KEY, or None if it is acceptable. Same
+    floor as Weave-API (app/core/config.py there) plus the placeholders."""
+    key = key.strip()
+    if len(key) < MIN_SECRET_KEY_LENGTH:
+        return f'shorter than {MIN_SECRET_KEY_LENGTH} characters'
+    if len(set(key)) < MIN_SECRET_KEY_DISTINCT_CHARS:
+        return f'fewer than {MIN_SECRET_KEY_DISTINCT_CHARS} distinct characters'
+    if any(marker in key.lower() for marker in _PLACEHOLDER_MARKERS):
+        return 'a documented placeholder'
+    return None
 
 
 def _resolve_secret_key(settings: Settings) -> str:
-    if settings.secret_key:
-        return settings.secret_key
-    if settings.database_url.startswith('sqlite'):
-        return _DEV_ONLY_SQLITE_SECRET_KEY
-    raise RuntimeError(
-        'SECRET_KEY is required when database_url is not sqlite (i.e. any '
-        'real, multi-user deployment). It signs session cookies and the '
-        'OIDC state cookie, and client secrets are encrypted with a key '
-        'derived from it -- set SECRET_KEY via env/secret before startup.'
-    )
+    """SECRET_KEY signs session and OIDC state cookies and derives the key
+    that encrypts stored credentials; there is no built-in fallback."""
+    reason = insecure_secret_key_reason(settings.secret_key)
+    if reason:
+        raise RuntimeError(f'SECRET_KEY is {reason}; generate one with `openssl rand -hex 32`')
+    return settings.secret_key
 
 
 settings = Settings()

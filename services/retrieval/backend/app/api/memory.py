@@ -1,18 +1,18 @@
 """POST /api/v1/memory -- condensed knowledge for overview questions
-(ADR-0009). Service-token protected like /search; the read path and its
+(ADR-0009). Weave-Runtime's service token only; the read path and its
 permission boundary live in app/services/memory.py."""
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.core.auth import require_service_token
+from app.core.auth import require_caller
 from app.core.db import get_db
 from app.schemas.memory import MemoryRequest, MemoryResponse
 from app.schemas.search import SearchRequest
 from app.services.memory import memory_search
 from app.services.search import refresh_control_plane, resolve_final_k, resolve_top_k
 
-router = APIRouter(prefix='/api/v1', dependencies=[Depends(require_service_token)])
+router = APIRouter(prefix='/api/v1', dependencies=[Depends(require_caller('runtime'))])
 
 
 @router.post('/memory', response_model=MemoryResponse)

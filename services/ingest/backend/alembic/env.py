@@ -17,7 +17,9 @@ target_metadata = Base.metadata
 # Keep Alembic bound to the same resolved URL as the app runtime.
 # This avoids auth drift when compose provides POSTGRES_* vars instead of
 # a raw DATABASE_URL.
-config.set_main_option('sqlalchemy.url', settings.database_url)
+# '%%': the ini parser behind set_main_option interpolates '%', and a
+# URL-encoded password character (%40, %23, ...) would abort the migration.
+config.set_main_option('sqlalchemy.url', settings.database_url.replace('%', '%%'))
 
 
 def run_migrations_offline() -> None:

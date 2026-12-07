@@ -413,13 +413,13 @@
           </tr>
           <tr>
             <td class="c-term"><span class="term">Collection</span><span class="form">slug · read_teams</span></td>
-            <td class="c-def">Eine benannte Sammlung von Dokumenten mit einer Liste von Teams, die sie lesen dürfen.
+            <td class="c-def">Eine benannte Sammlung von Dokumenten mit einer Liste von Team-IDs, die sie lesen dürfen.
               <span class="weave"><b>In Weave</b>Der Slug wandert bis in die Chunk-Metadaten, die Zugriffsliste bewusst <em>nicht</em>: sie lebt in einer Registry. Deshalb kostet ein Rechteentzug kein Neuindizieren und wirkt sofort.</span></td>
           </tr>
           <tr>
             <td class="c-term"><span class="term">read_teams</span></td>
-            <td class="c-def">Liste von Teamnamen an einer Collection — in Ingest „Wissensbereich" genannt —, die entscheidet, wer ihre Dokumente im Chat findet. Eine leere Liste bedeutet: für alle lesbar.
-              <span class="weave"><b>In Weave</b>Wird per Registry-Sync von Ingest nach Knowledge gespiegelt; Administratoren pflegen sie unter Administration → Wissensbereiche. Der Teamname muss dabei zeichengleich passen.</span></td>
+            <td class="c-def">Liste von Team-IDs (Weave-Ingest <code>teams.id</code>) an einer Collection — in Ingest „Wissensbereich" genannt —, die entscheidet, wer ihre Dokumente im Chat findet. Eine leere Liste bedeutet: für alle lesbar.
+              <span class="weave"><b>In Weave</b>Wird per Registry-Sync von Ingest nach Knowledge gespiegelt; Administratoren pflegen sie unter Administration → Wissensbereiche. Verglichen wird die stabile Team-ID, nicht der Name — eine Umbenennung ändert an den Rechten nichts.</span></td>
           </tr>
         </tbody>
       </table>

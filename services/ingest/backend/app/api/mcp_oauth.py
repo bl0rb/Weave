@@ -91,8 +91,9 @@ def introspect_access_token(payload: IntrospectionRequest, db: Session = Depends
             _log_auth_event(db, 'WARNING', f'mcp token denied: provider={provider.slug} user={user.username} {denial}')
             db.commit()
             return {'active': False, 'error': 'access_denied'}
-    teams = list(dict.fromkeys(([user.team.name] if user.team else []) + [team.name for team in user.memberships]))
+    # Team ids, never names: the same values the collection
+    # registry's read_teams carries.
     return {
         'active': True, 'user_id': user.id, 'username': user.username,
-        'subject': user.id, 'teams': teams,
+        'subject': user.id, 'teams': user.team_ids,
     }

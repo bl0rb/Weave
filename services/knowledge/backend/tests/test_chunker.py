@@ -434,3 +434,68 @@ def test_realistic_ingest_style_document_end_to_end():
     assert 'Klausel 4.2' in all_text
     assert chunks[0].heading_path == ['Versicherungsvertrag']
     assert [c.chunk_index for c in chunks] == list(range(len(chunks)))
+
+
+# --- hard size cap ----------------------------------------------------
+
+MAX, OVERLAP = 3000, 200
+# The overlap prefix plus its '\n\n' joiner is the only thing a chunk may
+# carry beyond max_chars.
+CAP = MAX + OVERLAP + 2
+
+
+def test_body_without_blank_lines_is_split_into_bounded_chunks():
+    body = '\n'.join(f'Zeile {i} mit etwas Text' for i in range(20000))
+    chunks = chunk_body(body, max_chars=MAX, overlap_chars=OVERLAP)
+    assert len(chunks) > 100
+    assert max(c.char_count for c in chunks) <= CAP
+    # Nothing lost: every line is in some chunk, and consecutive pieces
+    # overlap like any size-closed paragraph chunk does.
+    joined = '\n'.join(c.text for c in chunks)
+    assert 'Zeile 0 mit' in joined and 'Zeile 19999 mit' in joined
+    assert chunks[1].text.startswith(chunks[0].text[-OVERLAP:])
+
+
+def test_single_overlong_line_is_split_char_wise():
+    chunks = chunk_body('x' * 50_000, max_chars=MAX, overlap_chars=OVERLAP)
+    assert max(c.char_count for c in chunks) <= CAP
+    assert len(chunks) >= 50_000 // MAX
+
+
+def test_oversized_unclosed_fence_is_split_as_paragraph_text():
+    body = '```\n' + '\n\n'.join(f'Absatz {i} ' * 20 for i in range(2000))
+    chunks = chunk_body(body, max_chars=MAX, overlap_chars=OVERLAP)
+    assert len(chunks) > 100
+    assert max(c.char_count for c in chunks) <= CAP
+    assert 'Absatz 1999' in chunks[-1].text
+
+
+def test_oversized_closed_code_fence_repeats_its_fences():
+    code = '```python\n' + '\n'.join(f'line_{i} = {i}' for i in range(2000)) + '\n```'
+    chunks = chunk_body(code, max_chars=MAX, overlap_chars=OVERLAP)
+    assert len(chunks) > 1
+    for chunk in chunks:
+        assert chunk.char_count <= MAX
+        assert chunk.text.startswith('```python\n') and chunk.text.endswith('\n```')
+    joined = ''.join(c.text for c in chunks)
+    assert all(f'line_{i} = {i}\n' in joined for i in range(2000))
+
+
+def test_oversized_table_is_split_by_rows_with_repeated_header():
+    header = '| a | b |\n|---|---|'
+    rows = [f'| x{i} | y |' for i in range(20000)]
+    chunks = chunk_body(header + '\n' + '\n'.join(rows), max_chars=MAX, overlap_chars=OVERLAP)
+    assert len(chunks) > 1
+    for chunk in chunks:
+        # No overlap after a table piece: every piece starts with the header.
+        assert chunk.char_count <= MAX
+        assert chunk.text.startswith(header + '\n')
+    body_rows = [line for c in chunks for line in c.text.split('\n')[2:]]
+    assert body_rows == rows
+
+
+def test_blocks_under_the_split_floor_stay_whole_under_a_tiny_max():
+    table = '| A | B |\n| --- | --- |\n' + '\n'.join(f'| {i} | v |' for i in range(30))
+    assert 100 < len(table) < 1000
+    chunks = chunk_body(table, max_chars=50, overlap_chars=0)
+    assert [c.text for c in chunks] == [table]

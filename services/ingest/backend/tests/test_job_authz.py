@@ -416,3 +416,62 @@ def test_folder_zip_is_scoped_by_visibility_and_survives_session_teardown():
     assert not any(hidden_job.id in name for name in names)
 
     del owner  # only needed to own the visible job above
+
+
+# --- password-protected jobs are never restarted without it ----------------
+
+def _protect(job_id: str, password: str = 'Geheim-123') -> None:
+    from app.services.security import hash_password
+
+    with _db() as db:
+        db.get(Job, job_id).password_hash = hash_password(password)
+        db.commit()
+
+
+def test_restart_and_retry_of_a_protected_job_need_its_password(monkeypatch):
+    from app.api import routes
+
+    queued: list[tuple] = []
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args: queued.append(args))
+    owner = create_test_user(username='authz-protected-restart', email='authz-protected-restart@example.com')
+    job = _make_job(
+        owner_id=owner.id, status=JobStatus.FAILED, result_markdown='# kept',
+        processing_info={'settings': {'profile_id': 'ppocrv6_tiny'}},
+    )
+    _protect(job.id)
+    client = login_as('authz-protected-restart')
+
+    assert client.post(f'/api/v1/jobs/{job.id}/restart').status_code == 401
+    assert client.post(f'/api/v1/jobs/{job.id}/restart', headers={'X-Document-Password': 'falsch'}).status_code == 401
+    assert client.post(f'/api/v1/jobs/{job.id}/retry-lower-profile').status_code == 401
+    with _db() as db:
+        unchanged = db.get(Job, job.id)
+        assert (unchanged.status, unchanged.result_markdown) == (JobStatus.FAILED, '# kept')
+    assert queued == []
+
+    assert client.post(f'/api/v1/jobs/{job.id}/restart', headers={'X-Document-Password': 'Geheim-123'}).status_code == 200
+    assert len(queued) == 1
+
+
+def test_folder_restart_skips_and_reports_protected_jobs(monkeypatch):
+    from app.api import routes
+
+    queued: list[tuple] = []
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args: queued.append(args))
+    owner = create_test_user(username='authz-protected-folder', email='authz-protected-folder@example.com')
+    folder = f'protected-{uuid.uuid4().hex[:6]}'
+    info = {'settings': {'folder': folder}}
+    plain = _make_job(owner_id=owner.id, result_markdown='# plain', processing_info=info)
+    protected = _make_job(owner_id=owner.id, result_markdown='# secret', processing_info=info)
+    _protect(protected.id)
+    client = login_as('authz-protected-folder')
+
+    response = client.post(f'/api/v1/folders/{folder}/restart')
+
+    assert response.status_code == 200
+    assert response.json()['restarted_jobs'] == 1
+    assert response.json()['skipped_protected_jobs'] == 1
+    with _db() as db:
+        assert db.get(Job, plain.id).status == JobStatus.PENDING
+        kept = db.get(Job, protected.id)
+        assert (kept.status, kept.result_markdown) == (JobStatus.FINISHED, '# secret')

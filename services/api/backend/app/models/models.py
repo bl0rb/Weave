@@ -6,8 +6,8 @@ Six tables, in three groups:
 - `User` / `ApiToken` follow Weave-Ingest's own API-token authentication
   pattern (that service's app/models/models.py User/ApiToken, see
   app/api/auth.py there) but slimmed down for this gateway's current stage:
-  no password hash, no Team table -- `team` is a plain denormalized string,
-  not a foreign key to a Team table Weave-API doesn't have yet, existing
+  no password hash, no Team table -- `team` is a plain denormalized string
+  (a Weave-Ingest team id, opaque here), not a foreign key to a Team table Weave-API doesn't have yet, existing
   purely to carry the propagated team-membership context ADR-0002 describes
   the gateway attaching to a request, not to model team administration.
 - `Session` is this gateway's OWN browser-session counterpart to `ApiToken`
@@ -47,6 +47,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    true,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -104,6 +105,11 @@ class User(Base):
     # truth there, this column is just this gateway's cached copy plus the
     # only value a local-only account (no ingest subject) has at all.
     locale: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    # Last successful login at the directly configured OIDC provider.
+    # A direct-OIDC account's credentials are honoured only within
+    # app/core/auth.py's IDENTITY_REVALIDATION_WINDOW of it; NULL = never
+    # since the upgrade. Unused for Weave-Ingest and CLI accounts.
+    oidc_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
     api_tokens: Mapped[list['ApiToken']] = relationship(back_populates='user', cascade='all, delete-orphan')
@@ -162,7 +168,9 @@ class Session(Base):
     sliding-window session: this gateway's session model doesn't need that
     refinement yet, just a hard cap past which the cookie stops working and
     the row is lazily deleted the next time it's looked up
-    (`get_current_user`'s expired-session branch) or on logout.
+    (`get_current_user`'s expired-session branch), on logout, or by the
+    probabilistic prune on login/exchange (app/api/auth.py's
+    `_maybe_prune_expired_auth_rows`).
     """
 
     __tablename__ = 'sessions'
@@ -202,11 +210,11 @@ class SessionExchangeCode(Base):
     single-use (`used_at`, set atomically by the exchange endpoint's own
     UPDATE ... WHERE used_at IS NULL AND expires_at > now() -- see that
     endpoint's docstring for why this closes the double-redemption race a
-    plain read-then-write would leave open). Never cleaned up by a
-    background job, same as `Session`'s own lazy-expiry discipline: a row
+    plain read-then-write would leave open). No background job: a row
     past its `expires_at` (or already `used_at`) simply can never satisfy
-    that WHERE clause again, so it just sits inert until `User` deletion
-    cascades it away.
+    that WHERE clause again, so it sits inert until the probabilistic prune
+    on login/exchange (app/api/auth.py's `_maybe_prune_expired_auth_rows`)
+    or `User` deletion removes it.
     """
 
     __tablename__ = 'session_exchange_codes'
@@ -251,6 +259,12 @@ class Conversation(Base):
     )
     bot_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # "Nur im Chat" boundary: True once any
+    # turn of this thread ran in the Weave chat (browser session), whose
+    # answers may draw on chat-only spaces. Such a thread -- messages, title
+    # and history -- is never readable or continuable with an API token.
+    # Threads from before the flag existed count as chat threads.
+    chat_channel: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true(), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc)

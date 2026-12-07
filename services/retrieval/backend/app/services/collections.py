@@ -18,14 +18,28 @@ this endpoint first to learn what a team may read, then pass that same list
 back as `SearchRequest.allowed_collections` on the actual search call.
 """
 
+from datetime import datetime, timedelta, timezone
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session, undefer
 
-from app.models.models import Collection, Document
+from app.models.models import Collection, Document, DocumentStatus
 
 # Weave-Knowledge's own reserved frontmatter key for the release a document
 # row was indexed from (its app/api/events.py `_RELEASE_ID_KEY`).
 _RELEASE_ID_KEY = '_weave_release_id'
+
+# Maximum age of the permission mirror. Weave-Knowledge
+# re-syncs every row at least once a minute (its collection sync tick) and
+# right after every registry change; a row not refreshed for this long means
+# the sync is broken, and its grants may already be revoked at Weave-Ingest.
+# Such a space is readable by nobody until the mirror is fresh again.
+MIRROR_MAX_AGE = timedelta(minutes=15)
+
+
+def _aware_utc(value: datetime) -> datetime:
+    # SQLite returns naive datetimes; every write is UTC.
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 def readable_collections(
@@ -66,6 +80,9 @@ def readable_collections(
     routes, delegated agents) ask for them, never the search API, MCP or
     tool REST.
 
+    A row whose mirror is older than `MIRROR_MAX_AGE` is readable by nobody
+    (fail closed): its grants may have been revoked upstream.
+
     `read_teams`/`read_users` are JSON columns (see app/models/models.py's
     Collection), so "does it list `team`/`user`" can't be expressed as a
     single portable SQL predicate across both dialects the way
@@ -78,10 +95,12 @@ def readable_collections(
     """
     memberships = set(teams if teams is not None else ([team] if team else []))
     collections = db.execute(select(Collection).options(undefer(Collection.chat_only))).scalars().all()
+    fresh_since = datetime.now(timezone.utc) - MIRROR_MAX_AGE
     return [
         collection
         for collection in collections
-        if (include_chat_only or not collection.chat_only)
+        if _aware_utc(collection.synced_at) >= fresh_since
+        and (include_chat_only or not collection.chat_only)
         and (
             (not explicit and collection.visibility == 'public')
             or memberships.intersection(collection.read_teams or [])
@@ -94,7 +113,15 @@ def release_document(db: Session, release_id: str) -> Document | None:
     """The document row indexed from release `release_id` (Weave-Ingest's
     DocumentRelease id, canonical lowercase UUID string), or `None` -- also
     for a release since superseded by a newer one of the same document,
-    whose row now carries the newer id. Callers deny access on `None`."""
+    whose row now carries the newer id. Callers deny access on `None`.
+
+    Only `indexed` rows resolve, the same status gate apply_filters() puts on
+    search: a pending, failed or quality-blocked release never appears in a
+    search or citation, so its artifacts are not readable through Weave-API
+    either."""
     return db.execute(
-        select(Document).where(Document.frontmatter[_RELEASE_ID_KEY].as_string() == release_id).limit(1)
+        select(Document)
+        .where(Document.frontmatter[_RELEASE_ID_KEY].as_string() == release_id)
+        .where(Document.status == DocumentStatus.INDEXED)
+        .limit(1)
     ).scalar_one_or_none()

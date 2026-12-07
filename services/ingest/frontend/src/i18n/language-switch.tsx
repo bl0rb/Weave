@@ -9,7 +9,7 @@ const OPTIONS: LocalePreference[] = ['auto', ...LOCALES];
 
 /**
  * Three-option segmented control (Auto follows the browser, plus DE/EN);
- * the choice is stored in the shared `weave_lang` cookie, or the cookie is
+ * the choice is stored in the `weave_ingest_lang` cookie, or the cookie is
  * deleted for Auto. With `persist` (the signed-in sidebar profile menu,
  * not the login/setup pages) it also saves the choice to the account via
  * PATCH /api/v1/auth/me (`locale: null` for Auto), optimistically: the new

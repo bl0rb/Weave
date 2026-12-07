@@ -21,7 +21,8 @@ Pipeline:
    (level -> path), and groups lines into typed blocks: heading, table
    (contiguous GFM pipe-rows incl. divider), code (fenced ``` / ~~~), or
    paragraph (everything else, blank-line separated). Tables and code
-   fences are atomic -- they are never split across chunks.
+   fences are atomic -- never split across chunks unless a single one is
+   over the size limit (step 3).
 3. `_assemble_chunks` -- packs blocks sequentially into `Chunk`s bounded by
    `CHUNK_MAX_CHARS`, carrying a `CHUNK_OVERLAP_CHARS` prefix from the tail
    of a paragraph block into the next chunk when a chunk is closed purely
@@ -30,6 +31,13 @@ Pipeline:
    duplicating half a table would corrupt it). An ATX heading at level 1 or
    2 always closes the current chunk first: that is a semantic boundary,
    not a size one, so no overlap crosses it.
+   A single block over the size limit is split first (`_split_oversized`):
+   paragraphs line-wise (char-wise for over-long lines), tables by rows
+   with the header repeated, closed code fences by lines with the fences
+   repeated. No block under `_SPLIT_MIN_CHARS` is split, even under a tiny
+   `max_chars`. So no chunk grows past
+   max(max_chars, that floor) + overlap -- a body without blank lines or an
+   unclosed fence no longer becomes one arbitrarily large chunk.
 
 `heading_path` is carried on every chunk so a later stage can prefix the
 embedding input with a breadcrumb (see app/services/enrichment.py) without
@@ -39,7 +47,7 @@ the chunker needing to know anything about embeddings itself.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import yaml
 
@@ -60,6 +68,9 @@ _ATX_HEADING_RE = re.compile(r'^(#{1,6})[ \t]+(.*)$')
 # e.g. a stray '```' inside a ```` ```` -fenced block must not end it early.
 _CODE_FENCE_OPEN_RE = re.compile(r'^(`{3,}|~{3,})')
 _DIVIDER_CELL_RE = re.compile(r'^:?-+:?$')
+# Blocks below this size are never split, whatever max_chars says --
+# shredding a small table row by row or a sentence mid-word helps nobody.
+_SPLIT_MIN_CHARS = 1_000
 
 
 @dataclass
@@ -230,6 +241,69 @@ def _segment_blocks(body: str) -> list[_Block]:
     return blocks
 
 
+def _pack_lines(lines: list[str], budget: int) -> list[list[str]]:
+    """Greedily group `lines` so each group joined with '\n' stays within
+    `budget`; a line longer than `budget` is cut char-wise first."""
+    groups: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        for start in range(0, max(len(line), 1), budget):
+            part = line[start:start + budget]
+            extra = len(part) + (1 if current else 0)
+            if current and size + extra > budget:
+                groups.append(current)
+                current, size, extra = [], 0, len(part)
+            current.append(part)
+            size += extra
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _is_closed_fence(lines: list[str]) -> bool:
+    opening = _CODE_FENCE_OPEN_RE.match(lines[0].strip())
+    closing = lines[-1].strip()
+    return (
+        opening is not None and len(lines) >= 2 and bool(closing)
+        and len(closing) >= len(opening.group(1)) and set(closing) == {opening.group(1)[0]}
+    )
+
+
+def _split_oversized(block: _Block, max_chars: int) -> list[_Block]:
+    """Split a block longer than its limit into blocks that fit (see the
+    module docstring). Tables keep their header row and divider on every
+    piece and closed code fences their fences, so each piece still renders
+    as what it was; anything without such a frame -- a paragraph, a
+    heading, a fence never closed before the end of the body -- is split
+    as plain paragraph text."""
+    limit = max(max_chars, _SPLIT_MIN_CHARS)
+    if len(block.text) <= limit:
+        return [block]
+    lines = block.text.split('\n')
+    head: list[str] = []
+    tail: list[str] = []
+    if block.kind == 'table':
+        head, lines = lines[:2], lines[2:]
+    elif block.kind == 'code' and _is_closed_fence(lines):
+        head, lines, tail = lines[:1], lines[1:-1], lines[-1:]
+    budget = limit - sum(len(line) + 1 for line in head + tail)
+    kind = block.kind
+    if not head or budget < limit // 2:
+        # No frame to repeat, or one that would crowd out the content.
+        head, tail, budget, kind = [], [], limit, 'paragraph'
+        lines = block.text.split('\n')
+    pieces = [
+        replace(block, kind=kind, heading_level=None, text='\n'.join(head + group + tail))
+        for group in _pack_lines(lines, budget)
+    ]
+    pieces = [piece for piece in pieces if piece.text.strip()]
+    if block.kind == 'heading':
+        # The first piece still opens the section (boundary + heading path).
+        pieces[0] = replace(pieces[0], kind='heading', heading_level=block.heading_level)
+    return pieces
+
+
 def _assemble_chunks(blocks: list[_Block], *, max_chars: int, overlap_chars: int) -> list[Chunk]:
     chunks: list[Chunk] = []
     current: list[_Block] = []
@@ -262,7 +336,7 @@ def _assemble_chunks(blocks: list[_Block], *, max_chars: int, overlap_chars: int
         wants_overlap = allow_overlap and overlap_chars > 0 and last_kind == 'paragraph'
         current_overlap = text[-overlap_chars:] if wants_overlap else ''
 
-    for block in blocks:
+    for block in (piece for whole in blocks for piece in _split_oversized(whole, max_chars)):
         is_semantic_boundary = block.kind == 'heading' and block.heading_level in (1, 2)
 
         if is_semantic_boundary and current:

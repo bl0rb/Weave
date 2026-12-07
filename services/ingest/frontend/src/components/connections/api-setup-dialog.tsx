@@ -15,6 +15,7 @@ import {
   GENERIC_PRESET_ID,
   cloneJson,
   connectionConfigFor,
+  connectionConfigHasSecretName,
   loadApiPresets,
 } from '@/lib/api-sources';
 import type { ApiConnectionConfig, ApiHttpMethod, ApiPreset, ImportAuthType, ImportSource } from '@/lib/imports';
@@ -109,8 +110,15 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
   const apiKey = effectiveConfig.api_key ?? DEFAULT_API_KEY_AUTH;
   const tokenLogin = effectiveConfig.token_login ?? DEFAULT_TOKEN_LOGIN_AUTH;
   const oauth2 = effectiveConfig.oauth2 ?? DEFAULT_OAUTH2_AUTH;
-  // Editing keeps the stored credential when the field stays empty -- unless the auth type changed.
-  const keepsStoredCredential = Boolean(source?.has_credential && source.auth_type === authType);
+  // The stored credential is bound to the stored base URL and OAuth token URL: the backend refuses to
+  // carry it over to a changed one (trailing slashes of the base URL do not count, as there).
+  const retargeted = Boolean(source) && (
+    baseUrl.trim().replace(/\/+$/, '') !== source?.base_url
+    || (effectiveConfig.oauth2?.token_url ?? '').trim() !== (source?.api_config?.oauth2?.token_url ?? '')
+  );
+  // Editing keeps the stored credential when the field stays empty -- unless the auth type or the target changed.
+  const keepsStoredCredential = Boolean(source?.has_credential && source.auth_type === authType && !retargeted);
+  const credentialRetargeted = Boolean(source?.has_credential && source.auth_type === authType && retargeted);
 
   const updateConfig = (next: ApiConnectionConfig) => { setConfig(next); setJsonDraft(null); setJsonError(null); };
 
@@ -183,6 +191,7 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
     const secret = authType === 'none' ? '' : credential.trim();
     // The secret belongs in the encrypted credential only -- refuse a config that repeats it.
     if (secret.length >= 4 && JSON.stringify(effectiveConfig).includes(secret)) { setError(t('portal.connections.api.secretInConfig')); return; }
+    if (connectionConfigHasSecretName(effectiveConfig)) { setError(t('portal.connections.api.secretNameInConfig')); return; }
     setBusy(true);
     setError(null);
     const common = {
@@ -223,7 +232,7 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
     </button>
   );
   const credentialInput = (label: string) => (
-    <Field label={label} hint={t('portal.connections.confluence.credentialHint')}>
+    <Field label={label} hint={t(credentialRetargeted ? 'portal.connections.api.credentialRetargetHint' : 'portal.connections.confluence.credentialHint')}>
       <input value={credential} onChange={(e) => setCredential(e.target.value)} type="password" className={inputClass} required={!keepsStoredCredential}
         placeholder={keepsStoredCredential ? t('portal.connections.api.credentialKeepPlaceholder') : undefined} autoComplete="new-password" data-1p-ignore data-lpignore="true" />
     </Field>

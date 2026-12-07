@@ -62,7 +62,8 @@ Weave-Ingest's own template:
 - The session cookie is httpOnly + SameSite=Lax always, and Secure whenever
   the request itself is HTTPS (`_is_https_request` below) -- which in any
   real deployment behind TLS means always, and only ever false for local
-  plain-HTTP development.
+  plain-HTTP development. Behind an https WEAVE_API_PUBLIC_BASE_URL every
+  cookie here also carries a `__Host-`/`__Secure-` name prefix.
 - Neither the client secret nor any token (access/id/session) is ever
   logged -- see app/services/oidc.py's own `exchange_code_for_tokens`
   docstring for the one place the client secret passes through. The
@@ -89,7 +90,7 @@ browser-side JavaScript:
    Weave-Runtime's own `_base_url_matches`/N8N_ALLOWED_BASE_URLS -- see that
    function's docstring for why a raw `str.startswith()` here would be an
    open-redirect bypass). A match is folded into the SAME signed, httpOnly
-   `_OIDC_STATE_COOKIE` payload as `state`/`nonce`/`code_verifier` -- there
+   OIDC state cookie payload as `state`/`nonce`/`code_verifier` -- there
    is no separate cookie or server-side row for it, so it's exactly as
    tamper-proof and exactly as single-use as those three already are. A
    non-match (or no `return_to` at all) is silently dropped; nothing
@@ -121,6 +122,7 @@ browser-side JavaScript:
 import hmac
 import json
 import logging
+import random
 import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
@@ -129,13 +131,14 @@ from authlib.common.security import generate_token
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, RedirectResponse
-from sqlalchemy import select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.auth import SESSION_COOKIE_NAME
+from app.core.auth import SESSION_LIFETIME, public_base_url_is_https, session_cookie_name
 from app.core.config import settings
 from app.core.db import get_db
+from app.core.ratelimit import enforce_exchange_rate_limit, enforce_login_rate_limit, trusted_login_proxy
 from app.core.security import (
     generate_exchange_code,
     generate_session_token,
@@ -163,15 +166,15 @@ from app.services.oidc import (
 
 logger = logging.getLogger(__name__)
 
-_OIDC_STATE_COOKIE = 'weave_api_oidc_state'
 _OIDC_STATE_TTL = timedelta(minutes=10)
 # Scoped to the OIDC endpoints only -- this cookie has no business being
-# sent on every other request the way SESSION_COOKIE_NAME (path='/') is.
+# sent on every other request the way the session cookie (path='/') is.
 _OIDC_STATE_COOKIE_PATH = '/v1/auth/oidc'
 
 # Fixed lifetime, not a sliding window -- see app/models/models.py's
-# Session docstring for why that's enough here.
-_SESSION_LIFETIME = timedelta(days=7)
+# Session docstring for why that's enough here. 12 hours
+# (app/core/auth.py's SESSION_LIFETIME).
+_SESSION_LIFETIME = SESSION_LIFETIME
 
 # The fallback post-login redirect target: used whenever the login carries
 # no `return_to` at all, or one that doesn't match
@@ -189,6 +192,33 @@ _POST_LOGIN_REDIRECT = '/'
 # to notice and copy it.
 _EXCHANGE_CODE_TTL = timedelta(seconds=60)
 
+# Expired `Session`/`SessionExchangeCode` rows are otherwise only removed
+# lazily (a presented expired session cookie, logout, user deletion). Same
+# probabilistic pruning as app/core/ratelimit.py's DatabaseRateLimiter: a
+# small share of logins/exchanges deletes them, no background worker.
+_AUTH_PRUNE_PROBABILITY = 0.01
+
+
+def _maybe_prune_expired_auth_rows(db: Session, now: datetime) -> None:
+    """With `_AUTH_PRUNE_PROBABILITY`, delete expired sessions (same test
+    as `get_current_user`'s lazy delete) and exchange codes expired for at
+    least one more TTL -- used codes included, since every code expires
+    `_EXCHANGE_CODE_TTL` after minting. The extra TTL keeps a concurrent
+    exchange that just claimed a code from losing the row before it reads
+    it back. The caller commits."""
+    if random.random() >= _AUTH_PRUNE_PROBABILITY:
+        return
+    db.execute(
+        delete(SessionExchangeCode)
+        .where(SessionExchangeCode.expires_at < now - _EXCHANGE_CODE_TTL)
+        .execution_options(synchronize_session=False)
+    )
+    db.execute(
+        delete(SessionModel)
+        .where(or_(SessionModel.expires_at <= now, SessionModel.created_at <= now - SESSION_LIFETIME))
+        .execution_options(synchronize_session=False)
+    )
+
 
 def oidc_enabled() -> bool:
     """OIDC is considered configured exactly when both an issuer and a
@@ -198,10 +228,11 @@ def oidc_enabled() -> bool:
     request, rather than gating this flag.
 
     Never alongside the Weave-Ingest handoff (ADR 0006: one or the other):
-    direct OIDC takes team names from IdP claims unchecked, and Weave-Ingest
-    grants spaces to its own teams by name (ADR 0008) -- an IdP group named
-    like an Ingest team would otherwise read that team's spaces without any
-    Ingest membership or deactivation check."""
+    direct OIDC would take team values from IdP claims unchecked, and
+    Weave-Ingest grants spaces to its own teams by team id (ADR 0008)
+    -- an IdP group carrying an Ingest team id would otherwise
+    read that team's spaces without any Ingest membership or deactivation
+    check."""
     return bool(settings.oidc_issuer and settings.oidc_client_id) and not ingest_login_enabled()
 
 
@@ -243,21 +274,31 @@ router = APIRouter(prefix='/v1/auth', tags=['auth'], dependencies=[Depends(requi
 
 
 def _is_https_request(request: Request) -> bool:
-    """Whether to mark the session/state cookie `Secure`. Honours
-    `X-Forwarded-Proto` unconditionally (unlike Weave-Ingest's own
-    trusted-proxy-gated version, app/services/security.py there) -- this
-    gateway has no `trusted_proxy_ips` allowlist setting (yet) to gate it
-    on. The failure direction of trusting this header is the safe one: a
-    forged `https` value only makes the cookie MORE restrictive (browsers
-    then withhold it on a genuine plain-HTTP connection), never less."""
-    if request.headers.get('x-forwarded-proto', '').lower() == 'https':
-        return True
-    return request.url.scheme == 'https'
+    return (public_base_url_is_https()
+            or request.url.scheme == 'https'
+            or (trusted_login_proxy(request) and request.headers.get('x-forwarded-proto', '').lower() == 'https'))
+
+
+# The path-scoped flow cookies cannot carry `__Host-` (that
+# requires Path=/), so they get `__Secure-` behind an https public base URL
+# -- same configuration-only rule as app/core/auth.py's session_cookie_name.
+def _oidc_state_cookie_name() -> str:
+    return '__Secure-weave_api_oidc_state' if public_base_url_is_https() else 'weave_api_oidc_state'
+
+
+def _ingest_state_cookie_name() -> str:
+    return '__Secure-weave_api_ingest_state' if public_base_url_is_https() else 'weave_api_ingest_state'
+
+
+def _delete_cookie(response: Response, request: Request, key: str, path: str) -> None:
+    # A browser ignores a Set-Cookie for a prefixed name without Secure --
+    # including the expiring one that deletes it.
+    response.delete_cookie(key=key, path=path, secure=_is_https_request(request), httponly=True, samesite='lax')
 
 
 def _set_session_cookie(response: Response, token: str, request: Request) -> None:
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(),
         value=token,
         httponly=True,
         samesite='lax',
@@ -277,6 +318,7 @@ def _create_session(db: Session, request: Request, response: Response, user: Use
         expires_at=now + _SESSION_LIFETIME,
     )
     db.add(session)
+    _maybe_prune_expired_auth_rows(db, now)
     db.commit()
     _set_session_cookie(response, token, request)
 
@@ -305,32 +347,6 @@ def _username_base_from_claims(claims: dict) -> str:
     if isinstance(name, str) and name:
         return name
     return str(claims['sub'])
-
-
-def _resolve_teams(claims: dict) -> list[str]:
-    value = claims.get(settings.oidc_team_claim) if settings.oidc_team_claim else None
-    if isinstance(value, str):
-        return [value] if value else []
-    if isinstance(value, list):
-        return list(dict.fromkeys(team for team in value if isinstance(team, str) and team))
-    return []
-
-
-def _resolve_team(claims: dict) -> str | None:
-    """`OIDC_TEAM_CLAIM` (app/core/config.py), if configured, names the
-    claim carrying this user's team. A list-valued claim (e.g. Keycloak/
-    Entra 'groups') contributes its first element; anything else that isn't
-    a non-empty string is treated as "no team claimed", exactly like the
-    claim being absent."""
-    claim_name = settings.oidc_team_claim
-    if not claim_name:
-        return None
-    value = claims.get(claim_name)
-    if isinstance(value, list):
-        return value[0] if value and isinstance(value[0], str) else None
-    if isinstance(value, str) and value:
-        return value
-    return None
 
 
 def _generate_unique_username(db: Session, base: str) -> str:
@@ -585,7 +601,7 @@ def _append_code_param(return_to: str, code: str) -> str:
 # --- public: OIDC login/callback + logout -------------------------------------
 
 
-@router.get('/oidc/login', dependencies=[Depends(require_oidc_enabled)])
+@router.get('/oidc/login', dependencies=[Depends(require_oidc_enabled), Depends(enforce_login_rate_limit)])
 def oidc_login(
     request: Request, return_to: str | None = None, code_challenge: str | None = None
 ) -> RedirectResponse:
@@ -644,7 +660,7 @@ def oidc_login(
         }
     )
     redirect_response.set_cookie(
-        key=_OIDC_STATE_COOKIE,
+        key=_oidc_state_cookie_name(),
         value=sign_value(state_payload),
         httponly=True,
         samesite='lax',
@@ -655,7 +671,7 @@ def oidc_login(
     return redirect_response
 
 
-@router.get('/oidc/callback', dependencies=[Depends(require_oidc_enabled)])
+@router.get('/oidc/callback', dependencies=[Depends(require_oidc_enabled), Depends(enforce_login_rate_limit)])
 def oidc_callback(
     request: Request,
     db: Session = Depends(get_db),
@@ -690,7 +706,7 @@ def oidc_callback(
     cookie for the rest of `_OIDC_STATE_TTL`, letting a second, later
     request reuse exactly what the first, failed one already stashed.
     """
-    raw_state_cookie = request.cookies.get(_OIDC_STATE_COOKIE)
+    raw_state_cookie = request.cookies.get(_oidc_state_cookie_name())
     if not raw_state_cookie:
         # No state cookie means this request didn't originate from our own
         # /oidc/login redirect -- the classic IdP-initiated login pattern,
@@ -729,6 +745,10 @@ def oidc_callback(
 
         try:
             discovery = get_discovery_document(settings.oidc_issuer)
+            # The configured issuer is the trust anchor, not whatever the
+            # discovery document claims.
+            if discovery.get('issuer') != settings.oidc_issuer:
+                raise OIDCError('discovery issuer does not match OIDC_ISSUER')
             tokens = exchange_code_for_tokens(
                 discovery['token_endpoint'],
                 grant_type='authorization_code',
@@ -745,7 +765,7 @@ def oidc_callback(
             claims = validate_id_token(
                 id_token,
                 key_set=key_set,
-                issuer=discovery.get('issuer', settings.oidc_issuer),
+                issuer=settings.oidc_issuer,
                 audience=settings.oidc_client_id,
                 nonce=state_payload['nonce'],
             )
@@ -773,8 +793,6 @@ def oidc_callback(
             username_base = _username_base_from_claims(claims)
             user = User(
                 username=_generate_unique_username(db, username_base),
-                team=_resolve_team(claims),
-                teams=_resolve_teams(claims),
                 oidc_subject=subject,
                 disabled=False,
             )
@@ -795,8 +813,13 @@ def oidc_callback(
         if user.disabled:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Account is disabled')
 
-        user.team = _resolve_team(claims)
-        user.teams = _resolve_teams(claims)
+        # No team from the IdP's group names: rights are never
+        # assigned because a group happens to be named like a Weave-Ingest
+        # team. Team rights come only through the Weave-Ingest login (ADR 0006).
+        user.team = None
+        user.teams = None
+        # The provider confirmed this person just now.
+        user.oidc_validated_at = datetime.now(timezone.utc)
         db.commit()
         logger.info('oidc login succeeded for user %s', user.id)
 
@@ -820,7 +843,7 @@ def oidc_callback(
             redirect_target = _POST_LOGIN_REDIRECT
 
         redirect_response = RedirectResponse(url=redirect_target, status_code=status.HTTP_302_FOUND)
-        redirect_response.delete_cookie(key=_OIDC_STATE_COOKIE, path=_OIDC_STATE_COOKIE_PATH)
+        _delete_cookie(redirect_response, request, _oidc_state_cookie_name(), _OIDC_STATE_COOKIE_PATH)
         # Only the same-origin login (no `return_to`) gets a gateway cookie.
         # A handoff login's one credential is the exchange code above: a
         # second session here would be unreadable for the UI and outlive its
@@ -839,7 +862,7 @@ def oidc_callback(
         # already-constructed Response through untouched, exactly as it
         # does for the success `redirect_response` right above.
         error_response = JSONResponse(status_code=exc.status_code, content={'detail': exc.detail}, headers=exc.headers)
-        error_response.delete_cookie(key=_OIDC_STATE_COOKIE, path=_OIDC_STATE_COOKIE_PATH)
+        _delete_cookie(error_response, request, _oidc_state_cookie_name(), _OIDC_STATE_COOKIE_PATH)
         return error_response
 
 
@@ -872,7 +895,6 @@ def oidc_callback(
 # victim then typed into the chat would land in the attacker's conversation
 # history.
 
-_INGEST_STATE_COOKIE = 'weave_api_ingest_state'
 # Scoped like the OIDC state cookie above: these two endpoints only.
 _INGEST_STATE_COOKIE_PATH = '/v1/auth/ingest'
 _INGEST_STATE_TTL = timedelta(minutes=10)
@@ -931,7 +953,7 @@ def _provision_ingest_user(db: Session, identity: IngestIdentity) -> User:
     return user
 
 
-@router.get('/ingest/login', dependencies=[Depends(require_ingest_login_enabled)])
+@router.get('/ingest/login', dependencies=[Depends(require_ingest_login_enabled), Depends(enforce_login_rate_limit)])
 def ingest_login(
     request: Request, return_to: str | None = None, code_challenge: str | None = None
 ) -> RedirectResponse:
@@ -951,7 +973,7 @@ def ingest_login(
         {'state': state, 'return_to': resolved_return_to, 'code_challenge': client_challenge}
     )
     redirect_response.set_cookie(
-        key=_INGEST_STATE_COOKIE,
+        key=_ingest_state_cookie_name(),
         value=sign_value(state_payload),
         httponly=True,
         samesite='lax',
@@ -962,7 +984,7 @@ def ingest_login(
     return redirect_response
 
 
-@router.get('/ingest/callback', dependencies=[Depends(require_ingest_login_enabled)])
+@router.get('/ingest/callback', dependencies=[Depends(require_ingest_login_enabled), Depends(enforce_login_rate_limit)])
 def ingest_callback(
     request: Request,
     db: Session = Depends(get_db),
@@ -981,7 +1003,7 @@ def ingest_callback(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured'
             )
 
-        raw_state_cookie = request.cookies.get(_INGEST_STATE_COOKIE)
+        raw_state_cookie = request.cookies.get(_ingest_state_cookie_name())
         if not raw_state_cookie:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Missing login state')
         unsigned = unsign_value(raw_state_cookie)
@@ -998,7 +1020,7 @@ def ingest_callback(
         if (
             not state
             or not isinstance(expected_state, str)
-            or not hmac.compare_digest(expected_state, state)
+            or not hmac.compare_digest(expected_state.encode(), state.encode())
         ):
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Login state mismatch')
         # Re-checked before the handoff code is redeemed (same as
@@ -1008,7 +1030,7 @@ def ingest_callback(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Missing handoff code')
 
         try:
-            identity = exchange_handoff_code(code)
+            identity = exchange_handoff_code(code, state)
         except IngestIdentityError as exc:
             # The reason stays in this service's log, never in the
             # response: unknown code, replayed code and wrong shared secret
@@ -1044,7 +1066,7 @@ def ingest_callback(
             redirect_target = _POST_LOGIN_REDIRECT
 
         redirect_response = RedirectResponse(url=redirect_target, status_code=status.HTTP_302_FOUND)
-        redirect_response.delete_cookie(key=_INGEST_STATE_COOKIE, path=_INGEST_STATE_COOKIE_PATH)
+        _delete_cookie(redirect_response, request, _ingest_state_cookie_name(), _INGEST_STATE_COOKIE_PATH)
         # Same rule as `oidc_callback`: a gateway cookie only for the
         # same-origin login; a handoff login gets the exchange code alone.
         if not return_to:
@@ -1052,12 +1074,12 @@ def ingest_callback(
         return redirect_response
     except HTTPException as exc:
         error_response = JSONResponse(status_code=exc.status_code, content={'detail': exc.detail}, headers=exc.headers)
-        error_response.delete_cookie(key=_INGEST_STATE_COOKIE, path=_INGEST_STATE_COOKIE_PATH)
+        _delete_cookie(error_response, request, _ingest_state_cookie_name(), _INGEST_STATE_COOKIE_PATH)
         return error_response
 
 
 @router.post('/session/exchange', response_model=SessionExchangeResponse)
-def exchange_session_code(payload: SessionExchangeRequest, db: Session = Depends(get_db)) -> SessionExchangeResponse:
+def exchange_session_code(payload: SessionExchangeRequest, request: Request, db: Session = Depends(get_db)) -> SessionExchangeResponse:
     """Trades a cross-origin handoff's one-time `code` (this module's
     "Cross-origin handoff" docstring section; minted by `oidc_callback`
     above) for a real session token -- meant to be called SERVER-SIDE by
@@ -1110,14 +1132,24 @@ def exchange_session_code(payload: SessionExchangeRequest, db: Session = Depends
     else:
         challenge_matches = SessionExchangeCode.code_challenge.is_(None)
 
+    redeemable = (
+        SessionExchangeCode.code_hash == code_hash,
+        SessionExchangeCode.used_at.is_(None),
+        SessionExchangeCode.expires_at > now,
+        challenge_matches,
+    )
+    try:
+        enforce_exchange_rate_limit(request)
+    except HTTPException as exc:
+        # Chat redeems on behalf of many users from one address. Above its
+        # budget, only an indexed read precedes rejection; a genuine code
+        # with the matching verifier still reaches the atomic claim.
+        if exc.status_code != 429 or db.scalar(select(SessionExchangeCode.id).where(*redeemable)) is None:
+            raise
+
     result = db.execute(
         update(SessionExchangeCode)
-        .where(
-            SessionExchangeCode.code_hash == code_hash,
-            SessionExchangeCode.used_at.is_(None),
-            SessionExchangeCode.expires_at > now,
-            challenge_matches,
-        )
+        .where(*redeemable)
         .values(used_at=now)
     )
     db.commit()
@@ -1144,6 +1176,7 @@ def exchange_session_code(payload: SessionExchangeRequest, db: Session = Depends
         expires_at=now + _SESSION_LIFETIME,
     )
     db.add(session)
+    _maybe_prune_expired_auth_rows(db, now)
     db.commit()
 
     return SessionExchangeResponse(session_token=token, expires_at=session.expires_at)
@@ -1157,12 +1190,12 @@ def logout(request: Request, response: Response, db: Session = Depends(get_db)) 
     and a cleared cookie rather than a 401, since the end state ("this
     browser is logged out") is identical to actually finding and deleting a
     live session."""
-    token = request.cookies.get(SESSION_COOKIE_NAME)
+    token = request.cookies.get(session_cookie_name())
     if token:
         session = db.scalar(select(SessionModel).where(SessionModel.token_hash == hash_session_token(token)))
         if session is not None:
             db.delete(session)
             db.commit()
 
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path='/')
+    _delete_cookie(response, request, session_cookie_name(), '/')
     return {'status': 'ok'}

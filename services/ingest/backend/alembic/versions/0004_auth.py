@@ -51,8 +51,8 @@ def upgrade() -> None:
         sa.Column('username', sa.String(length=255), nullable=False),
         sa.Column('email', sa.String(length=320), nullable=False),
         sa.Column('password_hash', sa.String(length=255), nullable=True),
-        # native_enum=False -> plain VARCHAR + CHECK constraint on every
-        # dialect (no CREATE TYPE/DROP TYPE step needed on postgres either).
+        # native_enum=False -> plain VARCHAR on every dialect (no CREATE TYPE/
+        # DROP TYPE step on postgres); the CHECK is ck_users_role from 0067.
         sa.Column(
             'role',
             sa.Enum('admin', 'user', name='user_role', native_enum=False, validate_strings=True),

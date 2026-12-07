@@ -166,7 +166,7 @@ class Collection:
     that service's own `CollectionOut` (app/schemas/collections.py) field
     for field, see this module's docstring. `public` is that service's own
     derived "readable by everyone" flag (`not read_teams`, never the raw
-    team-slug list itself -- see `CollectionOut`'s own docstring for why);
+    team-id list itself -- see `CollectionOut`'s own docstring for why);
     this client has no use for `public` beyond passing it through, since
     `resolve_collection_scope` (app/services/chat.py) only ever needs
     `slug`.

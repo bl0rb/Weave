@@ -48,6 +48,7 @@ from collections.abc import Iterator
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
+from app.core.config import settings
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import User
 from app.schemas.openai import (
@@ -58,6 +59,7 @@ from app.schemas.openai import (
     OpenAIChatCompletionRequest,
     OpenAIChatCompletionResponse,
     OpenAIChatMessage,
+    OpenAIChatRequestMessage,
     OpenAIModel,
     OpenAIModelList,
     WeaveAnswerMetadata,
@@ -69,7 +71,7 @@ from app.services.runtime_client import RuntimeClientError, list_bots
 router = APIRouter(prefix='/v1', tags=['openai-compat'])
 
 
-def _split_messages(messages: list[OpenAIChatMessage]) -> tuple[str, list[dict]]:
+def _split_messages(messages: list[OpenAIChatRequestMessage]) -> tuple[str, list[dict]]:
     """`(message, history)` for `runtime_client.chat()` -- see this module's
     own docstring for the exact rule. Raises `ValueError` (mapped to 400 by
     `chat_completions` below) when `messages` contains no 'user'-role entry
@@ -83,7 +85,10 @@ def _split_messages(messages: list[OpenAIChatMessage]) -> tuple[str, list[dict]]
     history = [
         {'role': m.role, 'content': m.content} for m in messages[:last_user_index] if m.role in ('user', 'assistant')
     ]
-    return messages[last_user_index].content, history
+    # Same depth as POST /v1/chat replays (app/services/conversations.py's
+    # build_history): only the most recent turns reach Weave-Runtime.
+    limit = settings.history_max_messages
+    return messages[last_user_index].content, history[-limit:] if limit > 0 else []
 
 
 def _sse_chunk(chunk: OpenAIChatCompletionChunk) -> str:
@@ -197,6 +202,13 @@ def chat_completions(
         message, history = _split_messages(body.messages)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    # The turn being asked gets POST /v1/chat's own message cap, with the
+    # same 422 (app/schemas/chat.py's ChatRequest.message).
+    if len(message) > settings.chat_message_max_length:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f'message must be at most {settings.chat_message_max_length} characters',
+        )
 
     runtime_user = runtime_client.runtime_user(user)
 

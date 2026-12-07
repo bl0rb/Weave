@@ -236,18 +236,49 @@ def retract_conversation_signals(db: Session, conversation_ids: list) -> int:
     `feedback:<feedback id>` of ratings on them) into a retraction without
     any user text (question, answer excerpt, comment), not yet forwarded.
     Weave-Ingest then drops the signal from its review tasks, and the
-    question is never sent (again) after the user removed it. No commit --
-    the caller's, in the same transaction as the delete. Returns the number
-    of rows rewritten."""
+    question is never sent (again) after the user removed it.
+
+    A signal whose outbox row is already gone (forwarded and then deleted
+    after FORWARDED_RETENTION) gets a fresh text-free retraction
+    row under its derivable key (`unanswered:<message id>` of an unanswered
+    turn, `feedback:<feedback id>` of every rating), so Weave-Ingest drops
+    it too; a key it never received is ignored there. No commit -- the
+    caller's, in the same transaction as the delete. Returns the number of
+    rows rewritten or created."""
     if not conversation_ids:
         return 0
-    message_ids = list(db.scalars(select(Message.id).where(Message.conversation_id.in_(conversation_ids))))
-    if not message_ids:
+    messages = db.execute(
+        select(Message.id, Message.trace, Conversation.bot_id)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(Message.conversation_id.in_(conversation_ids), Message.role == MessageRole.ASSISTANT)
+    ).all()
+    if not messages:
         return 0
-    feedback_ids = db.scalars(select(MessageFeedback.id).where(MessageFeedback.message_id.in_(message_ids)))
-    keys = [f'unanswered:{message_id}' for message_id in message_ids]
-    keys += [f'feedback:{feedback_id}' for feedback_id in feedback_ids]
-    rows = db.scalars(select(QualitySignalOutbox).where(QualitySignalOutbox.signal_key.in_(keys))).all()
+    message_ids = [message_id for message_id, _trace, _bot in messages]
+    bot_by_message = {message_id: bot_id for message_id, _trace, bot_id in messages}
+    # Every key that may have reached Weave-Ingest: (signal key, kind, bot).
+    signals = [
+        (f'unanswered:{message_id}', 'unanswered', bot_id)
+        for message_id, trace, bot_id in messages
+        if is_unanswered(trace)
+    ]
+    signals += [
+        (f'feedback:{feedback_id}', 'feedback', bot_by_message.get(message_id))
+        for feedback_id, message_id in db.execute(
+            select(MessageFeedback.id, MessageFeedback.message_id).where(MessageFeedback.message_id.in_(message_ids))
+        )
+    ]
+    keys = [key for key, _kind, _bot in signals]
+    rows = db.scalars(select(QualitySignalOutbox).where(QualitySignalOutbox.signal_key.in_(keys))).all() if keys else []
+    present = {row.signal_key for row in rows}
+    for key, kind, bot_id in signals:
+        if key not in present:
+            _enqueue(
+                db,
+                key,
+                {'kind': kind, 'collections': [], 'bot_id': bot_id, 'created_at': _iso(_now()), 'retracted': True},
+            )
+    created = len(signals) - len(present)
     for row in rows:
         payload = dict(row.payload) if isinstance(row.payload, dict) else {}
         for field in ('question', 'answer_excerpt', 'comment', 'rewritten_query'):
@@ -260,7 +291,7 @@ def retract_conversation_signals(db: Session, conversation_ids: list) -> int:
         row.attempts = 0
         row.last_error = None
     db.flush()
-    return len(rows)
+    return len(rows) + created
 
 
 def _client() -> httpx.Client:

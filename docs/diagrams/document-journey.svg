@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 1400 480" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="document-journey-title document-journey-desc">
 <title id="document-journey-title">From upload to a cited answer</title>
-<desc id="document-journey-desc">A source arrives by upload, email or Confluence sync, passes OCR and an automatic quality gate, and waits until its owner explicitly reviews and releases it as an immutable snapshot; only then does Weave-Knowledge chunk and embed it into the chunk store that Weave-Retrieval's hybrid search reads to build a cited answer, and an explicit withdrawal removes it from that store again.</desc>
+<desc id="document-journey-desc">A source arrives by upload, email or Confluence sync, passes OCR and an automatic quality gate, and waits until its owner explicitly reviews and releases it as an immutable snapshot (unless the import was started with the opt-in automatic release, which releases each finished document without review, subject to the same release checks); only then does Weave-Knowledge chunk and embed it into the chunk store that Weave-Retrieval's hybrid search reads to build a cited answer, and an explicit withdrawal removes it from that store again.</desc>
 
 <defs>
   <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Inter:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap');</style>

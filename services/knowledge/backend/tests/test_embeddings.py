@@ -336,11 +336,80 @@ def test_get_provider_unknown_raises(monkeypatch):
         get_provider()
 
 
+# --- control plane ---------------------------------------------------
+
+_CONTROL_PLANE = {
+    'embedding_provider': 'openai', 'embedding_base_url': 'https://emb.local', 'embedding_model': 'e5-large',
+    'embedding_dimension': 1024, 'embedding_batch_size': 16, 'embedding_api_key': 'k-1',
+    'rerank_provider': 'fake',
+}
+
+
+@pytest.fixture
+def _cold_control_plane(monkeypatch):
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'https://ingest.local')
+    monkeypatch.setattr(settings, 'weave_ingest_api_token', 'svc')
+    monkeypatch.setattr(embeddings_module, '_control_plane_loaded', False)
+    for name in ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension',
+                 'embedding_batch_size', 'embedding_api_key'):
+        monkeypatch.setattr(settings, name, getattr(settings, name))
+    monkeypatch.setattr(settings, 'embedding_provider', 'fake')
+    monkeypatch.setattr(settings, 'embedding_model', 'fake-embed')
+
+
+def _answer(status_code=200, body=None):
+    return _FakeResponse(status_code, dict(_CONTROL_PLANE) if body is None else body)
+
+
+@pytest.mark.parametrize('failure', [
+    httpx.ConnectError('down'), _answer(503), _answer(200, {'embedding_provider': 'openai'}),
+])
+def test_cold_control_plane_failure_is_transient_and_logged(_cold_control_plane, caplog, failure):
+    get = {'side_effect': failure} if isinstance(failure, Exception) else {'return_value': failure}
+    with patch('app.services.embeddings.httpx.get', **get), pytest.raises(EmbeddingProviderError) as exc_info:
+        get_provider()
+    assert exc_info.value.transient is True
+    assert settings.embedding_model == 'fake-embed'
+    assert 'none loaded yet' in caplog.text
+
+
+def test_control_plane_values_are_applied_and_kept_after_a_later_failure(_cold_control_plane, caplog):
+    with patch('app.services.embeddings.httpx.get', return_value=_answer()):
+        provider = get_provider()
+    assert isinstance(provider, OpenAICompatibleProvider)
+    applied = (settings.embedding_model, settings.embedding_dimension, settings.embedding_api_key)
+    assert applied == ('e5-large', 1024, 'k-1')
+
+    with patch('app.services.embeddings.httpx.get', side_effect=httpx.ConnectError('down')):
+        assert isinstance(get_provider(), OpenAICompatibleProvider)
+    assert settings.embedding_model == 'e5-large'
+    assert 'keeping the last loaded values' in caplog.text
+
+
+@pytest.mark.parametrize('field, value', [
+    ('embedding_provider', 'bogus'), ('embedding_model', ''), ('embedding_dimension', '1024'),
+    ('embedding_dimension', 0), ('embedding_batch_size', True), ('embedding_base_url', None),
+    ('embedding_api_key', 42),
+])
+def test_invalid_control_plane_values_change_nothing(_cold_control_plane, field, value):
+    body = {**_CONTROL_PLANE, field: value}
+    with patch('app.services.embeddings.httpx.get', return_value=_answer(200, body)):
+        assert embeddings_module.refresh_control_plane() is False
+    assert (settings.embedding_provider, settings.embedding_model) == ('fake', 'fake-embed')
+
+
+def test_control_plane_null_api_key_means_no_key(_cold_control_plane):
+    answer = _answer(200, {**_CONTROL_PLANE, 'embedding_api_key': None})
+    with patch('app.services.embeddings.httpx.get', return_value=answer):
+        assert embeddings_module.refresh_control_plane() is True
+    assert settings.embedding_api_key == ''
+
+
 # --- embed_chunks() -------------------------------------------------------------
 
 def _make_document(db, **overrides) -> Document:
     defaults = dict(
-        source_job_id=str(uuid.uuid4()),
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
         content_sha256='f' * 64,
         engine='paddleocr',
         frontmatter={},

@@ -12,10 +12,18 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.answer_images import release_artifact_path
+
+# Fixed request budgets: one turn must never carry enough text to tie up the
+# single-process runtime (router regexes, prompt assembly, LLM context).
+# Well above Weave-API's own /v1/chat limit and history cap.
+MAX_MESSAGE_CHARS = 32_000
+MAX_HISTORY_MESSAGES = 100
+
 
 class ChatMessage(BaseModel):
     role: Literal['user', 'assistant']
-    content: str
+    content: str = Field(max_length=MAX_MESSAGE_CHARS)
 
 
 class ChatUser(BaseModel):
@@ -23,7 +31,8 @@ class ChatUser(BaseModel):
     # and `team` is what BotConfig.permissions.teams (app/schemas/bot.py) is
     # checked against once bot-selection/permission enforcement is
     # implemented -- unset means the caller didn't propagate a team, not
-    # "member of every team".
+    # "member of every team". `team`/`teams` carry stable Weave-Ingest team
+    # ids, compared as opaque strings -- never team names.
     id: str | None = None
     team: str | None = None
     teams: list[str] | None = None
@@ -63,9 +72,9 @@ class ChatUser(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    bot_id: str
-    message: str = Field(min_length=1)
-    history: list[ChatMessage] = Field(default_factory=list)
+    bot_id: str = Field(max_length=255)
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE_CHARS)
+    history: list[ChatMessage] = Field(default_factory=list, max_length=MAX_HISTORY_MESSAGES)
     user: ChatUser = Field(default_factory=ChatUser)
     # Per-request Collections FILTER, never a grant -- see
     # app/services/chat.py's `resolve_collection_scope` docstring for the
@@ -78,7 +87,7 @@ class ChatRequest(BaseModel):
     # error, never a hint that the slug even exists). `[]` is a valid,
     # distinct filter of its own -- "match nothing" -- not the same as
     # omitting the field entirely.
-    collections: list[str] | None = None
+    collections: list[str] | None = Field(default=None, max_length=1_000)
     # A user's per-chat LLM endpoint choice; must be the bot's own
     # endpoint or one of its `model.endpoints` (app/services/chat.py's
     # `_resolve_llm_endpoint`). None = the bot's own endpoint.
@@ -128,10 +137,13 @@ class Source(BaseModel):
     # The bot's notice for this source's knowledge space
     # (BotConfig.collection_notices), e.g. "Nur intern"; None = no notice.
     notice: str | None = None
-    # Absolute http(s) image URLs pulled out of this chunk's own markdown
-    # (e.g. Confluence attachments rewritten to release-artifact URLs at
-    # release time) -- see app/services/chat.py's `_images_for`. Empty for
-    # a chunk with no images, deduplicated, capped at 8.
+    # Release-artifact images of this chunk's own markdown (e.g. Confluence
+    # attachments rewritten to release-artifact URLs at release time), each
+    # as the host-less path `/api/v1/portal/releases/{id}/artifacts/{file}`
+    # -- see app/services/chat_common.py's `_images_for`. Every other image
+    # URL is dropped, also from an n8n flow's own claim (`_artifact_images_
+    # only`, app/core/answer_images.py). Empty for a chunk with no images,
+    # deduplicated, capped at 8.
     images: list[str] = Field(default_factory=list)
     # Provenance (Weave-Ingest frontmatter via Knowledge/Retrieval): 'upload'
     # | 'confluence' | 'website' | 'api' | 'mail', the exact wiki page link
@@ -174,6 +186,14 @@ class Source(BaseModel):
         # Clients render this as a link; an n8n flow's own claim is not
         # pre-verified (see `collection` above), so nothing but http(s).
         return value if isinstance(value, str) and value.startswith(('https://', 'http://')) else None
+
+    @field_validator('images')
+    @classmethod
+    def _artifact_images_only(cls, value: list[str]) -> list[str]:
+        # Clients load these as <img>; any other host would receive the
+        # reader's request.
+        paths = (release_artifact_path(url) for url in value)
+        return list(dict.fromkeys(path for path in paths if path is not None))
 
 
 class RetrievalSearchTrace(BaseModel):

@@ -194,6 +194,36 @@ def test_update_api_source_resets_validation_and_rechecks_the_config():
     assert resp.status_code == 422
 
 
+def test_credential_material_in_api_config_is_refused_on_create_and_update():
+    client = login_as(_user('api-secret-cfg').username)
+    with_header = _preset()['connection']
+    with_header['test_request'] = {'method': 'GET', 'path': '/ping', 'headers': {'X-Api-Key': 'leaked'}}
+    for headers in ({'Authorization': 'Bearer leaked'}, {'X-Api-Key': 'leaked'}, {'Set-Cookie': 'sid=1'}):
+        with_header['test_request']['headers'] = headers
+        resp = client.post('/api/v1/import/sources', json={
+            'name': 'k', 'kind': 'api', 'base_url': BASE, 'auth_type': 'api_key', 'credential': 'KEY', 'api_config': with_header,
+        })
+        assert resp.status_code == 422, headers
+    source = _api_source(client)
+    with_query = _preset()['connection']
+    with_query['test_request'] = {'method': 'GET', 'path': '/ping', 'query': {'access_token': 'leaked'}}
+    assert client.patch(f"/api/v1/import/sources/{source['id']}", json={'api_config': with_query}).status_code == 422
+    with_query['test_request'] = {'method': 'GET', 'path': '/ping?api_key=leaked'}
+    assert client.patch(f"/api/v1/import/sources/{source['id']}", json={'api_config': with_query}).status_code == 422
+    # The login request names the slots its placeholders fill (the preset's
+    # {'login': '{username}', 'key': '{password}'}), but no literal secret.
+    login = _preset()['connection']
+    login['token_login']['request'] = {'method': 'GET', 'path': '/login', 'query': {'user': '{username}', 'password': '{password}'}}
+    resp = client.patch(f"/api/v1/import/sources/{source['id']}", json={
+        'api_config': login, 'auth_type': 'token_login', 'auth_username': 'alice', 'credential': 'pw',
+    })
+    assert resp.status_code == 200, resp.text
+    login['token_login']['request']['query']['password'] = 'hunter2'
+    assert client.patch(f"/api/v1/import/sources/{source['id']}", json={'api_config': login}).status_code == 422
+    with _db() as db:
+        assert db.get(ImportSource, source['id']).api_config['token_login']['request']['query']['password'] == '{password}'
+
+
 def test_private_target_for_api_is_admin_only_and_bound_to_the_token_url():
     admin = _user('api-admin', role=UserRole.ADMIN)
     owner = _user('api-owner')
@@ -212,8 +242,17 @@ def test_private_target_for_api_is_admin_only_and_bound_to_the_token_url():
         row.base_url = 'https://kb.corp'
         db.commit()
         assert import_routes._private_hosts_for(row) == frozenset({'kb.corp:443'})
+    # The client secret was issued for the old token URL: it never follows
+    # a retargeted one unless re-entered.
+    retarget = {'api_config': {'oauth2': {'token_url': 'https://kb.corp:8443/token'}}}
+    resp = owner_client.patch(f"/api/v1/import/sources/{source['id']}", json=retarget)
+    assert resp.status_code == 422 and 'credential' in resp.json()['detail']
+    with _db() as db:
+        row = db.get(ImportSource, source['id'])
+        assert row.api_config['oauth2']['token_url'] == 'https://kb.corp/token'
+        assert security.decrypt_import_credential(row.credential_encrypted) == 'secret'
     # An owner retargeting the token URL loses the release.
-    resp = owner_client.patch(f"/api/v1/import/sources/{source['id']}", json={'api_config': {'oauth2': {'token_url': 'https://kb.corp:8443/token'}}})
+    resp = owner_client.patch(f"/api/v1/import/sources/{source['id']}", json={**retarget, 'credential': 'new-secret'})
     assert resp.status_code == 200 and resp.json()['allow_private_target'] is False
     admin_client = login_as(admin.username)
     resp = admin_client.post('/api/v1/import/sources', json={

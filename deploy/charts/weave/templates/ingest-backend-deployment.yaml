@@ -49,6 +49,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -92,15 +94,14 @@ spec:
             # derselben env-Liste steht. Siehe den Kopf von _helpers.tpl.
             {{- include "weave.secretEnv" (dict "ctx" $ "service" "ingest") | nindent 12 }}
             {{- $ov := dict
-                  "POSTGRES_HOST" (include "weave.postgresHost" $)
-                  "POSTGRES_PORT" (include "weave.postgresPort" $)
+                  "DATABASE_URL" (include "weave.databaseUrl" (dict "ctx" $ "database" (include "weave.postgresIngestDatabase" $) "user" "weave_ingest" "passwordVar" "INGEST_DB_PASSWORD"))
                   "REDIS_URL" (include "weave.redisUrl" (dict "ctx" $ "db" 0))
                   "PORTAL_KNOWLEDGE_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "knowledge"))
-                  "SYSTEM_STATUS_TARGETS" (include "weave.systemStatusTargets" $)
                   "DB_POOL_SIZE" (toString $w.dbPool.size)
                   "DB_MAX_OVERFLOW" (toString $w.dbPool.maxOverflow)
                   "TMPDIR" "/scratch"
                   "BACKUP_DIR" "/scratch/backups" }}
+            {{- $ov = merge $ov (include "weave.ingestClusterAddresses" $ | fromYaml) }}
             {{- /*
             Dieselbe Adressierung wie fuer knowledge/retrieval: nur wenn
             dieses Release den jeweiligen Modelldienst mitbringt UND die
@@ -149,15 +150,20 @@ spec:
           volumeMounts:
             - name: scratch
               mountPath: /scratch
+            {{- with include "weave.postgresCaVolumeMount" $ }}
+            {{- . | nindent 12 }}
+            {{- end }}
       volumes:
         # Fluechtig und je Pod: gepufferte Uploads (TMPDIR) und hochgeladene
         # Archive einer Wiederherstellung (BACKUP_DIR). Nichts davon muss einen
         # Neustart ueberleben -- die Daten selbst liegen in PostgreSQL.
+        # Mit Grenze: ohne sie fuellt ein Upload den Knoten.
+        # weave.requireIngestScratch prueft, dass eine Wiederherstellung
+        # hineinpasst.
         - name: scratch
           emptyDir:
-            {{- if $w.scratch.sizeLimit }}
-            sizeLimit: {{ $w.scratch.sizeLimit | quote }}
-            {{- else }}
-            {}
-            {{- end }}
+            sizeLimit: {{ include "weave.requireIngestScratch" . | quote }}
+        {{- with include "weave.postgresCaVolume" $ }}
+        {{- . | nindent 8 }}
+        {{- end }}
 {{- end }}

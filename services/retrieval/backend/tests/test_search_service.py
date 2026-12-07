@@ -927,7 +927,7 @@ def test_refresh_control_plane_applies_and_clears_central_hit_count_defaults(mon
             return self._body
 
     monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest')
-    monkeypatch.setattr(settings, 'chat_config_service_token', 'token')
+    monkeypatch.setattr(settings, 'ingest_api_token', 'token')
     monkeypatch.setattr(settings, 'search_top_k', 20)
     monkeypatch.setattr(settings, 'search_final_k', 5)
     monkeypatch.setattr(search_module, '_ENV_SEARCH_DEFAULTS', {'search_top_k': 20, 'search_final_k': 5})
@@ -937,12 +937,187 @@ def test_refresh_control_plane_applies_and_clears_central_hit_count_defaults(mon
     assert (settings.search_top_k, settings.search_final_k) == (40, 10)
 
     # An admin clearing the field (null) restores the environment default.
+    search_module.reset_control_plane_refresh()  # skip the refresh interval
     monkeypatch.setattr(search_module.httpx, 'get', lambda *a, **k: _Response({'search_top_k': None, 'search_final_k': None}))
     search_module.refresh_control_plane()
     assert (settings.search_top_k, settings.search_final_k) == (20, 5)
 
     # An older Weave-Ingest that sends neither key leaves the values alone.
+    search_module.reset_control_plane_refresh()  # skip the refresh interval
     monkeypatch.setattr(settings, 'search_top_k', 33)
     monkeypatch.setattr(search_module.httpx, 'get', lambda *a, **k: _Response({}))
     search_module.refresh_control_plane()
     assert settings.search_top_k == 33
+
+
+def test_refresh_control_plane_fetches_at_most_once_per_interval_and_never_waits(monkeypatch):
+    """Every /search and /memory request used to GET Weave-Ingest's config
+    (2s timeout) and rewrite the global settings. Now: one fetch per
+    interval, and a request arriving while another thread refreshes does
+    not wait for it."""
+    import app.services.search as search_module
+
+    class _Response:
+        status_code = 200
+
+        def json(self) -> dict:
+            return {'search_top_k': 40}
+
+    gets = []
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest')
+    monkeypatch.setattr(settings, 'ingest_api_token', 'token')
+    monkeypatch.setattr(settings, 'search_top_k', 20)
+    monkeypatch.setattr(search_module.httpx, 'get', lambda *a, **k: gets.append(a) or _Response())
+
+    search_module.refresh_control_plane()
+    search_module.refresh_control_plane()
+    assert len(gets) == 1 and settings.search_top_k == 40
+
+    search_module._last_refresh -= search_module._CONTROL_PLANE_REFRESH_SECONDS
+    with search_module._refresh_lock:  # another thread is refreshing
+        search_module.refresh_control_plane()
+    assert len(gets) == 1
+
+    search_module.refresh_control_plane()
+    assert len(gets) == 2
+
+
+def test_result_documents_load_in_one_query_and_withdrawn_document_is_skipped(db, monkeypatch):
+    """The Postgres legs select Chunk only, so result assembly used one
+    db.get(Document) per result (N+1) and crashed with AttributeError (500)
+    when Weave-Knowledge deleted a document between the leg query and that
+    lookup. Simulated here: drop the Documents the SQLite legs loaded from
+    the identity map (the Postgres shape) and withdraw one document right
+    after fusion."""
+    from sqlalchemy import event
+
+    from tests.conftest import engine
+
+    kept = _seed_doc(db, status=DocumentStatus.INDEXED)
+    gone = _seed_doc(db, status=DocumentStatus.INDEXED)
+    kept_chunk = _seed_chunk(db, kept, _HIT_TEXT)
+    _seed_chunk(db, gone, _HIT_TEXT)
+    db.commit()
+    gone_id = gone.id
+
+    document_selects: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        if 'FROM documents' in statement:
+            document_selects.append(statement)
+
+    real_fuse = search_service.rrf_fuse
+
+    def fuse_then_withdraw(*args, **kwargs):
+        fused = real_fuse(*args, **kwargs)
+        for obj in list(db.identity_map.values()):
+            if isinstance(obj, Document):
+                db.expunge(obj)
+        other = TestingSessionLocal()
+        other.query(Document).filter(Document.id == gone_id).delete()
+        other.commit()
+        other.close()
+        event.listen(engine, 'before_cursor_execute', record)
+        return fused
+
+    monkeypatch.setattr(search_service, 'rrf_fuse', fuse_then_withdraw)
+    try:
+        results, trace = search_service.search(db, SearchRequest(query=_HIT_TEXT), refresh=False)
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+
+    assert [(result.chunk_id, result.rank) for result in results] == [(kept_chunk.id, 1)]
+    assert trace.returned == 1
+    assert len(document_selects) == 1
+
+
+def _full_control_plane_payload() -> dict:
+    """Every key Weave-Ingest's RetrievalProviderInternalResponse sends
+    (services/ingest/backend/app/schemas/retrieval_provider.py)."""
+    return {
+        'embedding_provider': 'openai', 'embedding_base_url': 'http://emb.test', 'embedding_model': 'emb-3',
+        'embedding_dimension': 768, 'embedding_batch_size': 32, 'embedding_api_key': 'CENTRAL-EMB-KEY',
+        'rerank_provider': 'api', 'rerank_base_url': 'http://rr.test', 'rerank_model': 'rr-1',
+        'rerank_max_documents': 50, 'rerank_batch_size': 16, 'rerank_threads': 2, 'rerank_api_key': 'CENTRAL-RR-KEY',
+        'semantic_weight': 0.7, 'lexical_weight': 0.3, 'search_top_k': 40, 'search_final_k': 8,
+        'updated_at': '2026-01-01T00:00:00Z',
+    }
+
+
+@pytest.fixture
+def control_plane(monkeypatch):
+    """Points the refresh at a fake Weave-Ingest and restores every setting
+    the refresh may touch; returns a setter for the next response body."""
+    import app.services.search as search_module
+
+    touched = [name for group in search_module._CONTROL_PLANE_GROUPS for name in group]
+    for name in (*touched, 'search_top_k', 'search_final_k'):
+        monkeypatch.setattr(settings, name, getattr(settings, name))
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest')
+    monkeypatch.setattr(settings, 'ingest_api_token', 'token')
+    monkeypatch.setattr(settings, 'embedding_api_key', 'ENV-EMB-KEY')
+    monkeypatch.setattr(settings, 'rerank_api_key', 'ENV-RR-KEY')
+    monkeypatch.setattr(search_module, '_ENV_SEARCH_DEFAULTS', {'search_top_k': 20, 'search_final_k': 5})
+
+    class _Response:
+        status_code = 200
+
+        def __init__(self, body):
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    def respond(body) -> None:
+        monkeypatch.setattr(search_module.httpx, 'get', lambda *a, **k: _Response(body))
+
+    return respond
+
+
+def test_refresh_control_plane_applies_the_full_ingest_payload(control_plane):
+    """rerank_max_documents (no field here) used to raise inside the loop and
+    silently abort the refresh: keys, weights and hit counts never applied."""
+    import app.services.search as search_module
+
+    control_plane(_full_control_plane_payload())
+    search_module.refresh_control_plane()
+
+    assert settings.embedding_provider == 'openai'
+    assert (settings.embedding_base_url, settings.embedding_model) == ('http://emb.test', 'emb-3')
+    assert (settings.embedding_dimension, settings.embedding_batch_size) == (768, 32)
+    assert settings.rerank_provider == 'api'
+    assert (settings.rerank_base_url, settings.rerank_model) == ('http://rr.test', 'rr-1')
+    assert (settings.embedding_api_key, settings.rerank_api_key) == ('CENTRAL-EMB-KEY', 'CENTRAL-RR-KEY')
+    assert (settings.semantic_weight, settings.lexical_weight) == (0.7, 0.3)
+    assert (settings.search_top_k, settings.search_final_k) == (40, 8)
+    assert not hasattr(settings, 'rerank_max_documents')
+
+
+def test_refresh_control_plane_skips_an_invalid_group_and_applies_the_rest(control_plane, caplog):
+    """One invalid value keeps its whole provider group (URL, model and key
+    change only together) and is logged by name; every other group still
+    applies."""
+    import app.services.search as search_module
+
+    payload = _full_control_plane_payload()
+    payload['embedding_dimension'] = None
+    payload['semantic_weight'] = 'heavy'
+    before = (settings.embedding_base_url, settings.embedding_dimension, settings.semantic_weight)
+    control_plane(payload)
+    with caplog.at_level('WARNING', logger='app.services.search'):
+        search_module.refresh_control_plane()
+
+    assert (settings.embedding_base_url, settings.embedding_dimension, settings.semantic_weight) == before
+    assert settings.embedding_api_key == 'ENV-EMB-KEY'
+    assert (settings.rerank_base_url, settings.rerank_api_key) == ('http://rr.test', 'CENTRAL-RR-KEY')
+    assert settings.lexical_weight == 0.3
+    assert settings.search_top_k == 40
+    messages = ' '.join(record.getMessage() for record in caplog.records)
+    assert 'embedding_dimension' in messages and 'semantic_weight' in messages
+    # The value itself (it could be an API key) never reaches the log.
+    assert 'heavy' not in messages
+
+    # A payload that is not an object changes nothing and does not raise.
+    control_plane(['not', 'an', 'object'])
+    search_module.refresh_control_plane()
+    assert settings.search_top_k == 40

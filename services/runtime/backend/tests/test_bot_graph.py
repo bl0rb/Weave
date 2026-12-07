@@ -144,3 +144,25 @@ def test_timings_are_merged_never_mutated():
     merged = bot_graph._timing(state, 'llm_ms', 0.0)
     assert set(merged) == {'router_ms', 'llm_ms'}
     assert state['timings_ms'] == {'router_ms': 1.0}
+
+
+def test_agent_single_stops_without_llm_calls_when_the_client_disconnected():
+    # The single-subagent path forwards the turn's cancel Event.
+    bot = _bot(agent={
+        'enabled': True, 'subagents': [{'id': 'it', 'name': 'IT', 'mission': 'IT-Fragen.', 'collections': ['it-docs']}],
+    })
+    subagent_llm = FakeLLM()
+    calls = []
+    subagent_llm.chat_with_tools = lambda *args, **kwargs: calls.append(args)
+    runtime = _runtime([])
+    runtime.context = replace(runtime.context, bot=bot)
+    runtime.context.cancel.set()
+    state = {
+        'subagent': bot.agent.subagents[0], 'message': 'q', 'history': [], 'agent_scope': ['it-docs'],
+        'subagent_llm_provider': subagent_llm, 'allowed_teams': None, 'timings_ms': {},
+    }
+
+    update = bot_graph._agent_single(state, runtime)
+
+    assert calls == []
+    assert update['agent_trace'].subagents[0].status == 'failed'

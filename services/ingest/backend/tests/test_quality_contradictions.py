@@ -4,13 +4,23 @@
 
 import uuid
 
+import pytest
 from sqlalchemy import select
 
+from app.core.config import settings
 from app.models.models import QualitySignal, ReviewTask
 from tests.conftest import client, login_as
-from tests.test_quality_review_tasks import AUTH, _db, _job, _setup, _space  # noqa: F401
+from tests.test_quality_review_tasks import TOKEN as API_TOKEN, _db, _job, _setup, _space  # noqa: F401
 
 URL = '/api/v1/quality/contradictions'
+# Knowledge reports contradictions with its own token, not Weave-API's.
+KNOWLEDGE_TOKEN = 'knowledge-contradiction-token'
+AUTH = {'Authorization': f'Bearer {KNOWLEDGE_TOKEN}'}
+
+
+@pytest.fixture(autouse=True)
+def _knowledge_token(monkeypatch):
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', KNOWLEDGE_TOKEN)
 
 
 def _report(space, source: str, other: str, *, excerpt='Tagegeld: 24 Euro.', other_excerpt='Tagegeld: 28 Euro.', **extra):
@@ -39,10 +49,9 @@ def test_requires_service_token(monkeypatch):
     a, b = _job(space, 'a.pdf'), _job(space, 'b.pdf')
     assert _post(_report(space, a, b), headers={}).status_code == 401
     assert _post(_report(space, a, b), headers={'Authorization': 'Bearer wrong'}).status_code == 401
+    assert _post(_report(space, a, b), headers={'Authorization': f'Bearer {API_TOKEN}'}).status_code == 401
     owner = login_as(space.owner.username)
     assert owner.post(URL, json={'reports': [_report(space, a, b)]}).status_code == 401
-    from app.core.config import settings
-
     monkeypatch.setattr(settings, 'knowledge_ingest_api_token', '')
     assert _post(_report(space, a, b)).status_code == 503
     assert _contradiction_tasks(space.id) == []

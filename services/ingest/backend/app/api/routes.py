@@ -1,9 +1,11 @@
 import logging
 import re
+import threading
 import uuid
 from datetime import date, datetime, time, timezone
 import io
 from pathlib import Path
+from time import monotonic
 import zipfile
 from urllib.parse import unquote
 
@@ -470,10 +472,16 @@ def _replace_grants(collection: Collection, grants: list[CollectionGrantInput]) 
 _ROLE_ORDER = {CollectionRole.OWNER: 0, CollectionRole.MEMBER: 1, CollectionRole.READER: 2}
 
 
-def _grant_responses(collection: Collection) -> list[CollectionGrantResponse]:
-    """Owners first, then members and readers; persons before teams."""
+def _grant_responses(collection: Collection, role: CollectionRole | None) -> list[CollectionGrantResponse]:
+    """Owners first, then members and readers; persons before teams.
+
+    The full list only for members and owners; a reader -- also
+    any user of a public space -- sees just the owners as contacts."""
     items = []
-    for grant in collection.grants:
+    visible = collection.grants if role_at_least(role, CollectionRole.MEMBER) else [
+        grant for grant in collection.grants if grant.role == CollectionRole.OWNER
+    ]
+    for grant in visible:
         if grant.user is not None:
             items.append(CollectionGrantResponse(
                 user_id=grant.user_id, role=grant.role, name=grant.user.username,
@@ -502,7 +510,7 @@ def _collection_to_response(
         name=collection.name,
         description=collection.description,
         visibility=collection.visibility,
-        grants=_grant_responses(collection),
+        grants=_grant_responses(collection, role),
         created_by=JobOwner(id=collection.created_by.id, username=collection.created_by.username)
         if collection.created_by else None,
         responsible_team=CollectionTeamRef(id=collection.responsible_team.id, name=collection.responsible_team.name)
@@ -1322,7 +1330,10 @@ def delete_collection(
     still carry it.
     """
     enforce_rate_limit(request)
-    collection = db.get(Collection, collection_id)
+    # Row lock: an upload into this space holds a share lock on
+    # the same row until it commits, so its job is seen below and nothing is
+    # left behind pointing at a deleted space.
+    collection = db.get(Collection, collection_id, with_for_update=True)
     if collection is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     _require_visible_collection(db, collection, user)
@@ -1513,7 +1524,9 @@ def upload_document_to_collection(
         instructions = transcript_refine.normalize_instructions(transcript_instructions)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
-    collection = db.get(Collection, collection_id)
+    # Share lock until commit: a concurrent delete of the space
+    # waits for this upload, and an upload after the delete finds no space.
+    collection = db.get(Collection, collection_id, with_for_update={'read': True})
     if collection is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     _require_visible_collection(db, collection, user)
@@ -1752,35 +1765,13 @@ def get_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(get
 
 
 def _document_chain(db: Session, job: Job) -> list[Job]:
-    """The full set of Job rows for the same logical document as `job`:
-    walk previous_job_id back to the root version, then collect every
-    successor reachable from there (jobs whose previous_job_id points into
-    the chain), one generation at a time. Visibility is NOT applied here --
+    """Every Job row of the same logical document as `job` (same
+    lineage_id), oldest version first. Visibility is NOT applied here --
     callers filter the result (see GET /jobs/{job_id}/versions)."""
-    root = job
-    seen_ids = {job.id}
-    while root.previous_job_id and root.previous_job_id not in seen_ids:
-        parent = db.get(Job, root.previous_job_id, options=list(_JOB_BLOB_DEFER_OPTIONS))
-        if parent is None:
-            break
-        seen_ids.add(parent.id)
-        root = parent
-
-    chain: dict[str, Job] = {root.id: root}
-    frontier = [root]
-    while frontier:
-        next_frontier: list[Job] = []
-        for node in frontier:
-            successors = db.scalars(
-                select(Job).where(Job.previous_job_id == node.id).options(*_JOB_BLOB_DEFER_OPTIONS)
-            ).all()
-            for successor in successors:
-                if successor.id not in chain:
-                    chain[successor.id] = successor
-                    next_frontier.append(successor)
-        frontier = next_frontier
-
-    return list(chain.values())
+    return list(db.scalars(
+        select(Job).where(Job.lineage_id == job.lineage_id).order_by(Job.document_version)
+        .options(*_JOB_BLOB_DEFER_OPTIONS)
+    ))
 
 
 @router.get('/jobs/{job_id}/versions', response_model=JobVersionsResponse)
@@ -1947,6 +1938,7 @@ def restart_job(
     job_id: str,
     request: Request,
     payload: JobRestartRequest | None = None,
+    password: str | None = Depends(document_password),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> dict[str, str]:
@@ -1959,6 +1951,8 @@ def restart_job(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Job not found')
     _require_visible(db, job, user)
     _reject_benchmark_child_job(job)
+    # A restart discards the edited result: protected like a delete.
+    _check_job_password(job, password)
     _require_unreleased_job(db, job)
     if _is_import_page_job(job):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Imported pages cannot be restarted')
@@ -2041,7 +2035,11 @@ def restart_job(
 
 @router.post('/jobs/{job_id}/retry-lower-profile')
 def retry_job_with_lower_profile(
-    job_id: str, request: Request, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    job_id: str,
+    request: Request,
+    password: str | None = Depends(document_password),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
 ) -> dict[str, str]:
     enforce_rate_limit(request)
 
@@ -2050,6 +2048,7 @@ def retry_job_with_lower_profile(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Job not found')
     _require_visible(db, job, user)
     _reject_benchmark_child_job(job)
+    _check_job_password(job, password)
     _require_unreleased_job(db, job)
     if _is_import_page_job(job):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Imported pages cannot be restarted')
@@ -2124,9 +2123,12 @@ def restart_folder(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Folder path required')
 
     active_job_ids = _active_process_job_ids(db)
-    folder_jobs = _load_folder_jobs(
+    candidates = _load_folder_jobs(
         db, _apply_visible_filter(select(Job.id, Job.processing_info), user, db=db), normalized, _JOB_BLOB_DEFER_OPTIONS
     )
+    # Row locks first, release check after: a release committed
+    # meanwhile is seen and skipped, never wiped by this restart.
+    folder_jobs = _lock_jobs(db, [job.id for job in candidates])
 
     # A released version is immutable (see restart_job): those are skipped
     # and reported like imported pages.
@@ -2134,6 +2136,7 @@ def restart_folder(
     restarted = 0
     skipped_import_jobs = 0
     skipped_released_jobs = 0
+    skipped_protected_jobs = 0
     for job in folder_jobs:
         # Imported pages are skipped and reported rather than failing the
         # whole folder: restarting them would bulk-wipe converted markdown.
@@ -2142,6 +2145,11 @@ def restart_folder(
             continue
         if job.id in released_job_ids:
             skipped_released_jobs += 1
+            continue
+        # Password-protected documents need their password, one by one
+        # (same as the folder download and delete).
+        if job.password_hash:
+            skipped_protected_jobs += 1
             continue
         if job.status == JobStatus.RUNNING and job.id in active_job_ids:
             continue
@@ -2177,6 +2185,7 @@ def restart_folder(
         'restarted_jobs': restarted,
         'skipped_import_jobs': skipped_import_jobs,
         'skipped_released_jobs': skipped_released_jobs,
+        'skipped_protected_jobs': skipped_protected_jobs,
     }
 
 
@@ -2525,7 +2534,33 @@ def dispatch_withdrawals(job_ids: list[str]) -> None:
             logger.exception('Knowledge withdrawal dispatch failed for job %s', job_id)
 
 
-@router.get('/paddle/status', response_model=PaddleStatusResponse)
+# The Paddle probe task and the worker ping are broker broadcasts that block
+# for seconds; one result is shared for _PADDLE_PROBE_CACHE_SECONDS so
+# polling this admin endpoint cannot fan out a broadcast per call.
+# The lock is held while probing on purpose: concurrent callers
+# wait for the one probe in flight. Process-local, like the probe itself.
+_PADDLE_PROBE_CACHE_SECONDS = 10.0
+_paddle_probe_lock = threading.Lock()
+_paddle_probe_cached: tuple[float, tuple[str, str | None, dict | None, int]] | None = None
+
+
+def _paddle_probe() -> tuple[str, str | None, dict | None, int]:
+    """(status, detail, runtime capabilities, answering worker count)."""
+    global _paddle_probe_cached
+    with _paddle_probe_lock:
+        now = monotonic()
+        if _paddle_probe_cached is None or now - _paddle_probe_cached[0] >= _PADDLE_PROBE_CACHE_SECONDS:
+            status_name, detail, runtime_dict = get_paddle_status()
+            try:
+                running_workers = len(celery_app.control.inspect(timeout=5.0).ping() or {})
+            except Exception:
+                logger.warning('paddle status: worker ping failed', exc_info=True)
+                running_workers = 0
+            _paddle_probe_cached = (now, (status_name, detail, runtime_dict, running_workers))
+        return _paddle_probe_cached[1]
+
+
+@router.get('/paddle/status', response_model=PaddleStatusResponse, dependencies=[Depends(require_admin)])
 def paddle_status(db: Session = Depends(get_db)) -> PaddleStatusResponse:
     pending_jobs = db.scalar(select(func.count()).select_from(Job).where(Job.status == JobStatus.PENDING)) or 0
     db_running_jobs = db.scalar(select(func.count()).select_from(Job).where(Job.status == JobStatus.RUNNING)) or 0
@@ -2538,14 +2573,7 @@ def paddle_status(db: Session = Depends(get_db)) -> PaddleStatusResponse:
 
     queue_total = int(pending_jobs) + int(running_jobs)
 
-    status_name, detail, runtime_dict = get_paddle_status()
-    worker_nodes: list[str] = []
-    try:
-        inspect = celery_app.control.inspect(timeout=5.0)
-        ping_payload = inspect.ping() or {}
-        worker_nodes = sorted(ping_payload.keys())
-    except Exception:
-        worker_nodes = []
+    status_name, detail, runtime_dict, running_workers = _paddle_probe()
 
     effective_status = status_name
     effective_detail = detail
@@ -2559,30 +2587,34 @@ def paddle_status(db: Session = Depends(get_db)) -> PaddleStatusResponse:
         k in runtime_dict for k in ('torch_available', 'cuda_available', 'selected_device', 'platform')
     ) else None
 
+    # Generic details only: exception texts name hosts, ports and
+    # credentials-bearing URLs; the full error goes to the log.
     database_state = 'running'
     database_detail = None
     try:
         db.execute(text('SELECT 1'))
-    except Exception as exc:
+    except Exception:
+        logger.warning('paddle status: database check failed', exc_info=True)
         database_state = 'stopped'
-        database_detail = str(exc)
+        database_detail = 'Datenbank nicht erreichbar'
 
     redis_state = 'running'
     redis_detail = None
     try:
         Redis.from_url(settings.redis_url, decode_responses=True).ping()
-    except Exception as exc:
+    except Exception:
+        logger.warning('paddle status: redis check failed', exc_info=True)
         redis_state = 'stopped'
-        redis_detail = str(exc)
+        redis_detail = 'Redis nicht erreichbar'
 
-    worker_state = 'running' if worker_nodes else 'stopped'
-    if queue_total > 0 and not worker_nodes:
+    worker_state = 'running' if running_workers else 'stopped'
+    if queue_total > 0 and not running_workers:
         worker_state = 'degraded'
 
     containers = [
         ContainerState(name='frontend', state='unknown', detail='Reported by browser UI only'),
         ContainerState(name='backend', state='running'),
-        ContainerState(name='worker', state=worker_state, detail=', '.join(worker_nodes) if worker_nodes else None),
+        ContainerState(name='worker', state=worker_state, detail=f'{running_workers} Worker' if running_workers else None),
         ContainerState(name='redis', state=redis_state, detail=redis_detail),
         ContainerState(name='database', state=database_state, detail=database_detail),
     ]
@@ -2594,8 +2626,7 @@ def paddle_status(db: Session = Depends(get_db)) -> PaddleStatusResponse:
         pending_jobs=int(pending_jobs),
         running_jobs=int(running_jobs),
         queue_total=queue_total,
-        running_workers=len(worker_nodes),
-        worker_nodes=worker_nodes,
+        running_workers=running_workers,
         containers=containers,
     )
 
@@ -2620,6 +2651,16 @@ def update_paddle_runtime_settings(
         timeout_seconds=payload.timeout_seconds,
     )
     return PaddleSettingsResponse(**get_paddle_settings(db))
+
+
+def _safe_filename_stem(original_filename: str) -> str:
+    """One flat, portable file stem (may be empty): only the basename after
+    '/' or '\\' counts, and anything but word characters, spaces and
+    `.()-` becomes '_', so no archive entry can carry a path or control
+    characters out of an upload's file name."""
+    basename = original_filename.replace('\\', '/').rsplit('/', 1)[-1]
+    stem = Path(basename).stem.strip()
+    return re.sub(r'[^\w .()\-]+', '_', stem, flags=re.UNICODE).strip(' .')
 
 
 @router.get('/folders/{folder_path:path}/download')
@@ -2651,7 +2692,7 @@ def download_folder_markdown(
 
             job_folder = _job_folder_path(job)
             relative_folder = job_folder[len(normalized):].lstrip('/') if job_folder.startswith(normalized) else ''
-            stem = Path(job.original_filename).stem.strip() or job.id
+            stem = _safe_filename_stem(job.original_filename) or job.id
             archive_name = '/'.join(filter(None, [relative_folder, f'{stem}-{job.id}.md']))
 
             if job.result_markdown is None:

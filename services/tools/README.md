@@ -228,9 +228,11 @@ token = b64url(json(payload)) + "." + b64url(hmac_sha256(secret, b64url(json(pay
 
 `b64url` ist urlsafe-Base64 ohne Padding; `json(payload)` ist
 `json.dumps(payload, sort_keys=True, separators=(',', ':'))`, sodass beide
-Seiten den HMAC über byte-identische Eingaben berechnen. Die Payload trägt `v`
-(heute immer `1`), `sub`, `username`, `team`, `teams`, `subject` (Weave-Ingest-ID
-der Person), `collections`, `bot`, `iat` und `exp`. Das Token *ist* der Scope:
+Seiten den HMAC über byte-identische Eingaben berechnen. Die Payload trägt genau
+`v` (immer `2`, Vertrag v3), `typ` (`delegation`), `iss` (`weave-runtime`), `aud`
+(`weave-tools`), `sub`, `username`, `team`, `teams` (Weave-Ingest-Team-IDs, nie
+Teamnamen), `subject` (Weave-Ingest-ID der Person), `collections`, `bot`, `iat` und `exp`; jedes Feld ist Pflicht, ein
+weiteres Feld macht das Token ungültig. Das Token *ist* der Scope:
 alles Nötige steht in der signierten Payload. Nur `collections` wird bei jedem
 Aufruf gegen Weave-Retrievals Registry (mit `teams` und `subject`) geprüft und
 dabei höchstens eingeengt – eine entzogene Freigabe wirkt so sofort, nicht erst
@@ -240,8 +242,10 @@ herangezogen; `kind` (`'delegated'` vs. `'personal'`) wird ebenso nur zur
 Observability mitgeführt, denn eine Delegation gewährt genau die Rechte des
 delegierenden Menschen und nie eine andere Menge.
 
-Die Prüfung nutzt `hmac.compare_digest` für die Signatur, verlangt `v == 1` und
-verlangt `exp > now` ganz ohne Toleranz für Uhrzeit-Abweichungen. Jeder
+Die Prüfung nutzt `hmac.compare_digest` für die Signatur, verlangt `v == 2`,
+`typ`, `iss` und `aud` wie oben, `iat <= now + 60` (die einzige Uhrentoleranz),
+`exp > now` ohne Toleranz und `0 < exp - iat <= DELEGATION_TOKEN_TTL_SECONDS`
+(gemeinsam mit Weave-Runtime, 1–300 s, sonst startet der Dienst nicht). Jeder
 Fehlerfall — kaputtes Base64, ungültiges JSON, ein falsch typisiertes Feld,
 falsche Version, falsche Signatur, abgelaufenes Token — löst dieselbe Exception
 mit derselben generischen Meldung aus (`invalid or expired token`), sodass ein
@@ -273,8 +277,8 @@ Der produktive Aussteller ist Weave-Runtime
 Weave-API. Dieser Pfad macht jedes Mal zwei ausgehende Aufrufe:
 `POST /internal/tokens/introspect` gegen Weave-API (mit
 `INTROSPECTION_SERVICE_TOKEN`), um zu erfahren, wem das Token gehört, und
-danach `GET /api/v1/collections?team=…` gegen Weave-Retrieval, um zu erfahren,
-welche Collections dieses Team lesen darf. `team=None` wird als überhaupt kein
+danach `GET /api/v1/collections?team=…` (Weave-Ingest-Team-ID) gegen
+Weave-Retrieval, um zu erfahren, welche Collections dieses Team lesen darf. `team=None` wird als überhaupt kein
 Query-Parameter übergeben, und genau das wählt "nur öffentliche Collections".
 Auf ein unbekanntes, abgelaufenes oder zu einem deaktivierten Nutzer gehörendes
 Token antwortet Weave-API mit `{"active": false}` und HTTP 200, woraus dieser
@@ -324,10 +328,10 @@ Repository-Root, und `python scripts/weave_config.py render` schreibt
 | `INTROSPECTION_SERVICE_TOKEN` | leer | Was dieser Dienst dem Introspection-Endpunkt von Weave-API vorweist |
 | `WEAVE_API_TIMEOUT_SECONDS` | `10` | Timeout für diesen Aufruf |
 | `RETRIEVAL_BASE_URL` | `http://localhost:8002` | Weave-Retrieval, für Collections und Suche |
-| `RETRIEVAL_API_TOKEN` | leer | Statischer Bearer, den Weave-Retrievals eigene Service-Token-Prüfung erwartet |
+| `RETRIEVAL_API_TOKEN` | leer | Tools' eigener statischer Bearer gegenüber Weave-Retrieval (dort `TOOLS_RETRIEVAL_TOKEN`, nur `/search` und `/collections`; Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
 | `RETRIEVAL_TIMEOUT_SECONDS` | `10` | Timeout für diese Aufrufe |
 | `WEAVE_DELEGATION_SECRET` | leer | Symmetrisches HMAC-Secret, in Weave-Runtime und hier identisch. Nicht gesetzt heißt `503` bei jeder Delegations-Token-Prüfung. |
-| `DELEGATION_TOKEN_TTL_SECONDS` | `300` | Lebensdauer eines frisch ausgestellten Tokens |
+| `DELEGATION_TOKEN_TTL_SECONDS` | `300` | Höchstlaufzeit eines Delegations-Tokens (`exp - iat`), gleich wie bei Weave-Runtime; 1–300 |
 | `INGEST_BASE_URL` | `http://localhost:8000` | Weave-Ingest, für die Introspection technischer Identitäten (Schritt 5) |
 | `TOOLS_INTROSPECTION_TOKEN` | leer | Was dieser Dienst dem technical-identities-Introspection-Endpunkt von Weave-Ingest vorweist — ein von `INTROSPECTION_SERVICE_TOKEN` getrenntes Secret |
 | `INGEST_TIMEOUT_SECONDS` | `10` | Timeout für diesen Aufruf |

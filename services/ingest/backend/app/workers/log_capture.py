@@ -55,6 +55,8 @@ _engine = create_engine(
     pool_size=settings.worker_log_db_pool_size,
     max_overflow=settings.worker_log_db_max_overflow,
     pool_pre_ping=True,
+    # See app/database/session.py's _engine_kwargs.
+    hide_parameters=True,
 )
 _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False, expire_on_commit=False)
 

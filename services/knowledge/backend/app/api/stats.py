@@ -1,7 +1,7 @@
 """Aggregate corpus statistics for Weave-Ingest's admin overview, which
 proxies this route (the browser never talks to this service directly).
 
-Same internal credential as app/api/reindex.py. Every figure is an
+Same internal admin credential as app/api/reindex.py (`require_admin_token`). Every figure is an
 aggregate query (COUNT/AVG/GROUP BY); no row is ever loaded, so the cost
 does not grow with the size of the corpus beyond what the database itself
 needs to count.
@@ -9,11 +9,11 @@ needs to count.
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, Header
+from fastapi import APIRouter, Depends
 from sqlalchemy import and_, distinct, func, select, text
 from sqlalchemy.orm import Session
 
-from app.api.reindex import _require_reindex_token
+from app.core.auth import require_admin_token
 from app.core.config import settings
 from app.core.db import get_db
 from app.models.models import Chunk, Collection, Document, DocumentStatus, KnowledgeMemory
@@ -32,7 +32,9 @@ from app.services import memory
 # Below Weave-Ingest's 5s proxy timeout (app/api/admin_statistics.py).
 STATEMENT_TIMEOUT_MS = 4000
 
-router = APIRouter(prefix='/api/v1/internal/stats', tags=['internal-stats'])
+router = APIRouter(
+    prefix='/api/v1/internal/stats', tags=['internal-stats'], dependencies=[Depends(require_admin_token)]
+)
 
 
 def _storage(db: Session) -> StorageStats | None:
@@ -55,10 +57,7 @@ def _storage(db: Session) -> StorageStats | None:
 
 
 @router.get('', response_model=KnowledgeStatsResponse)
-def knowledge_stats(
-    x_weave_reindex_token: str | None = Header(default=None), db: Session = Depends(get_db)
-) -> KnowledgeStatsResponse:
-    _require_reindex_token(x_weave_reindex_token)
+def knowledge_stats(db: Session = Depends(get_db)) -> KnowledgeStatsResponse:
 
     if db.get_bind().dialect.name == 'postgresql':
         # Weave-Ingest gives up after 5s; cancel a slow scan instead of

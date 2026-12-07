@@ -20,6 +20,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.services.knowledge_admin import knowledge_admin_headers
 from app.services.security import _rate_limit_redis
 from app.workers.celery_app import celery_app
 
@@ -42,13 +43,16 @@ class HttpComponent:
     # Probed through another component's address (the Knowledge worker has
     # no port of its own; Weave-Knowledge answers for it).
     via: str | None = None
+    # Credential for a probe that is not public (Knowledge's /workers needs
+    # KNOWLEDGE_ADMIN_TOKEN); None sends no Authorization header.
+    auth: Callable[[], dict[str, str]] | None = None
 
 
 # Display order on the admin page, after the fixed checks below.
 HTTP_COMPONENTS: tuple[HttpComponent, ...] = (
     HttpComponent('ingest-frontend', 'portal', None),
     HttpComponent('knowledge', 'processing', '/ready'),
-    HttpComponent('knowledge-worker', 'processing', '/workers', via='knowledge'),
+    HttpComponent('knowledge-worker', 'processing', '/workers', via='knowledge', auth=knowledge_admin_headers),
     HttpComponent('embeddings', 'processing', '/ready'),
     HttpComponent('retrieval', 'chat', '/health'),
     HttpComponent('reranker', 'chat', '/health'),
@@ -89,9 +93,9 @@ def _timed(check: Callable[[], tuple[Status, str | None]]) -> tuple[Status, str 
     return status, detail, int((time.monotonic() - started) * 1000)
 
 
-def _http_check(url: str, path: str | None) -> tuple[Status, str | None]:
+def _http_check(url: str, path: str | None, headers: dict[str, str] | None = None) -> tuple[Status, str | None]:
     try:
-        response = httpx.get(f'{url}{path or "/"}', timeout=_HTTP_TIMEOUT, follow_redirects=False)
+        response = httpx.get(f'{url}{path or "/"}', headers=headers, timeout=_HTTP_TIMEOUT, follow_redirects=False)
     except httpx.TimeoutException:
         return 'down', 'timeout'
     except httpx.HTTPError:
@@ -144,7 +148,7 @@ def _collect(db: Session) -> dict:
             continue
         jobs.append((
             ComponentStatus(component.key, component.area, 'down', target=url),
-            lambda url=url, path=component.path: _http_check(url, path),
+            lambda url=url, path=component.path, auth=component.auth: _http_check(url, path, auth() if auth else None),
         ))
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         outcomes = list(pool.map(lambda job: _timed(job[1]), jobs))

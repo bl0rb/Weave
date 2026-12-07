@@ -124,7 +124,7 @@ def unsign_value(signed_value: str, *, max_age_seconds: float = _DEFAULT_MAX_AGE
     if not separator or not payload or not mac:
         return None
     expected = hmac.new(settings.secret_key.encode('utf-8'), payload.encode('utf-8'), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(mac, expected):
+    if not hmac.compare_digest(mac.encode(), expected.encode()):
         return None
 
     issued_at_raw, separator, value = payload.partition(':')

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from httpx2 import ASGITransport, AsyncClient
 from mcp.client.session import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from app.mcp_server import list_collections, mcp_app, search
 from tests.conftest import fake_response, make_delegation_token
@@ -45,8 +47,8 @@ def test_list_collections_tool_uses_authorization_header_for_scope():
     assert result == [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None}]
 
 
-def test_list_collections_tool_without_authorization_raises_value_error():
-    with pytest.raises(ValueError):
+def test_list_collections_tool_without_authorization_raises_tool_error():
+    with pytest.raises(ToolError):
         asyncio.run(list_collections(ctx=_ctx(None)))
 
 
@@ -93,7 +95,7 @@ def test_search_tool_forwards_final_k_and_rejects_final_k_above_top_k():
         assert mock_post.call_args.kwargs['json']['top_k'] == 10
         assert mock_post.call_args.kwargs['json']['final_k'] == 3
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ToolError):
             asyncio.run(search(query='x', top_k=3, final_k=5, ctx=_ctx(token)))
 
 
@@ -115,6 +117,85 @@ def test_search_tool_signature_has_no_team_or_user_parameter_at_all():
     assert params == {'query', 'collection', 'top_k', 'final_k', 'ctx'}
     with pytest.raises(TypeError):
         asyncio.run(search(query='x', team='attacker-team', ctx=_ctx(make_delegation_token())))  # type: ignore[call-arg]
+
+
+def test_tool_blocked_on_a_slow_upstream_does_not_block_the_event_loop():
+    """The tools do blocking HTTP; while one call hangs in a slow
+    upstream, the event loop must keep serving other coroutines (requests)."""
+    token = make_delegation_token(collections=['handbuch'])
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_get(*args, **kwargs):
+        entered.set()
+        if not release.wait(2):
+            raise AssertionError('event loop was blocked by the tool call')
+        return fake_response(200, [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None, 'public': True}])
+
+    async def scenario():
+        call = asyncio.create_task(list_collections(ctx=_ctx(token)))
+        for _ in range(100):  # other coroutines still get scheduled meanwhile
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set() and not call.done()
+        release.set()
+        return await asyncio.wait_for(call, 5)
+
+    with patch('app.services.tools.httpx.get', side_effect=slow_get):
+        result = asyncio.run(scenario())
+
+    assert result == [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None}]
+
+
+# --- request budgets: same bounds as the REST schema -------------
+
+
+@pytest.mark.parametrize(
+    'arguments',
+    [
+        {'query': 'x' * 2001},
+        {'query': ''},
+        {'query': 'x', 'top_k': 0},
+        {'query': 'x', 'top_k': 201},
+        {'query': 'x', 'final_k': 201},
+    ],
+)
+def test_search_tool_rejects_out_of_bounds_arguments_before_any_call(arguments):
+    """Validated by the MCP SDK against the tool's own annotations, before
+    scope resolution or Weave-Retrieval are touched."""
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    from app.mcp_server import mcp_server
+
+    with patch('app.services.tools.httpx.post') as mock_post, patch('app.mcp_server._resolve_scope') as mock_scope:
+        with pytest.raises(ToolError):
+            asyncio.run(mcp_server.call_tool('search', arguments))
+    mock_scope.assert_not_called()
+    mock_post.assert_not_called()
+
+
+def test_search_tool_schema_advertises_the_bounds():
+    from app.mcp_server import mcp_server
+
+    tools = {tool.name: tool for tool in asyncio.run(mcp_server.list_tools())}
+    properties = tools['search'].input_schema['properties']
+    assert properties['query']['maxLength'] == 2000
+    assert properties['query']['minLength'] == 1
+
+
+def test_mcp_body_over_limit_is_413_before_parsing():
+    from app.core.body_limit import MAX_REQUEST_BODY_BYTES
+
+    async def _run():
+        async with AsyncClient(transport=ASGITransport(app=mcp_app), base_url='http://localhost:8000') as client:
+            return await client.post(
+                '/mcp',
+                content=b' ' * (MAX_REQUEST_BODY_BYTES + 1),
+                headers={'content-type': 'application/json', 'accept': 'application/json, text/event-stream'},
+            )
+
+    response = asyncio.run(_run())
+    assert response.status_code == 413
 
 
 # --- full wire round trip over the streamable-HTTP transport -----------------
@@ -164,9 +245,43 @@ def test_mcp_server_token_never_appears_in_a_scope_error_message():
     # never depends on real network access, not because the log-leak
     # guarantee itself differs between the two token kinds.
     with patch('app.services.scope.httpx.post', return_value=fake_response(200, {'active': False})):
-        with pytest.raises(ValueError) as excinfo:
+        with pytest.raises(ToolError) as excinfo:
             asyncio.run(search(query='x', ctx=_ctx(marker)))
     assert marker not in str(excinfo.value)
+
+
+def test_anticipated_tool_errors_reach_the_client_without_a_traceback(caplog):
+    """Scope and argument errors are raised as the SDK's
+    ToolError, so a real client session sees the fixed message (not just
+    "Error executing tool <name>") and the server logs no traceback."""
+    import logging
+
+    from mcp import Client
+
+    from app.mcp_server import mcp_server
+
+    token = make_delegation_token(collections=['handbuch'])
+
+    async def _run():
+        # In-process session: the transport carries no HTTP headers, so the
+        # first call resolves an absent Authorization header.
+        async with Client(mcp_server) as client:
+            no_token = await client.call_tool('search', {'query': 'x'})
+            with patch('app.mcp_server._authorization_from_context', return_value=f'Bearer {token}'), patch(
+                'app.services.tools.httpx.post'
+            ) as mock_post:
+                bad_k = await client.call_tool('search', {'query': 'x', 'top_k': 3, 'final_k': 5})
+            mock_post.assert_not_called()
+            return no_token, bad_k
+
+    with caplog.at_level(logging.INFO):
+        no_token, bad_k = asyncio.run(_run())
+
+    assert no_token.is_error is True
+    assert no_token.content[0].text == 'Error executing tool search: invalid or expired token'
+    assert bad_k.is_error is True
+    assert bad_k.content[0].text == 'Error executing tool search: final_k must be <= top_k'
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR or r.exc_info]
 
 
 def test_any_replica_answers_a_call_from_a_session_it_never_saw():
@@ -246,14 +361,14 @@ def test_personal_token_over_mcp_and_rest_never_returns_chat_only_content():
 
     upstream = _FakeUpstreams()
     with patch('httpx.get', side_effect=upstream.get), patch('httpx.post', side_effect=upstream.post):
-        ctx = _ctx('personal-token-of-an-employee')
+        ctx = _ctx('personal-token-of-an-employee-00')
         listed = asyncio.run(list_collections(ctx=ctx))
         everything = asyncio.run(search(query='intern', collection=None, top_k=None, ctx=ctx))
         named = asyncio.run(search(query='intern', collection='intern', top_k=None, ctx=ctx))
         rest = client.post(
             '/api/v1/tools/search',
             json={'query': 'intern', 'collection': 'intern'},
-            headers={**TOOLS_SERVICE_HEADERS, 'Authorization': 'Bearer personal-token-of-an-employee'},
+            headers={**TOOLS_SERVICE_HEADERS, 'Authorization': 'Bearer personal-token-of-an-employee-00'},
         )
 
     assert [row['slug'] for row in listed] == ['handbuch']

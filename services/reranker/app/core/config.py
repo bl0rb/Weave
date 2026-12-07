@@ -9,6 +9,13 @@ response schemas (app/schemas/rerank.py) instead.
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_RERANKER_MODEL = 'onnx-community/gte-multilingual-reranker-base'
+# Hugging Face commit SHA the default model is pinned to: the
+# repo's `main` as of this pin and the snapshot this service has been
+# loading (tokenizer.json and onnx/model_int8.onnx last changed 2024-08-15).
+# Applies ONLY to DEFAULT_RERANKER_MODEL; see Settings.resolved_model_revision.
+DEFAULT_RERANKER_MODEL_REVISION = 'ee64367e35a2db0da46bb6497e13a18f8bd585cb'
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
@@ -20,7 +27,14 @@ class Settings(BaseSettings):
     # multilingual incl. German); the original repo ships no ONNX. Any
     # cross-encoder repo with a single-logit ONNX graph and a root
     # tokenizer.json works, e.g. onnx-community/bge-reranker-v2-m3-ONNX.
-    reranker_model: str = 'onnx-community/gte-multilingual-reranker-base'
+    reranker_model: str = DEFAULT_RERANKER_MODEL
+    # Hugging Face revision (commit SHA, branch or tag) both files are
+    # downloaded from. '' means: DEFAULT_RERANKER_MODEL_REVISION for the
+    # default model, the repo's moving `main` branch for any other model
+    # (a pinned SHA of one repo means nothing in another). Pin an
+    # overridden model by setting its own commit SHA here. Changing the
+    # revision re-downloads into a new cache snapshot.
+    reranker_model_revision: str = ''
     # Path of the ONNX file inside that repo. The int8 export is ~341 MB
     # instead of ~1.26 GB (onnx/model.onnx) and several times faster on CPU.
     reranker_onnx_file: str = 'onnx/model_int8.onnx'
@@ -51,6 +65,14 @@ class Settings(BaseSettings):
     # document count with no way to batch it away like a bi-encoder
     # embedding call can (see README's measured-latency table).
     reranker_max_documents: int = 50
+
+    def resolved_model_revision(self) -> str | None:
+        """Revision passed to hf_hub_download; None means its default, `main`."""
+        if self.reranker_model_revision:
+            return self.reranker_model_revision
+        if self.reranker_model == DEFAULT_RERANKER_MODEL:
+            return DEFAULT_RERANKER_MODEL_REVISION
+        return None
 
 
 settings = Settings()

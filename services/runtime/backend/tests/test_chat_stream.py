@@ -56,7 +56,7 @@ def _chunk(**overrides) -> dict:
         'document_version': 1,
         'source': 'confluence',
         'original_filename': 'arbeitsvertrag.pdf',
-        'team': 'legal',
+        'team': 'PLATZHALTER-team-id-legal',
         'department': 'legal',
         'scores': {'vector': 0.7, 'fulltext': 0.4, 'rrf': 0.6, 'rerank': 0.95},
         'embedding_model': 'fake-embed',
@@ -74,7 +74,7 @@ def _search_response(*results: dict) -> dict:
 
 
 _KNOWLEDGE_QUESTION = 'Welche Kündigungsfrist gilt laut unserem Arbeitsvertrag?'
-_LEGAL_BODY = {'bot_id': 'legal-support', 'message': _KNOWLEDGE_QUESTION, 'user': {'id': 'u-1', 'team': 'legal'}}
+_LEGAL_BODY = {'bot_id': 'legal-support', 'message': _KNOWLEDGE_QUESTION, 'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-legal'}}
 
 
 def _parse_sse_events(text: str) -> list[dict]:
@@ -328,7 +328,11 @@ def test_stream_permission_denied_returns_403_without_any_sse_body(monkeypatch):
     resp = client.post('/internal/chat/stream', json=body, headers=AUTH_HEADERS)
     assert resp.status_code == 403
     assert not resp.headers['content-type'].startswith('text/event-stream')
-    assert resp.json()['detail']
+    # A fixed detail -- Weave-API relays it to the end user, so it
+    # must name neither the bot's teams nor how many persons were granted.
+    detail = resp.json()['detail']
+    assert detail == 'bot not available'
+    assert 'PLATZHALTER' not in detail and 'person' not in detail
 
 
 def test_stream_unknown_bot_id_returns_404_without_any_sse_body():
@@ -375,7 +379,9 @@ def test_stream_mid_generation_llm_failure_yields_an_error_event_after_partial_d
         def chat_stream(self, messages, model=None, temperature=None):
             yield 'partial '
             yield 'answer '
-            raise llm_service.LLMError('upstream exploded mid-stream', transient=True)
+            raise llm_service.LLMError(
+                "LLM request to 'http://llm.internal:8000/v1/chat/completions' failed: upstream-secret-body"
+            )
 
     monkeypatch.setattr('app.services.llm.get_llm', lambda provider_name=None: _BrokenMidStreamProvider())
 
@@ -391,7 +397,9 @@ def test_stream_mid_generation_llm_failure_yields_an_error_event_after_partial_d
     assert events[0]['type'] == 'trace'
     assert events[1] == {'type': 'delta', 'text': 'partial '}
     assert events[2] == {'type': 'delta', 'text': 'answer '}
-    assert events[3] == {'type': 'error', 'detail': 'upstream exploded mid-stream'}
+    # A fixed German text, never the LLMError's endpoint URL/body.
+    assert events[3] == {'type': 'error', 'detail': 'Das Sprachmodell hat die Anfrage nicht beantwortet.'}
+    assert 'llm.internal' not in resp.text and 'upstream-secret-body' not in resp.text
     # Nothing follows the error -- no sources/done event afterward.
     assert len(events) == 4
 
@@ -404,7 +412,9 @@ def test_stream_llm_failure_before_any_delta_yields_only_trace_then_error(monkey
             raise AssertionError('a streaming turn must call chat_stream(), never chat()')
 
         def chat_stream(self, messages, model=None, temperature=None):
-            raise llm_service.LLMError('could not even connect', transient=True)
+            raise llm_service.LLMError(
+                "LLM request to 'http://llm.internal:8000/v1/chat/completions' did not complete", transient=True
+            )
             yield  # pragma: no cover -- makes this a generator function
 
     monkeypatch.setattr('app.services.llm.get_llm', lambda provider_name=None: _BrokenFromTheStartProvider())
@@ -415,7 +425,8 @@ def test_stream_llm_failure_before_any_delta_yields_only_trace_then_error(monkey
     assert resp.status_code == 200
     events = _parse_sse_events(resp.text)
     assert [event['type'] for event in events] == ['trace', 'error']
-    assert events[1]['detail'] == 'could not even connect'
+    assert events[1]['detail'] == 'Das Sprachmodell ist derzeit nicht erreichbar. Bitte versuche es später erneut.'
+    assert 'llm.internal' not in resp.text
 
 
 # --- parity with the non-streaming pipeline ------------------------------------

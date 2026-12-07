@@ -17,6 +17,12 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+# Request-side caps. A client replays the whole conversation with every call,
+# so these only bound one request's size; app/api/openai_compat.py applies
+# the same message length and history depth as POST /v1/chat on top.
+OPENAI_MESSAGES_MAX_ITEMS = 200
+OPENAI_MESSAGE_CONTENT_MAX_LENGTH = 32_000
+
 
 class OpenAIChatMessage(BaseModel):
     # OpenAI's Chat Completions API allows a 'system' role turn too (Open
@@ -26,6 +32,12 @@ class OpenAIChatMessage(BaseModel):
     # (see that function's docstring for why).
     role: Literal['system', 'user', 'assistant']
     content: str
+
+
+class OpenAIChatRequestMessage(OpenAIChatMessage):
+    # Only incoming turns are capped: the response reuses OpenAIChatMessage
+    # for the answer, whose length this shim does not control.
+    content: str = Field(max_length=OPENAI_MESSAGE_CONTENT_MAX_LENGTH)
 
 
 class OpenAIChatCompletionRequest(BaseModel):
@@ -46,7 +58,7 @@ class OpenAIChatCompletionRequest(BaseModel):
     `_stream_openai_chunks`)."""
 
     model: str
-    messages: list[OpenAIChatMessage] = Field(min_length=1)
+    messages: list[OpenAIChatRequestMessage] = Field(min_length=1, max_length=OPENAI_MESSAGES_MAX_ITEMS)
     stream: bool = False
 
 

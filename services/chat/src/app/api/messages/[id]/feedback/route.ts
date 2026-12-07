@@ -4,6 +4,7 @@ import { requireSessionCredential } from '@/lib/require-session';
 import { weaveApiFetch } from '@/lib/weave-api-server';
 import { errorForHttpStatus, errorForNetworkFailure } from '@/lib/errors';
 import { rejectCrossSiteRequest } from '@/lib/request-guard';
+import { JSON_BODY_MAX_BYTES, readJsonBody } from '@/lib/json-body';
 import type { FeedbackRating, FeedbackRequestBody } from '@/types/weave-api';
 
 /**
@@ -50,7 +51,9 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
   const { id } = await params;
   if (!MESSAGE_ID_RE.test(id)) return notFound();
 
-  const body = parseBody(await request.json().catch(() => null));
+  const parsed = await readJsonBody(request, JSON_BODY_MAX_BYTES);
+  if (!parsed.ok && parsed.tooLarge) return NextResponse.json(errorForHttpStatus(422, null), { status: 413 });
+  const body = parseBody(parsed.ok ? parsed.value : null);
   if (!body) return NextResponse.json(errorForHttpStatus(422, null), { status: 422 });
 
   try {

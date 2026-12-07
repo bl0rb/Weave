@@ -52,3 +52,9 @@ def test_models_endpoint_lists_configured_model():
     body = resp.json()
     assert body['object'] == 'list'
     assert body['data'] == [{'id': FAKE_MODEL_NAME, 'object': 'model', 'owned_by': 'weave-tools'}]
+
+
+def test_api_docs_are_not_served():
+    # Internal service: Swagger UI, ReDoc and the OpenAPI schema are off.
+    for path in ('/docs', '/redoc', '/openapi.json'):
+        assert client.get(path).status_code == 404, path

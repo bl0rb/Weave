@@ -30,6 +30,20 @@ node_modules/
 .env
 .env.*
 !.env.example
+# Private keys, certificates, keystores and credential files -- never commit
+# these either.
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+id_rsa*
+id_ed25519*
+.npmrc
+.pypirc
+credentials*.json
+kubeconfig*
+*.tfvars
 
 .DS_Store
 
@@ -41,6 +55,7 @@ node_modules/
 # Internal audits stay out of the public repository -- Interne Audits bleiben
 # außerhalb des öffentlichen Repositories.
 docs/reviews/
+/.audit/
 
 # Internal integration-boundary planning notes stay out of the public
 # repository -- interne Planungsnotizen zu Integrationsgrenzen bleiben

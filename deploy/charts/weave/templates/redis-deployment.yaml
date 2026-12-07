@@ -59,6 +59,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -90,51 +92,25 @@ spec:
           # Dieselben Schalter wie im Compose-Stack
           # (deploy/docker-compose.weave.yml, Dienst redis).
           #
-          # Das Passwort steht als $(REDIS_PASSWORD) hier, nicht als Wert:
-          # Kubernetes ersetzt $(VAR) auch in command/args aus der env-Liste
-          # desselben Containers, also steht das Geheimnis nie im
-          # gerenderten Manifest. Aus demselben Grund geht es nicht als
-          # --requirepass <wert> auf die Kommandozeile, wo es in jeder
-          # Prozessliste des Knotens stuende.
-          #
-          # ACHTUNG: mit secrets.optional=true (Vorgabe) bleibt $(...)
-          # unersetzt stehen, wenn das Secret den Schluessel REDIS_PASSWORD
-          # gar nicht fuehrt -- Redis laeuft dann mit dem Passwort
-          # "$(REDIS_PASSWORD)" an, und jeder Dienst scheitert an der
-          # Anmeldung, ohne dass Redis selbst einen Fehler meldet. Der
-          # Schluessel gehoert also in JEDER Installation ins Secret.
+          # Das Passwort kommt aus der env-Liste dieses Containers und steht
+          # nie im gerenderten Manifest. Der Schluessel REDIS_PASSWORD ist
+          # nie optional (weave.secretEnv); ein LEERER Wert wuerde
+          # --requirepass abschalten, deshalb bricht der Start dann ab.
           command:
-            - redis-server
-            - --save
-            - "60"
-            - "1"
-            {{- if $r.persistence.enabled }}
-            # AV-02: only meaningful with the persistent /data volume below
-            # (persistence.enabled) -- with emptyDir neither the RDB
-            # snapshot above nor an AOF file survives a pod replacement, so
-            # there is nothing to gain from enabling it there. everysec
-            # bounds broker-state loss on pod replacement to ~1s instead of
-            # up to the 60s the --save snapshot alone allows.
-            #
-            # AV-02 migration warning: if this release ALREADY had
-            # persistence.enabled=true (a PVC populated from RDB-only
-            # history), a plain `helm upgrade` onto this template starts
-            # Redis with AOF enabled but no appendonlydir/manifest on the
-            # PVC yet -- Redis builds a fresh, empty AOF base instead of
-            # loading the existing dump.rdb, silently dropping the whole
-            # dataset. Migrate the running pod live first (CONFIG SET
-            # appendonly yes + BGREWRITEAOF against the old, --save-only
-            # pod) before upgrading to this template -- see
-            # deploy/README.md "Produktionsbetrieb / Hochverfuegbarkeit".
-            - --appendonly
-            - "yes"
-            - --appendfsync
-            - everysec
-            {{- end }}
-            - --loglevel
-            - warning
-            - --requirepass
-            - $(REDIS_PASSWORD)
+            - sh
+            - -c
+            - |
+              [ -n "$REDIS_PASSWORD" ] || { echo "REDIS_PASSWORD ist leer -- Redis startet nicht ohne Passwort" >&2; exit 1; }
+              exec redis-server --save 60 1{{ if $r.persistence.enabled }} --appendonly yes --appendfsync everysec{{ end }} --loglevel warning --requirepass "$REDIS_PASSWORD"
+          # AV-02 (persistence.enabled): AOF ergaenzt den --save-Snapshot,
+          # nur mit dem persistenten /data-Volume sinnvoll (mit emptyDir
+          # ueberlebt keine der beiden Dateien einen Pod-Wechsel); everysec
+          # begrenzt den Verlust auf ~1 s. Migrationswarnung: hatte das
+          # Release bereits persistence.enabled=true (PVC nur mit RDB), vor
+          # dem Upgrade den laufenden Pod live umstellen (CONFIG SET
+          # appendonly yes + BGREWRITEAOF), sonst startet Redis mit leerem
+          # AOF statt dump.rdb -- deploy/README.md "Produktionsbetrieb /
+          # Hochverfuegbarkeit".
           env:
             # config.redis ist in weave.yaml leer -- Redis hat ausser dem
             # Passwort keine Einstellung, die von dort kaeme. Deshalb hier

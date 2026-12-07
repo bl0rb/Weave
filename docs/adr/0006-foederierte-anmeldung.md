@@ -66,6 +66,16 @@ Festlegungen dazu:
   ohne das geteilte Secret lässt er sich nicht einlösen. Er reist durch eine
   URL — die Stelle, an der ein Geheimnis am ehesten in einem Zugriffsprotokoll
   landet —, und genau deshalb ist er so gebaut.
+- **Der Einmal-Code ist an den `state` des Logins gebunden** (seit 2026-12-06).
+  Weave-Ingest speichert nur `sha256(code.state)` und verweigert
+  einen Handoff ohne `state` (400); Weave-API schickt beim Tausch den `state`
+  aus ihrem signierten Cookie mit. Ein Code aus einem fremden Login ist damit
+  auch mit dem Secret wertlos.
+- **Nur Aufrufer ohne gültiges Secret zahlen auf das Per-IP-Limit** des
+  Tauschs. Alle echten Tauschvorgänge kommen von Weave-APIs einer
+  Peer-Adresse; würden sie gezählt, könnte jeder mit Müll-Codes an Weave-APIs
+  anonymem Callback das gemeinsame Kontingent leeren und alle Anmeldungen
+  sperren.
 - **Fehlt das Secret, antwortet der Tausch mit 503**, nie unauthentifiziert:
   ein leeres Secret verglichen mit einem leeren Header wäre ein offenes
   Identitäts-Orakel.

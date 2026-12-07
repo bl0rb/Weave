@@ -42,7 +42,9 @@ from markdownify import MarkdownConverter
 _TITLE_NAMES = ('title', 'name', 'label', 'heading', 'subject')
 _STRIP_TAGS = ('script', 'style', 'iframe', 'form', 'object', 'embed', 'noscript')
 _INVISIBLE_CHARS = dict.fromkeys(map(ord, '\u200b\u200c\u200d\u2060\ufeff'))
-_HTML_MARKUP_RE = re.compile(r'<(?:p|div|span|table|ul|ol|li|br|strong|b|em|i|a|h[1-6]|font)\b[^>]*>', re.IGNORECASE)
+# Only the tag start: `[^>]*>` after it rescanned the rest of the text from
+# every unterminated `<p` (quadratic), see _has_html.
+_HTML_MARKUP_RE = re.compile(r'<(?:p|div|span|table|ul|ol|li|br|strong|b|em|i|a|h[1-6]|font)\b', re.IGNORECASE)
 _HEADER_ATTRIBUTE_RE = re.compile(r'(?:^|[-_])(?:header|heading|title|summary|label)$', re.IGNORECASE)
 _GREY_RE = re.compile(r'background(?:-color)?\s*:\s*#([0-9a-f]{3}|[0-9a-f]{6})\b', re.IGNORECASE)
 _LINK_TOKEN_RE = re.compile(r'[A-Za-z0-9_-]{8,}')
@@ -55,6 +57,13 @@ _EMPTY_BULLET_RE = re.compile(r'^[-*+]$')
 # colspan/rowspan are attacker-controllable: capped so `colspan="1000000000"`
 # cannot blow up the expanded grid (rowspan is capped at the rows left).
 _MAX_COLSPAN = 50
+# Expanded slots (rows x columns) of one table: a few KB of `colspan=50
+# rowspan=...` cells would otherwise expand to millions. Far above any real
+# table (2,000 rows x 100 columns).
+_MAX_TABLE_SLOTS = 200_000
+_TABLE_TOO_LARGE = f'XML: Tabelle zu groß (mehr als {_MAX_TABLE_SLOTS} Zellen nach rowspan/colspan)'
+# The parsed tree takes about 20 times the text in memory.
+_MAX_XML_CHARS = 20 * 1024 * 1024
 
 _CONVERTER = MarkdownConverter(heading_style='ATX', bullets='-')
 
@@ -77,7 +86,11 @@ def _local_name(tag: object) -> str:
 
 
 def _has_html(element) -> bool:
-    return bool(_HTML_MARKUP_RE.search(element.text or ''))
+    """An HTML tag start with a `>` somewhere after it -- the same as
+    searching for the full tag `<p...>`, in one pass."""
+    text = element.text or ''
+    match = _HTML_MARKUP_RE.search(text)
+    return match is not None and text.find('>', match.end()) >= 0
 
 
 # --- Outline (data-like XML) ------------------------------------------------------
@@ -127,15 +140,24 @@ def _span(cell: Tag, attribute: str, maximum: int) -> int:
 
 def _table_grid(table: Tag) -> list[list[Tag | None]]:
     """Rows x columns of cell references, rowspan/colspan expanded (a
-    spanning cell sits in every slot it covers)."""
+    spanning cell sits in every slot it covers). Raises ValueError past
+    _MAX_TABLE_SLOTS."""
     rows = [row for row in table.find_all('tr') if row.find_parent('table') is table]
     grid: list[list[Tag | None]] = []
     pending: dict[int, list] = {}  # column -> [cell, rows still covered]
+    slots = 0
     for row_index, row in enumerate(rows):
         queue = row.find_all(['td', 'th'], recursive=False)
+        next_cell = 0
+        # Columns added to `pending` during a row all lie behind `column`,
+        # so the furthest one still to fill is known up front (scanning
+        # `pending` per slot made a wide table quadratic).
+        last_pending = max(pending, default=-1)
         line: list[Tag | None] = []
         column = 0
-        while queue or any(col >= column for col in pending):
+        while next_cell < len(queue) or last_pending >= column:
+            if slots + len(line) > _MAX_TABLE_SLOTS:
+                raise ValueError(_TABLE_TOO_LARGE)
             if column in pending:
                 cell, remaining = pending[column]
                 line.append(cell)
@@ -143,8 +165,9 @@ def _table_grid(table: Tag) -> list[list[Tag | None]]:
                     del pending[column]
                 else:
                     pending[column][1] = remaining - 1
-            elif queue:
-                cell = queue.pop(0)
+            elif next_cell < len(queue):
+                cell = queue[next_cell]
+                next_cell += 1
                 rowspan = _span(cell, 'rowspan', len(rows) - row_index)
                 colspan = _span(cell, 'colspan', _MAX_COLSPAN)
                 line.extend([cell] * colspan)
@@ -156,16 +179,21 @@ def _table_grid(table: Tag) -> list[list[Tag | None]]:
             else:
                 line.append(None)
             column += 1
+        slots += len(line)
         grid.append(line)
     width = max((len(line) for line in grid), default=0)
+    if width * len(grid) > _MAX_TABLE_SLOTS:
+        raise ValueError(_TABLE_TOO_LARGE)
     return [line + [None] * (width - len(line)) for line in grid]
 
 
 def _distinct(cells: list[Tag | None]) -> list[tuple[int, Tag]]:
     """(column, cell) per cell of a row, a colspan counted once."""
     seen: list[tuple[int, Tag]] = []
+    seen_ids: set[int] = set()
     for column, cell in enumerate(cells):
-        if cell is not None and not any(cell is other for _, other in seen):
+        if cell is not None and id(cell) not in seen_ids:
+            seen_ids.add(id(cell))
             seen.append((column, cell))
     return seen
 
@@ -260,9 +288,14 @@ class _FragmentRenderer:
                 headers = {column: self.label(cell) for column, cell in first}
                 start += 1
 
+        # Header of every column: the nearest header column at or before it
+        # (looked up per cell, a scan over `headers` was quadratic).
+        header_by_column: list[str] = []
+        for column in range(len(grid[0]) if grid else 0):
+            header_by_column.append(headers.get(column, header_by_column[-1] if header_by_column else ''))
+
         def header_of(column: int) -> str:
-            owner = max((col for col in headers if col <= column), default=None)
-            return headers[owner] if owner is not None else ''
+            return header_by_column[column]
 
         previous: list[tuple[int, Tag]] = []
         for row in rows[start:]:
@@ -517,6 +550,8 @@ def _content_export_to_markdown(root) -> str:
 
 
 def xml_to_markdown(text: str) -> str:
+    if len(text) > _MAX_XML_CHARS:
+        raise ValueError(f'XML: Datei zu groß (mehr als {_MAX_XML_CHARS} Zeichen)')
     root = ElementTree.fromstring(text)
     if any(_has_html(element) for element in root.iter()):
         return _content_export_to_markdown(root)

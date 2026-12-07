@@ -2,7 +2,7 @@ import 'server-only';
 import { createHash, randomBytes } from 'node:crypto';
 import type { NextRequest, NextResponse } from 'next/server';
 import { safeConversationId } from '@/lib/conversation-link';
-import { isSecureRequest } from '@/lib/session';
+import { isHttpsAppBaseUrl, isSecureRequest } from '@/lib/session';
 
 /**
  * The PKCE verifier that ties an SSO handoff's one-time code to the browser
@@ -23,8 +23,13 @@ import { isSecureRequest } from '@/lib/session';
  * One cookie per browser, so starting a second login in another tab
  * replaces the first tab's verifier and that tab's callback then fails
  * with "please try again" — never with a session it didn't start.
+ *
+ * `__Secure-` behind an https APP_BASE_URL (`__Host-` would need
+ * Path=/), same configuration-only rule as session.ts's names.
  */
-export const SSO_PKCE_COOKIE_NAME = 'weave_sso_pkce';
+export function ssoPkceCookieName(): string {
+  return isHttpsAppBaseUrl() ? '__Secure-weave_sso_pkce' : 'weave_sso_pkce';
+}
 const SSO_PKCE_COOKIE_PATH = '/api/auth/sso';
 const SSO_PKCE_MAX_AGE_SECONDS = 10 * 60;
 
@@ -44,7 +49,7 @@ export function codeChallengeFor(verifier: string): string {
 
 export function setPkceCookie(request: NextRequest, response: NextResponse, verifier: string): void {
   response.cookies.set({
-    name: SSO_PKCE_COOKIE_NAME,
+    name: ssoPkceCookieName(),
     value: verifier,
     httpOnly: true,
     secure: isSecureRequest(request),
@@ -57,7 +62,7 @@ export function setPkceCookie(request: NextRequest, response: NextResponse, veri
 /** The verifier this browser carries, or `null` when there is none or it
  * isn't shaped like one this app could have minted. */
 export function readPkceCookie(request: NextRequest): string | null {
-  const value = request.cookies.get(SSO_PKCE_COOKIE_NAME)?.value;
+  const value = request.cookies.get(ssoPkceCookieName())?.value;
   return value && VERIFIER_PATTERN.test(value) ? value : null;
 }
 
@@ -66,7 +71,9 @@ export function readPkceCookie(request: NextRequest): string | null {
  * reopen (conversation-link.ts). Kept next to the verifier with exactly the
  * same cookie attributes and lifetime; only a validated id is ever stored.
  */
-export const SSO_CONVERSATION_COOKIE_NAME = 'weave_sso_conversation';
+export function ssoConversationCookieName(): string {
+  return isHttpsAppBaseUrl() ? '__Secure-weave_sso_conversation' : 'weave_sso_conversation';
+}
 
 /** Stores `conversationId`, or clears a leftover one from an earlier login. */
 export function setSsoConversationCookie(
@@ -74,9 +81,9 @@ export function setSsoConversationCookie(
   response: NextResponse,
   conversationId: string | null,
 ): void {
-  if (!conversationId && !request.cookies.has(SSO_CONVERSATION_COOKIE_NAME)) return;
+  if (!conversationId && !request.cookies.has(ssoConversationCookieName())) return;
   response.cookies.set({
-    name: SSO_CONVERSATION_COOKIE_NAME,
+    name: ssoConversationCookieName(),
     value: conversationId ?? '',
     httpOnly: true,
     secure: isSecureRequest(request),
@@ -87,12 +94,12 @@ export function setSsoConversationCookie(
 }
 
 export function readSsoConversationCookie(request: NextRequest): string | null {
-  return safeConversationId(request.cookies.get(SSO_CONVERSATION_COOKIE_NAME)?.value);
+  return safeConversationId(request.cookies.get(ssoConversationCookieName())?.value);
 }
 
 export function clearPkceCookie(request: NextRequest, response: NextResponse): void {
   response.cookies.set({
-    name: SSO_PKCE_COOKIE_NAME,
+    name: ssoPkceCookieName(),
     value: '',
     httpOnly: true,
     secure: isSecureRequest(request),

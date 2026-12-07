@@ -35,6 +35,7 @@ from __future__ import annotations
 import ast
 import importlib.util
 import json
+import uuid
 from email.mime.text import MIMEText
 from io import BytesIO
 from pathlib import Path
@@ -494,3 +495,163 @@ def test_review_due_is_an_optional_iso_date_in_the_contract():
     assert _validate_value(canonical['review_due'], prop, '$review_due') == []
     assert _validate_value(date(2027, 3, 31), prop, '$review_due')  # a raw date object would violate it
     assert parse_review_due(canonical['review_due']).date() == date(2027, 3, 31)
+
+
+# --- release-time check (publications.check_frontmatter_contract) ----------
+
+def test_release_check_table_equals_the_contract():
+    """The container ships no contracts/, so publications keeps the field
+    shapes as a table: it must say exactly what the schema says (the
+    engine enum additionally lists Ingest's own text engines)."""
+    from app.services import publications
+
+    shapes = {}
+    minimums = {}
+    enums = {}
+    for key, prop in SCHEMA['properties'].items():
+        if prop.get('const') is True:
+            shapes[key] = 'true'
+        elif prop['type'] == 'array':
+            assert prop['items'] == {'type': 'string'}
+            shapes[key] = 'strings'
+        elif key == 'children_titles':
+            # Contract drift: the schema says object of lists, the importer
+            # writes a list of titles -- the release check follows the producer.
+            assert prop['type'] == 'object'
+            shapes[key] = 'strings'
+        else:
+            shapes[key] = prop['type']
+        if 'minimum' in prop:
+            minimums[key] = prop['minimum']
+        if 'enum' in prop:
+            enums[key] = set(prop['enum'])
+    enums['engine'] |= set(paddle_service._TEXT_DOCUMENT_ENGINES.values())
+    assert publications._FRONTMATTER_FIELDS == shapes
+    assert publications._FRONTMATTER_MINIMUM == minimums
+    assert {key: set(values) for key, values in publications._FRONTMATTER_ENUMS.items()} == enums
+
+
+@pytest.mark.parametrize('field, value', [
+    ('source', 1),  # crashed every Retrieval search hitting the document
+    ('source', ['x']),
+    ('pages', 0),
+    ('pages', 'viele'),
+    ('document_version', True),
+    ('mode', 'anything'),
+    ('engine', 'x' * 65),  # Knowledge stores engine as varchar(64)
+    ('tags', ['ok', 3]),
+    ('used_fallback', False),
+    ('children_titles', [1]),
+])
+def test_release_check_rejects_contract_violations(field, value):
+    from app.services.publications import PublicationValidationError, check_frontmatter_contract
+
+    with pytest.raises(PublicationValidationError, match=repr(field)):
+        check_frontmatter_contract({'source': 'a.pdf', 'pages': 1, field: value})
+
+
+def test_generated_frontmatter_passes_the_release_check():
+    from app.services.publications import check_frontmatter_contract
+
+    frontmatter = _extract_frontmatter(paddle_service._build_rag_frontmatter(
+        'contract.pdf', 3, 'PP-OCRv6 tiny det + rec',
+        metadata={**_REALISTIC_JOB_METADATA, 'profile_id': 'ppocrv6_tiny', 'engine': 'paddleocr'},
+    ))
+    check_frontmatter_contract(frontmatter)
+
+
+def test_import_attachment_mode_is_written_and_released_as_import(monkeypatch):
+    """Confluence attachments run with the internal job mode
+    'import_attachment', which the contract's mode enum does not know:
+    new results write 'import', older results are mapped on release."""
+    from types import SimpleNamespace
+
+    from app.services import publications
+
+    meta = _assert_contract(paddle_service._build_rag_frontmatter(
+        'anhang.pdf', 1, 'PP-OCRv6 tiny det + rec',
+        metadata={**_REALISTIC_JOB_METADATA, 'mode': 'import_attachment', 'profile_id': 'ppocrv6_tiny', 'engine': 'paddleocr'},
+    ))
+    assert meta['mode'] == 'import'
+
+    class FakeDb:
+        def get(self, model, key):
+            return None
+
+    job = SimpleNamespace(
+        result_markdown='---\nsource: anhang.pdf\nmode: import_attachment\nengine: paddleocr\n---\n\nText\n',
+        id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
+        import_run_id=None, mail_message_id=None, created_at=None, owner_id=None,
+    )
+    collection = SimpleNamespace(slug='handbuch', name='Handbuch')
+    _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
+    assert frontmatter['mode'] == 'import'
+
+    job.result_markdown = '---\nsource: 1\nengine: paddleocr\n---\n\nText\n'
+    with pytest.raises(publications.PublicationValidationError, match="'source'"):
+        publications.canonical_snapshot(FakeDb(), job, collection)
+
+
+def test_release_stamps_the_owners_team_id_not_its_name():
+    """Retrieval compares `team` with team ids, so the release
+    carries the owner's primary team id -- a rename changes nothing."""
+    from types import SimpleNamespace
+
+    from app.services import publications
+
+    owner = SimpleNamespace(username='mathias', team_id='team-id-1')
+
+    class FakeDb:
+        def get(self, model, key):
+            return owner if key == 'owner-1' else None
+
+    job = SimpleNamespace(
+        result_markdown='---\nsource: a.pdf\nengine: paddleocr\nteam: Rechtsabteilung\n---\n\nText\n',
+        id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
+        import_run_id=None, mail_message_id=None, created_at=None, owner_id='owner-1',
+    )
+    collection = SimpleNamespace(slug='handbuch', name='Handbuch')
+    _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
+    assert frontmatter['team'] == 'team-id-1'
+
+    owner.team_id = None
+    _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
+    assert 'team' not in frontmatter
+
+
+def test_conversion_stamps_the_owners_team_id_not_its_name(monkeypatch, tmp_path):
+    from app.core.config import settings
+    from app.models.models import Job, JobStatus, Team, User
+    from app.workers import tasks
+    from conftest import TestingSessionLocal, stored_upload
+
+    monkeypatch.setattr(tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(settings, 'worker_tmp_dir', tmp_path / 'work')
+    suffix = uuid.uuid4().hex[:8]
+    upload_object_id = stored_upload(b'%PDF-1.4 stamp')
+    with TestingSessionLocal() as db:
+        team = Team(name=f'stamp-team-{suffix}')
+        db.add(team)
+        db.flush()
+        owner = User(username=f'stamp-owner-{suffix}', email=f'stamp-{suffix}@example.com', team_id=team.id)
+        db.add(owner)
+        db.flush()
+        job = Job(
+            id=f'job-team-stamp-{suffix}', original_filename='stamp.pdf', upload_path=f'inbox/{suffix}/stamp.pdf',
+            upload_object_id=upload_object_id, upload_mime_type='application/pdf',
+            upload_size_bytes=len(b'%PDF-1.4 stamp'), status=JobStatus.PENDING, owner_id=owner.id,
+            processing_info={'settings': {'storage_folder': f'inbox/{suffix}'}},
+        )
+        db.add(job)
+        db.commit()
+        job_id, team_id = job.id, team.id
+
+    seen = []
+    monkeypatch.setattr(
+        tasks, 'convert_to_markdown_with_details',
+        lambda *args, **kwargs: (seen.append(kwargs['metadata']) or ('# result', {'page_count': 1})),
+    )
+    tasks.process_job(job_id, 'ppocrv6_tiny', 'single', '', None)
+
+    assert len(seen) == 1
+    assert seen[0]['team'] == team_id

@@ -217,6 +217,25 @@ _PLANNER_SYSTEM_PROMPT = (
 )
 
 
+def _bound_plan(
+    plan: list[PlannedSubquestion], *, max_entries: int, searches_left: float,
+) -> list[PlannedSubquestion]:
+    """One round's plan, bounded: duplicates (same agent, same
+    whitespace/case-normalized question) dropped, then at most
+    `max_entries` (the number of available subagents) and at most one entry
+    per search still left in the shared budget -- `_dispatch` gives every
+    remaining worker at least one search, so a worker beyond the budget is
+    dropped here instead of running with none."""
+    seen: set[tuple[str, str]] = set()
+    bounded: list[PlannedSubquestion] = []
+    for planned in plan:
+        key = (planned['agent_id'], ' '.join(planned['subquestion'].split()).casefold())
+        if key not in seen:
+            seen.add(key)
+            bounded.append(planned)
+    return bounded[:max(0, min(max_entries, int(searches_left)))]
+
+
 def _plan(
     state: GraphState, *, bot: BotConfig, main_llm_provider: llm_service.LLMProvider,
     progress_cb: ProgressCallback | None = None,
@@ -263,6 +282,7 @@ def _plan(
         # choice, just researched through this graph's own
         # research/merge/answer machinery instead of a separate code path.
         plan = [{'agent_id': available[0]['agent_id'], 'subquestion': state['question']}]
+    plan = _bound_plan(plan, max_entries=len(available), searches_left=state['budget']['searches_left'])
     return {'plan': plan, 'plan_history': plan}
 
 
@@ -273,21 +293,26 @@ def _dispatch(state: GraphState) -> list[Send] | str:
     route straight to `answer` -- otherwise fan out one `Send('research',
     ...)` per planned subquestion, each carrying everything `_research`
     needs (the fully pre-resolved scope/team axis from `available`, plus
-    this round's own shared-budget snapshot) without that worker ever
-    having to read the rest of this graph's own state.
+    its own share of this round's remaining search budget) without that
+    worker ever having to read the rest of this graph's own state.
+
+    The round's remaining budget is split across its workers,
+    so the round as a whole can never spend more than is left;
+    `_bound_plan` already guarantees at least one search per worker.
     """
     if not state['plan']:
         return 'answer'
     available_by_id = {agent['agent_id']: agent for agent in state['available']}
+    share, remainder = divmod(int(state['budget']['searches_left']), len(state['plan']))
     sends: list[Send] = []
-    for planned in state['plan']:
+    for index, planned in enumerate(state['plan']):
         agent = available_by_id[planned['agent_id']]
         sends.append(Send('research', {
             'agent_id': planned['agent_id'],
             'subquestion': planned['subquestion'],
             'effective_scope': agent['effective_scope'],
             'allowed_teams': agent['allowed_teams'],
-            'budget_cap': state['budget']['searches_left'],
+            'budget_cap': share + (1 if index < remainder else 0),
             'deadline': state['budget']['deadline'],
         }))
     return sends
@@ -334,13 +359,11 @@ def _research(
 
     # Shared `AgentLimits.budget_searches` (rollout plan step 4's turn-wide
     # budget, on top of each subagent's own `SubagentLimits.max_searches`):
-    # capped here, per dispatched worker, to whatever this round's own
-    # `budget_cap` snapshot (`_dispatch`) still allowed -- a soft cap, not a
-    # perfectly atomic one, since several workers dispatched in the SAME
-    # round read the identical snapshot; good enough for a turn-wide budget
-    # that is itself just a spending guideline, never a security boundary
-    # (Collections scope/`allowed_teams`, enforced inside `run_subagent`
-    # itself, are the actual boundary).
+    # capped here, per dispatched worker, to this worker's own share of the
+    # round's remaining budget (`_dispatch`), so the workers of one round
+    # together never exceed it. The graph deadline is handed to
+    # `run_subagent` too, so it also bounds the loop itself, not only its
+    # start.
     budget_cap = max(0, payload['budget_cap'])
     capped_subagent = subagent
     if budget_cap < subagent.limits.max_searches:
@@ -353,7 +376,7 @@ def _research(
         bot, capped_subagent, payload['subquestion'], payload['effective_scope'],
         subagent_llm_providers[agent_id],
         model=model_cfg.model, temperature=model_cfg.temperature,
-        allowed_teams=payload['allowed_teams'], cancel=cancel, memory=memory,
+        allowed_teams=payload['allowed_teams'], cancel=cancel, memory=memory, deadline=payload['deadline'],
     )
     _emit(progress_cb, 'status', ChatStreamStatusEvent(
         stage='researching', agent_id=agent_id, agent_name=subagent.name,
@@ -407,6 +430,7 @@ def _merge(
     if can_follow_up:
         for gap in gaps:
             next_plan.append({'agent_id': gap.agent_id, 'subquestion': _followup_question(state['question'], gap)})
+        next_plan = _bound_plan(next_plan, max_entries=len(state['available']), searches_left=budget['searches_left'])
         followups_used += 1
 
     return {'plan': next_plan, 'plan_history': next_plan, 'followups_used': followups_used, 'budget': budget}
@@ -705,8 +729,8 @@ def run_graph(
         subagent_trace(result, subagents_by_id.get(result.agent_id))
         for result in _final_results_per_agent(results).values()
     ]
-    budget_used = max(0, limits.budget_searches - int(final_state['budget']['searches_left']))
-
+    # The searches actually made, never clamped to the budget.
+    budget_used = sum(result.searches_used for result in results)
 
     guard_triggered = bool(final_state['guard_triggered'])
     sources = [] if guard_triggered else _dedup_sources(results, _to_source)

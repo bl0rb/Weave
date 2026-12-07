@@ -1,13 +1,12 @@
 """Admin control plane and Runtime-only projection for chat generation."""
 
-import hmac
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import origin_guard, require_admin, require_bot_admin
+from app.api.deps import origin_guard, require_admin, require_bot_admin, require_service_caller
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import ChatProviderConfig, KnowledgeMemoryConfig, ManagedBot, User
@@ -79,16 +78,6 @@ def _admin_response(row: ChatProviderConfig | None) -> ChatProviderAdminResponse
         supports_tools=row.supports_tools,
         updated_at=row.updated_at,
     )
-
-
-def _require_runtime_token(request: Request) -> None:
-    expected = settings.chat_config_service_token
-    if not expected:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured')
-    authorization = request.headers.get('authorization', '')
-    scheme, _, token = authorization.partition(' ')
-    if scheme.lower() != 'bearer' or not token or not hmac.compare_digest(token, expected):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
 
 
 def _upsert(db: Session, endpoint_id: str, payload: ChatProviderUpdateRequest, admin: User) -> ChatProviderConfig:
@@ -177,15 +166,35 @@ def upsert_chat_endpoint(
     return _admin_response(_upsert(db, _endpoint_id(endpoint_id), payload, admin))
 
 
+def _bot_using_endpoint(db: Session, endpoint_id: str) -> str | None:
+    """Id of a bot that references `endpoint_id`: as its
+    llm_endpoint, in llm_endpoints or as a subagent endpoint -- the same
+    reference set managed_bots._validate_llm_endpoints checks on save, read
+    from the stored row like managed_bots._row_scope_slugs. The '*'
+    wildcard is never a reference to one endpoint."""
+    rows = db.execute(
+        select(ManagedBot.id, ManagedBot.llm_endpoint, ManagedBot.llm_endpoints, ManagedBot.agent_config)
+        .order_by(ManagedBot.id)
+    ).all()
+    for bot_id, llm_endpoint, llm_endpoints, agent_config in rows:
+        subagents = (agent_config or {}).get('subagents') or []
+        referenced = {llm_endpoint, *(llm_endpoints or []), *(sub.get('endpoint') for sub in subagents)} - {None, '*'}
+        if endpoint_id in referenced:
+            return bot_id
+    return None
+
+
 @router_admin.delete('/endpoints/{endpoint_id}', status_code=status.HTTP_204_NO_CONTENT)
 def delete_chat_endpoint(endpoint_id: str, request: Request, db: Session = Depends(get_db)) -> Response:
     enforce_rate_limit(request)
     endpoint_id = _endpoint_id(endpoint_id)
     if endpoint_id == DEFAULT_ENDPOINT_ID:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Der zentrale Endpoint kann nur deaktiviert werden')
-    in_use = db.scalars(select(ManagedBot.id).where(ManagedBot.llm_endpoint == endpoint_id)).first()
+    in_use = _bot_using_endpoint(db, endpoint_id)
     if in_use is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f'Endpoint wird von Bot {in_use!r} verwendet')
+    if db.scalars(select(KnowledgeMemoryConfig.id).where(KnowledgeMemoryConfig.llm_endpoint == endpoint_id)).first():
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Endpoint wird vom Wissensgedächtnis verwendet')
     row = db.get(ChatProviderConfig, endpoint_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Endpoint nicht gefunden')
@@ -201,7 +210,7 @@ def test_chat_endpoint(endpoint_id: str, request: Request, db: Session = Depends
 
 
 @router_internal.get(
-    '/endpoints', response_model=ChatEndpointCatalogResponse, dependencies=[Depends(_require_runtime_token)]
+    '/endpoints', response_model=ChatEndpointCatalogResponse, dependencies=[Depends(require_service_caller('runtime'))]
 )
 def internal_chat_endpoints(response: Response, db: Session = Depends(get_db)) -> ChatEndpointCatalogResponse:
     """Enabled endpoints without credentials -- what Runtime offers chat
@@ -215,7 +224,11 @@ def internal_chat_endpoints(response: Response, db: Session = Depends(get_db)) -
     ])
 
 
-@router_internal.get('', response_model=ChatProviderInternalResponse, dependencies=[Depends(_require_runtime_token)])
+# Weave-Knowledge reads it for its memory LLM (ADR-0009), Runtime for chat.
+@router_internal.get(
+    '', response_model=ChatProviderInternalResponse,
+    dependencies=[Depends(require_service_caller('runtime', 'knowledge'))],
+)
 def internal_chat_provider(
     response: Response, endpoint: str = DEFAULT_ENDPOINT_ID, db: Session = Depends(get_db)
 ) -> ChatProviderInternalResponse:

@@ -5,6 +5,7 @@ import { weaveApiFetch } from '@/lib/weave-api-server';
 import { errorForNetworkFailure, errorForHttpStatus, mappedError } from '@/lib/errors';
 import type { Bot } from '@/types/weave-api';
 import { rejectCrossSiteRequest } from '@/lib/request-guard';
+import { JSON_BODY_MAX_BYTES, readJsonBody } from '@/lib/json-body';
 
 interface LoginBody {
   token?: unknown;
@@ -21,12 +22,9 @@ interface LoginBody {
 export async function POST(request: NextRequest): Promise<NextResponse> {
   const forbidden = rejectCrossSiteRequest(request, { json: true });
   if (forbidden) return forbidden;
-  let body: LoginBody;
-  try {
-    body = (await request.json()) as LoginBody;
-  } catch {
-    return NextResponse.json(mappedError('validation_error', null), { status: 400 });
-  }
+  const parsed = await readJsonBody(request, JSON_BODY_MAX_BYTES);
+  if (!parsed.ok) return NextResponse.json(mappedError('validation_error', null), { status: parsed.tooLarge ? 413 : 400 });
+  const body = parsed.value as LoginBody;
 
   const token = typeof body.token === 'string' ? body.token.trim() : '';
   if (!token) {

@@ -1,8 +1,8 @@
-"""Internal, service-authenticated routes -- Weave-API's gateway (or any
-other Weave service) is the only intended caller of everything below (see
-app/core/auth.py's require_service_token, applied once at the router level,
-exactly like Weave-Retrieval's own app/api/search.py does for its single
-router).
+"""Internal, service-authenticated routes. Weave-API's gateway is the only
+caller of `router` (app/core/auth.py's require_service_token, applied once
+at the router level); Weave-Ingest's bot admin is the only caller of
+`ingest_router` (GET /internal/bot-configs, require_ingest_token). Neither
+token opens the other router.
 
 Prefixed `/internal` rather than Weave-Retrieval's versioned `/api/v1`: this
 is service-to-service plumbing (bot roster introspection, the chat
@@ -10,6 +10,7 @@ entrypoint), never a public/versioned API surface an outside client
 integrates against directly.
 """
 
+import logging
 import re
 from collections.abc import Callable, Iterator
 from typing import TypeVar
@@ -18,7 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.core.auth import require_service_token
+from app.core.auth import require_ingest_token, require_service_token
 from app.schemas.bot import BotConfig, BotRetrievalSummary, BotSummary, LlmEndpointSummary
 from app.schemas.chat import ChatRequest, ChatResponse, ChatStreamEvent, ChatUser
 from app.services import chat as chat_service
@@ -30,8 +31,12 @@ from app.services.n8n_client import N8nUnavailable
 from app.services.retrieval_client import RetrievalUnavailable
 
 router = APIRouter(prefix='/internal', dependencies=[Depends(require_service_token)])
+ingest_router = APIRouter(prefix='/internal', dependencies=[Depends(require_ingest_token)])
+logger = logging.getLogger(__name__)
 
 _T = TypeVar('_T')
+
+_BOT_NOT_AVAILABLE = 'bot not available'
 
 
 class ConversationTitleRequest(BaseModel):
@@ -152,7 +157,7 @@ def list_visible_bots_endpoint(user: ChatUser) -> list[BotSummary]:
     return [_summary(bot, catalog) for bot in visible]
 
 
-@router.get('/bot-configs', response_model=list[BotConfig])
+@ingest_router.get('/bot-configs', response_model=list[BotConfig])
 def list_bot_configs_endpoint() -> list[BotConfig]:
     """One authenticated snapshot for admin editing, independent of roster size.
 
@@ -222,8 +227,14 @@ def _run_pipeline_step(step: Callable[[], _T]) -> _T:
         # on a KeyError already renders its one argument (the bot_id) in
         # quotes, so no extra !r is needed here.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f'unknown bot_id: {exc}') from exc
-    except chat_service.BotPermissionDenied as exc:
+    except chat_service.LlmEndpointNotAllowed as exc:
+        # Caller-fixable and names only the endpoint the caller sent itself.
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except chat_service.BotPermissionDenied as exc:
+        # Weave-API relays this detail to the
+        # end user, so the bot's team ids and grant count stay server-side.
+        logger.info('chat denied: %s', exc)
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_BOT_NOT_AVAILABLE) from exc
     except RetrievalUnavailable as exc:
         # "the upstream SERVICE is the problem, retrying later might
         # succeed" (see retrieval_client.py's own docstring) -- 503, never a

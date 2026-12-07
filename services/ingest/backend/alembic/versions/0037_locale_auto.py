@@ -11,8 +11,11 @@ it), so this clears every stored choice once -- together with the cookie
 rename in frontend/src/i18n/config.ts everyone starts on Auto and can
 re-pick DE/EN explicitly.
 
-downgrade() is a no-op: the previous choices are not recorded, so they
-cannot be restored.
+The previous choices are not recorded, so downgrade() cannot restore
+them. It refuses while any account holds a locale picked after this
+reset: a later re-upgrade would run the reset again and
+wipe those choices a second time. Clearing them is the operator's
+decision, never the migration's.
 """
 
 from alembic import op
@@ -34,6 +37,15 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # No-op: the previous per-user choices are not recoverable (see the
-    # module docstring) -- a downgrade cannot restore them.
-    pass
+    # The pre-reset choices are not recoverable (see the module docstring).
+    # Choices made since then would be wiped by the next upgrade: refuse.
+    bind = op.get_bind()
+    stored = bind.execute(
+        sa.select(sa.func.count()).select_from(_users).where(_users.c.locale.is_not(None))
+    ).scalar_one()
+    if stored:
+        raise RuntimeError(
+            f'{stored} accounts have a stored language choice; downgrading below 0037_locale_auto '
+            'would let the next upgrade reset them again. Keep this revision or clear users.locale '
+            'yourself first.'
+        )

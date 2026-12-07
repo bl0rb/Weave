@@ -7,7 +7,7 @@ from tests.conftest import TestingSessionLocal
 
 def _make_document(**overrides) -> Document:
     defaults = dict(
-        source_job_id=str(uuid.uuid4()),
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
         content_sha256='a' * 64,
         engine='paddleocr',
         frontmatter={'source': 'x.pdf'},

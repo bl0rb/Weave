@@ -20,11 +20,10 @@ Settings-Modul laden.
 {{/*
 Die Umbenennungen aus dem Kopf von _helpers.tpl: weave.yaml vergibt je
 Dienst einen eigenen .env-Schluessel (ADR-0003), im Container heissen die
-Werte anders. Ohne diese drei Zeilen startet der Dienst und findet seine
+Werte anders. Ohne diese zwei Zeilen startet der Dienst und findet seine
 Pflichtwerte nicht. Der Schluessel IM Secret bleibt unveraendert.
 */}}
 {{- $rename := dict
-      "WEAVE_KNOWLEDGE_SECRET_KEY" "SECRET_KEY"
       "WEAVE_KNOWLEDGE_INGEST_API_TOKEN" "WEAVE_INGEST_API_TOKEN"
       "WEAVE_KNOWLEDGE_WEBHOOK_SECRET" "WEAVE_INGEST_WEBHOOK_SECRET" }}
 apiVersion: apps/v1
@@ -60,6 +59,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -98,24 +99,23 @@ spec:
             {{- /*
             ERST die Geheimnisse, DANN die Konfiguration -- nicht
             Geschmackssache: DATABASE_URL und REDIS_URL unten tragen
-            $(POSTGRES_PASSWORD) bzw. $(REDIS_PASSWORD), und Kubernetes
+            $(KNOWLEDGE_DB_PASSWORD) bzw. $(REDIS_PASSWORD), und Kubernetes
             loest ein $(VAR) ausschliesslich aus einem Eintrag auf, der in
             DERSELBEN Liste weiter oben steht. Andernfalls verbindet sich
-            der Dienst mit dem Passwort "$(POSTGRES_PASSWORD)".
+            der Dienst mit dem Passwort "$(KNOWLEDGE_DB_PASSWORD)".
             */}}
             {{- include "weave.secretEnv" (dict "ctx" $ "service" "knowledge" "rename" $rename) | nindent 12 }}
             {{- /*
-            POSTGRES_USER und POSTGRES_PORT gehen nur in die DATABASE_URL
-            ein -- dieses Image liest im Gegensatz zu Weave-Ingest keine
-            Einzelfelder, sondern nur die fertige URL.
+            Dieses Image liest nur die fertige DATABASE_URL. Rolle:
+            weave_knowledge, Eigentuemer nur von weave_knowledge.
             REDIS_URL auf die logische Datenbank 1, nie auf die 0 von
             Weave-Ingest (ADR-0001).
             */}}
             {{- $ov := dict
                   "DATABASE_URL" (include "weave.databaseUrl" (dict "ctx" $
                       "database" $.Values.postgresql.databases.knowledge
-                      "user" (include "weave.postgresUser" $)
-                      "passwordVar" "POSTGRES_PASSWORD"))
+                      "user" "weave_knowledge"
+                      "passwordVar" "KNOWLEDGE_DB_PASSWORD"))
                   "REDIS_URL" (include "weave.redisUrl" (dict "ctx" $ "db" 1))
                   "WEAVE_INGEST_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend"))
                   "CHAT_CONFIG_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend")) }}
@@ -170,4 +170,12 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with include "weave.postgresCaVolumeMount" $ }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "weave.postgresCaVolume" $ }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 {{- end }}

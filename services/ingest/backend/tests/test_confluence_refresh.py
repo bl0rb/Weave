@@ -401,13 +401,13 @@ def test_missing_page_withdrawal_is_durable_and_retries(monkeypatch):
         db.commit()
     assert authed.post(url, json={'confirm': True}).status_code == 202
     assert authed.post(url, json={'confirm': True}).status_code == 202
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', lambda *args: (503, 'Unavailable'))
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args: (503, 'Unavailable'))
     publication_tasks.deliver_knowledge_withdrawal(job_id)
     with _db() as db:
         entry = db.get(KnowledgeWithdrawal, job_id)
         assert entry.status == 'pending'
         assert entry.error_message == 'Unavailable'
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', lambda *args: (200, None))
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args: (200, None))
     publication_tasks.deliver_knowledge_withdrawal(job_id)
     detail = authed.get(f'/api/v1/import/runs/{run_id}').json()
     assert detail['missing_pages'][0]['withdrawal_status'] == 'sent'

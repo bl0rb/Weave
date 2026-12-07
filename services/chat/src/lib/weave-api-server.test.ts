@@ -4,6 +4,7 @@ import { GatewayError, exchangeSessionCode, fetchBranding, fetchBrandingAsset, g
 describe('weaveApiFetch — credential-to-header selection (session.ts SessionCredential)', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it('sends a `bearer` credential as an Authorization header, never a Cookie', async () => {
@@ -28,10 +29,27 @@ describe('weaveApiFetch — credential-to-header selection (session.ts SessionCr
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [, init] = fetchMock.mock.calls[0];
     const headers = init!.headers as Record<string, string>;
-    // Weave-API backend/app/core/auth.py's own SESSION_COOKIE_NAME — taken
-    // over verbatim, see weave-api-server.ts's GATEWAY_SESSION_COOKIE_NAME.
+    // Weave-API backend/app/core/auth.py's own session_cookie_name() for a
+    // plain-http (here: unset) WEAVE_API_PUBLIC_BASE_URL.
     expect(headers.Cookie).toBe('weave_api_session=sso-session-abc');
     expect(headers.Authorization).toBeUndefined();
+  });
+
+  it.each([
+    ['https://api.example.com', '__Host-weave_api_session'],
+    ['HTTPS://api.example.com', '__Host-weave_api_session'],
+    ['http://api.example.com', 'weave_api_session'],
+  ])('derives the forwarded session cookie name from WEAVE_API_PUBLIC_BASE_URL=%s like Weave-API', async (base, name) => {
+    vi.stubEnv('WEAVE_API_PUBLIC_BASE_URL', base);
+    // Never from WEAVE_API_BASE_URL — Weave-API decides from its public URL only.
+    vi.stubEnv('WEAVE_API_BASE_URL', 'https://internal.example');
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(async () => new Response(null, { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await weaveApiFetch('/v1/bots', { kind: 'session', value: 'sso-session-abc' });
+
+    const headers = fetchMock.mock.calls[0][1]!.headers as Record<string, string>;
+    expect(headers.Cookie).toBe(`${name}=sso-session-abc`);
   });
 });
 

@@ -1,10 +1,10 @@
-import hmac
 from datetime import datetime
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import and_, case, func, select
 from sqlalchemy.orm import Session
 
+from app.core.auth import require_admin_token
 from app.core.config import settings
 from app.core.db import get_db
 from app.models.models import Chunk, Document, DocumentStatus, KnowledgeCard
@@ -12,31 +12,30 @@ from app.services import reindex_runs
 from app.services.embeddings import refresh_control_plane
 from app.workers.tasks import ONLY_STALE_HEADER, REINDEX_TASK_NAME, RUN_ID_HEADER, reindex_all
 
-router = APIRouter(prefix='/api/v1/internal/reindex', tags=['internal-reindex'])
+router = APIRouter(
+    prefix='/api/v1/internal/reindex', tags=['internal-reindex'], dependencies=[Depends(require_admin_token)]
+)
 
 
-def _require_reindex_token(x_weave_reindex_token: str | None) -> None:
-    expected = settings.weave_ingest_webhook_secret
-    if not expected:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured')
-    if not x_weave_reindex_token or not hmac.compare_digest(x_weave_reindex_token, expected):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid reindex token')
+def _require_control_plane() -> None:
+    # Never claim or report a run against the environment defaults while
+    # the admin's embedding settings could not be loaded yet.
+    if not refresh_control_plane():
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='embedding settings unavailable')
 
 
 @router.post('')
 def start_reindex(
     only_stale: bool = Body(default=False, embed=True),
-    x_weave_reindex_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, str]:
     """Claim and enqueue a re-embedding run (`only_stale`: only documents not
     on the current model yet). 409 while one is queued or running -- see
     app/services/reindex_runs.py."""
-    _require_reindex_token(x_weave_reindex_token)
     # A run still embedding with a model the admin has since replaced is
     # superseded instead of blocking the new one (its worker stops at its
     # next heartbeat).
-    refresh_control_plane()
+    _require_control_plane()
     run_id = reindex_runs.claim(db, only_stale=only_stale, model=settings.embedding_model)
     if run_id is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='reindex already running')
@@ -71,7 +70,6 @@ def reindex_status(
     provider: str | None = Query(default=None, max_length=32),
     base_url: str | None = Query(default=None, max_length=1024),
     model: str | None = Query(default=None, max_length=255),
-    x_weave_reindex_token: str | None = Header(default=None),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
     """Progress of a model change for Weave-Ingest's admin UI (its
@@ -84,14 +82,13 @@ def reindex_status(
     Weave-Ingest passes its configuration as `provider`/`base_url`/`model`;
     without them this service asks Ingest itself.
     `total`/`by_status`/`newest_updated_at` are the older document counts."""
-    _require_reindex_token(x_weave_reindex_token)
     rows = db.execute(select(Document.status, func.count()).group_by(Document.status)).all()
     by_status = {(value.value if hasattr(value, 'value') else value): count for value, count in rows}
     total = sum(by_status.values())
     newest_updated_at = db.scalar(select(func.max(Document.updated_at)))
 
     if model is None:
-        refresh_control_plane()
+        _require_control_plane()
         provider, base_url, model = settings.embedding_provider, settings.embedding_base_url, settings.embedding_model
     stale: set = set()
     chunks_total = chunks_current = cards_total = cards_current = 0

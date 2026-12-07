@@ -1,3 +1,6 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST as login } from '@/app/api/session/login/route';
@@ -10,7 +13,7 @@ import { DELETE as deleteConversation } from '@/app/api/conversations/[id]/route
 import { POST as createToken } from '@/app/api/tokens/route';
 import { DELETE as deleteToken } from '@/app/api/tokens/[id]/route';
 import { DELETE as deleteFeedback, PUT as putFeedback } from '@/app/api/messages/[id]/feedback/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 type Handler = (request: NextRequest) => Promise<Response>;
 
@@ -32,11 +35,28 @@ const ROUTES: Array<[string, string, Handler, boolean]> = [
   ['DELETE', '/api/messages/x/feedback', req => deleteFeedback(req, idParams), false],
 ];
 
+// Every exported state-changing handler under src/app/api must be
+// listed above, so a new one cannot silently ship without the guard tests.
+function stateChangingHandlersOnDisk(): string[] {
+  const apiDir = fileURLToPath(new URL('.', import.meta.url));
+  const found: string[] = [];
+  for (const entry of readdirSync(apiDir, { recursive: true, encoding: 'utf8' })) {
+    if (!entry.endsWith(`${sep}route.ts`) && entry !== 'route.ts') continue;
+    const source = readFileSync(join(apiDir, entry), 'utf8');
+    const segments = entry.split(sep).slice(0, -1).map(segment => (/^\[.+\]$/.test(segment) ? 'x' : segment));
+    const path = ['/api', ...segments].join('/');
+    for (const match of source.matchAll(/export\s+(?:async\s+function|const|function)\s+(POST|PUT|PATCH|DELETE)\b/g)) {
+      found.push(`${match[1]} ${path}`);
+    }
+  }
+  return found.sort();
+}
+
 function request(method: string, path: string, headers: Record<string, string>, json = true): NextRequest {
   return new NextRequest(`http://chat.internal:3000${path}`, {
     method,
     headers: {
-      cookie: `${SESSION_COOKIE_NAME}=wt_victim`,
+      cookie: `${sessionCookieName()}=wt_victim`,
       ...(json && method !== 'DELETE' ? { 'content-type': 'application/json' } : {}),
       ...headers,
     },
@@ -48,6 +68,12 @@ describe('CSRF guard on every state-changing /api route', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
+  });
+
+  it('lists every exported POST/PUT/PATCH/DELETE handler under src/app/api', () => {
+    const onDisk = stateChangingHandlersOnDisk();
+    expect(onDisk.length).toBeGreaterThan(0);
+    expect(ROUTES.map(([method, path]) => `${method} ${path}`).sort()).toEqual(onDisk);
   });
 
   it.each(ROUTES)('%s %s: rejects a foreign Origin with 403 before touching Weave-API or cookies', async (method, path, handler) => {
@@ -110,7 +136,7 @@ describe('CSRF guard on every state-changing /api route', () => {
 
       expect(res.status).toBe(200);
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(res.headers.get('set-cookie')).toContain(SESSION_COOKIE_NAME);
+      expect(res.headers.get('set-cookie')).toContain(sessionCookieName());
     });
 
     it('Origin equal to the Host the browser addressed (deployment reached at another address than APP_BASE_URL)', async () => {

@@ -5,8 +5,10 @@ import { AlertTriangle, Archive, CloudUpload, HardDriveDownload, RotateCcw, Tras
 
 import { Button } from '@/components/ui/button';
 import { ApiError, apiFetch, apiJson, loginUrl } from '@/lib/api';
+import { resolveApiBaseUrl } from '@/lib/api-base';
 import { useVisiblePolling } from '@/lib/data-cache';
 import { useI18n } from '@/i18n/provider';
+import { useAuth } from '@/lib/auth-context';
 import {
   Badge,
   ConfirmDialog,
@@ -83,12 +85,16 @@ function rowTotal(tables: Record<string, number> | undefined): number {
 
 export function BackupTab() {
   const { t } = useI18n();
+  // Export and restore re-check the admin's own password when the
+  // account has one; without one, a re-authentication at the identity
+  // provider is needed instead (ReauthNotice).
+  const { user } = useAuth();
+  const needsPassword = user?.has_password === true;
   const [runs, setRuns] = useState<BackupRun[]>([]);
   const [runsLoading, setRunsLoading] = useState(true);
   const [runsError, setRunsError] = useState<string | null>(null);
   const [targetState, setTargetState] = useState<TargetState | null>(null);
   const [targetStateError, setTargetStateError] = useState<string | null>(null);
-  const [deleting, setDeleting] = useState<BackupRun | null>(null);
   const [s3, setS3] = useState<S3Listing | null>(null);
   const [s3Error, setS3Error] = useState<string | null>(null);
   const [deletingS3, setDeletingS3] = useState<S3Archive | null>(null);
@@ -173,11 +179,17 @@ export function BackupTab() {
 
   return (
     <div className="space-y-4">
+      {user && !needsPassword && <ReauthNotice />}
       <SectionCard
         title={t('admin.backup.createTitle')}
         description={t('admin.backup.createDescription')}
       >
-        <ExportForm disabled={isRunActive(activeRun)} s3Configured={s3?.configured ?? false} onStarted={reloadRuns} />
+        <ExportForm
+          disabled={isRunActive(activeRun)}
+          s3Configured={s3?.configured ?? false}
+          needsPassword={needsPassword}
+          onStarted={reloadRuns}
+        />
 
         <h3 className="mt-6 mb-2 font-semibold text-slate-950">{t('admin.backup.existingHeading')}</h3>
         <ErrorNotice message={runsError} />
@@ -188,7 +200,7 @@ export function BackupTab() {
         ) : (
           <ul className="divide-y divide-slate-100">
             {exportRuns.map((run) => (
-              <ExportRunRow key={run.id} run={run} onDelete={() => setDeleting(run)} />
+              <ExportRunRow key={run.id} run={run} />
             ))}
           </ul>
         )}
@@ -206,6 +218,7 @@ export function BackupTab() {
             <ImportForm
               disabled={isRunActive(activeRun)}
               allowForce={targetState ? !targetState.fresh : false}
+              needsPassword={needsPassword}
               onStarted={async () => {
                 await reloadRuns();
               }}
@@ -234,6 +247,7 @@ export function BackupTab() {
                 archive={archive}
                 disabled={isRunActive(activeRun) || sessionExpired}
                 allowForce={targetState ? !targetState.fresh : false}
+                needsPassword={needsPassword}
                 onStarted={reloadRuns}
                 onDelete={() => setDeletingS3(archive)}
               />
@@ -252,20 +266,6 @@ export function BackupTab() {
             await apiSend(`${BASE_PATH}/s3/archives?key=${encodeURIComponent(deletingS3.key)}`, { method: 'DELETE' });
             setDeletingS3(null);
             await reloadS3();
-          }}
-        />
-      )}
-
-      {deleting && (
-        <ConfirmDialog
-          title={t('admin.backup.deleteDialogTitle')}
-          body={<p>{t('admin.backup.deleteDialogBody', { fileName: deleting.file_name ?? '' })}</p>}
-          confirmLabel={t('admin.backup.deleteDialogTitle')}
-          onClose={() => setDeleting(null)}
-          onConfirm={async () => {
-            await apiSend(`${BASE_PATH}/exports/${encodeURIComponent(deleting.id)}`, { method: 'DELETE' });
-            setDeleting(null);
-            await reloadRuns();
           }}
         />
       )}
@@ -289,6 +289,31 @@ function SessionExpiredNotice() {
       <p className="mt-1">{t('admin.backup.sessionExpiredBody')}</p>
       <a className="mt-2 inline-block font-medium text-amber-900 underline" href={loginUrl()}>
         {t('admin.backup.goToLogin')}
+      </a>
+    </div>
+  );
+}
+
+// An account without a local password proves a new
+// sign-in at its identity provider before export or restore. The server
+// accepts it for 5 minutes and only for this browser session.
+function ReauthNotice() {
+  const { t } = useI18n();
+  const href =
+    typeof window === 'undefined'
+      ? '#'
+      : `${resolveApiBaseUrl()}/api/v1/auth/oidc/reauth?return_to=${encodeURIComponent(
+          `${window.location.pathname}${window.location.search}${window.location.hash}`,
+        )}`;
+  return (
+    <div className="rounded-xl border border-sky-200 bg-sky-50 px-4 py-3 text-sm text-sky-900">
+      <div className="flex items-center gap-2 font-medium">
+        <AlertTriangle size={15} />
+        {t('admin.backup.reauthTitle')}
+      </div>
+      <p className="mt-1">{t('admin.backup.reauthBody')}</p>
+      <a className="mt-2 inline-block font-medium text-sky-950 underline" href={href}>
+        {t('admin.backup.reauthLink')}
       </a>
     </div>
   );
@@ -325,23 +350,31 @@ function TargetStateBadge({ state, error }: { state: TargetState | null; error: 
 function ExportForm({
   disabled,
   s3Configured,
+  needsPassword,
   onStarted,
 }: {
   disabled: boolean;
   s3Configured: boolean;
+  needsPassword: boolean;
   onStarted: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [target, setTarget] = useState<'download' | 's3'>('download');
   const [passphrase, setPassphrase] = useState('');
   const [confirmPassphrase, setConfirmPassphrase] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const tooShort = passphrase.length > 0 && passphrase.length < MIN_PASSPHRASE_LENGTH;
   const mismatch = confirmPassphrase.length > 0 && passphrase !== confirmPassphrase;
   const canStart =
-    !disabled && !starting && passphrase.length >= MIN_PASSPHRASE_LENGTH && passphrase === confirmPassphrase;
+    !disabled &&
+    !starting &&
+    passphrase.length >= MIN_PASSPHRASE_LENGTH &&
+    passphrase === confirmPassphrase &&
+    (!needsPassword || currentPassword.length > 0);
+  const payload = JSON.stringify(needsPassword ? { passphrase, current_password: currentPassword } : { passphrase });
 
   async function start(event: FormEvent) {
     event.preventDefault();
@@ -354,10 +387,11 @@ function ExportForm({
         await apiJson<BackupRun>(`${BASE_PATH}/s3/exports`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ passphrase }),
+          body: payload,
         });
         setPassphrase('');
         setConfirmPassphrase('');
+        setCurrentPassword('');
         await onStarted();
         return;
       }
@@ -366,7 +400,7 @@ function ExportForm({
       const response = await apiFetch(`${BASE_PATH}/exports`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passphrase }),
+        body: payload,
       });
       if (!response.ok) {
         const body = (await response.json().catch(() => null)) as { detail?: unknown } | null;
@@ -375,9 +409,10 @@ function ExportForm({
           typeof body?.detail === 'string' ? body.detail : t('admin.backup.exportFailed'),
         );
       }
-      await saveResponseAsFile(response, 'weave-backup.tar.gz');
+      await saveResponseAsFile(response, 'weave.weave-backup');
       setPassphrase('');
       setConfirmPassphrase('');
+      setCurrentPassword('');
       await onStarted();
     } catch (err) {
       setError(errorMessage(err));
@@ -421,6 +456,9 @@ function ExportForm({
           {mismatch && <span className="mt-1 block text-xs text-red-600">{t('admin.backup.passphraseMismatch')}</span>}
         </Field>
       </div>
+      {needsPassword && (
+        <CurrentPasswordField value={currentPassword} onChange={setCurrentPassword} />
+      )}
       <div className="flex flex-wrap gap-4 text-sm text-slate-700">
         <label className="flex items-center gap-2">
           <input type="radio" name="backup-target" checked={target === 'download'} onChange={() => setTarget('download')} />
@@ -450,7 +488,7 @@ function ExportForm({
   );
 }
 
-function ExportRunRow({ run, onDelete }: { run: BackupRun; onDelete: () => void }) {
+function ExportRunRow({ run }: { run: BackupRun }) {
   const { t, formatDate, formatNumber } = useI18n();
   const report = run.report as ExportReport | null;
   return (
@@ -480,20 +518,23 @@ function ExportRunRow({ run, onDelete }: { run: BackupRun; onDelete: () => void 
           <p className="mt-1 text-xs text-red-600">{run.error_message}</p>
         )}
       </div>
-      <div className="flex gap-1">
-        {run.status !== 'queued' && run.status !== 'running' && (
-          <Button
-            variant="ghost"
-            size="sm"
-            onClick={onDelete}
-            aria-label={t('admin.backup.deleteAria', { name: run.file_name ?? t('admin.backup.genericBackupName') })}
-          >
-            <Trash2 size={15} />
-            {t('common.delete')}
-          </Button>
-        )}
-      </div>
     </li>
+  );
+}
+
+function CurrentPasswordField({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  const { t } = useI18n();
+  return (
+    <Field label={t('admin.backup.currentPasswordLabel')} hint={t('admin.backup.currentPasswordHint')}>
+      <input
+        className={inputClass}
+        type="password"
+        required
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        autoComplete="current-password"
+      />
+    </Field>
   );
 }
 
@@ -517,20 +558,29 @@ function RunStatusBadge({ status }: { status: BackupRunStatus }) {
 function ImportForm({
   disabled,
   allowForce,
+  needsPassword,
   onStarted,
 }: {
   disabled: boolean;
   allowForce: boolean;
+  needsPassword: boolean;
   onStarted: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [file, setFile] = useState<File | null>(null);
   const [passphrase, setPassphrase] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [force, setForce] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canStart = !disabled && !starting && file != null && passphrase.length > 0 && (allowForce ? force : true);
+  const canStart =
+    !disabled &&
+    !starting &&
+    file != null &&
+    passphrase.length > 0 &&
+    (!needsPassword || currentPassword.length > 0) &&
+    (allowForce ? force : true);
 
   async function start(event: FormEvent) {
     event.preventDefault();
@@ -542,6 +592,7 @@ function ImportForm({
       body.append('file', file);
       body.append('passphrase', passphrase);
       body.append('force', String(force));
+      if (needsPassword) body.append('current_password', currentPassword);
       const response = await apiFetch(`${BASE_PATH}/imports`, { method: 'POST', body });
       if (!response.ok) {
         let detail = t('admin.backup.importFailedFallback', { status: response.status });
@@ -555,6 +606,7 @@ function ImportForm({
       }
       setFile(null);
       setPassphrase('');
+      setCurrentPassword('');
       setForce(false);
       await onStarted();
     } catch (err) {
@@ -571,7 +623,7 @@ function ImportForm({
         <input
           className={inputClass}
           type="file"
-          accept=".gz,.tar.gz"
+          accept=".weave-backup"
           required
           onChange={(event) => setFile(event.target.files?.[0] ?? null)}
         />
@@ -583,9 +635,10 @@ function ImportForm({
           required
           value={passphrase}
           onChange={(event) => setPassphrase(event.target.value)}
-          autoComplete="current-password"
+          autoComplete="off"
         />
       </Field>
+      {needsPassword && <CurrentPasswordField value={currentPassword} onChange={setCurrentPassword} />}
       {allowForce && (
         <label className="flex items-center gap-2 text-sm text-slate-700">
           <input type="checkbox" checked={force} onChange={(event) => setForce(event.target.checked)} />
@@ -660,23 +713,31 @@ function S3ArchiveRow({
   archive,
   disabled,
   allowForce,
+  needsPassword,
   onStarted,
   onDelete,
 }: {
   archive: S3Archive;
   disabled: boolean;
   allowForce: boolean;
+  needsPassword: boolean;
   onStarted: () => Promise<void>;
   onDelete: () => void;
 }) {
   const { t, formatDate, formatNumber } = useI18n();
   const [open, setOpen] = useState(false);
   const [passphrase, setPassphrase] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [force, setForce] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const canStart = !disabled && !starting && passphrase.length > 0 && (allowForce ? force : true);
+  const canStart =
+    !disabled &&
+    !starting &&
+    passphrase.length > 0 &&
+    (!needsPassword || currentPassword.length > 0) &&
+    (allowForce ? force : true);
 
   async function start(event: FormEvent) {
     event.preventDefault();
@@ -687,10 +748,15 @@ function S3ArchiveRow({
       await apiJson<BackupRun>(`${BASE_PATH}/s3/imports`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: archive.key, passphrase, force }),
+        body: JSON.stringify(
+          needsPassword
+            ? { key: archive.key, passphrase, force, current_password: currentPassword }
+            : { key: archive.key, passphrase, force },
+        ),
       });
       setOpen(false);
       setPassphrase('');
+      setCurrentPassword('');
       setForce(false);
       await onStarted();
     } catch (err) {
@@ -736,9 +802,10 @@ function S3ArchiveRow({
               required
               value={passphrase}
               onChange={(event) => setPassphrase(event.target.value)}
-              autoComplete="current-password"
+              autoComplete="off"
             />
           </Field>
+          {needsPassword && <CurrentPasswordField value={currentPassword} onChange={setCurrentPassword} />}
           {allowForce && (
             <label className="flex items-center gap-2 text-sm text-slate-700">
               <input type="checkbox" checked={force} onChange={(event) => setForce(event.target.checked)} />

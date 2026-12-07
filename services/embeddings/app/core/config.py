@@ -1,5 +1,14 @@
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DEFAULT_EMBEDDINGS_MODEL = 'intfloat/multilingual-e5-small'
+# Hugging Face commit SHA the default model is pinned to: the
+# repo's `main` as of this pin. onnx/model.onnx and onnx/tokenizer.json were
+# last changed on 2023-09-08 (commit ffdcc22a), so this loads the same bytes
+# `main` has served since then -- already stored vectors stay compatible.
+# Applies ONLY to DEFAULT_EMBEDDINGS_MODEL; see
+# Settings.resolved_model_revision.
+DEFAULT_EMBEDDINGS_MODEL_REVISION = '614241f622f53c4eeff9890bdc4f31cfecc418b3'
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
@@ -25,7 +34,15 @@ class Settings(BaseSettings):
     # "passage: " prefix convention) -- e.g. intfloat/multilingual-e5-base
     # or -large. A structurally different model needs code changes in
     # app/services/encoder.py, not just this setting.
-    embeddings_model: str = 'intfloat/multilingual-e5-small'
+    embeddings_model: str = DEFAULT_EMBEDDINGS_MODEL
+
+    # Hugging Face revision (commit SHA, branch or tag) both model files are
+    # downloaded from. '' means: DEFAULT_EMBEDDINGS_MODEL_REVISION for the
+    # default model, the repo's moving `main` branch for any other model
+    # (a pinned SHA of one repo means nothing in another). Pin an
+    # overridden model by setting its own commit SHA here. Changing the
+    # revision re-downloads into a new cache snapshot.
+    embeddings_model_revision: str = ''
 
     # --- Incoming service auth -------------------------------------------
     # Same fail-closed discipline as every other Weave service's own static
@@ -93,6 +110,14 @@ class Settings(BaseSettings):
     # app/main.py's create_embeddings. Must stay below Knowledge's
     # EMBEDDING_REQUEST_TIMEOUT_SECONDS client read timeout.
     embeddings_queue_timeout_seconds: float = 90
+
+    def resolved_model_revision(self) -> str | None:
+        """Revision passed to hf_hub_download; None means its default, `main`."""
+        if self.embeddings_model_revision:
+            return self.embeddings_model_revision
+        if self.embeddings_model == DEFAULT_EMBEDDINGS_MODEL:
+            return DEFAULT_EMBEDDINGS_MODEL_REVISION
+        return None
 
 
 settings = Settings()

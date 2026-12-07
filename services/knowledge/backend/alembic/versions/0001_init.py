@@ -25,9 +25,9 @@ def upgrade() -> None:
     if is_postgres:
         op.execute('CREATE EXTENSION IF NOT EXISTS vector')
 
-    # native_enum=False -> plain VARCHAR + CHECK constraint on every dialect
-    # (no CREATE TYPE/DROP TYPE step needed on postgres either) -- same
-    # discipline Weave-Ingest uses for UserRole/ImportAuthType/etc.
+    # native_enum=False -> plain VARCHAR on every dialect (no CREATE TYPE/
+    # DROP TYPE step on postgres). SQLAlchemy adds no CHECK for it: the
+    # allow-list is ck_documents_status from 0011_document_status_check.
     document_status = sa.Enum(
         'pending', 'indexed', 'blocked', 'superseded', 'failed',
         name='document_status', native_enum=False, validate_strings=True,

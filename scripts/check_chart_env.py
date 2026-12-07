@@ -34,7 +34,7 @@ Drei Quellen legitimer Abweichungen:
     in der .env heisst; der Container liest sie teils unter einem anderen
     Namen (ADR-0003). Steht in RENAMES, abgeglichen gegen
     deploy/docker-compose.weave.yml.
-  - Vom Chart bestimmte Werte. DATABASE_URL, REDIS_URL, POSTGRES_HOST und
+  - Vom Chart bestimmte Werte. DATABASE_URL, REDIS_URL und
     die internen Basis-URLs beschreiben in weave.yaml die Adressierung des
     Compose-Stacks (Docker-Servicenamen), die es im Cluster nicht gibt.
     Steht in DEVIATIONS als "chart".
@@ -100,7 +100,6 @@ CONTAINERS: dict[str, tuple[str, ...]] = {
 # deploy/docker-compose.weave.yml: {container: {weave.yaml-Name: Containername}}.
 RENAMES: dict[str, dict[str, str]] = {
     "knowledge": {
-        "WEAVE_KNOWLEDGE_SECRET_KEY": "SECRET_KEY",
         "WEAVE_KNOWLEDGE_INGEST_API_TOKEN": "WEAVE_INGEST_API_TOKEN",
         "WEAVE_KNOWLEDGE_WEBHOOK_SECRET": "WEAVE_INGEST_WEBHOOK_SECRET",
         # ADR-0010: eigener .env-Schluessel je Dienst, damit Knowledge vor
@@ -109,6 +108,11 @@ RENAMES: dict[str, dict[str, str]] = {
     },
     "retrieval": {"RETRIEVAL_VECTOR_BACKEND": "VECTOR_BACKEND"},
     "api": {"WEAVE_API_SECRET_KEY": "SECRET_KEY"},
+    # Je Aufrufer ein eigenes Retrieval-Token, im Container unter dem
+    # bisherigen Namen gelesen (api behaelt RETRIEVAL_API_TOKEN).
+    "runtime": {"WEAVE_RUNTIME_RETRIEVAL_TOKEN": "RETRIEVAL_API_TOKEN"},
+    "tools-backend": {"WEAVE_TOOLS_RETRIEVAL_TOKEN": "RETRIEVAL_API_TOKEN"},
+    "tools-mcp": {"WEAVE_TOOLS_RETRIEVAL_TOKEN": "RETRIEVAL_API_TOKEN"},
     "chat": {"CHAT_APP_BASE_URL": "APP_BASE_URL"},
     "ingest": {"INGEST_WORKER_CONCURRENCY": "CELERY_WORKER_CONCURRENCY"},
 }
@@ -144,15 +148,22 @@ DB_POOL: dict[str, Deviation] = {
     for var in ("DB_POOL_SIZE", "DB_MAX_OVERFLOW")
 }
 
+# Passwoerter der Dienstrollen, die der db-bootstrap-Job setzt.
+DB_ROLE_PASSWORDS = (
+    "INGEST_DB_PASSWORD", "KNOWLEDGE_DB_PASSWORD", "API_DB_PASSWORD", "RETRIEVAL_DB_PASSWORD",
+)
+
 # Je Container. Der Schluessel ist der Name im Manifest ("chart") bzw. der
 # Name in weave.yaml ("dropped").
 DEVIATIONS: dict[str, dict[str, Deviation]] = {
     "ingest-backend": {
-        "POSTGRES_HOST": Deviation(
+        "DATABASE_URL": Deviation(
             "chart",
-            "In weave.yaml gar nicht deklariert -- die Compose-Datei traegt "
-            "dort den Docker-Servicenamen 'postgres' fest ein. Im Cluster "
-            "haengt der Host am postgresql.mode (weave.postgresHost).",
+            "Compose reicht POSTGRES_USER=weave_ingest und das Passwort "
+            "einzeln durch (Host = Docker-Servicename 'postgres'). Im "
+            "Cluster: weave.databaseUrl mit der Dienstrolle weave_ingest "
+            "und $(INGEST_DB_PASSWORD); Host haengt am "
+            "postgresql.mode.",
         ),
         "REDIS_URL": Deviation(
             "chart",
@@ -178,7 +189,7 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
         ),
     },
     "ingest-worker": {
-        "POSTGRES_HOST": Deviation("chart", "wie ingest-backend"),
+        "DATABASE_URL": Deviation("chart", "wie ingest-backend"),
         "REDIS_URL": Deviation("chart", "wie ingest-backend"),
         "HOME": Deviation(
             "chart",
@@ -197,6 +208,30 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "Ein Verzeichnis je laufendem Auftrag auf dem fluechtigen "
             "/scratch des Pods. Ein Mountpunkt des Charts.",
         ),
+        # Beide Pools bekommen nur die Geheimnisse, die Worker-Code
+        # liest (wie weave-ingest-worker in der Compose-Datei).
+        **{
+            var: Deviation(
+                "dropped",
+                "Liest kein Worker-Code (app/workers und was sie aufrufen): "
+                "Dienst-Token, Bootstrap- und Handoff-Geheimnisse und die "
+                "Provider-Schluessel gehoeren nur ins Backend. Ein Geheimnis, "
+                "das ein Prozess nicht liest, gehoert nicht in seine Umgebung.",
+            )
+            for var in (
+                "API_INGEST_TOKEN",
+                "BOOTSTRAP_ADMIN_PASSWORD",
+                "CHAT_CONFIG_SERVICE_TOKEN",
+                "EMBEDDING_API_KEY",
+                "HANDOFF_SECRET",
+                "INGEST_RUNTIME_TOKEN",
+                "KNOWLEDGE_ADMIN_TOKEN",
+                "KNOWLEDGE_INGEST_API_TOKEN",
+                "RERANK_API_KEY",
+                "RETRIEVAL_INGEST_TOKEN",
+                "TOOLS_INTROSPECTION_TOKEN",
+            )
+        },
     },
     "ingest-frontend": {
         # Das Frontend bekommt aus dem gemeinsamen ingest-Block nur die
@@ -213,6 +248,10 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "BOOTSTRAP_ADMIN_EMAIL",
             "BOOTSTRAP_ADMIN_PASSWORD",
             "KNOWLEDGE_INGEST_API_TOKEN",
+            "API_INGEST_TOKEN",
+            "RETRIEVAL_INGEST_TOKEN",
+            "KNOWLEDGE_ADMIN_TOKEN",
+            "INGEST_RUNTIME_TOKEN",
             "CELERY_MAX_TASKS_PER_CHILD",
             "CELERY_PREFETCH_MULTIPLIER",
             "INGEST_WORKER_CONCURRENCY",
@@ -227,6 +266,9 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "MCP_OAUTH_REQUIRED_SCOPES",
             "MCP_OAUTH_SUBJECT_CLAIM",
             "CHAT_LLM_PRIVATE_HOST_ALLOWLIST",
+            # Proxy trust (rate limit, Secure cookie): liest nur das Backend.
+            "TRUSTED_PROXY_IPS",
+            "TRUSTED_PROXY_HOPS",
             "EMBEDDING_API_KEY",
             "EMBEDDING_BASE_URL",
             "EMBEDDING_BATCH_SIZE",
@@ -236,14 +278,12 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "CORS_ORIGINS",
             "HANDOFF_CALLBACK_URL",
             "HANDOFF_SECRET",
-            "RUNTIME_API_TOKEN",
             "RUNTIME_BOTS_BASE_URL",
             "PORTAL_KNOWLEDGE_BASE_URL",
             "PORTAL_KNOWLEDGE_WEBHOOK_SECRET",
             "POSTGRES_DB",
-            "POSTGRES_PASSWORD",
+            "INGEST_DB_PASSWORD",
             "POSTGRES_PORT",
-            "POSTGRES_USER",
             "PUBLIC_API_URL",
             "REDIS_PASSWORD",
             "RERANK_API_KEY",
@@ -277,7 +317,8 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "chart",
             "Compose setzt sie inline aus Servicename und Passwort "
             "zusammen. Im Cluster: weave.databaseUrl gegen "
-            "postgresql.databases.knowledge, mit $(POSTGRES_PASSWORD).",
+            "postgresql.databases.knowledge, als feste Dienstrolle "
+            "weave_knowledge mit $(KNOWLEDGE_DB_PASSWORD).",
         ),
         "REDIS_URL": Deviation(
             "chart", "weave.redisUrl, logische DB 1 -- nicht 0 (ADR-0001)."
@@ -291,12 +332,11 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
         "RUN_ALEMBIC_ON_STARTUP": Deviation(
             "chart", "wie ingest-backend: Deployment-Schalter, kein Plattformwert."
         ),
-        "POSTGRES_USER": Deviation(
+        "POSTGRES_PORT": Deviation(
             "dropped",
-            "Geht nur in die DATABASE_URL ein; der Container liest sie nicht "
-            "einzeln. Die Compose-Datei reicht sie hier ebenfalls nicht durch.",
+            "Geht nur in die DATABASE_URL ein; der Container liest ihn nicht "
+            "einzeln. Die Compose-Datei reicht ihn hier ebenfalls nicht durch.",
         ),
-        "POSTGRES_PORT": Deviation("dropped", "wie POSTGRES_USER"),
         "CHAT_CONFIG_BASE_URL": Deviation(
             "chart",
             "Die interne Ingest-Adresse wird vom Chart gesetzt; sie steht "
@@ -312,20 +352,20 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "Compose traegt die interne Ingest-Adresse fest ein; im Cluster "
             "setzt das Chart weave.internalUrl.",
         ),
-        "POSTGRES_USER": Deviation("dropped", "wie knowledge"),
         "POSTGRES_PORT": Deviation("dropped", "wie knowledge"),
+        "KNOWLEDGE_ADMIN_TOKEN": Deviation(
+            "dropped",
+            "Prueft nur die API auf den internen Admin-Routen; der "
+            "Worker liest ihn nie. Die Compose-Datei gibt ihn dem Worker "
+            "ebenfalls nicht.",
+        ),
     },
     "retrieval": {
         "DATABASE_URL": Deviation(
             "chart",
             "weave.databaseUrl gegen postgresql.databases.knowledge, aber "
-            "als RETRIEVAL_DB_USER mit $(RETRIEVAL_DB_PASSWORD): Retrieval "
-            "liest nur (ADR-0005).",
-        ),
-        "RETRIEVAL_DB_USER": Deviation(
-            "dropped",
-            "Geht nur in die DATABASE_URL ein. Die Compose-Datei reicht sie "
-            "ebenfalls nicht durch.",
+            "als feste Rolle weave_retrieval_ro mit $(RETRIEVAL_DB_PASSWORD): "
+            "Retrieval liest nur die Vertragstabellen.",
         ),
         "CHAT_CONFIG_BASE_URL": Deviation(
             "chart",
@@ -343,13 +383,12 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
     "api": {
         "DATABASE_URL": Deviation(
             "chart",
-            "weave.databaseUrl gegen postgresql.databases.api, mit "
-            "$(POSTGRES_PASSWORD).",
+            "weave.databaseUrl gegen postgresql.databases.api, als feste "
+            "Dienstrolle weave_api mit $(API_DB_PASSWORD).",
         ),
         "RUNTIME_BASE_URL": Deviation("chart", "Compose fest verdrahtet, weave.yaml fuehrt sie nicht."),
         "RETRIEVAL_BASE_URL": Deviation("chart", "wie RUNTIME_BASE_URL"),
         "RUN_ALEMBIC_ON_STARTUP": Deviation("chart", "Deployment-Schalter (ADR-0004)."),
-        "POSTGRES_USER": Deviation("dropped", "geht nur in die DATABASE_URL ein"),
         "POSTGRES_PORT": Deviation("dropped", "geht nur in die DATABASE_URL ein"),
     },
     "tools-backend": {
@@ -387,14 +426,17 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "Unterverzeichnis im Mountpunkt. Ohne das verweigert initdb bei "
             "Volumes, die ein lost+found mitbringen. Kein Plattformwert.",
         ),
-        "RETRIEVAL_DB_PASSWORD": Deviation(
-            "dropped",
-            "Im Compose-Stack liest deploy/postgres-init/01-create-databases.sh "
-            "sie IM postgres-Container. Im Cluster legt der db-bootstrap-Job "
-            "die Rolle an -- in allen drei postgresql.mode. Das Passwort "
-            "gehoert deshalb dorthin und nicht hierher; geprueft wird das "
-            "unten eigens.",
-        ),
+        **{
+            var: Deviation(
+                "dropped",
+                "Im Compose-Stack liest deploy/postgres-init/01-create-databases.sh "
+                "sie IM postgres-Container. Im Cluster legt der db-bootstrap-Job "
+                "die Dienstrollen an -- in allen drei postgresql.mode. Das "
+                "Passwort gehoert deshalb dorthin und nicht hierher; geprueft "
+                "wird das unten eigens.",
+            )
+            for var in DB_ROLE_PASSWORDS
+        },
     },
 }
 # Der I/O-Pool ist derselbe Worker mit anderer Queue -- dieselben Gruende,
@@ -407,6 +449,21 @@ for _container in (
     "knowledge", "knowledge-worker", "retrieval", "api",
 ):
     DEVIATIONS.setdefault(_container, {}).update(DB_POOL)
+
+# Beide Schluessel sind fest und stehen
+# nicht in weave.yaml; das Chart gibt sie per weave.signingKeyEnv genau diesen
+# Containern. Jeder weitere Container mit einem der Namen faellt hier auf.
+_SIGNING_KEYS = Deviation(
+    "chart",
+    "Signaturschluessel: fest, nicht in weave.yaml, nur fuer Runtime (beide) und "
+    "Tools REST/MCP (Delegation) -- weave.signingKeyEnv, docs/betrieb.md 9.0.",
+)
+for _container, _keys in (
+    ("runtime", ("WEAVE_DELEGATION_SECRET", "WEAVE_N8N_WEBHOOK_SECRET")),
+    ("tools-backend", ("WEAVE_DELEGATION_SECRET",)),
+    ("tools-mcp", ("WEAVE_DELEGATION_SECRET",)),
+):
+    DEVIATIONS.setdefault(_container, {}).update(dict.fromkeys(_keys, _SIGNING_KEYS))
 
 
 # ---------------------------------------------------------------------------
@@ -563,17 +620,17 @@ def compare(report: Report) -> None:
         )
 
     # Der db-bootstrap-Job ist kein Anwendungscontainer, aber er ist der
-    # einzige Ort, an dem RETRIEVAL_DB_PASSWORD aus weave.yaml im Cluster
-    # ankommt (siehe die Begruendung bei postgres). Faellt das weg,
-    # bekommt weave_retrieval_ro ein leeres Passwort.
+    # einzige Ort, an dem die Passwoerter der Dienstrollen im Cluster bei
+    # ihren Rollen ankommen (siehe die Begruendung bei postgres). Fehlt
+    # eines, verweigert der Job den Lauf und der Dienst kommt nicht herein.
     if "db-bootstrap" in actual:
-        if "RETRIEVAL_DB_PASSWORD" not in actual["db-bootstrap"]:
-            report.fail(
-                "db-bootstrap: RETRIEVAL_DB_PASSWORD fehlt. Dann legt der Job "
-                "die Read-only-Rolle ohne Passwort an und Weave-Retrieval "
-                "kommt nicht herein."
-            )
-        report.checked += 1
+        for var in DB_ROLE_PASSWORDS:
+            if var not in actual["db-bootstrap"]:
+                report.fail(
+                    f"db-bootstrap: {var} fehlt. Dann bekommt die zugehoerige "
+                    "Dienstrolle kein Passwort und der Dienst kommt nicht herein."
+                )
+            report.checked += 1
     else:
         report.fail("db-bootstrap: der Job wurde nicht gerendert.")
 

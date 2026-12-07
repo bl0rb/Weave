@@ -607,7 +607,7 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
           label={t('admin.bots.toggle.agentMode')}
         />
         {draft.agent?.enabled
-          ? <AgentEditor agent={draft.agent} spaces={spaces} endpoints={endpoints} onChange={next => set('agent', next)} errors={agentErrors} />
+          ? <AgentEditor agent={draft.agent} spaces={spaces} teams={teams} endpoints={endpoints} onChange={next => set('agent', next)} errors={agentErrors} />
           : <p className="text-sm text-[var(--muted)]">{t('admin.bots.agent.offHint')}</p>}
       </section>}
 
@@ -636,8 +636,8 @@ function ScopeChoices({ title, emptyLabel, items, selected, onToggle, locked = [
 }
 
 function AgentEditor({
-  agent, spaces, endpoints, onChange, errors,
-}: { agent: AgentConfig; spaces: KnowledgeSpace[]; endpoints: LlmEndpointOption[]; onChange: (next: AgentConfig) => void; errors: string[] }) {
+  agent, spaces, teams, endpoints, onChange, errors,
+}: { agent: AgentConfig; spaces: KnowledgeSpace[]; teams: (Team | TeamRef)[]; endpoints: LlmEndpointOption[]; onChange: (next: AgentConfig) => void; errors: string[] }) {
   const { t } = useI18n();
   const setLimits = (limits: Partial<AgentLimits>) => onChange({ ...agent, limits: { ...agent.limits, ...limits } });
   const setSubagent = (index: number, next: AgentSubagent) =>
@@ -672,7 +672,7 @@ function AgentEditor({
       </div>
       <div className="min-w-0">
         {subagent
-          ? <SubagentEditor key={current} subagent={subagent} spaces={spaces} endpoints={endpoints} onChange={next => setSubagent(current, next)} onRemove={() => { removeSubagent(current); setSelected(Math.max(0, current - 1)); }} />
+          ? <SubagentEditor key={current} subagent={subagent} spaces={spaces} teams={teams} endpoints={endpoints} onChange={next => setSubagent(current, next)} onRemove={() => { removeSubagent(current); setSelected(Math.max(0, current - 1)); }} />
           : <p className="rounded-xl border border-dashed border-[var(--line-2)] p-6 text-sm text-[var(--muted)]">{t('admin.bots.agent.selectHint')}</p>}
       </div>
     </div>
@@ -690,8 +690,8 @@ function AgentEditor({
 }
 
 function SubagentEditor({
-  subagent, spaces, endpoints, onChange, onRemove,
-}: { subagent: AgentSubagent; spaces: KnowledgeSpace[]; endpoints: LlmEndpointOption[]; onChange: (next: AgentSubagent) => void; onRemove: () => void }) {
+  subagent, spaces, teams, endpoints, onChange, onRemove,
+}: { subagent: AgentSubagent; spaces: KnowledgeSpace[]; teams: (Team | TeamRef)[]; endpoints: LlmEndpointOption[]; onChange: (next: AgentSubagent) => void; onRemove: () => void }) {
   const { t } = useI18n();
   // Auto-derives the id from the name until the id has been edited by hand
   // (tracked locally, never sent to the backend) -- mirrors how the
@@ -751,7 +751,16 @@ function SubagentEditor({
     <details className="rounded-xl border border-slate-200 p-3">
     <summary className="cursor-pointer text-sm font-medium text-slate-700">{t('admin.bots.subagent.filtersSummary')}</summary>
     <div className="mt-3 grid gap-3 sm:grid-cols-2">
-      <Field label={t('admin.bots.field.filter.team')}><input className={inputClass} value={subagent.filters.team || ''} onChange={event => setFilter('team', event.target.value)} /></Field>
+      {/* Document.team holds the Weave-Ingest team id, so the
+          filter stores the id and only shows the name. A stored value that
+          matches no team is shown as-is rather than silently dropped. */}
+      <Field label={t('admin.bots.field.filter.team')}>
+        <select className={inputClass} value={subagent.filters.team || ''} onChange={event => setFilter('team', event.target.value)}>
+          <option value="">{t('admin.bots.field.filter.teamAny')}</option>
+          {teams.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
+          {subagent.filters.team && !teams.some(team => team.id === subagent.filters.team) && <option value={subagent.filters.team}>{subagent.filters.team}</option>}
+        </select>
+      </Field>
       <Field label={t('admin.bots.field.filter.department')}><input className={inputClass} value={subagent.filters.department || ''} onChange={event => setFilter('department', event.target.value)} /></Field>
       <Field label={t('admin.bots.field.filter.source')}><input className={inputClass} value={subagent.filters.source || ''} onChange={event => setFilter('source', event.target.value)} /></Field>
       <Field label={t('admin.bots.field.filter.language')}><input className={inputClass} value={subagent.filters.language || ''} onChange={event => setFilter('language', event.target.value)} /></Field>

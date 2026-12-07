@@ -1,0 +1,82 @@
+{{/*
+===========================================================================
+NetworkPolicies: interne Dienste sind per Vorgabe
+nur fuer die Pods dieses Releases erreichbar, die sie wirklich aufrufen.
+
+Oeffentlich (ueber Ingress) sind allein ingest-frontend, ingest-backend,
+chat, api und tools-mcp -- dieselbe Liste wie die Host-Ports der
+Compose-Datei. Fuer sie rendert diese Datei nichts.
+
+Jede Policy hier waehlt EINEN internen Dienst und laesst eingehend nur die
+Aufrufer aus der Tabelle unten zu, auf den benannten Port des Containers.
+Die Tabelle folgt den Adressen, die das Chart selbst verdrahtet
+(weave.internalUrl, weave.databaseUrl, weave.redisUrl, weave.embedding-/
+rerankBaseUrl); ingest-backend steht ueberall, weil seine Systemstatus-
+Seite jeden Dienst auf /health abfragt (weave.systemStatusTargets).
+
+Wirkung setzt ein CNI voraus, das NetworkPolicies durchsetzt (Calico,
+Cilium, ...). Ausgehender Verkehr wird nicht beschraenkt: LLM-Anbieter, S3,
+IdP und n8n liegen ausserhalb und sind standortabhaengig.
+
+Nicht abgedeckt: die CNPG-Pods (der Operator und die Replikation brauchen
+eigene Regeln, die zum Standort gehoeren) und ein externer Server.
+networkPolicy.enabled=false schaltet alles ab -- etwa, wenn ein
+Wrapper-Chart eigene Policies mitbringt.
+===========================================================================
+*/}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $v := .Values }}
+{{- $ingestWorkers := list "ingest-worker" "ingest-worker-io" }}
+{{- $knowledgePods := list "knowledge" "knowledge-worker" }}
+{{- $kedaOn := eq (include "weave.kedaEnabled" .) "true" }}
+{{- $policies := list
+      (dict "component" "knowledge" "port" "http" "on" $v.knowledge.enabled
+            "from" (concat (list "ingest-backend") $ingestWorkers))
+      (dict "component" "retrieval" "port" "http" "on" $v.retrieval.enabled
+            "from" (list "ingest-backend" "api" "runtime" "tools-backend" "tools-mcp"))
+      (dict "component" "runtime" "port" "http" "on" $v.runtime.enabled
+            "from" (list "ingest-backend" "api"))
+      (dict "component" "tools-backend" "port" "http" "on" $v.toolsBackend.enabled
+            "from" (list "ingest-backend" "runtime"))
+      (dict "component" "embeddings" "port" "http" "on" $v.embeddings.enabled
+            "from" (concat (list "ingest-backend" "retrieval") $knowledgePods))
+      (dict "component" "reranker" "port" "http" "on" $v.reranker.enabled
+            "from" (list "ingest-backend" "retrieval"))
+      (dict "component" "redis" "port" "redis" "on" (eq $v.redis.mode "bundled") "keda" $kedaOn
+            "from" (concat (list "ingest-backend") $ingestWorkers $knowledgePods))
+      (dict "component" "postgres" "port" "postgres" "on" (eq $v.postgresql.mode "bundled") "keda" $kedaOn
+            "from" (concat (list "ingest-backend" "retrieval" "api" "db-bootstrap") $ingestWorkers $knowledgePods)) }}
+{{- range $p := $policies }}
+{{- if $p.on }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weave.componentName" (dict "ctx" $ "component" $p.component) }}
+  labels:
+    {{- include "weave.labels" (dict "ctx" $ "component" $p.component) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave.selectorLabels" (dict "ctx" $ "component" $p.component) | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        {{- range $caller := $p.from }}
+        - podSelector:
+            matchLabels:
+              {{- include "weave.selectorLabels" (dict "ctx" $ "component" $caller) | nindent 14 }}
+        {{- end }}
+        {{- if $p.keda }}
+        # Der KEDA-Operator fragt die Queue-Laenge bzw. laufende Auftraege ab.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "networkPolicy.kedaNamespace darf nicht leer sein" $v.networkPolicy.kedaNamespace | quote }}
+        {{- end }}
+      ports:
+        - port: {{ $p.port }}
+          protocol: TCP
+{{- end }}
+{{- end }}
+{{- end }}

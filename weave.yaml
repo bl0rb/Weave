@@ -46,9 +46,9 @@
 #
 # Every entry under `shared` lists its `targets`: the (service, variable
 # name) pairs that must all resolve to the exact same value. Most targets
-# share the SAME variable name (e.g. WEAVE_DELEGATION_SECRET in both runtime
-# and tools) -- for those, `render` writes exactly one line into deploy/.env
-# and every referencing service reads that one line via docker compose's
+# share the SAME variable name (e.g. RETRIEVAL_API_TOKEN in api and retrieval)
+# -- for those, `render` writes exactly one line into
+# deploy/.env and every referencing service reads that one line via docker compose's
 # single shared .env namespace, so they cannot drift *within a
 # render-generated deploy/.env*. A few targets use DIFFERENT variable names
 # for the same underlying secret across services (EMBEDDING_API_KEY on the
@@ -78,6 +78,12 @@
 
 shared:
 
+  # --- Service-to-service token matrix: one
+  # static token per caller x target service, each accepted by the target
+  # only on the routes that caller needs. No token serves two callers or two
+  # trust purposes; `render` and `check` refuse two secret entries with the
+  # same value. Full matrix: contracts/technical-identities.md.
+
   WEAVE_KNOWLEDGE_INGEST_API_TOKEN:
     secret: true
     env_var: WEAVE_KNOWLEDGE_INGEST_API_TOKEN
@@ -85,14 +91,55 @@ shared:
     targets:
       - {service: ingest, var: KNOWLEDGE_INGEST_API_TOKEN}
       - {service: knowledge, var: WEAVE_KNOWLEDGE_INGEST_API_TOKEN}
+    comment: >
+      Knowledge -> Ingest. Ingest accepts it only for the collection
+      registry, approved release snapshots (download), POST
+      /api/v1/quality/contradictions and the internal chat-provider (memory
+      LLM), retrieval-provider and knowledge-memory projections. Knowledge
+      receives it as WEAVE_INGEST_API_TOKEN (worker included: the control
+      plane is read there too). No personal administrator token or UI
+      bootstrap is required.
+
+  WEAVE_API_INGEST_TOKEN:
+    secret: true
+    env_var: WEAVE_API_INGEST_TOKEN
+    required: true
+    targets:
+      - {service: ingest, var: API_INGEST_TOKEN}
       - {service: api, var: INGEST_SERVICE_TOKEN}
     comment: >
-      Deployment-provided service credential, generated before first startup.
-      Ingest accepts it only for the collection registry and approved release
-      snapshots. Knowledge receives it as WEAVE_INGEST_API_TOKEN. Api receives
-      it as INGEST_SERVICE_TOKEN, to fetch released document images on a chat
-      user's behalf (GET /v1/portal/releases/{id}/artifacts/{filename}). No
-      personal administrator token or UI bootstrap is required.
+      API -> Ingest. Api receives it as INGEST_SERVICE_TOKEN, to fetch
+      released document images on a chat user's behalf (GET
+      /api/v1/portal/releases/{id}/artifacts/{filename}) and to forward
+      quality signals (POST /api/v1/quality/signals). Opens neither the
+      collection registry, nor the release download, nor contradictions.
+
+  WEAVE_RETRIEVAL_INGEST_TOKEN:
+    secret: true
+    env_var: WEAVE_RETRIEVAL_INGEST_TOKEN
+    required: true
+    targets:
+      - {service: ingest, var: RETRIEVAL_INGEST_TOKEN}
+      - {service: retrieval, var: INGEST_API_TOKEN}
+    comment: >
+      Retrieval -> Ingest: GET /api/v1/internal/retrieval-provider (the
+      centrally managed embedding/reranker configuration) and nothing else.
+      Retrieval receives it as INGEST_API_TOKEN.
+
+  WEAVE_KNOWLEDGE_ADMIN_TOKEN:
+    secret: true
+    env_var: WEAVE_KNOWLEDGE_ADMIN_TOKEN
+    required: true
+    targets:
+      - {service: ingest, var: KNOWLEDGE_ADMIN_TOKEN}
+      - {service: knowledge, var: KNOWLEDGE_ADMIN_TOKEN}
+    comment: >
+      Ingest -> Knowledge, `Authorization: Bearer` on Knowledge's internal
+      admin routes that Ingest proxies for its admin UI:
+      /api/v1/internal/{reindex, reindex/status, documents, stats,
+      memory/status, memory/rebuild}. Knowledge's worker does not get it.
+      Separate from WEAVE_KNOWLEDGE_WEBHOOK_SECRET, which is only ever an
+      HMAC key and never sent as a header.
 
   KNOWLEDGE_MEMORY_MODE:
     secret: false
@@ -114,7 +161,7 @@ shared:
 
   API_DOCS_ENABLED:
     secret: false
-    value: true
+    value: false
     type: bool
     required: false
     targets:
@@ -122,10 +169,10 @@ shared:
       - {service: api, var: API_DOCS_ENABLED}
     comment: >
       Interactive API docs of Weave-Ingest and Weave-API: Swagger UI (/docs),
-      ReDoc (/redoc) and the OpenAPI schema (/openapi.json). true (default)
-      serves them; false answers 404 on all three, e.g. on a public
-      production host that should not list its routes (admin routes
-      included). Only the listing is hidden -- every route keeps its own
+      ReDoc (/redoc) and the OpenAPI schema (/openapi.json). false (the
+      default) answers 404 on all three, so a public host does not list its
+      routes (admin routes included); true serves them, e.g. on a
+      development machine. The internal services never serve them. Only the listing is hidden -- every route keeps its own
       authentication either way. One value for both services.
 
   # --- Postgres cluster credentials -----------------------------------------
@@ -165,13 +212,13 @@ shared:
     required: false
     targets:
       - {service: postgres, var: POSTGRES_USER}
-      - {service: ingest, var: POSTGRES_USER}
-      - {service: knowledge, var: POSTGRES_USER}
-      - {service: api, var: POSTGRES_USER}
     comment: >
-      The one Postgres role every writer (Ingest, Knowledge, API) connects
-      as. Weave-Retrieval deliberately does NOT use this -- it connects as
-      the separate, read-only RETRIEVAL_DB_USER below (ADR-0005).
+      The cluster's superuser. Only the postgres container
+      (and its init script) and the Helm db-bootstrap job use it; no
+      application service connects as a superuser. Every service has its
+      own fixed login role instead: weave_ingest, weave_knowledge, weave_api
+      (owner of its own database, NOSUPERUSER NOCREATEDB NOCREATEROLE) and
+      the read-only weave_retrieval_ro (ADR-0005) -- passwords below.
 
   POSTGRES_PORT:
     secret: false
@@ -196,12 +243,47 @@ shared:
     required: true
     targets:
       - {service: postgres, var: POSTGRES_PASSWORD}
-      - {service: ingest, var: POSTGRES_PASSWORD}
-      - {service: knowledge, var: POSTGRES_PASSWORD}
-      - {service: api, var: POSTGRES_PASSWORD}
     comment: >
-      Same role as POSTGRES_USER above, so the same four consumers. Generate
-      with `openssl rand -hex 32`.
+      Password of the superuser POSTGRES_USER above -- postgres container
+      only. Generate with `openssl rand -hex 32`.
+
+  # Per-service database roles. Each password is set by the
+  # postgres init script (Compose) or the db-bootstrap job (Helm) and
+  # presented back by exactly one service. Four different values: `render`
+  # refuses two secret entries with the same value.
+  INGEST_DB_PASSWORD:
+    secret: true
+    env_var: WEAVE_INGEST_DB_PASSWORD
+    required: true
+    targets:
+      - {service: postgres, var: INGEST_DB_PASSWORD}
+      - {service: ingest, var: INGEST_DB_PASSWORD}
+    comment: >
+      Login role weave_ingest, owner of the Ingest database. Weave-Ingest
+      (backend and workers) reads it as POSTGRES_PASSWORD. Generate with
+      `openssl rand -hex 32`.
+
+  KNOWLEDGE_DB_PASSWORD:
+    secret: true
+    env_var: WEAVE_KNOWLEDGE_DB_PASSWORD
+    required: true
+    targets:
+      - {service: postgres, var: KNOWLEDGE_DB_PASSWORD}
+      - {service: knowledge, var: KNOWLEDGE_DB_PASSWORD}
+    comment: >
+      Login role weave_knowledge, owner of weave_knowledge; it goes into
+      Weave-Knowledge's DATABASE_URL. Generate with `openssl rand -hex 32`.
+
+  API_DB_PASSWORD:
+    secret: true
+    env_var: WEAVE_API_DB_PASSWORD
+    required: true
+    targets:
+      - {service: postgres, var: API_DB_PASSWORD}
+      - {service: api, var: API_DB_PASSWORD}
+    comment: >
+      Login role weave_api, owner of weave_api; it goes into Weave-API's
+      DATABASE_URL. Generate with `openssl rand -hex 32`.
 
   REDIS_PASSWORD:
     secret: true
@@ -226,33 +308,21 @@ shared:
       - {service: retrieval, var: RETRIEVAL_DB_PASSWORD}
     comment: >
       Password for the SELECT-only `weave_retrieval_ro` Postgres role
-      (ADR-0005). postgres-init/01-create-databases.sh's CREATE ROLE
-      statement sets it from the SAME variable this docker-compose.weave.yml
-      passes to the postgres container's own environment -- and
-      Weave-Retrieval's own DATABASE_URL must present the identical
-      password back, or every query against weave_knowledge fails auth.
+      (ADR-0005; the name is fixed). postgres-init/01-create-databases.sh
+      (Compose) and the db-bootstrap job (Helm) set it; Weave-Retrieval's
+      DATABASE_URL presents it back. SELECT only on the contract tables of
+      contracts/chunk-store.md (granted by Weave-Knowledge migration 0014).
 
-  # --- The 14 required, 4 of them additionally shared cross-service tokens
-  # from docs/betrieb.md section 4/5 --------------------------------------
+  # --- The required, partly shared cross-service tokens from
+  # docs/betrieb.md section 4/5 (the two signing keys: see below) --------
 
-  WEAVE_DELEGATION_SECRET:
-    secret: true
-    env_var: WEAVE_DELEGATION_SECRET
-    required: true
-    targets:
-      - {service: runtime, var: WEAVE_DELEGATION_SECRET}
-      - {service: tools, var: WEAVE_DELEGATION_SECRET}
-    comment: >
-      Runtime mints a delegation token per n8n bot turn (issuer); Tools
-      verifies its HMAC before letting a delegated caller through
-      (contracts/n8n-flow.md). Drift: every delegation token Weave-Runtime
-      issues fails Weave-Tools' signature check -- surfaced as Tools' own
-      generic 401 (the verifier deliberately never distinguishes "wrong
-      signature" from "expired" from "malformed", see services/tools' own
-      README), so it just looks like every n8n-provider bot turn is broken.
-      Left unset on either side: that side fails closed (mint refuses, or
-      Tools answers 503) rather than ever signing/accepting with an empty
-      secret.
+  # WEAVE_DELEGATION_SECRET and WEAVE_N8N_WEBHOOK_SECRET are NOT declared in
+  # this file: fixed names, read by `render`
+  # directly from these two environment variables, fixed recipients in the
+  # Compose file and the chart -- runtime both, tools (REST and MCP) only the
+  # delegation key, n8n and its runners only the webhook key. weave_config.py
+  # refuses either name anywhere in weave.yaml. See docs/betrieb.md 9.0 and
+  # contracts/n8n-flow.md.
 
   INTROSPECTION_SERVICE_TOKEN:
     secret: true
@@ -297,16 +367,38 @@ shared:
     required: true
     targets:
       - {service: retrieval, var: RETRIEVAL_API_TOKEN}
-      - {service: runtime, var: RETRIEVAL_API_TOKEN}
       - {service: api, var: RETRIEVAL_API_TOKEN}
-      - {service: tools, var: RETRIEVAL_API_TOKEN}
     comment: >
-      Retrieval is the verifier; runtime, api and tools are all callers that
-      present this same static bearer token. If any ONE of them has a
-      different value (or none): that specific caller gets 401 from
-      Retrieval, surfaced upward as a 502 that looks like Retrieval itself
-      is down. If Retrieval's own value is empty, it refuses EVERY caller
-      with 503 rather than comparing against an empty token.
+      API -> Retrieval: /api/v1/collections, /releases/{id}/collection,
+      /search and /passage. Drift: API gets 401 from Retrieval, surfaced
+      upward as a 502 that looks like Retrieval itself is down. A route
+      whose callers all lack a token answers 503 rather than comparing
+      against an empty token.
+
+  WEAVE_RUNTIME_RETRIEVAL_TOKEN:
+    secret: true
+    env_var: WEAVE_RUNTIME_RETRIEVAL_TOKEN
+    required: true
+    targets:
+      - {service: retrieval, var: RUNTIME_RETRIEVAL_TOKEN}
+      # Compose and the chart hand it to Runtime as RETRIEVAL_API_TOKEN.
+      - {service: runtime, var: WEAVE_RUNTIME_RETRIEVAL_TOKEN}
+    comment: >
+      Runtime -> Retrieval: POST /api/v1/search, GET /api/v1/collections,
+      POST /api/v1/memory. Not /passage, not /releases/{id}/collection.
+
+  WEAVE_TOOLS_RETRIEVAL_TOKEN:
+    secret: true
+    env_var: WEAVE_TOOLS_RETRIEVAL_TOKEN
+    required: true
+    targets:
+      - {service: retrieval, var: TOOLS_RETRIEVAL_TOKEN}
+      # Compose and the chart hand it to Tools (REST and MCP) as
+      # RETRIEVAL_API_TOKEN.
+      - {service: tools, var: WEAVE_TOOLS_RETRIEVAL_TOKEN}
+    comment: >
+      Tools -> Retrieval: GET /api/v1/collections and POST /api/v1/search
+      only.
 
   RUNTIME_API_TOKEN:
     secret: true
@@ -315,12 +407,23 @@ shared:
     targets:
       - {service: runtime, var: RUNTIME_API_TOKEN}
       - {service: api, var: RUNTIME_API_TOKEN}
-      - {service: ingest, var: RUNTIME_API_TOKEN}
     comment: >
-      Runtime verifies it on every route; API's gateway presents it when
-      proxying GET /v1/bots and friends. Drift: API's calls into Runtime's
-      /internal/bots surface fail with 401/503 -- every chat turn ends in a
-      502 from API's own gateway.
+      API -> Runtime: every /internal route except GET /internal/bot-configs.
+      API's gateway presents it when proxying GET /v1/bots and friends.
+      Drift: API's calls into Runtime's /internal/bots surface fail with
+      401/503 -- every chat turn ends in a 502 from API's own gateway.
+
+  WEAVE_INGEST_RUNTIME_TOKEN:
+    secret: true
+    env_var: WEAVE_INGEST_RUNTIME_TOKEN
+    required: true
+    targets:
+      - {service: ingest, var: INGEST_RUNTIME_TOKEN}
+      - {service: runtime, var: INGEST_RUNTIME_TOKEN}
+    comment: >
+      Ingest -> Runtime: GET /internal/bot-configs (the bot roster of the
+      admin UI) and nothing else -- in particular not /internal/chat.
+      RUNTIME_API_TOKEN is refused on that route.
 
   CHAT_CONFIG_SERVICE_TOKEN:
     secret: true
@@ -329,15 +432,12 @@ shared:
     targets:
       - {service: ingest, var: CHAT_CONFIG_SERVICE_TOKEN}
       - {service: runtime, var: CHAT_CONFIG_SERVICE_TOKEN}
-      - {service: knowledge, var: CHAT_CONFIG_SERVICE_TOKEN}
-      - {service: retrieval, var: CHAT_CONFIG_SERVICE_TOKEN}
     comment: >
-      Runtime presents this bearer token when it reads the centrally managed
-      OpenAI-compatible provider from Ingest. Ingest returns the decrypted
-      provider key only on that protected internal route; drift fails every
-      direct chat turn closed with 503/502 instead of falling back silently.
-      Knowledge and Retrieval present the same token to read the centrally
-      managed embedding/reranker configuration (retrieval_provider_config).
+      Runtime -> Ingest: GET /api/v1/internal/chat-provider (+ /endpoints)
+      and GET /api/v1/internal/bots. Ingest returns the decrypted provider
+      key only on that protected internal route; drift fails every direct
+      chat turn closed with 503/502 instead of falling back silently.
+      Knowledge and Retrieval have their own tokens (above).
 
   WEAVE_KNOWLEDGE_WEBHOOK_SECRET:
     secret: true
@@ -350,9 +450,10 @@ shared:
       - {service: knowledge, var: WEAVE_KNOWLEDGE_WEBHOOK_SECRET}
       - {service: ingest, var: PORTAL_KNOWLEDGE_WEBHOOK_SECRET}
     comment: >
-      Verifies the X-Weave-Ingest-Signature header on the inbound
-      document.released event and the ACL-free collection.updated registry
-      nudge. Both use Ingest's dedicated internal publication channel;
+      HMAC key only -- never sent as a header or bearer (Knowledge's
+      admin routes use WEAVE_KNOWLEDGE_ADMIN_TOKEN). Verifies the
+      X-Weave-Ingest-Signature header on the inbound document.released event
+      and the ACL-free collection.updated registry nudge. Both use Ingest's dedicated internal publication channel;
       user-managed webhooks and n8n are not involved. Knowledge rejects a
       missing secret rather than accepting an unsigned publication that could
       inject content or trigger a registry read. If the values drift,
@@ -732,12 +833,13 @@ services:
         env_var: WEAVE_INGEST_SECRET_KEY
         required: true
         comment: >
-          Signs session cookies and the OIDC state cookie, and derives the
-          key that encrypts stored OIDC client secrets (ADR-0003: one
-          SECRET_KEY per service, never shared). Required as soon as the
-          database is not sqlite; generate once and never rotate casually --
-          rotation invalidates every session and makes stored client
-          secrets unreadable.
+          Signs the OIDC state and derives the purpose-bound keys that
+          encrypt stored credentials (ADR-0003: one SECRET_KEY per service,
+          never shared, no key list). Always required (at least 32
+          characters, at least 8 distinct, no placeholder). Changing it makes
+          stored credentials unreadable: change it only with the manual
+          procedure in docs/betrieb.md section 12 ("Schlüsselwechsel
+          Ingest-SECRET_KEY").
       CORS_ORIGINS:
         secret: false
         value: ["http://localhost:3000"]
@@ -759,6 +861,36 @@ services:
         comment: >
           Backend-side URL used to build the OIDC redirect_uri. Must be
           reachable by the OIDC provider, not necessarily by the browser.
+          An https URL here also marks the session cookie Secure on every
+          response, whatever scheme the request arrived with.
+      TRUSTED_PROXY_IPS:
+        targets:
+          - {service: ingest, var: TRUSTED_PROXY_IPS}
+          - {service: api, var: TRUSTED_PROXY_IPS}
+        secret: false
+        value: []
+        type: json_list
+        required: false
+        comment: >
+          IPs or CIDR ranges of the reverse proxies directly in front of
+          Weave-Ingest and Weave-API (ingress controller, load balancer). Only a request
+          whose TCP peer matches is allowed to name the client via
+          X-Forwarded-For / X-Forwarded-Proto. Empty: those headers are
+          ignored, and behind a proxy every client shares ONE rate-limit
+          bucket (one flood blocks all logins). Never wider than the proxy
+          range itself: anything inside it can pick its own client IP.
+      TRUSTED_PROXY_HOPS:
+        targets:
+          - {service: ingest, var: TRUSTED_PROXY_HOPS}
+          - {service: api, var: TRUSTED_PROXY_HOPS}
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Number of trusted proxies that append to X-Forwarded-For (1 for a
+          single ingress/ALB). The client is read that many entries from
+          the right, never the client-supplied leftmost one.
       WEAVE_INGEST_PUBLIC_API_URL:
         secret: false
         value: ""
@@ -807,15 +939,16 @@ services:
         comment: "Internal Knowledge webhook target; the service listens on port 8000 inside the Compose network."
       CHAT_LLM_PRIVATE_HOST_ALLOWLIST:
         secret: false
-        value: ["host.docker.internal", "ollama", "vllm", "llm"]
+        value: []
         type: json_list
         required: false
         comment: >
           Private OpenAI-compatible chat targets the admin "Verbindung
           testen" button (Administration -> Chat & LLM, ADR-0007) may reach.
           The test goes through the SSRF-hardened safe_fetch path, which
-          blocks private networks unless the host is listed here; the
-          default names the usual local model runners.
+          blocks private networks unless the target is listed here as
+          `host:port` (e.g. "ollama:11434"); a bare host is rejected at
+          startup. Empty: public providers only.
       SYSTEM_STATUS_TARGETS:
         secret: false
         value:
@@ -840,10 +973,10 @@ services:
           from its enabled components.
       WEBHOOK_PRIVATE_HOST_ALLOWLIST:
         secret: false
-        value: ["weave-knowledge"]
+        value: ["weave-knowledge:8000"]
         type: json_list
         required: false
-        comment: "Existing private webhook hosts remain configurable; include weave-knowledge for portal publication."
+        comment: "Private webhook targets as `host:port` (a bare host is rejected at startup); keep weave-knowledge:8000 for portal publication."
       WORKER_MEMORY_LIMIT:
         secret: false
         value: "3g"
@@ -891,20 +1024,6 @@ services:
 
   knowledge:
     settings:
-      WEAVE_KNOWLEDGE_SECRET_KEY:
-        secret: true
-        env_var: WEAVE_KNOWLEDGE_SECRET_KEY
-        required: false
-        comment: >
-          ADR-0003: this service's own SECRET_KEY, never shared with
-          another service even though the variable name (unlike Ingest's
-          plain SECRET_KEY) is prefixed to avoid any accidental confusion
-          in a shared .env namespace.
-      KNOWLEDGE_PORT:
-        secret: false
-        value: 8001
-        type: int
-        required: false
       KNOWLEDGE_API_TOKEN:
         secret: true
         env_var: WEAVE_KNOWLEDGE_API_TOKEN
@@ -987,19 +1106,6 @@ services:
 
   retrieval:
     settings:
-      RETRIEVAL_DB_USER:
-        secret: false
-        value: weave_retrieval_ro
-        type: string
-        required: false
-        comment: >
-          FOOTGUN: this default must match the role name
-          deploy/postgres-init/01-create-databases.sh hard-codes in its
-          `CREATE ROLE weave_retrieval_ro ...` statement -- that script has
-          no variable of its own for the role NAME (only
-          RETRIEVAL_DB_PASSWORD is templated in). Changing this value
-          without also editing that script points Retrieval at a role that
-          does not exist.
       RERANK_PROVIDER:
         secret: false
         value: none
@@ -1098,11 +1204,6 @@ services:
           pgvector leg instead (trace.vector_backend = 'pgvector-fallback');
           false leaves the vector leg empty for that request and fulltext
           still answers. A warning is logged either way.
-      RETRIEVAL_PORT:
-        secret: false
-        value: 8002
-        type: int
-        required: false
       WEAVE_RETRIEVAL_TAG:
         secret: false
         value: latest
@@ -1197,11 +1298,6 @@ services:
         type: string
         required: false
         comment: "Forwarded verbatim to n8n as `tools_base_url` in every webhook call."
-      RUNTIME_PORT:
-        secret: false
-        value: 8003
-        type: int
-        required: false
       WEAVE_RUNTIME_TAG:
         secret: false
         value: latest
@@ -1269,12 +1365,6 @@ services:
         value: "openid email profile"
         type: string
         required: false
-      OIDC_TEAM_CLAIM:
-        secret: false
-        value: ""
-        type: string
-        required: false
-        comment: "Empty means every OIDC-provisioned user's team stays null."
       OIDC_POST_LOGIN_ALLOWED_URLS:
         secret: false
         value: []
@@ -1428,11 +1518,6 @@ services:
         type: int
         required: false
         comment: "See runtime's own DELEGATION_TOKEN_TTL_SECONDS comment."
-      TOOLS_PORT:
-        secret: false
-        value: 8005
-        type: int
-        required: false
       WEAVE_TOOLS_TAG:
         secret: false
         value: latest
@@ -1477,6 +1562,9 @@ services:
           api.OIDC_POST_LOGIN_ALLOWED_URLS above), a mismatch just makes
           the button 404 on click, never a security issue.
       WEAVE_API_PUBLIC_BASE_URL:
+        targets:
+          - {service: chat, var: WEAVE_API_PUBLIC_BASE_URL}
+          - {service: api, var: WEAVE_API_PUBLIC_BASE_URL}
         secret: false
         value: ""
         type: string
@@ -1552,11 +1640,6 @@ services:
         value: true
         type: bool
         required: false
-      EMBEDDINGS_PORT:
-        secret: false
-        value: 8006
-        type: int
-        required: false
       EMBEDDINGS_MAX_CONCURRENT_REQUESTS:
         secret: false
         value: 1
@@ -1624,11 +1707,6 @@ services:
           retrieval.SEARCH_TOP_K's comment -- `check` flags the pair
           whenever retrieval.SEARCH_TOP_K exceeds this AND
           retrieval.RERANK_PROVIDER is 'api'.
-      RERANKER_PORT:
-        secret: false
-        value: 8007
-        type: int
-        required: false
       WEAVE_RERANKER_TAG:
         secret: false
         value: latest

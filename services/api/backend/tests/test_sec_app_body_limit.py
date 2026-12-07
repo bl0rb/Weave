@@ -69,3 +69,18 @@ def test_chunked_body_is_cut_off_while_streaming():
     asyncio.run(BodySizeLimitMiddleware(app)(scope, receive, send))
     assert sum(seen) <= LIMIT
     assert sent[0]['type'] == 'http.response.start' and sent[0]['status'] == 413
+
+
+@pytest.mark.parametrize(
+    ('field', 'value'),
+    [('history_max_messages', 101), ('chat_message_max_length', 32_001), ('chat_message_max_length', 0)],
+)
+def test_chat_limits_above_runtime_caps_are_refused_at_startup(field, value):
+    # Weave-Runtime refuses > 100 history items and > 32,000-char messages
+    # with 422; a setting above that would fail every chat turn instead.
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **{field: value})

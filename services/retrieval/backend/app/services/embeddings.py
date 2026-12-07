@@ -45,23 +45,32 @@ from typing import Protocol
 import httpx
 
 from app.core.config import settings
+from app.services.outbound import post_json_within
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_TIMEOUT_SECONDS = 30.0
-# "max 3" per Weave-Knowledge's own embeddings.py: the request is attempted
-# up to 3 times total (the initial attempt plus up to 2 retries).
-_DEFAULT_MAX_ATTEMPTS = 3
-# Backoff before each retry, indexed by the attempt number that just failed
-# -- same shape and same values as Weave-Knowledge's own
-# app/services/embeddings.py:_RETRY_BACKOFF_SECONDS, which in turn mirrors
-# Weave-Ingest's app/workers/webhook_tasks.py:_BACKOFF_SECONDS.
-_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+# Total time budget of ONE query embedding, retries included. The query is
+# embedded inside the user-facing search request (Weave-Runtime gives up
+# after 10s), before the S3 Vectors leg (<= ~3s, app/services/vector_index.py)
+# and the reranker (app/services/reranker.py); one query normally embeds in
+# well under a second. 2.5s + S3 Vectors 3s + rerank 3.5s leaves >= 1s of
+# the 10s for the database. A failure is never fatal: search() answers from
+# the fulltext leg alone (trace.embedding_error).
+_BUDGET_SECONDS = 2.5
+# At most one retry (429, 5xx, transport failure), after a short pause and
+# only if the budget still leaves _MIN_ATTEMPT_SECONDS for it.
+_DEFAULT_MAX_ATTEMPTS = 2
+_RETRY_BACKOFF_SECONDS = 0.2
+_MIN_ATTEMPT_SECONDS = 1.0
+# After a provider failure embed_query() fails fast for this long (same idea
+# as vector_index's _FAILURE_COOLDOWN_SECONDS): an outage costs the budget
+# once per window, not on every search -- nor on each of the several
+# searches one /memory call runs.
+_FAILURE_COOLDOWN_SECONDS = 10.0
 
 
-def _backoff_seconds(attempt: int) -> float:
-    index = min(attempt - 1, len(_RETRY_BACKOFF_SECONDS) - 1)
-    return _RETRY_BACKOFF_SECONDS[max(index, 0)]
+def _can_retry(attempt: int, max_attempts: int, deadline: float) -> bool:
+    return attempt < max_attempts and deadline - time.monotonic() >= _RETRY_BACKOFF_SECONDS + _MIN_ATTEMPT_SECONDS
 
 
 class EmbeddingProviderError(Exception):
@@ -164,11 +173,13 @@ class OpenAICompatibleProvider:
     embed the one incoming query string, so there is no batching concern
     here the way there is on Weave-Knowledge's chunk-indexing side.
 
-    Retry policy per request: a 429, a 5xx, or a transport-level failure
-    (connection refused, timeout, ...) is retried with backoff up to
-    `max_attempts` times total; any other 4xx (bad request, bad API key,
-    unknown model, ...) raises immediately -- retrying it changes nothing.
-    Identical policy to Weave-Knowledge's own OpenAICompatibleProvider.
+    Retry policy per request: the whole call, retries included, must finish
+    within `budget_seconds` (the response body is read against that
+    deadline, see app/services/outbound.py). A 429, a 5xx, or a
+    transport-level failure (connection refused, timeout, ...) is retried
+    once after a short pause if enough of the budget is left; any other 4xx
+    (bad request, bad API key, unknown model, ...) raises immediately --
+    retrying it changes nothing.
 
     Why `input_type` is a request field, not a second model name: this
     class only ever embeds one incoming search string (never chunk text
@@ -207,14 +218,14 @@ class OpenAICompatibleProvider:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
-        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        budget_seconds: float = _BUDGET_SECONDS,
         max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
     ) -> None:
         resolved_base_url = base_url if base_url is not None else settings.embedding_base_url
         self._base_url = resolved_base_url.rstrip('/')
         self._api_key = api_key if api_key is not None else settings.embedding_api_key
         self._model = model if model is not None else settings.embedding_model
-        self._timeout = timeout
+        self._budget_seconds = budget_seconds
         self._max_attempts = max(1, max_attempts)
 
     @property
@@ -237,23 +248,24 @@ class OpenAICompatibleProvider:
         # a second model name.
         payload = {'model': self._model, 'input': [text], 'input_type': 'query'}
 
+        deadline = time.monotonic() + self._budget_seconds
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+                response = post_json_within(url, headers=headers, json=payload, deadline=deadline)
             except httpx.HTTPError as exc:
-                if attempt >= self._max_attempts:
+                if not _can_retry(attempt, self._max_attempts, deadline):
                     raise EmbeddingProviderError(
                         f'embedding request to {url!r} failed after {attempt} attempt(s): {exc}'
                     ) from exc
                 logger.warning('embedding request to %r failed (attempt %d/%d): %s', url, attempt, self._max_attempts, exc)
-                time.sleep(_backoff_seconds(attempt))
+                time.sleep(_RETRY_BACKOFF_SECONDS)
                 continue
 
             if response.status_code == 200:
                 return _parse_embedding_response(response)
 
             if response.status_code == 429 or response.status_code >= 500:
-                if attempt >= self._max_attempts:
+                if not _can_retry(attempt, self._max_attempts, deadline):
                     raise EmbeddingProviderError(
                         f'embedding request to {url!r} returned HTTP {response.status_code} '
                         f'after {attempt} attempt(s)'
@@ -262,7 +274,7 @@ class OpenAICompatibleProvider:
                     'embedding request to %r returned HTTP %d (attempt %d/%d); retrying',
                     url, response.status_code, attempt, self._max_attempts,
                 )
-                time.sleep(_backoff_seconds(attempt))
+                time.sleep(_RETRY_BACKOFF_SECONDS)
                 continue
 
             # Any other 4xx (400 bad request, 401/403 bad key, 404 unknown
@@ -272,8 +284,8 @@ class OpenAICompatibleProvider:
                 f'embedding request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}'
             )
 
-        # Unreachable -- the loop above always returns or raises on its
-        # final iteration (attempt == self._max_attempts). Kept as a
+        # Unreachable -- the loop above always returns or raises once no
+        # retry is left (at the latest when attempt == self._max_attempts). Kept as a
         # defensive backstop rather than trusting that invariant silently.
         raise EmbeddingProviderError(f'embedding request to {url!r} did not complete')
 
@@ -311,6 +323,42 @@ def clear_query_cache() -> None:
         _query_cache.clear()
 
 
+# Failure cooldown: (provider identity, monotonic end) of the last provider
+# failure; guarded by _query_cache_lock like the cache.
+_cooldown: tuple[tuple, float] | None = None
+
+
+def reset_failure_cooldown() -> None:
+    """Forget a previous provider failure (tests; never needed in production)."""
+    global _cooldown
+    with _query_cache_lock:
+        _cooldown = None
+
+
+def _provider_identity() -> tuple:
+    return (
+        settings.embedding_provider.strip().lower(),
+        settings.embedding_base_url,
+        settings.embedding_model,
+        settings.embedding_dimension,
+    )
+
+
+def _embed_uncached(text: str, identity: tuple) -> list[float]:
+    """get_provider().embed_query(text), failing fast for
+    _FAILURE_COOLDOWN_SECONDS after this provider identity failed."""
+    global _cooldown
+    with _query_cache_lock:
+        if _cooldown is not None and _cooldown[0] == identity and _now() < _cooldown[1]:
+            raise EmbeddingProviderError('embedding provider failed recently, skipped during its cooldown')
+    try:
+        return get_provider().embed_query(text)
+    except EmbeddingProviderError:
+        with _query_cache_lock:
+            _cooldown = (identity, _now() + _FAILURE_COOLDOWN_SECONDS)
+        raise
+
+
 def embed_query(text: str) -> list[float]:
     """Embed one search query with whatever provider settings.embedding_provider
     names -- the single entry point app/services/search.py's search() calls.
@@ -322,19 +370,15 @@ def embed_query(text: str) -> list[float]:
     The key is the exact query text -- providers are whitespace/case
     sensitive, so a hit returns exactly what a miss would -- plus the
     provider identity read per call, because refresh_control_plane() can
-    switch provider/model/dimension at runtime.
+    switch provider/model/dimension at runtime. A provider failure puts
+    that identity into a short cooldown (see _FAILURE_COOLDOWN_SECONDS).
     """
+    identity = _provider_identity()
     size = settings.embedding_query_cache_size
     ttl = settings.embedding_query_cache_ttl_seconds
     if size <= 0 or ttl <= 0:
-        return get_provider().embed_query(text)
-    key = (
-        text,
-        settings.embedding_provider.strip().lower(),
-        settings.embedding_base_url,
-        settings.embedding_model,
-        settings.embedding_dimension,
-    )
+        return _embed_uncached(text, identity)
+    key = (text, *identity)
     with _query_cache_lock:
         entry = _query_cache.get(key)
         if entry is not None:
@@ -342,7 +386,7 @@ def embed_query(text: str) -> list[float]:
                 _query_cache.move_to_end(key)
                 return list(entry[1])
             del _query_cache[key]
-    vector = get_provider().embed_query(text)
+    vector = _embed_uncached(text, identity)
     with _query_cache_lock:
         _query_cache[key] = (_now(), list(vector))
         _query_cache.move_to_end(key)

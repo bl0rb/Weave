@@ -2,7 +2,7 @@
 
 import { ExternalLink, PanelRightClose } from 'lucide-react';
 import { formatCollection, formatPages, formatScore, formatVersion, getSourceLink, MemoryBadge, SourceOrigin } from '@/components/chat/source-cards';
-import { toProxiedImageUrl } from '@/lib/portal-artifact-url';
+import { proxiedImageUrls } from '@/lib/portal-artifact-url';
 import { useI18n } from '@/i18n/provider';
 import { answerSpaces, spaceColor } from '@/lib/knowledge-spaces';
 import { highlightHandlers, isHighlighted, spaceName, spaceStyle, useCitationHighlight } from '@/components/chat/citations';
@@ -34,7 +34,7 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
   const highlight = useCitationHighlight();
   const spaces = answerSpaces(sources);
   const mixed = spaces.length > 1;
-  const images = Array.from(new Set((sources ?? []).flatMap((source) => source.images ?? [])));
+  const images = proxiedImageUrls((sources ?? []).flatMap((source) => source.images ?? []));
 
   return (
     <aside
@@ -68,10 +68,10 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
           </p>
           <div className="flex flex-wrap gap-2">
             {images.map((image) => (
-              // eslint-disable-next-line @next/next/no-img-element -- proxied, per-message remote image, not a static asset
+              // eslint-disable-next-line @next/next/no-img-element -- same-origin proxied release artifact, not a static asset
               <img
                 key={image}
-                src={toProxiedImageUrl(image)}
+                src={image}
                 alt=""
                 className="h-16 w-16 rounded-[var(--radius-control)] border border-[var(--line)] object-cover"
               />

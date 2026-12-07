@@ -12,6 +12,34 @@ import type { NextConfig } from 'next';
 // there is no client-side API base URL, no CORS, and no way for
 // WEAVE_API_BASE_URL — or the personal token stored server-side — to leak
 // into a bundle shipped to the browser.
-const nextConfig: NextConfig = {};
+//
+// Image sources: chat pages load images only from
+// this origin (release artifacts via /api/portal-artifacts, branding assets
+// via /api/branding) and as data: URLs (the busy-tab favicon, lib/busy-tab.ts).
+// No other host — an image in a generated answer or a source must never make
+// the reader's browser call out with conversation data in its URL. Fixed at
+// build time on purpose: nothing here depends on the deployment. Route
+// Handlers (/api/**) set their own headers (the artifact proxy a stricter
+// CSP), so this one covers the pages only.
+//
+// Framing and sniffing: no other site may embed a chat
+// page (clickjacking on a signed-in session), hence frame-ancestors 'none';
+// nosniff and a same-origin Referrer-Policy complete the page headers. A
+// script CSP is deliberately not set: it needs per-request nonces for Next's
+// inline scripts.
+const PAGE_CSP = "img-src 'self' data:; frame-ancestors 'none'";
+
+const PAGE_HEADERS = [
+  { key: 'Content-Security-Policy', value: PAGE_CSP },
+  { key: 'X-Content-Type-Options', value: 'nosniff' },
+  { key: 'Referrer-Policy', value: 'same-origin' },
+];
+
+const nextConfig: NextConfig = {
+  poweredByHeader: false,
+  async headers() {
+    return [{ source: '/((?!api/).*)', headers: PAGE_HEADERS }];
+  },
+};
 
 export default nextConfig;

@@ -121,11 +121,14 @@ def run_seed_demo() -> int:
 
     if not settings.database_url.startswith('sqlite'):
         logger.error(
-            'seed-demo: refusing to run against a non-sqlite DATABASE_URL (%r) -- this '
+            'seed-demo: refusing to run against a non-sqlite DATABASE_URL (scheme %r) -- this '
             'command drops and recreates the entire schema, and Weave-Retrieval must '
             'never do that against the real, shared weave_knowledge database '
             "(see README's \"Architektur-Entscheidung\")",
-            settings.database_url,
+            # Only the scheme -- the full URL carries the
+            # database password, and even make_url() would echo it back in
+            # its own error for a malformed value.
+            settings.database_url.partition(':')[0],
         )
         return 2
 
@@ -140,6 +143,7 @@ def run_seed_demo() -> int:
         documents = {
             source_job_id: Document(
                 source_job_id=source_job_id,
+                lineage_id=source_job_id,
                 content_sha256='0' * 64,
                 engine='paddleocr',
                 frontmatter={},

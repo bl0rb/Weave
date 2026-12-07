@@ -20,8 +20,8 @@ from app.services.publications import (
     publication_configured,
     release_endpoint,
 )
-from app.services import object_store
-from app.services.webhooks import send_webhook_request
+from app.services import document_freshness, object_store
+from app.services.webhooks import send_knowledge_event
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -145,9 +145,23 @@ def deliver_release(self, release_id: str) -> None:
             })
             return
 
-        http_status, error_message = send_webhook_request(
+        job = db.get(Job, release.job_id)
+        if job is None or document_freshness.has_newer_release(db, job):
+            # A newer version of the lineage was released meanwhile: this one
+            # must never reach Knowledge again. Not retried.
+            _finish(db, release_id, token, {
+                'status': 'failed',
+                'error_message': 'Superseded by a newer released version of this document',
+                'next_attempt_at': None,
+            })
+            return
+        payload = dict(release.payload)
+        # The lineage identity comes from the job, the single owner of it --
+        # also for payloads frozen before contract v2.
+        payload['lineage_id'] = job.lineage_id
+        http_status, error_message = send_knowledge_event(
             release_endpoint(),
-            dict(release.payload),
+            payload,
             settings.portal_knowledge_webhook_secret,
             frozenset(settings.webhook_private_host_allowlist),
         )
@@ -197,7 +211,7 @@ def notify_collection_registry_changed(self, slug: str, attempt: int = 0) -> Non
         logger.warning('collection registry changed, but Knowledge publication is not configured')
         return
 
-    http_status, error_message = send_webhook_request(
+    http_status, error_message = send_knowledge_event(
         release_endpoint(),
         build_collection_registry_changed_payload(slug),
         settings.portal_knowledge_webhook_secret,
@@ -280,7 +294,7 @@ def deliver_knowledge_withdrawal(job_id: str) -> None:
             db.commit()
             return
         try:
-            http_status, error = send_webhook_request(
+            http_status, error = send_knowledge_event(
                 release_endpoint(), {'event': 'document.withdrawn', 'job_id': job_id},
                 settings.portal_knowledge_webhook_secret, frozenset(settings.webhook_private_host_allowlist),
             )

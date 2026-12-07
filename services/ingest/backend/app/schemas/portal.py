@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas.jobs import CollectionTeamRef
+from app.schemas.jobs import MAX_MARKDOWN_CHARS, CollectionTeamRef
 
 
 ReleaseStatus = Literal['pending', 'sent', 'failed']
@@ -162,7 +162,7 @@ class PortalReleaseRequest(BaseModel):
 
 
 class PortalEditRequest(BaseModel):
-    markdown: str = Field(min_length=1)
+    markdown: str = Field(min_length=1, max_length=MAX_MARKDOWN_CHARS)
     # Hash of the preview the edit started from (optimistic concurrency).
     markdown_sha256: str = Field(pattern=r'^[0-9a-fA-F]{64}$')
     accept_quality_warning: bool = False

@@ -39,5 +39,7 @@ def require_api_token(authorization: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='missing or malformed bearer token')
 
     provided = authorization[len(_BEARER_PREFIX):]
-    if not hmac.compare_digest(provided, settings.embeddings_api_token):
+    # Compared as UTF-8 bytes: compare_digest on str raises TypeError for
+    # non-ASCII input, which would surface as a 500 instead of a 401.
+    if not hmac.compare_digest(provided.encode(), settings.embeddings_api_token.encode()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid api token')

@@ -1,5 +1,10 @@
 """WebVTT meeting transcript -> Markdown (app/services/vtt_transcript.py)."""
 
+import time
+
+import pytest
+
+from app.services import vtt_transcript
 from app.services.vtt_transcript import parse_vtt, vtt_to_markdown
 
 TEAMS_VTT = """﻿WEBVTT
@@ -124,3 +129,28 @@ def test_hour_timestamps_and_cue_settings_are_parsed():
     assert cues[0].start == 3723.456
     assert cues[0].speaker == 'A'
     assert '**A** [01:02:03]: Spät am Tag.' in vtt_to_markdown(vtt)
+
+
+# --- worst-case runtime ------------------------------------------------
+
+@pytest.mark.parametrize('cue', [
+    '<v ' * 700_000,             # unterminated voice tags: about 0.8 s per 40 KB before
+    '<v ' * 700_000 + '>',
+    '<v.' * 700_000 + '>',       # class part running into the next tag: 2.4 s per 40 KB
+    '<a' * 1_000_000,
+])
+def test_unterminated_tags_are_cleaned_in_linear_time(cue):
+    start = time.perf_counter()
+    vtt_to_markdown('WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n' + cue)
+    assert time.perf_counter() - start < 1
+
+
+def test_tag_cleaning_keeps_speaker_and_text_after_the_last_tag():
+    assert vtt_transcript._clean_cue_text('<v.loud   Anna  Schmidt>Hallo <b>alle</b> zusammen <i') == (
+        'Anna Schmidt', 'Hallo alle zusammen <i'
+    )
+
+
+def test_oversized_transcript_is_refused():
+    with pytest.raises(ValueError, match='Datei zu groß'):
+        vtt_to_markdown('WEBVTT\n\n' + ' ' * vtt_transcript._MAX_VTT_CHARS)

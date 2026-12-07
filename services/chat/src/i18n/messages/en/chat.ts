@@ -99,6 +99,8 @@ export const chat: Record<keyof typeof de, string> = {
 
   // Shared by source-cards.tsx and sources-panel.tsx
   'sources.imagesLabel': 'Images from the sources',
+  // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
+  'image.external': 'External image: {host}',
   'sources.documentFallback': 'Document {id}',
   'sources.score': 'Relevance {value}%',
   'sources.collectionLabel': 'Collection: {collection}',

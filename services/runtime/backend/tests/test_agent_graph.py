@@ -306,7 +306,7 @@ def test_research_fanout_never_exceeds_max_parallel():
     concurrency = {'current': 0, 'max': 0}
     lock = threading.Lock()
 
-    def _fake_run_subagent(bot, subagent, question, effective_scope, llm_provider, *, model, temperature=None, allowed_teams=None, cancel=None, memory=False):
+    def _fake_run_subagent(bot, subagent, question, effective_scope, llm_provider, *, model, temperature=None, allowed_teams=None, cancel=None, memory=False, deadline=None):
         with lock:
             concurrency['current'] += 1
             concurrency['max'] = max(concurrency['max'], concurrency['current'])
@@ -330,3 +330,83 @@ def test_research_fanout_never_exceeds_max_parallel():
 
     assert concurrency['max'] <= 2
     assert concurrency['max'] > 1  # actually ran at least two in parallel at some point
+
+
+# --- bounded fan-out: plan size and shared search budget ---------
+
+def test_planner_flood_is_capped_to_the_subagents_and_the_shared_budget():
+    bot = _bot(limits={'max_parallel': 3, 'max_followups': 0, 'budget_searches': 3, 'timeout_seconds': 30})
+    # 30 research_area calls: a near-duplicate of the first, then many more.
+    calls = [('it', 'IT question'), ('it', '  it   QUESTION ')]
+    calls += [('it' if i % 2 else 'hr', f'question {i}') for i in range(28)]
+    planner = _planner(*calls)
+
+    def _keeps_searching() -> FakeLLM:
+        return FakeLLM(tool_responses=[
+            LLMToolResult(content=None, tool_calls=[_tool_call(f's{i}')], model='fake-chat') for i in range(20)
+        ])
+
+    with patch('app.services.retrieval_client.search', return_value=[_chunk('d1', 1, 'it-docs')]) as mock_search:
+        outcome = ag.run_graph(
+            bot, 'q', [], _available('it', 'hr'), {s.id: s for s in bot.agent.subagents},
+            {'it': _keeps_searching(), 'hr': _keeps_searching()}, planner,
+        )
+
+    assert outcome.agent_trace.plan == [
+        {'agent_id': 'it', 'subquestion': 'IT question'}, {'agent_id': 'hr', 'subquestion': 'question 0'}
+    ]
+    # Budget 3 split across 2 workers (2 + 1), not 3 per worker.
+    assert mock_search.call_count == 3
+    assert sum(trace.searches_used for trace in outcome.agent_trace.subagents) == 3
+    assert outcome.agent_trace.budget_used == 3
+
+
+def test_budget_used_reports_the_real_sum_of_searches():
+    # A worker spending more than its share (here: a stubbed run_subagent)
+    # must show up in the trace instead of being clamped to the budget.
+    bot = _bot(limits={'max_parallel': 1, 'max_followups': 0, 'budget_searches': 2, 'timeout_seconds': 30})
+
+    def _overspending(bot, subagent, question, effective_scope, llm_provider, **kwargs):
+        return agents_service.SubagentResult(
+            agent_id=subagent.id, status='complete', facts=[], open_points=[], hits=[], searches_used=5,
+        )
+
+    with patch('app.services.agents.run_subagent', side_effect=_overspending):
+        outcome = ag.run_graph(
+            bot, 'q', [], _available('it'), {s.id: s for s in bot.agent.subagents}, {'it': FakeLLM()},
+            _planner(('it', 'IT question')),
+        )
+
+    assert outcome.agent_trace.budget_used == 5
+
+
+# --- the graph deadline reaches the subagent loop ----------------
+
+def test_worker_started_near_the_graph_deadline_stops_at_the_deadline():
+    class _SlowSearchingLLM:
+        supports_tools = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def chat_with_tools(self, messages, tools, model=None, temperature=None):
+            self.calls += 1
+            time.sleep(0.1)
+            return LLMToolResult(content=None, tool_calls=[_tool_call(f's{self.calls}')], model='fake-chat')
+
+    bot = _bot()
+    llm = _SlowSearchingLLM()
+    payload = {
+        'agent_id': 'it', 'subquestion': 'q', 'effective_scope': ['it-docs'], 'allowed_teams': None,
+        'budget_cap': 9, 'deadline': time.monotonic() + 0.05,
+    }
+    with patch('app.services.retrieval_client.search', return_value=[_chunk('d1', 1, 'it-docs')]):
+        update = ag._research(
+            payload, bot=bot, subagents_by_id={s.id: s for s in bot.agent.subagents},
+            subagent_llm_providers={'it': llm}, cancel=None,
+        )
+
+    # One call already in flight when the deadline passed; no further
+    # research call and no closing summary call after it.
+    assert llm.calls == 1
+    assert update['results'][0].status == 'partial'

@@ -2,11 +2,10 @@
 POST /api/v1/passage (a cited chunk plus its neighbours, see
 app/services/passage.py).
 
-Every route on this router sits behind `require_service_token` (see
-app/core/auth.py), applied once at the router level below rather than
-per-route: both endpoints are internal search-pipeline surfaces, and the
-passage lookup enforces the very same apply_filters() visibility rules as
-search itself.
+Both routes sit behind `require_caller` (see app/core/auth.py): /search
+for Weave-API, Weave-Runtime and Weave-Tools, /passage for Weave-API only.
+The passage lookup enforces the very same apply_filters()
+visibility rules as search itself.
 
 The actual pipeline (parallel pgvector KNN + tsvector fulltext search
 against contracts/chunk-store.md's `chunks` table,
@@ -29,17 +28,19 @@ trips it either.
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from app.core.auth import require_service_token
+from app.core.auth import require_caller
 from app.core.db import get_db
 from app.schemas.search import PassageRequest, PassageResponse, SearchRequest, SearchResponse
 from app.services.passage import get_passage
 from app.services.search import refresh_control_plane, resolve_final_k, resolve_top_k
 from app.services.search import search as run_search
 
-router = APIRouter(prefix='/api/v1', dependencies=[Depends(require_service_token)])
+router = APIRouter(prefix='/api/v1')
 
 
-@router.post('/search', response_model=SearchResponse)
+@router.post(
+    '/search', response_model=SearchResponse, dependencies=[Depends(require_caller('api', 'runtime', 'tools'))]
+)
 def search(request: SearchRequest, db: Session = Depends(get_db)) -> SearchResponse:
     # 422 for a structurally invalid body (e.g. an empty `query`) is already
     # handled by FastAPI/pydantic before this function body ever runs --
@@ -63,7 +64,7 @@ def search(request: SearchRequest, db: Session = Depends(get_db)) -> SearchRespo
     return SearchResponse(query=request.query, results=results, trace=trace)
 
 
-@router.post('/passage', response_model=PassageResponse)
+@router.post('/passage', response_model=PassageResponse, dependencies=[Depends(require_caller('api'))])
 def passage(request: PassageRequest, db: Session = Depends(get_db)) -> PassageResponse:
     # One uniform 404 for "malformed id", "no such document/chunk", "chunk of
     # another document", "superseded/blocked" and "not visible to this

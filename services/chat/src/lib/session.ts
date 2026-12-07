@@ -1,5 +1,6 @@
 import 'server-only';
 import type { NextRequest, NextResponse } from 'next/server';
+import { resolveAppBaseUrl } from '@/lib/sso';
 
 /**
  * The ONE place either of this UI's own credential kinds is allowed to
@@ -24,17 +25,32 @@ import type { NextRequest, NextResponse } from 'next/server';
  * view; only the HEADER shape Weave-API expects them back as differs (see
  * weave-api-server.ts), which is why the kind travels alongside the value
  * instead of being inferred from it.
+ *
+ * The names follow this app's configured public origin
+ * (`resolveAppBaseUrl`) alone. Behind an https origin the `__Host-` prefix
+ * makes the browser refuse the cookie unless it is Secure, Path=/ and
+ * host-only, so a sibling subdomain or a plain-HTTP response cannot plant
+ * or shadow it. Plain-HTTP dev keeps the unprefixed names (a prefixed
+ * cookie could not be set there at all).
  */
-export const SESSION_COOKIE_NAME = 'weave_api_token';
+export function isHttpsAppBaseUrl(): boolean {
+  return resolveAppBaseUrl().toLowerCase().startsWith('https://');
+}
 
-// Companion cookie to SESSION_COOKIE_NAME, set/cleared together with it
+export function sessionCookieName(): string {
+  return isHttpsAppBaseUrl() ? '__Host-weave_api_token' : 'weave_api_token';
+}
+
+// Companion cookie to the session cookie, set/cleared together with it
 // (never independently) — see `setSessionCookie`/`clearSessionCookie`
 // below. A cookie set by a version of this app before this file existed
 // carries no kind cookie at all; `getSessionCredential` treats that
 // exactly like `'bearer'`, which is what every such cookie always was, so
 // nothing about the Personal-API-Token path changes for an existing
 // session.
-export const SESSION_KIND_COOKIE_NAME = 'weave_api_token_kind';
+export function sessionKindCookieName(): string {
+  return isHttpsAppBaseUrl() ? '__Host-weave_api_token_kind' : 'weave_api_token_kind';
+}
 
 export type SessionKind = 'bearer' | 'session';
 
@@ -47,8 +63,9 @@ const THIRTY_DAYS_IN_SECONDS = 60 * 60 * 24 * 30;
 
 /**
  * Whether this connection can carry a `Secure` cookie. Mirrors Weave-API's
- * own `_is_https_request` (backend/app/api/auth.py): honour
- * `X-Forwarded-Proto`, otherwise fall back to the request's own scheme.
+ * own `_is_https_request` (backend/app/api/auth.py): always behind an https
+ * `APP_BASE_URL` (the prefixed names above require it), else
+ * honour `X-Forwarded-Proto`, otherwise the request's own scheme.
  * Trusting that header fails in the safe direction there and here — a
  * forged `https` only ever makes the cookie MORE restrictive.
  *
@@ -62,6 +79,7 @@ const THIRTY_DAYS_IN_SECONDS = 60 * 60 * 24 * 30;
  * the browser stores nothing at all and bounces straight back to /login.
  */
 export function isSecureRequest(request: NextRequest): boolean {
+  if (isHttpsAppBaseUrl()) return true;
   // A proxy chain appends rather than replaces, so the ORIGINAL scheme is
   // the first entry ("https,http"), not the whole header value.
   const forwarded = (request.headers.get('x-forwarded-proto') ?? '').split(',')[0].trim();
@@ -74,9 +92,9 @@ export function isSecureRequest(request: NextRequest): boolean {
  * without its kind companion — see this module's docstring on why that is
  * the correct default, not just a fallback. */
 export function getSessionCredential(request: NextRequest): SessionCredential | null {
-  const value = request.cookies.get(SESSION_COOKIE_NAME)?.value;
+  const value = request.cookies.get(sessionCookieName())?.value;
   if (!value) return null;
-  const rawKind = request.cookies.get(SESSION_KIND_COOKIE_NAME)?.value;
+  const rawKind = request.cookies.get(sessionKindCookieName())?.value;
   const kind: SessionKind = rawKind === 'session' ? 'session' : 'bearer';
   return { kind, value };
 }
@@ -112,8 +130,8 @@ export function setSessionCookie(
     path: '/',
     maxAge,
   };
-  response.cookies.set({ name: SESSION_COOKIE_NAME, value: token, ...shared });
-  response.cookies.set({ name: SESSION_KIND_COOKIE_NAME, value: kind, ...shared });
+  response.cookies.set({ name: sessionCookieName(), value: token, ...shared });
+  response.cookies.set({ name: sessionKindCookieName(), value: kind, ...shared });
 }
 
 export function clearSessionCookie(request: NextRequest, response: NextResponse): void {
@@ -126,6 +144,6 @@ export function clearSessionCookie(request: NextRequest, response: NextResponse)
     path: '/',
     maxAge: 0,
   };
-  response.cookies.set({ name: SESSION_COOKIE_NAME, value: '', ...shared });
-  response.cookies.set({ name: SESSION_KIND_COOKIE_NAME, value: '', ...shared });
+  response.cookies.set({ name: sessionCookieName(), value: '', ...shared });
+  response.cookies.set({ name: sessionKindCookieName(), value: '', ...shared });
 }

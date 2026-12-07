@@ -98,7 +98,8 @@ def chat(
 ) -> ChatResponse:
     try:
         conversation = conversations_service.get_or_create_conversation(
-            db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id
+            db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id,
+            chat_channel=authenticated_by_session(request),
         )
     except conversations_service.ConversationNotFound as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -337,7 +338,8 @@ def chat_stream(
     """
     try:
         conversation = conversations_service.get_or_create_conversation(
-            db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id
+            db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id,
+            chat_channel=authenticated_by_session(request),
         )
     except conversations_service.ConversationNotFound as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

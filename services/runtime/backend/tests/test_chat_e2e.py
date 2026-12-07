@@ -77,7 +77,7 @@ def _chunk(**overrides) -> dict:
         'document_version': 1,
         'source': 'confluence',
         'original_filename': 'arbeitsvertrag.pdf',
-        'team': 'legal',
+        'team': 'PLATZHALTER-team-id-legal',
         'department': 'legal',
         'scores': {'vector': 0.7, 'fulltext': 0.4, 'rrf': 0.6, 'rerank': 0.95},
         'embedding_model': 'fake-embed',
@@ -95,7 +95,7 @@ def _search_response(*results: dict) -> dict:
 
 
 _KNOWLEDGE_QUESTION = 'Welche Kündigungsfrist gilt laut unserem Arbeitsvertrag?'
-_LEGAL_BODY = {'bot_id': 'legal-support', 'message': _KNOWLEDGE_QUESTION, 'user': {'id': 'u-1', 'team': 'legal'}}
+_LEGAL_BODY = {'bot_id': 'legal-support', 'message': _KNOWLEDGE_QUESTION, 'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-legal'}}
 
 
 # --- conversational flow -----------------------------------------------------
@@ -250,7 +250,7 @@ def test_knowledge_flow_passes_context_to_the_llm_and_returns_sources(monkeypatc
     # resolve_collection_scope's own GET call: the CALLING USER's team, so
     # Weave-Retrieval can answer "what may 'legal' actually read".
     assert len(sent_collection_requests) == 1
-    assert sent_collection_requests[0]['params'] == {'team': 'legal'}
+    assert sent_collection_requests[0]['params'] == {'team': 'PLATZHALTER-team-id-legal'}
 
     # The outgoing Weave-Retrieval search request itself: legal-support's
     # own filters, allowed_teams scoped to the CALLING USER's team (see
@@ -263,7 +263,7 @@ def test_knowledge_flow_passes_context_to_the_llm_and_returns_sources(monkeypatc
     sent_json = sent_requests[0]['json']
     assert sent_json['query'] == _KNOWLEDGE_QUESTION
     assert sent_json['filters'] == {'department': 'legal'}
-    assert sent_json['allowed_teams'] == ['legal']
+    assert sent_json['allowed_teams'] == ['PLATZHALTER-team-id-legal']
     assert sent_json['allowed_collections'] == ['vertraege', '__none__']
     assert sent_json['top_k'] == 20
     assert sent_json['final_k'] == 5
@@ -502,7 +502,7 @@ def test_require_sources_bot_gets_the_uncertainty_instruction_after_the_context(
 
     messages = seen[-1]
     assert [turn['role'] for turn in messages] == ['system', 'system', 'system', 'user']
-    assert messages[1]['content'].startswith('Keep any relevant image markdown')
+    assert messages[1]['content'].startswith('Keep relevant image markdown')
     assert messages[2]['content'] == _UNCERTAINTY_INSTRUCTION
     assert _WEAK_CONTEXT_INSTRUCTION not in messages[2]['content']
     assert messages[3] == {'role': 'user', 'content': _KNOWLEDGE_QUESTION}
@@ -1026,13 +1026,15 @@ def test_permission_denied_for_a_team_not_on_the_bots_allowlist(monkeypatch):
     body = {**_LEGAL_BODY, 'user': {'id': 'u-1', 'team': 'sales'}}
     resp = client.post('/internal/chat', json=body, headers=AUTH_HEADERS)
     assert resp.status_code == 403
+    # No team ids or grant counts in the detail Weave-API relays.
+    assert resp.json()['detail'] == 'bot not available'
 
 
 def test_permission_allows_a_team_on_the_bots_allowlist():
-    # 'management' is on legal-support's allowlist too, not just 'legal' --
-    # combined with the retrieval-flow tests above (team 'legal'), this
+    # The management team id is on legal-support's allowlist too, not just
+    # the legal one -- combined with the retrieval-flow tests above, this
     # covers both permitted teams, not just one.
-    body = {**_LEGAL_BODY, 'message': 'Hallo!', 'user': {'id': 'u-1', 'team': 'management'}}
+    body = {**_LEGAL_BODY, 'message': 'Hallo!', 'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-management'}}
     resp = client.post('/internal/chat', json=body, headers=AUTH_HEADERS)
     # 'Hallo!' routes to 'conversational' (matched before the retrieval-only
     # 'knowledge' default), so no retrieval mock is even needed here.
@@ -1159,7 +1161,7 @@ def test_complex_intent_on_general_assistant_requires_retrieval_service():
     body = {
         'bot_id': 'general-assistant',
         'message': 'Vergleiche die Regelungen aus Vertrag A und Vertrag B.',
-        'user': {'id': 'u-1', 'team': 'legal'},
+        'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-legal'},
     }
     resp = client.post('/internal/chat', json=body, headers=AUTH_HEADERS)
     assert resp.status_code == 503
@@ -1299,7 +1301,7 @@ def test_intake_is_asked_once_then_the_original_question_is_answered_with_the_an
     ).json()
     assert answered['trace']['guard'] is None
     assert searches == [_KNOWLEDGE_QUESTION]
-    assert seen[-1][0]['content'].endswith('Beschäftigungsart: Aushilfe')
+    assert seen[-1][0]['content'].endswith('Beschäftigungsart: "Aushilfe"')
     assert seen[-1][-1] == {'role': 'user', 'content': _KNOWLEDGE_QUESTION}
     assert _INTAKE_QUESTION not in [turn['content'] for turn in seen[-1]]
 
@@ -1310,4 +1312,4 @@ def test_intake_is_asked_once_then_the_original_question_is_answered_with_the_an
         headers=AUTH_HEADERS,
     ).json()
     assert later['trace']['guard'] is None
-    assert seen[-1][0]['content'].endswith('Beschäftigungsart: Aushilfe')
+    assert seen[-1][0]['content'].endswith('Beschäftigungsart: "Aushilfe"')

@@ -29,6 +29,9 @@ from app.core.config import settings
 
 TEST_TOKEN = 'test-service-token'
 settings.runtime_api_token = TEST_TOKEN
+# Weave-Ingest's own token: GET /internal/bot-configs only.
+INGEST_TOKEN = 'test-ingest-token'
+settings.ingest_runtime_token = INGEST_TOKEN
 
 # backend/tests/conftest.py -> parents[0]=backend/tests, [1]=backend, [2]=repo root
 REPO_BOTS_DIR = Path(__file__).resolve().parents[2] / 'bots'
@@ -39,3 +42,4 @@ from app.main import app  # noqa: E402
 client = TestClient(app)
 
 AUTH_HEADERS = {'Authorization': f'Bearer {TEST_TOKEN}'}
+INGEST_HEADERS = {'Authorization': f'Bearer {INGEST_TOKEN}'}

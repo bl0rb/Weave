@@ -37,6 +37,7 @@ from sqlalchemy import delete
 
 from app.core.config import settings
 from app.database.session import SessionLocal
+from app.models.models import LoginHandoffCode
 from app.models.models import Session as SessionModel
 from app.workers.celery_app import celery_app
 
@@ -122,14 +123,22 @@ def _reenqueue_tick(self, token: str | None) -> None:
 
 def delete_expired_sessions() -> int:
     """Delete every session row whose expires_at is in the past. Returns the
-    number of rows removed. Standalone (not gated on the leadership lock)
-    so it stays directly testable/callable, exactly like
-    refresh_tasks._dispatch_due_refreshes."""
+    number of session rows removed. Standalone (not gated on the leadership
+    lock) so it stays directly testable/callable, exactly like
+    refresh_tasks._dispatch_due_refreshes.
+
+    Expired login handoff codes (used or not -- a code is single-use and
+    only valid for about a minute, so once expired it is worthless) are
+    removed in the same transaction, so login_handoff_codes does not grow
+    into a permanent login history."""
     db = SessionLocal()
     try:
         now = datetime.now(timezone.utc)
         result = db.execute(delete(SessionModel).where(SessionModel.expires_at < now))
+        handoff_result = db.execute(delete(LoginHandoffCode).where(LoginHandoffCode.expires_at < now))
         db.commit()
+        if handoff_result.rowcount:
+            logger.info('session cleanup: deleted %s expired login handoff code(s)', handoff_result.rowcount)
         return result.rowcount or 0
     finally:
         db.close()

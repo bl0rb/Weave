@@ -58,13 +58,16 @@ def _rate_limit_redis() -> 'redis_lib.Redis':
 class RedisRateLimiter:
     """Fixed-window (60s) rate limiter backed by Redis INCR/EXPIRE."""
 
-    def check(self, client_id: str) -> None:
+    def check(self, client_id: str, limit: int | None = None) -> None:
         key = f'{_RATE_LIMIT_KEY_PREFIX}{client_id}'
         client = _rate_limit_redis()
         try:
-            count = client.incr(key)
-            if count == 1:
-                client.expire(key, _RATE_LIMIT_WINDOW_SECONDS)
+            # Create the expiring window and count in one transaction. A
+            # disconnect between separate INCR/EXPIRE calls left a permanent lockout.
+            pipe = client.pipeline(transaction=True)
+            pipe.set(key, 0, nx=True, ex=_RATE_LIMIT_WINDOW_SECONDS)
+            pipe.incr(key)
+            _, count = pipe.execute()
         except redis_lib.RedisError:
             # Rate limiting is defense-in-depth, not the primary control --
             # auth endpoints still require correct credentials / a valid
@@ -73,7 +76,7 @@ class RedisRateLimiter:
             # already degraded at that point regardless.
             logger.warning('rate limiter: Redis unavailable, failing open', exc_info=True)
             return
-        if count > settings.rate_limit_per_minute:
+        if count > (settings.rate_limit_per_minute if limit is None else limit):
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail='Rate limit exceeded')
 
     def reset(self) -> None:
@@ -147,21 +150,28 @@ def _client_id_from_request(request: Request) -> str:
             if hops:
                 index = len(hops) - settings.trusted_proxy_hops
                 if 0 <= index < len(hops):
-                    return hops[index]
-                # Fewer hops present than the configured trusted-proxy
-                # count -- don't guess past the start of the chain.
-                return hops[0]
+                    try:
+                        return str(ipaddress.ip_address(hops[index])).partition('%')[0]
+                    except ValueError:
+                        pass
+                return peer_ip
 
         real_ip = request.headers.get('x-real-ip')
-        if real_ip and real_ip.strip():
-            return real_ip.strip()
+        if real_ip and settings.trusted_proxy_hops == 1:
+            try:
+                return str(ipaddress.ip_address(real_ip.strip())).partition('%')[0]
+            except ValueError:
+                pass
 
     return peer_ip or 'unknown'
 
 
-def enforce_rate_limit(request: Request) -> None:
+def enforce_rate_limit(request: Request, *, bucket: str = '', per_minute: int | None = None) -> None:
+    """Per-client request cap (rate_limit_per_minute in a 60 s window).
+    `bucket` + `per_minute` give a costly action its own, smaller budget,
+    counted separately from the general one."""
     client_id = _client_id_from_request(request)
-    rate_limiter.check(client_id)
+    rate_limiter.check(f'{bucket}:{client_id}' if bucket else client_id, limit=per_minute)
 
 
 def hash_password(password: str) -> str:
@@ -411,6 +421,6 @@ def unsign_value(signed_value: str) -> str | None:
     if not separator or not value or not mac:
         return None
     expected = hmac.new(settings.secret_key.encode('utf-8'), value.encode('utf-8'), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(mac, expected):
+    if not hmac.compare_digest(mac.encode(), expected.encode()):
         return None
     return value

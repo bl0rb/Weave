@@ -34,6 +34,7 @@ _WEBHOOK_URL = 'https://n8n.example.test/webhook/agent'
 @pytest.fixture(autouse=True)
 def _n8n_settings(monkeypatch):
     monkeypatch.setattr(settings, 'weave_delegation_secret', 'unit-test-delegation-secret')
+    monkeypatch.setattr(settings, 'weave_n8n_webhook_secret', 'unit-test-n8n-webhook-secret')
     monkeypatch.setattr(settings, 'delegation_token_ttl_seconds', 300)
     monkeypatch.setattr(settings, 'tools_base_url', 'https://weave-tools.internal.example.com')
 
@@ -130,6 +131,32 @@ def test_run_flow_stream_signs_a_body_with_stream_true_and_sends_the_accept_head
     # not settings.llm_timeout_seconds or any other fixed default.
     assert captured['timeout'].read == 77
 
+
+
+def test_run_flow_stream_signs_contract_v3_with_the_webhook_key_not_the_delegation_key(monkeypatch):
+    # Key separation regression for the streaming path.
+    import hashlib
+    import hmac
+
+    captured = {}
+
+    def _fake_stream(method, url, content=None, headers=None, timeout=None):
+        captured['content'] = content
+        captured['headers'] = headers
+        return _FakeStreamCtx(_FakeStreamResponse(200, _sse({'type': 'done'}), content_type='text/event-stream'))
+
+    monkeypatch.setattr('app.services.n8n_client.httpx.stream', _fake_stream)
+    _run()
+
+    headers = captured['headers']
+    signed = (
+        f"v3\n{headers['X-Weave-Timestamp']}\n{headers['X-Weave-Event-Id']}\n{headers['X-Weave-Bot-Id']}\n".encode()
+        + captured['content']
+    )
+    expected = 'v3=' + hmac.new(b'unit-test-n8n-webhook-secret', signed, hashlib.sha256).hexdigest()
+    with_delegation_key = 'v3=' + hmac.new(b'unit-test-delegation-secret', signed, hashlib.sha256).hexdigest()
+    assert hmac.compare_digest(headers['X-Weave-Signature'], expected)
+    assert not hmac.compare_digest(headers['X-Weave-Signature'], with_delegation_key)
 
 # --- our own SSE contract -----------------------------------------------------
 

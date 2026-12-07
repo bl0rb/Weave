@@ -52,7 +52,7 @@ def _signals_enabled(monkeypatch):
 
 
 def _seed(db_session, user, *, bot_id='hr-bot', sources=SOURCES, trace=None) -> tuple[Conversation, Message, Message]:
-    conversation = Conversation(user_id=user.id, bot_id=bot_id, title='Tagegeld')
+    conversation = Conversation(user_id=user.id, bot_id=bot_id, title='Tagegeld', chat_channel=False)
     db_session.add(conversation)
     db_session.flush()
     question = Message(conversation_id=conversation.id, role=MessageRole.USER, content='Wie hoch ist das Tagegeld?')

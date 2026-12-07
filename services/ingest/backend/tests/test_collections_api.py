@@ -176,6 +176,41 @@ def test_explicit_reader_role_still_cannot_add_to_a_collection():
     assert denied.status_code == 403
 
 
+def test_unknown_team_role_is_rejected_and_never_read_as_member():
+    """The database refuses a team role other than
+    member/reader, and a value that got in anyway grants nothing -- not even
+    the legacy primary-team member default."""
+    from types import SimpleNamespace
+
+    from sqlalchemy.exc import IntegrityError
+
+    from app.models.models import CollectionRole
+    from app.services.collection_access import user_team_roles
+
+    team_id = _make_team('unknown-role-team')
+    user = _user('unknown-role-user', team_id=team_id)
+    with TestingSessionLocal() as db:
+        with pytest.raises(IntegrityError):
+            db.execute(user_teams.insert().values(user_id=user.id, team_id=team_id, role='Reader'))
+        db.rollback()
+
+    class _Rows:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def execute(self, _statement):
+            return self
+
+        def all(self):
+            return self._rows
+
+    # Primary team plus one more; rows as the database would return them.
+    member = SimpleNamespace(id=user.id, team_id='t-primary', team_ids=['t-primary', 't-other'])
+    assert user_team_roles(_Rows([('t-primary', 'Reader'), ('t-other', 'readonly')]), member) == {}
+    assert user_team_roles(_Rows([('t-other', 'reader')]), member) == {
+        't-primary': CollectionRole.MEMBER, 't-other': CollectionRole.READER}
+
+
 def test_legacy_primary_team_member_can_add_to_an_explicitly_shared_collection():
     """The same fallback applies when the collection is owned by another
     team and this legacy account is entitled through a team grant."""
@@ -332,8 +367,6 @@ def test_collections_registry_lists_every_collection_unfiltered_by_visibility():
     owner = _user('registry-owner')
     admin = _user('registry-admin', role=UserRole.ADMIN)
     team_id = _make_team('ops')
-    with TestingSessionLocal() as db:
-        team_name = db.get(Team, team_id).name
 
     owner_client = login_as(owner.username)
     create_resp = _create(
@@ -353,8 +386,8 @@ def test_collections_registry_lists_every_collection_unfiltered_by_visibility():
         'description': 'Test purpose',
         'visibility': 'restricted',
         # Computed from the grants: every role includes reading, so the
-        # owner is named too.
-        'read_teams': [team_name],
+        # owner is named too. Teams by id, never name.
+        'read_teams': [team_id],
         'read_users': [owner.id],
         # Per-space Knowledge cards switch, off unless the owner turns it on.
         'memory_cards_enabled': False,

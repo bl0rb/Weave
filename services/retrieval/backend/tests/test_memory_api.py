@@ -11,7 +11,7 @@ from app.models.models import Chunk, Collection, Document, DocumentStatus, Knowl
 from app.services import memory as memory_service
 from app.services import search as search_module
 from app.services.embeddings import FakeEmbeddingProvider
-from tests.conftest import AUTH_HEADERS, TestingSessionLocal, client, make_chunk, make_collection, make_document
+from tests.conftest import RUNTIME_HEADERS, TestingSessionLocal, client, make_chunk, make_collection, make_document
 
 NOW = datetime.now(timezone.utc)
 EMPTY = {'collections': [], 'documents': [], 'cards': [], 'search': None, 'focus_documents': None}
@@ -72,7 +72,7 @@ def corpus():
 
 def _memory(**body):
     body.setdefault('query', 'Was ist im Wissensbereich?')
-    return client.post('/api/v1/memory', json=body, headers=AUTH_HEADERS)
+    return client.post('/api/v1/memory', json=body, headers=RUNTIME_HEADERS)
 
 
 def test_requires_the_service_token():
@@ -81,7 +81,7 @@ def test_requires_the_service_token():
 
 @pytest.mark.parametrize('body', [{'query': 'x'}, {'query': 'x', 'allowed_collections': None}])
 def test_unrestricted_callers_are_refused(body):
-    assert client.post('/api/v1/memory', json=body, headers=AUTH_HEADERS).status_code == 422
+    assert client.post('/api/v1/memory', json=body, headers=RUNTIME_HEADERS).status_code == 422
 
 
 def test_only_allowed_collections_and_indexed_documents_are_returned(corpus):
@@ -252,6 +252,75 @@ def test_include_chunks_without_any_summary_runs_the_plain_search(embeddings):
     assert body['documents'] == [] and body['focus_documents'] is None
     assert [r['document_id'] for r in body['search']['results']] == [str(document.id)]
     assert embeddings == [_SPESEN]
+
+
+def test_a_failing_embedding_provider_costs_only_the_vector_leg_and_is_called_once(monkeypatch):
+    """An embedding outage used to fail /memory (500). Now the summaries and
+    the chunk search answer from the fulltext leg, cards (they need the
+    vector) are skipped, and the provider is asked once, not once per
+    search this call runs."""
+    from app.services import embeddings as embeddings_module
+    from app.services.embeddings import EmbeddingProviderError
+
+    calls = []
+
+    class _DownProvider:
+        def embed_query(self, text):
+            calls.append(text)
+            raise EmbeddingProviderError('provider down')
+
+    monkeypatch.setattr(embeddings_module, 'get_provider', lambda: _DownProvider())
+    reise, _urlaub, loose = _seed_focus_corpus()
+    response = _memory(
+        query='Spesen abgerechnet', allowed_collections=['personal'], include_chunks=True, include_cards=True,
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body['cards'] == []
+    assert body['search']['trace']['embedding_error'] is True
+    assert {r['document_id'] for r in body['search']['results']} <= {reise, loose}
+    assert body['search']['results']
+    assert calls == ['Spesen abgerechnet']
+
+
+def test_overview_and_documents_never_load_document_bodies_and_list_at_most_50(monkeypatch):
+    """The memory read path loaded every visible (summary, document) row
+    with all columns -- documents.markdown_body included -- and cut the
+    listing to 50 in Python. Counts and the listing are now bounded in SQL
+    and only the needed columns are read; the answer is unchanged."""
+    from sqlalchemy import event
+    from tests.conftest import engine
+
+    with TestingSessionLocal() as db:
+        db.add(make_collection(slug='personal', name='Personal'))
+        documents = []
+        for number in range(52):
+            document = _summarized(db, 'personal', f'doc{number:02}.pdf', f'Dokument {number:02}')
+            document.markdown_body = 'x' * 10_000
+            documents.append(document)
+        _overview(db, 'personal', documents)
+        db.commit()
+
+    statements = []
+
+    def _record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(engine, 'before_cursor_execute', _record)
+    try:
+        body = _memory(query='Dokument 07', allowed_collections=['personal']).json()
+    finally:
+        event.remove(engine, 'before_cursor_execute', _record)
+
+    overview = body['collections'][0]
+    assert overview['document_count'] == 52 and overview['stale'] is False
+    assert [d['title'] for d in overview['documents']] == [f'Dokument {n:02}' for n in range(50)]
+    assert body['documents'][0]['title'] == 'Dokument 07'
+    assert body['documents'][0]['source'] == 'doc07.pdf'
+    assert len(body['documents']) == 1  # named; no chunks to rank others by
+    # The memory path's own queries (the ranking chunk search is search.py's).
+    memory_statements = [statement for statement in statements if 'knowledge_memory' in statement]
+    assert memory_statements and not any('markdown_body' in statement for statement in memory_statements)
 
 
 def test_include_chunks_rejects_final_k_above_top_k():

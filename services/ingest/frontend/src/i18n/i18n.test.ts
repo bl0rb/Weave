@@ -17,8 +17,8 @@ describe('resolveLocale', () => {
 });
 
 describe('LOCALE_COOKIE', () => {
-  it('is named identically to services/chat, so a switch in one app carries over to the other', () => {
-    expect(LOCALE_COOKIE).toBe('weave_lang');
+  it('has its own name, never the chat\'s weave_lang on the same host', () => {
+    expect(LOCALE_COOKIE).toBe('weave_ingest_lang');
   });
 });
 

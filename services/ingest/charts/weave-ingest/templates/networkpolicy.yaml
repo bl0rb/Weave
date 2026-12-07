@@ -1,0 +1,98 @@
+{{/*
+Ingress isolation for every pod of this release (always rendered; needs a CNI
+that enforces NetworkPolicy). Policies are additive: the first one denies all
+ingress to the release's pods, the others open exactly what the call graph
+needs:
+- frontend and backend are the public components (ingress controller, other
+  namespaces): only their http port is open, from any source. The frontend
+  never calls the backend server-side -- browsers talk to the backend
+  directly via frontend.apiUrl.
+- the bundled redis accepts connections only from backend and worker pods of
+  this release.
+- the migration job and the worker need no ingress at all.
+Egress stays open: backend/worker reach PostgreSQL, the IdP, LLM/VL
+endpoints, webhook targets and model downloads.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weave-ingest.fullname" . }}-default-deny-ingress
+  labels:
+    {{- include "weave-ingest.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave-ingest.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+{{- if .Values.frontend.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weave-ingest.fullname" . }}-frontend
+  labels:
+    {{- include "weave-ingest.labels" . | nindent 4 }}
+    app.kubernetes.io/component: frontend
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave-ingest.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: frontend
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+{{- end }}
+{{- if .Values.backend.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weave-ingest.fullname" . }}-backend
+  labels:
+    {{- include "weave-ingest.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave-ingest.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: backend
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: http
+          protocol: TCP
+{{- end }}
+{{- if .Values.redis.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weave-ingest.fullname" . }}-redis
+  labels:
+    {{- include "weave-ingest.labels" . | nindent 4 }}
+    app.kubernetes.io/component: redis
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave-ingest.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: redis
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "weave-ingest.selectorLabels" . | nindent 14 }}
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: In
+                values: ["backend", "worker"]
+      ports:
+        - port: redis
+          protocol: TCP
+{{- end }}

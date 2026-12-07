@@ -125,6 +125,14 @@ def test_webhook_connections_and_send_flow() -> None:
     )
     assert resp.status_code == 422
 
+    # Invalid port -> 422, not an unhandled ValueError.
+    resp = authed.post(
+        '/api/v1/webhooks/connections',
+        json={'name': 'Bad', 'url': 'https://example.com:99999/hook', 'events': ['job.finished']},
+    )
+    assert resp.status_code == 422
+    assert resp.json()['detail'] == 'url has an invalid port'
+
     # Cross-user 404: connections are strictly owner-private, with no
     # GET-by-id endpoint exists in the contract, only list/patch/delete/test,
     # so PATCH is what exercises _get_owned_connection here).
@@ -330,3 +338,30 @@ def test_webhook_kill_switch() -> None:
         assert resp.status_code == 404
     finally:
         settings.webhooks_enabled = original
+
+
+def test_webhook_connection_test_answers_429_when_probe_slots_are_busy() -> None:
+    # The outbound test call runs on a request thread, so it
+    # shares the import probes' bounded slots and never queues for one.
+    from app.api import import_routes
+
+    create_test_user(username='wh_probe_busy', email='wh_probe_busy@example.com')
+    authed = login_as('wh_probe_busy')
+    resp = authed.post(
+        '/api/v1/webhooks/connections',
+        json={'name': 'Busy', 'url': 'https://hooks.example.com/busy', 'events': ['job.finished']},
+    )
+    assert resp.status_code == 201, resp.text
+    connection_id = resp.json()['id']
+
+    taken = 0
+    while import_routes._probe_semaphore.acquire(blocking=False):
+        taken += 1
+    try:
+        with patch('app.api.webhook_routes.send_webhook_request') as mock_send:
+            resp = authed.post(f'/api/v1/webhooks/connections/{connection_id}/test')
+    finally:
+        for _ in range(taken):
+            import_routes._probe_semaphore.release()
+    assert resp.status_code == 429, resp.text
+    mock_send.assert_not_called()

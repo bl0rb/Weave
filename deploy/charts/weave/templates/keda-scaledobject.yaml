@@ -27,7 +27,10 @@ anzulegen. Mit `helm template` ohne Cluster: --api-versions
 keda.sh/v1alpha1/ScaledObject mitgeben.
 
 Passwoerter kommen ueber TriggerAuthentication aus demselben Secret wie
-bei allen Diensten; im Manifest steht keins.
+bei allen Diensten; im Manifest steht keins. Der Postgres-Trigger meldet
+sich als weave_keda_ro an: Passwort KEDA_DB_PASSWORD, Recht nur
+SELECT auf jobs.status (db-bootstrap-Job, Weave-Ingest-Migration 0070) --
+nicht mehr als die Rolle, der jede Ingest-Tabelle gehoert.
 ===========================================================================
 */}}
 {{- $auto := .Values.autoscaling.ingestWorker }}
@@ -37,7 +40,7 @@ bei allen Diensten; im Manifest steht keins.
 {{- fail "autoscaling.ingestWorker.engine=keda, aber die API keda.sh/v1alpha1 fehlt im Cluster. KEDA zuerst installieren (Helm-Chart kedacore/keda) oder engine auf hpa lassen." }}
 {{- end }}
 {{- if gt (int $auto.minReplicas) (int $auto.maxReplicas) }}
-{{- fail (printf "autoscaling.ingestWorker: minReplicas (%v) ist groesser als maxReplicas (%v)." $auto.minReplicas $auto.maxReplicas) }}
+{{- fail "autoscaling.ingestWorker: minReplicas ist groesser als maxReplicas." }}
 {{- end }}
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" "ingest-worker") }}
 {{- $secret := include "weave.secretName" . }}
@@ -63,7 +66,7 @@ spec:
   secretTargetRef:
     - parameter: password
       name: {{ $secret | quote }}
-      key: POSTGRES_PASSWORD
+      key: KEDA_DB_PASSWORD
 ---
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
@@ -100,9 +103,11 @@ spec:
       metadata:
         host: {{ include "weave.postgresHost" . | quote }}
         port: {{ include "weave.postgresPort" . | quote }}
-        userName: {{ include "weave.postgresUser" . | quote }}
+        userName: weave_keda_ro
         dbName: {{ include "weave.postgresIngestDatabase" . | quote }}
-        sslmode: {{ $auto.keda.postgresSslMode | quote }}
+        {{- /* Dasselbe sslmode wie die Dienste: im Modus
+               external postgresql.external.sslMode, im Cluster disable. */}}
+        sslmode: {{ include "weave.postgresSslMode" . | default "disable" | quote }}
         query: "SELECT count(*) FROM jobs WHERE status = 'RUNNING'"
         targetQueryValue: {{ $auto.keda.jobsPerReplica | quote }}
       authenticationRef:

@@ -96,12 +96,15 @@ def backfill_import_syncs(conn: sa.Connection) -> int:
         if run.source_id not in sources:
             continue
         collection_id = _options(run.options).get('collection_id') or None
-        if collection_id is not None and collection_id not in collections:
-            continue  # space deleted: nothing left to sync into
         key = (run.source_id, run.scope_type, run.scope_value, collection_id)
-        groups.setdefault(key, []).append(run)
+        # Before the deleted-space skip: if the old scheduler's template run
+        # went into a deleted space it never succeeded, and no surviving
+        # group may inherit its schedule.
         if str(run.status).lower() == 'finished':
             newest_finished[run.source_id] = key  # ascending order: the last one wins
+        if collection_id is not None and collection_id not in collections:
+            continue  # space deleted: nothing left to sync into
+        groups.setdefault(key, []).append(run)
 
     now = datetime.now(timezone.utc)
     created = 0

@@ -79,8 +79,10 @@ def exchange_code_for_tokens(token_endpoint: str, **form_params: str) -> dict:
     grant) and return the parsed JSON response. Never logs `form_params` --
     it carries the client secret and the authorization code."""
     try:
+        # No redirects (like the discovery fetch): the body carries the client
+        # secret and the authorization code.
         with _client() as client:
-            response = client.post(token_endpoint, data=form_params)
+            response = client.post(token_endpoint, data=form_params, follow_redirects=False)
     except httpx.RequestError as exc:
         raise OIDCError(f'token exchange failed: {exc}') from exc
     if response.status_code != 200:
@@ -137,5 +139,12 @@ def validate_id_token(
 
     if claims.get('nonce') != nonce:
         raise OIDCError('ID token nonce mismatch')
+
+    # Authorized party (OIDC Core 3.1.3.7): with several
+    # audiences the token must name us in `azp`; a present `azp` must be us.
+    aud = claims.get('aud')
+    azp = claims.get('azp')
+    if (isinstance(aud, list) and len(aud) > 1 and azp is None) or (azp is not None and azp != audience):
+        raise OIDCError('ID token authorized party mismatch')
 
     return claims

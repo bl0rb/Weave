@@ -150,12 +150,12 @@ function NewImportPageInner() {
           ),
           listWebhookConnections().catch(() => ({ items: [] as WebhookConnection[] })),
           prefillFromRunId
-            ? apiJson<ImportRunDetailWithPrefill>(`/api/v1/import/runs/${prefillFromRunId}`, { cache: 'no-store' }).catch(
+            ? apiJson<ImportRunDetailWithPrefill>(`/api/v1/import/runs/${encodeURIComponent(prefillFromRunId)}`, { cache: 'no-store' }).catch(
                 () => null,
               )
             : Promise.resolve(null),
           editSyncId
-            ? apiJson<ImportSync>(`/api/v1/import/syncs/${editSyncId}`, { cache: 'no-store' }).catch(() => null)
+            ? apiJson<ImportSync>(`/api/v1/import/syncs/${encodeURIComponent(editSyncId)}`, { cache: 'no-store' }).catch(() => null)
             : Promise.resolve(null),
         ]);
         // A run that belongs to a configuration is edited as that configuration.

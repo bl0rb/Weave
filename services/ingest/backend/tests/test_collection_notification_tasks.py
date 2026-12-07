@@ -19,7 +19,7 @@ def test_notification_uses_internal_endpoint_and_never_sends_acl(monkeypatch) ->
         captured.update(url=url, payload=payload, secret=secret, allowed_hosts=allowed_hosts)
         return 204, None
 
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', send)
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', send)
     publication_tasks.notify_collection_registry_changed.run('legal-guides')
 
     assert captured['url'] == 'https://knowledge.example/api/v1/events/ingest'
@@ -33,7 +33,7 @@ def test_notification_uses_internal_endpoint_and_never_sends_acl(monkeypatch) ->
 def test_retryable_notification_failure_reenqueues_with_backoff(monkeypatch) -> None:
     _configure(monkeypatch)
     calls = []
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', lambda *args: (503, 'temporary'))
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args: (503, 'temporary'))
     monkeypatch.setattr(
         publication_tasks.celery_app,
         'send_task',
@@ -54,7 +54,7 @@ def test_unconfigured_notification_stops_without_network(monkeypatch) -> None:
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', '')
     monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', '')
     sent = []
-    monkeypatch.setattr(publication_tasks, 'send_webhook_request', lambda *args: sent.append(args))
+    monkeypatch.setattr(publication_tasks, 'send_knowledge_event', lambda *args: sent.append(args))
 
     publication_tasks.notify_collection_registry_changed.run('legal-guides')
 

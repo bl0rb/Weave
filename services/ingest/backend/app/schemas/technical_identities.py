@@ -8,20 +8,22 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from app.schemas.jobs import MAX_LIST_ITEMS
+
 
 class TechnicalIdentityCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
     # Collection slugs to grant. Omitted/empty = no knowledge access at all
     # (Step 5: new integrations get NO access until collections are granted).
-    allowed_collections: list[str] = Field(default_factory=list)
+    allowed_collections: list[str] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class TechnicalIdentityUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
-    description: str | None = None
-    allowed_collections: list[str] | None = None
+    description: str | None = Field(default=None, max_length=2000)
+    allowed_collections: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     enabled: bool | None = None
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
     # Explicit flag so "clear the expiry" (None) is distinguishable from

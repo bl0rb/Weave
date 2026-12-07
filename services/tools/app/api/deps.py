@@ -40,7 +40,10 @@ def require_tools_service_token(x_tools_service_token: str | None = Header(defau
         logger.error('TOOLS_API_TOKEN is not configured; refusing all REST tool calls')
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service token not configured')
 
-    if not x_tools_service_token or not hmac.compare_digest(x_tools_service_token, settings.tools_api_token):
+    # Bytes: compare_digest on str raises TypeError for non-ASCII.
+    if not x_tools_service_token or not hmac.compare_digest(
+        x_tools_service_token.encode(), settings.tools_api_token.encode()
+    ):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
 
 

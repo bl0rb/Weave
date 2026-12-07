@@ -31,7 +31,7 @@ def test_non_ascii_handoff_secret_is_a_401_not_a_500(header_value: bytes) -> Non
 
     resp = client.post(
         '/api/v1/auth/handoff/exchange',
-        json={'code': 'whatever'},
+        json={'code': 'whatever', 'state': 's'},
         headers={'X-Weave-Handoff-Secret': header_value},
     )
 
@@ -44,10 +44,30 @@ def test_correct_ascii_secret_still_passes_the_secret_check() -> None:
 
     resp = client.post(
         '/api/v1/auth/handoff/exchange',
-        json={'code': 'no-such-code'},
+        json={'code': 'no-such-code', 'state': 's'},
         headers={'X-Weave-Handoff-Secret': HANDOFF_SECRET},
     )
 
     # Past the secret check, rejected on the (unknown) code instead.
     assert resp.status_code == 401
     assert resp.json()['detail'] == 'Invalid or expired handoff code'
+
+
+# deps.require_service_caller, the guard of the internal
+# chat-provider, managed-bots and retrieval-provider routes, compares bytes
+# as well; a non-ASCII bearer is a 401 there too, never a 500.
+@pytest.mark.parametrize('url', [
+    '/api/v1/internal/chat-provider/endpoints',
+    '/api/v1/internal/bots',
+    '/api/v1/internal/retrieval-provider',
+])
+@pytest.mark.parametrize('token', ['geheim-ä'.encode('utf-8'), b'\xff\xfe', 'säcret'.encode('latin-1')])
+def test_non_ascii_service_bearer_is_a_401_not_a_500(monkeypatch, url: str, token: bytes) -> None:
+    for name in ('chat_config_service_token', 'knowledge_ingest_api_token', 'retrieval_ingest_token'):
+        monkeypatch.setattr(settings, name, 'service-secret')
+    client = TestClient(app)
+
+    resp = client.get(url, headers={'Authorization': b'Bearer ' + token})
+
+    assert resp.status_code == 401
+    assert resp.json()['detail'] == 'invalid service token'

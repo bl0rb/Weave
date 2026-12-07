@@ -34,28 +34,29 @@ worth reporting. Name the configuration.
 
 ## Supported versions
 
-The repository carries a single branch, `main`, with tags up to `v0.5.6`.
-There are no release branches and no backports. Fixes land on `main`; report
-against `main` or against the commit you tested.
+The repository carries a single branch, `main`. Supported are the current
+`main` and the most recent release tag. There are no release branches and no
+backports. Fixes land on `main`; report against `main` or against the commit
+you tested.
 
 ## Scope
 
 In scope: the nine services under `services/`, the cross-service contracts in
-`contracts/`, the Compose stack and database initialization in `deploy/`, and
-the configuration renderer `scripts/weave_config.py`.
+`contracts/`, the Compose stack and database initialization in `deploy/`, the
+Helm charts `deploy/charts/weave` and `services/ingest/charts/weave-ingest`,
+and the configuration renderer `scripts/weave_config.py`.
 
 Out of scope:
 
-- **The development defaults shipped in the `.env.example` files.** Some name
-  themselves in the value —
-  `SECRET_KEY=dev-only-insecure-secret-key-do-not-use-in-production`
-  (`services/knowledge/.env.example`; weave-api ships an empty `SECRET_KEY`
-  and refuses to start with that default) — and the
-  rest are marked by the comment above them: the SQLite `DATABASE_URL`
-  fallbacks and the `fake` embedding and LLM providers. A deployment that
-  keeps any of them is misconfigured rather than vulnerable. Values written as
-  an instruction rather than a default (`generate-me-with-openssl-rand-hex-32`)
-  are placeholders that cannot start a service at all.
+- **The development defaults shipped in the `.env.example` files.** They are
+  marked by the comment above them: the SQLite `DATABASE_URL` fallbacks and the
+  `fake` embedding and LLM providers. A deployment that keeps any of them is
+  misconfigured rather than vulnerable. Two services refuse to start with an
+  unusable `SECRET_KEY`: weave-api ships it empty and rejects an empty, short
+  or built-in default key, and Ingest rejects the placeholder
+  `SECRET_KEY=generate-me-with-openssl-rand-hex-32` from
+  `services/ingest/.env.example`. Other example values are not rejected at
+  start; replacing them is the operator's job.
 - **Anything that presupposes access to `deploy/.env`** or to the environment
   variables it is rendered from. That file is generated, is ignored by Git, and
   holds every service token in the stack; the README's "Internal calls and how
@@ -66,12 +67,14 @@ Out of scope:
   authentication check on one of those ports is in scope; the port listening is
   not.
 - **Dependency advisories already covered by CI.**
-  `.github/workflows/pr-ci.yml` runs `npm audit --audit-level=high` against
-  `services/ingest/frontend` and `pip-audit --strict` against
-  `services/ingest/backend/requirements.txt`. Those two audits are the only
-  ones in the workflow; the other services' dependencies are not audited
-  there, and a finding in them is in scope. A demonstrated exploit path
-  through a dependency remains in scope either way.
+  `.github/workflows/pr-ci.yml` runs three audits:
+  `npm audit --omit=dev --audit-level=high` against `services/ingest/frontend`
+  and against `services/chat` (runtime dependencies only, threshold `high`),
+  and `pip-audit --strict` against `services/ingest/backend/requirements.txt`.
+  Those three are the only ones in the workflow; the two frontends'
+  development dependencies and the other services' dependencies are not
+  audited there, and a finding in them is in scope. A demonstrated exploit
+  path through a dependency remains in scope either way.
 
 ## Security model
 

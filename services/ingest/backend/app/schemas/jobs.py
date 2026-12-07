@@ -5,6 +5,13 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.models.models import CollectionRole, CollectionVisibility, JobStatus
 
+# Every save stores a full markdown version and runs the quality gate over
+# it within the request: bounded so one request cannot store or scan an
+# arbitrarily large document. Shared with PortalEditRequest.
+MAX_MARKDOWN_CHARS = 2_000_000
+# Grant, team and collection lists in request bodies.
+MAX_LIST_ITEMS = 1_000
+
 
 class UploadResponse(BaseModel):
     job_id: str
@@ -45,7 +52,7 @@ class CollectionCreateRequest(BaseModel):
     visibility: CollectionVisibility | None = None
     responsible_team_id: str | None = None
     # Additional grants; the creator always becomes an owner.
-    grants: list[CollectionGrantInput] = Field(default_factory=list)
+    grants: list[CollectionGrantInput] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
     email: str = ''
     department: str = ''
     folder: str = ''
@@ -77,7 +84,7 @@ class CollectionUpdateRequest(BaseModel):
     description: str | None = None
     visibility: CollectionVisibility | None = None
     responsible_team_id: str | None = None
-    grants: list[CollectionGrantInput] | None = None
+    grants: list[CollectionGrantInput] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     review_interval_days: int | None = Field(default=None, ge=1, le=3650)
     memory_cards_enabled: bool | None = None
     chat_only: bool | None = None
@@ -211,7 +218,7 @@ class CollectionStartResponse(BaseModel):
 
 
 class JobSaveRequest(BaseModel):
-    markdown: str = Field(min_length=1)
+    markdown: str = Field(min_length=1, max_length=MAX_MARKDOWN_CHARS)
 
 
 class JobRestartRequest(BaseModel):
@@ -307,7 +314,6 @@ class PaddleStatusResponse(BaseModel):
     running_jobs: int = 0
     queue_total: int = 0
     running_workers: int = 0
-    worker_nodes: list[str] = Field(default_factory=list)
     containers: list[ContainerState] = Field(default_factory=list)
 
 

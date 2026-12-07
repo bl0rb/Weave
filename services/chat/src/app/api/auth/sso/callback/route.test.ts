@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from '@/app/api/auth/sso/callback/route';
-import { SESSION_COOKIE_NAME, SESSION_KIND_COOKIE_NAME } from '@/lib/session';
-import { SSO_CONVERSATION_COOKIE_NAME, SSO_PKCE_COOKIE_NAME } from '@/lib/sso-pkce';
+import { sessionCookieName, sessionKindCookieName } from '@/lib/session';
+import { ssoConversationCookieName, ssoPkceCookieName } from '@/lib/sso-pkce';
 
 const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 
@@ -10,14 +10,14 @@ const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 // tests without one live in sec_chatapp_pkce.test.ts.
 function callbackRequest(query = ''): NextRequest {
   return new NextRequest(`http://localhost/api/auth/sso/callback${query}`, {
-    headers: { cookie: `${SSO_PKCE_COOKIE_NAME}=${VERIFIER}` },
+    headers: { cookie: `${ssoPkceCookieName()}=${VERIFIER}` },
   });
 }
 
 /** The verifier cookie is cleared on every outcome; the session cookie only
  * on success. */
 function expectNoSessionCookie(res: Response): void {
-  expect(res.headers.get('set-cookie') ?? '').not.toContain(SESSION_COOKIE_NAME);
+  expect(res.headers.get('set-cookie') ?? '').not.toContain(sessionCookieName());
 }
 
 describe('GET /api/auth/sso/callback', () => {
@@ -63,8 +63,8 @@ describe('GET /api/auth/sso/callback', () => {
       expect(res.headers.get('location')).toBe('http://localhost:3000/');
 
       const setCookie = res.headers.get('set-cookie') ?? '';
-      expect(setCookie).toContain(`${SESSION_COOKIE_NAME}=${TOKEN}`);
-      expect(setCookie).toContain(`${SESSION_KIND_COOKIE_NAME}=session`);
+      expect(setCookie).toContain(`${sessionCookieName()}=${TOKEN}`);
+      expect(setCookie).toContain(`${sessionKindCookieName()}=session`);
       expect(setCookie).toMatch(/HttpOnly/i);
 
       // The token must not be observable anywhere else in what the browser
@@ -95,12 +95,12 @@ describe('GET /api/auth/sso/callback', () => {
 
     const res = await GET(
       new NextRequest('http://localhost/api/auth/sso/callback?code=some-code', {
-        headers: { cookie: `${SSO_PKCE_COOKIE_NAME}=${VERIFIER}; ${SSO_CONVERSATION_COOKIE_NAME}=${cookieValue}` },
+        headers: { cookie: `${ssoPkceCookieName()}=${VERIFIER}; ${ssoConversationCookieName()}=${cookieValue}` },
       }),
     );
 
     expect(res.headers.get('location')).toBe(location);
-    expect(res.headers.get('set-cookie') ?? '').toMatch(new RegExp(`${SSO_CONVERSATION_COOKIE_NAME}=;[^,]*Max-Age=0`, 'i'));
+    expect(res.headers.get('set-cookie') ?? '').toMatch(new RegExp(`${ssoConversationCookieName()}=;[^,]*Max-Age=0`, 'i'));
   });
 
   it('redirects to /login?error=invalid_code when Weave-API rejects the code (unknown/expired/already used)', async () => {
@@ -171,5 +171,13 @@ describe('GET /api/auth/sso/callback', () => {
     const res = await GET(callbackRequest('?code=the-one-time-code'));
 
     expect(res.headers.get('location')).toBe('https://chat.example.com/');
+    // The https origin alone decides the prefixed names and Secure
+    // (this request itself arrived over plain http).
+    const cookies = res.headers.getSetCookie();
+    expect(cookies).toHaveLength(3);
+    expect(cookies[0]).toMatch(/^__Host-weave_api_token=token; Path=\/; .*; Secure;/);
+    expect(cookies[1]).toMatch(/^__Host-weave_api_token_kind=session; Path=\/; .*; Secure;/);
+    expect(cookies[2]).toMatch(/^__Secure-weave_sso_pkce=; Path=\/api\/auth\/sso; Max-Age=0; Secure;/);
+    expect(cookies.join('\n')).not.toMatch(/Domain=/i);
   });
 });

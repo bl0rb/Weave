@@ -2,6 +2,7 @@ import uuid
 from datetime import datetime, timezone
 
 from app.models.models import Collection, Document, DocumentStatus
+from app.schemas.collections import CollectionSummary
 from tests.conftest import TestingSessionLocal, client
 
 
@@ -9,7 +10,7 @@ def _persist_document(**overrides) -> Document:
     db = TestingSessionLocal()
     try:
         defaults = dict(
-            source_job_id=str(uuid.uuid4()),
+            source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
             content_sha256='e' * 64,
             engine='paddleocr',
             frontmatter={'source': 'report.pdf'},
@@ -151,6 +152,13 @@ def test_list_collections_counts_documents_per_collection():
     finally:
         _cleanup_collections()
         _cleanup()
+
+
+def test_collection_summary_visibility_defaults_to_restricted():
+    """Fail-closed like the `collections.visibility` column (migration 0006):
+    a summary built without an explicit visibility never reads as public."""
+    summary = CollectionSummary(slug='s', name='S', synced_at=datetime.now(timezone.utc), document_count=0)
+    assert summary.visibility == 'restricted'
 
 
 def test_list_collections_empty_registry_returns_empty_list():

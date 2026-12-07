@@ -45,7 +45,6 @@ nichts zum Abfragen.
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" "knowledge-worker") }}
 {{/* Dieselbe Umbenennungstabelle wie beim Dienst, siehe Kopf von _helpers.tpl. */}}
 {{- $rename := dict
-      "WEAVE_KNOWLEDGE_SECRET_KEY" "SECRET_KEY"
       "WEAVE_KNOWLEDGE_INGEST_API_TOKEN" "WEAVE_INGEST_API_TOKEN"
       "WEAVE_KNOWLEDGE_WEBHOOK_SECRET" "WEAVE_INGEST_WEBHOOK_SECRET" }}
 apiVersion: apps/v1
@@ -81,6 +80,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -129,15 +130,18 @@ spec:
           env:
             {{- /* Reihenfolge wie ueberall: erst die Geheimnisse, dann die
                  Konfiguration -- DATABASE_URL und REDIS_URL enthalten
-                 $(POSTGRES_PASSWORD) bzw. $(REDIS_PASSWORD), und Kubernetes
+                 $(KNOWLEDGE_DB_PASSWORD) bzw. $(REDIS_PASSWORD), und Kubernetes
                  ersetzt die nur aus einem Eintrag weiter OBEN in derselben
                  Liste. */}}
-            {{- include "weave.secretEnv" (dict "ctx" $ "service" "knowledge" "rename" $rename) | nindent 12 }}
+            {{- /* Ohne KNOWLEDGE_ADMIN_TOKEN: den prueft nur die API
+                 auf den internen Admin-Routen, der Worker liest ihn nie. */}}
+            {{- include "weave.secretEnv" (dict "ctx" $ "service" "knowledge" "rename" $rename
+                  "except" (list "KNOWLEDGE_ADMIN_TOKEN")) | nindent 12 }}
             {{- $ov := dict
                   "DATABASE_URL" (include "weave.databaseUrl" (dict "ctx" $
                       "database" $.Values.postgresql.databases.knowledge
-                      "user" (include "weave.postgresUser" $)
-                      "passwordVar" "POSTGRES_PASSWORD"))
+                      "user" "weave_knowledge"
+                      "passwordVar" "KNOWLEDGE_DB_PASSWORD"))
                   "REDIS_URL" (include "weave.redisUrl" (dict "ctx" $ "db" 1))
                   "WEAVE_INGEST_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend"))
                   "CHAT_CONFIG_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend")) }}
@@ -200,4 +204,12 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with include "weave.postgresCaVolumeMount" $ }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "weave.postgresCaVolume" $ }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 {{- end }}

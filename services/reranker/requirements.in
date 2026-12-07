@@ -12,10 +12,10 @@
 # ONNX export (see app/services/model.py), loaded exactly like
 # services/embeddings loads its encoder -- same pins as that service.
 #
-fastapi==0.162.0
+fastapi==0.165.0
 uvicorn[standard]==0.54.0
-pydantic==2.14.2
-pydantic-settings==2.16.2
+pydantic==2.14.4
+pydantic-settings==2.16.3
 httpx==0.28.1
 pytest==9.2.0
 onnxruntime==1.31.1

@@ -298,10 +298,22 @@ def test_subagent_with_no_collections_is_fine_when_include_uncollected():
     assert bot.agent.subagents[0].include_uncollected is True
 
 
+def test_subagent_rejects_unknown_tool_names():
+    # The allow-list names only tools the runtime implements.
+    with pytest.raises(ValidationError, match='unknown subagent tool'):
+        BotConfig.model_validate(
+            {**_MINIMAL, 'agent': {'enabled': True, 'subagents': [{**_ONE_SUBAGENT, 'tools': ['send_mail']}]}}
+        )
+    bot = BotConfig.model_validate(
+        {**_MINIMAL, 'agent': {'enabled': True, 'subagents': [{**_ONE_SUBAGENT, 'tools': ['memory_lookup']}]}}
+    )
+    assert bot.agent.subagents[0].tools == ['memory_lookup']
+
+
 def test_subagent_defaults():
     bot = BotConfig.model_validate({**_MINIMAL, 'agent': {'enabled': True, 'subagents': [_ONE_SUBAGENT]}})
     subagent = bot.agent.subagents[0]
-    assert subagent.tools == ['search_knowledge']
+    assert subagent.tools == ['search_knowledge', 'memory_lookup']
     assert subagent.model is None
     assert subagent.include_uncollected is False
     assert subagent.limits.max_searches == 3
@@ -331,3 +343,14 @@ def test_subagent_rejects_unknown_fields():
             **_MINIMAL,
             'agent': {'enabled': True, 'subagents': [{**_ONE_SUBAGENT, 'typo_field': 'x'}]},
         })
+
+
+@pytest.mark.parametrize('timeout', [0, 14401])
+def test_n8n_timeout_outside_the_managed_bot_bounds_is_rejected(timeout):
+    # Same 1..14400 s as Weave-Ingest's managed-bot form.
+    from app.schemas.bot import N8nConfig
+
+    valid = {'webhook_url': 'https://n8n.example/webhook/x', 'timeout_seconds': 14400}
+    assert N8nConfig.model_validate(valid).timeout_seconds == 14400
+    with pytest.raises(ValidationError):
+        N8nConfig.model_validate({**valid, 'timeout_seconds': timeout})

@@ -17,6 +17,7 @@ of how empty, huge, or garbled the input is.
 
 from __future__ import annotations
 
+import bisect
 import re
 
 # --- IBAN --------------------------------------------------------------------
@@ -44,9 +45,63 @@ _IBAN_GENERIC_MAX_LENGTH = 34
 # just [A-Za-z0-9] -- so a garbled candidate like 'DE29@334550122257' is still
 # captured as ONE candidate to validate and report on, instead of the regex
 # silently splitting it into two harmless-looking halves at the '@'.
-_IBAN_CANDIDATE_RE = re.compile(
-    r'\b[A-Za-z]{2}\d{2}(?:[ \t]?[A-Za-z0-9@#$%^&*]{1,4}){2,9}\b'
-)
+#
+# Matched as `(?:[ \t]?char){2,36}` -- one character per step, so a failed
+# attempt backtracks at most 36 steps -- plus the chunk count checked in
+# `_iban_candidate_end`. The nested form `(?:[ \t]?char{1,4}){2,9}\b` it
+# replaces tried every way of cutting a run of chunk characters into chunks
+# before giving up, about 5 ms per 'DE12@@@@...' and seconds per kilobyte.
+_IBAN_CANDIDATE_RE = re.compile(r'\b[A-Za-z]{2}\d{2}(?:[ \t]?[A-Za-z0-9@#$%^&*]){2,36}\b')
+_IBAN_HEADER_LENGTH = 4
+_IBAN_CHUNK_SIZE = 4
+_IBAN_MAX_CHUNKS = 9
+_WORD_BOUNDARY_RE = re.compile(r'\b')
+_IBAN_SEPARATOR_RE = re.compile(r'[ \t]')
+
+
+def _iban_chunks(body: str) -> int:
+    """Fewest chunks of up to 4 characters `body` splits into; a space or
+    tab always starts a new chunk."""
+    return sum(-(-len(run) // _IBAN_CHUNK_SIZE) for run in _IBAN_SEPARATOR_RE.split(body))
+
+
+def _iban_candidate_end(text: str, match: re.Match) -> int | None:
+    """End of the candidate the nested pattern would match at `match.start()`:
+    the furthest end on a word boundary whose body still fits 2-9 chunks,
+    None when there is none. `match` already is the furthest boundary
+    within 36 chunk characters, so only a body over 9 chunks needs the walk."""
+    body_start = match.start() + _IBAN_HEADER_LENGTH
+    body = text[body_start:match.end()]
+    # Without a separator, 36 characters are at most 9 chunks.
+    if (' ' not in body and '\t' not in body) or _iban_chunks(body) <= _IBAN_MAX_CHUNKS:
+        return match.end()
+    best = None
+    chunks = run = characters = 0
+    for index in range(body_start, match.end()):
+        if text[index] in ' \t':
+            run = 0
+            continue
+        if run % _IBAN_CHUNK_SIZE == 0:
+            chunks += 1
+            if chunks > _IBAN_MAX_CHUNKS:
+                break
+        run += 1
+        characters += 1
+        if characters >= 2 and _WORD_BOUNDARY_RE.match(text, index + 1):
+            best = index + 1
+    return best
+
+
+def _iban_candidates(text: str):
+    """Same matches as `finditer` with the nested pattern above."""
+    position = 0
+    while match := _IBAN_CANDIDATE_RE.search(text, position):
+        end = _iban_candidate_end(text, match)
+        if end is None:
+            position = match.start() + 1
+            continue
+        yield text[match.start():end]
+        position = end
 
 
 def _iban_mod97_valid(compact: str) -> bool:
@@ -64,8 +119,7 @@ def _iban_mod97_valid(compact: str) -> bool:
 
 
 def _check_iban_candidates(text: str, issues: list[str], counts: dict[str, int]) -> None:
-    for match in _IBAN_CANDIDATE_RE.finditer(text):
-        raw = match.group(0)
+    for raw in _iban_candidates(text):
         counts['iban_total'] += 1
         compact = raw.replace(' ', '').replace('\t', '')
 
@@ -140,7 +194,7 @@ def _check_icd_candidates(text: str, issues: list[str], counts: dict[str, int]) 
 
     for match in _ICD_BARE_RE.finditer(text):
         span = match.span()
-        if any(start < span[1] and span[0] < end for start, end in consumed):
+        if _spans_overlap(span, consumed):
             continue
         counts['icd_total'] += 1
         counts['icd_invalid'] += 1
@@ -172,7 +226,11 @@ _DATE_TORN4_RE = re.compile(r'\b(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\s+(\d{1,2})\b'
 
 
 def _spans_overlap(span: tuple[int, int], consumed: list[tuple[int, int]]) -> bool:
-    return any(span[0] < end and start < span[1] for start, end in consumed)
+    """`consumed` holds disjoint spans sorted by start (`bisect.insort`), so
+    only the last one starting before `span` ends can overlap it. Scanning
+    the whole list per match was quadratic in the number of dates/codes."""
+    index = bisect.bisect_left(consumed, (span[1],))
+    return index > 0 and consumed[index - 1][1] > span[0]
 
 
 def _check_date_candidates(text: str, issues: list[str], counts: dict[str, int]) -> None:
@@ -186,7 +244,7 @@ def _check_date_candidates(text: str, issues: list[str], counts: dict[str, int])
         if stray > 31:
             continue
         span = match.span()
-        consumed.append(span)
+        bisect.insort(consumed, span)
         counts['date_total'] += 1
         counts['date_implausible'] += 1
         issues.append(f"Datumsfeld zerrissen, nicht eindeutig lesbar: '{match.group(0)}'")
@@ -198,7 +256,7 @@ def _check_date_candidates(text: str, issues: list[str], counts: dict[str, int])
         day, month = int(match.group(1)), int(match.group(2))
         if not (1 <= day <= 31 and 1 <= month <= 12):
             continue
-        consumed.append(span)
+        bisect.insort(consumed, span)
         counts['date_total'] += 1
         counts['date_implausible'] += 1
         issues.append(f"Datumsfeld zerrissen, nicht eindeutig lesbar: '{match.group(0)}'")
@@ -207,7 +265,7 @@ def _check_date_candidates(text: str, issues: list[str], counts: dict[str, int])
         span = match.span()
         if _spans_overlap(span, consumed):
             continue
-        consumed.append(span)
+        bisect.insort(consumed, span)
         counts['date_total'] += 1
         day_str, month_str, year_str = match.groups()
         day, month, year = int(day_str), int(month_str), int(year_str)
@@ -226,7 +284,7 @@ def _check_date_candidates(text: str, issues: list[str], counts: dict[str, int])
         span = match.span()
         if _spans_overlap(span, consumed):
             continue
-        consumed.append(span)
+        bisect.insort(consumed, span)
         counts['date_total'] += 1
         a, b = int(match.group(1)), int(match.group(2))
         plausible = (1 <= a <= 12 and 1 <= b <= 31) or (1 <= a <= 31 and 1 <= b <= 12)
@@ -300,8 +358,12 @@ def _check_orphan_labels(text: str, counts: dict[str, int]) -> None:
 # 'DD sep MM sep YYYY' date within a short distance -- ambiguous or already-
 # flagged-as-implausible dates are left alone rather than guessed at, in
 # keeping with the module's report-only, don't-interpret-garbage stance.
+#
+# `\s*(?::\s*)?` reads the same as `\s*:?\s*`, but only one way: the two
+# adjacent `\s*` could split a whitespace run in quadratically many ways,
+# about 2 s for a label followed by 20,000 spaces.
 _LABELLED_DATE_RE = re.compile(
-    r'(Buchungsdatum|Storno(?:datum|-Datum)?)\s*:?\s*(\d{1,2})[.\s](\d{1,2})[.\s](\d{4})',
+    r'(Buchungsdatum|Storno(?:datum|-Datum)?)\s*(?::\s*)?(\d{1,2})[.\s](\d{1,2})[.\s](\d{4})',
     re.IGNORECASE,
 )
 

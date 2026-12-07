@@ -36,7 +36,7 @@ AUTH = {'Authorization': f'Bearer {TOKEN}'}
 @pytest.fixture(autouse=True)
 def _setup(monkeypatch):
     security.rate_limiter.reset()
-    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', TOKEN)
+    monkeypatch.setattr(settings, 'api_ingest_token', TOKEN)
     yield
 
 
@@ -159,7 +159,10 @@ def test_signal_intake_requires_the_service_token(monkeypatch):
     admin = _user('qadmin', UserRole.ADMIN)
     session = login_as(admin.username)
     assert session.post('/api/v1/quality/signals', json={'signals': []}).status_code == 401
-    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', '')
+    # Weave-API's token only -- Knowledge's ingest token is refused here.
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-token')
+    assert _post(signal, headers={'Authorization': 'Bearer knowledge-token'}).status_code == 401
+    monkeypatch.setattr(settings, 'api_ingest_token', '')
     assert _post(signal, headers={'Authorization': 'Bearer '}).status_code == 503
     assert _tasks(space.id) == []
 

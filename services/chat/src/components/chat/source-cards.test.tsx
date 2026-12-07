@@ -42,19 +42,19 @@ describe('SourceCards', () => {
   });
 
   it('renders a deduplicated image strip proxied through the portal-artifacts route', () => {
-    const imageUrl = 'http://ingest.example/api/v1/portal/releases/rel-1/artifacts/diagram.png';
+    const imageUrl = 'http://ingest.example/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/diagram.png';
     const { container } = render(
       <SourceCards
         sources={[
           makeSource({ chunk_id: 1, images: [imageUrl] }),
-          makeSource({ chunk_id: 2, images: [imageUrl] }),
+          makeSource({ chunk_id: 2, images: [imageUrl, 'https://attacker.example/pixel.gif?d=x'] }),
         ]}
       />
     );
     expect(screen.getByText('Bilder aus den Quellen')).toBeTruthy();
     const images = container.querySelectorAll('img');
     expect(images).toHaveLength(1);
-    expect(images[0].getAttribute('src')).toBe('/api/portal-artifacts/rel-1/diagram.png');
+    expect(images[0].getAttribute('src')).toBe('/api/portal-artifacts/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/diagram.png');
   });
 
   it('links a wiki source to its exact page and names the uploader of an upload', () => {

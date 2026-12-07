@@ -108,11 +108,10 @@ Fehlermeldung.
 
 ## 4. Ersten Administrator anlegen
 
-Öffnen Sie das Portal und legen Sie über die Setup-Seite (`/setup`) das erste
-Konto an. Der erste Nutzer wird automatisch Administrator. Wer das lieber
-unbeaufsichtigt erledigt, setzt vor dem Rendern die Bootstrap-Variablen für
-Benutzername, E-Mail und Passwort; Ingest legt den ersten Administrator dann
-nach den Migrationen selbst an, sofern noch kein Benutzer existiert
+Setzen Sie vor dem Rendern `BOOTSTRAP_ADMIN_USERNAME`,
+`BOOTSTRAP_ADMIN_EMAIL` und das Passwort über `WEAVE_BOOTSTRAP_ADMIN_PASSWORD`.
+Nach den Migrationen legt Ingest dieses Konto als Administrator an, sofern
+noch kein Benutzer existiert
 ([betrieb.md, Abschnitt 3](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#3-erstinbetriebnahme)).
 Weitere Nutzer, Gruppen und Anmeldeverfahren verwaltet dieser Administrator
 anschließend unter **Administration → Konten & Zugriffe**; Weave-Ingest ist der

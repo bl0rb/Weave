@@ -73,3 +73,29 @@ def test_create_token_for_an_unknown_user_fails_without_creating_one(capsys):
     exit_code = run_create_token(username='does-not-exist', expires_days=None)
     assert exit_code == 1
     assert 'not found' in capsys.readouterr().err
+
+
+def test_disable_user_revokes_every_token_and_session_at_once(db_session, capsys):
+    """Offboarding: the account is disabled and its credentials are
+    gone -- no token or session of it authenticates any more."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.cli import run_disable_user
+    from app.models.models import Session as SessionModel
+    from tests.conftest import auth_headers, client
+
+    username = f'cli-off-{uuid.uuid4().hex[:8]}'
+    assert run_create_user(username=username, team=None) == 0
+    raw_token = _last_line_token(capsys.readouterr().out)
+    user = db_session.scalar(select(User).where(User.username == username))
+    db_session.add(SessionModel(user_id=user.id, token_hash=f'hash-{username}', expires_at=datetime.now(timezone.utc) + timedelta(hours=1)))
+    db_session.commit()
+
+    assert run_disable_user(username=username) == 0
+
+    db_session.expire_all()
+    assert db_session.get(User, user.id).disabled is True
+    assert db_session.scalar(select(ApiToken).where(ApiToken.user_id == user.id)) is None
+    assert db_session.scalar(select(SessionModel).where(SessionModel.user_id == user.id)) is None
+    assert client.get('/v1/conversations', headers=auth_headers(raw_token)).status_code == 401
+    assert run_disable_user(username=f'{username}-missing') == 1

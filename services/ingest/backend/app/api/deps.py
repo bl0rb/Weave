@@ -21,13 +21,32 @@ from app.models.models import User, UserRole
 from app.services.collection_access import has_explicit_grant, mark_api_token_request
 from app.services.security import hash_session_token
 
-SESSION_COOKIE_NAME = 'weave_ingest_session'
 
-# Sliding 7d expiry, touched at most once/hour (no DB write on every single
-# request); absolute cap of 30d from session creation regardless of activity.
+def https_deployment() -> bool:
+    """Whether this deployment is served over https, decided ONLY by
+    configuration (PUBLIC_API_URL), never per request."""
+    return settings.public_api_url.lower().startswith('https://')
+
+
+def session_cookie_name() -> str:
+    """The session cookie's name. An https deployment uses the `__Host-`
+    prefix, so the browser only accepts it Secure, for Path=/ and without
+    Domain -- a sibling subdomain or a plain-http response cannot plant or
+    shadow it. Unprefixed only for plain-HTTP dev."""
+    return '__Host-weave_ingest_session' if https_deployment() else 'weave_ingest_session'
+
+
+# A session lives a fixed 12 hours from the
+# login that created it, whatever the activity -- then the person signs in
+# again, and for an OIDC account the identity provider decides afresh.
+# last_seen_at is touched at most once an hour (no DB write per request).
 SESSION_TOUCH_THRESHOLD = timedelta(hours=1)
-SESSION_SLIDING_WINDOW = timedelta(days=7)
-SESSION_ABSOLUTE_CAP = timedelta(days=30)
+SESSION_LIFETIME = timedelta(hours=12)
+# An OIDC account's credentials (session, personal API token, the chat's
+# identity refresh) are only honoured within this window after its last
+# successful login at the identity provider (`User.oidc_validated_at`): a
+# person locked or removed there loses every access within it.
+IDENTITY_REVALIDATION_WINDOW = SESSION_LIFETIME
 
 # Bearer API tokens touch last_used_at at most this often, to bound write
 # volume for a token used on every request of a hot script/integration.
@@ -56,6 +75,22 @@ def _aware_utc(value: datetime) -> datetime:
 aware_utc = _aware_utc
 
 
+def identity_is_current(user: User, now: datetime | None = None) -> bool:
+    """Whether `user` may act at all right now: active, and -- for an
+    account linked to an identity provider -- confirmed by that provider
+    within IDENTITY_REVALIDATION_WINDOW. Never-validated OIDC accounts
+    (NULL, e.g. right after the upgrade) are not current until their next
+    OIDC login."""
+    if not user.is_active:
+        return False
+    if user.oidc_subject is None:
+        return True
+    if user.oidc_validated_at is None:
+        return False
+    now = now or datetime.now(timezone.utc)
+    return now - _aware_utc(user.oidc_validated_at) <= IDENTITY_REVALIDATION_WINDOW
+
+
 def _authenticate_api_token(db: Session, raw_token: str) -> User:
     """sha256 lookup against api_tokens, the bearer counterpart of the
     cookie session lookup below. Raises the exact same 401 'Not
@@ -72,7 +107,7 @@ def _authenticate_api_token(db: Session, raw_token: str) -> User:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
     user = db.get(User, api_token.user_id)
-    if user is None or not user.is_active:
+    if user is None or not identity_is_current(user, now):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
     if api_token.last_used_at is None or now - _aware_utc(api_token.last_used_at) > API_TOKEN_TOUCH_THRESHOLD:
@@ -102,7 +137,7 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     if scheme.lower() == 'bearer' and bearer_token.strip():
         return _authenticate_api_token(db, bearer_token.strip())
 
-    token = request.cookies.get(SESSION_COOKIE_NAME)
+    token = request.cookies.get(session_cookie_name())
     if not token:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
@@ -112,21 +147,22 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
     now = datetime.now(timezone.utc)
-    if _aware_utc(session.expires_at) <= now:
+    # The lifetime is checked against created_at too, so a session issued
+    # under the former 7/30-day rule ends with the upgrade (hard cut).
+    if _aware_utc(session.expires_at) <= now or _aware_utc(session.created_at) + SESSION_LIFETIME <= now:
         # Lazy delete: this row is expired and can never become valid again.
         db.delete(session)
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Session expired')
 
     user = db.get(User, session.user_id)
-    if user is None or not user.is_active:
+    if user is None or not identity_is_current(user, now):
         db.delete(session)
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
 
     if now - _aware_utc(session.last_seen_at) > SESSION_TOUCH_THRESHOLD:
         session.last_seen_at = now
-        session.expires_at = min(now + SESSION_SLIDING_WINDOW, _aware_utc(session.created_at) + SESSION_ABSOLUTE_CAP)
         db.commit()
 
     return user
@@ -138,49 +174,81 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
 NO_KNOWLEDGE_ACCESS_DETAIL = 'No knowledge space access'
 
 
-def require_knowledge_access(
-    request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
-) -> User:
-    """`get_current_user` plus the portal access gate: a browser session of
-    a non-admin who holds no explicit grant on any knowledge space
-    (`has_explicit_grant`; a public space alone is not enough) gets 403 on
-    every portal router. Personal API tokens (`Authorization: Bearer pd_...`)
-    are deliberately left as they are -- the gate is about the portal UI;
-    Weave-API applies the same rule to chat sessions and chat API keys.
-    /auth/* stays on plain `get_current_user`, so such a user can still see
-    who they are (and that they have no access) and log out."""
-    scheme, _, token = (request.headers.get('authorization') or '').partition(' ')
-    if scheme.lower() == 'bearer' and token.strip():
-        return user
+def require_knowledge_access(user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> User:
+    """`get_current_user` plus the portal access gate: a non-admin who holds
+    no explicit grant on any knowledge space (`has_explicit_grant`; a public
+    space alone is not enough) gets 403 on every portal router -- with a
+    browser session and with a personal API token alike (no bearer
+    exception). Weave-API applies the same rule to chat sessions
+    and chat API keys. /auth/* stays on plain `get_current_user`, so such a
+    user can still see who they are (and that they have no access) and log
+    out."""
     if not has_explicit_grant(db, user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_KNOWLEDGE_ACCESS_DETAIL)
     return user
 
 
-def get_knowledge_reader(request: Request, db: Session = Depends(get_db)) -> User | None:
-    scheme, _, token = (request.headers.get('authorization') or '').partition(' ')
-    expected = settings.knowledge_ingest_api_token
-    if expected and scheme.lower() == 'bearer' and hmac.compare_digest(token.strip().encode(), expected.encode()):
-        return None
-    return get_current_user(request, db)
+# Service-to-service bearer tokens: one static
+# token per calling service, each accepted only on the routes that caller
+# needs (contracts/technical-identities.md, "Dienst-Token-Matrix"). Caller ->
+# the setting holding its token here.
+_SERVICE_TOKENS = {
+    'runtime': 'chat_config_service_token',  # CHAT_CONFIG_SERVICE_TOKEN
+    'knowledge': 'knowledge_ingest_api_token',  # KNOWLEDGE_INGEST_API_TOKEN
+    'api': 'api_ingest_token',  # API_INGEST_TOKEN
+    'retrieval': 'retrieval_ingest_token',  # RETRIEVAL_INGEST_TOKEN
+}
 
 
-def require_service_token(request: Request) -> None:
-    """Service-to-service only: the same bearer credential
-    `get_knowledge_reader` accepts (settings.knowledge_ingest_api_token),
-    but WITHOUT its fallback to a user session or API token -- for
-    endpoints only Weave services may call (POST /api/v1/quality/signals,
-    app/api/review_tasks.py). Fail closed like
-    technical_identities.py's `_require_tools_introspection_token`: 503
-    when the token is unset (never an empty-string match), 401 for any
-    other credential, compared in constant time."""
-    expected = settings.knowledge_ingest_api_token
-    if not expected:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured')
+def _bearer(request: Request) -> str:
     scheme, _, token = (request.headers.get('authorization') or '').partition(' ')
-    token = token.strip()
-    if scheme.lower() != 'bearer' or not token or not hmac.compare_digest(token.encode(), expected.encode()):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
+    return token.strip() if scheme.lower() == 'bearer' else ''
+
+
+def _matches(token: str, expected: str) -> bool:
+    return bool(token and expected) and hmac.compare_digest(token.encode(), expected.encode())
+
+
+def require_service_caller(*callers: str):
+    """Service-to-service only: the bearer must be the token of one of
+    `callers`, never a user session or API token. Fail closed like
+    technical_identities.py's `_require_tools_introspection_token`: an
+    unset token never matches (no empty-string match), 503 while none of
+    these callers' tokens is set, 401 for any other credential, compared in
+    constant time. One caller's missing token never locks out another."""
+    names = tuple(_SERVICE_TOKENS[caller] for caller in callers)
+
+    def require(request: Request) -> None:
+        expected = [getattr(settings, name) for name in names]
+        if not any(expected):
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured')
+        token = _bearer(request)
+        matched = False
+        for value in expected:
+            matched |= _matches(token, value)
+        if not matched:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
+
+    return require
+
+
+def _service_or_user_reader(caller: str):
+    """The token of `caller` reads as the service (None); anything else
+    falls through to a user session or personal API token."""
+    name = _SERVICE_TOKENS[caller]
+
+    def reader(request: Request, db: Session = Depends(get_db)) -> User | None:
+        if _matches(_bearer(request), getattr(settings, name)):
+            return None
+        return get_current_user(request, db)
+
+    return reader
+
+
+# Weave-Knowledge: collection registry and release markdown download.
+get_knowledge_reader = _service_or_user_reader('knowledge')
+# Weave-API: released document images on a chat user's behalf.
+get_api_artifact_reader = _service_or_user_reader('api')
 
 
 def require_knowledge_registry_reader(user: User | None = Depends(get_knowledge_reader)) -> User | None:
@@ -192,6 +260,19 @@ def require_knowledge_registry_reader(user: User | None = Depends(get_knowledge_
 def require_admin(user: User = Depends(get_current_user)) -> User:
     if user.role != UserRole.ADMIN:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Admin privileges required')
+    return user
+
+
+def require_session_admin(request: Request, user: User = Depends(require_admin)) -> User:
+    """Identity and credential administration (users, passwords, teams,
+    identity providers, technical identities): an admin with a browser
+    session only. A personal API token -- which may not mint tokens itself
+    -- must not be able to do so indirectly, e.g. by resetting a password
+    or issuing a technical identity."""
+    if _bearer(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail='API tokens cannot administer identities; use a browser session'
+        )
     return user
 
 
@@ -234,5 +315,5 @@ def origin_guard(request: Request) -> None:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Origin not allowed')
         return
 
-    if request.cookies.get(SESSION_COOKIE_NAME):
+    if request.cookies.get(session_cookie_name()):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Origin not allowed')

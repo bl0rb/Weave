@@ -6,8 +6,9 @@ Ingest sendet nach ausdruecklicher Bestaetigung des Quelleigentuemers:
 {"event":"document.withdrawn","job_id":"00000000-0000-0000-0000-000000000001"}
 ```
 
-Transport: `POST /api/v1/events/ingest` bei Knowledge, mit demselben
-`X-Weave-Ingest-Signature: sha256=<HMAC-SHA256>` wie `document.released`.
+Transport: `POST /api/v1/events/ingest` bei Knowledge, mit derselben
+Signatur v2 (Kontext, Zeitstempel, Event-Id, Replay-Schutz) wie
+`document.released` (Abschnitt "Signatur und Idempotenz").
 Fehlende oder falsche Signaturen erteilen niemals Loeschrechte.
 
 Knowledge entfernt Document und zugehoerige Chunks transaktional und speichert

@@ -1902,6 +1902,7 @@ def _api_fast_skip(db, run: ImportRun, state: _RunState, options: dict, page_id:
 @celery_app.task(name=IMPORT_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
 def import_confluence(self, run_id: str, chunk_seq: int) -> None:
     db = SessionLocal()
+    claimed_seq: int | None = None
     try:
         now = datetime.now(timezone.utc)
         claimed_seq = _claim_chunk(db, run_id, chunk_seq, now)
@@ -2289,12 +2290,36 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
             _note_retryable_failure(db, run_id, exc)
             return
         logger.exception('import run %s failed: %s', run_id, exc)
+        # The terminal write is fenced like _commit_owned, so an
+        # execution that lost its lease (stale reclaim, API backstop) cannot
+        # fail a run another execution now owns.
+        if claimed_seq is not None:
+            lease_seq, live_statuses = claimed_seq, [ImportRunStatus.RUNNING]
+        else:
+            # Failure before/inside the claim: this execution holds no
+            # lease. Fail the run only while it still sits at the seq this
+            # delivery was sent to claim, i.e. nobody has claimed it since.
+            lease_seq, live_statuses = chunk_seq, [ImportRunStatus.PENDING, ImportRunStatus.RUNNING]
+        now = datetime.now(timezone.utc)
+        failed = db.execute(
+            update(ImportRun)
+            .where(ImportRun.id == run_id)
+            .where(ImportRun.chunk_seq == lease_seq)
+            .where(ImportRun.status.in_(live_statuses))
+            .values(
+                status=ImportRunStatus.FAILED,
+                error_message=_truncate(str(exc), _ERROR_MESSAGE_MAX_CHARS),
+                finished_at=now,
+                updated_at=now,
+            )
+        )
+        if not failed.rowcount:
+            db.rollback()
+            logger.warning('import run %s: not marked failed, this execution no longer owns the run', run_id)
+            return
         run = db.get(ImportRun, run_id)
-        if run is not None and run.status in (ImportRunStatus.PENDING, ImportRunStatus.RUNNING):
-            run.status = ImportRunStatus.FAILED
-            run.error_message = _truncate(str(exc), _ERROR_MESSAGE_MAX_CHARS)
-            run.finished_at = datetime.now(timezone.utc)
+        if run is not None:
             _record_refresh_outcome(db, run, error=str(exc))
-            db.commit()
+        db.commit()
     finally:
         db.close()

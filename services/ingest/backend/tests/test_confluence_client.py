@@ -46,7 +46,7 @@ class _FakeFetch:
         self.routes = routes
         self.calls = []
 
-    def __call__(self, url, *, method='GET', headers=None, body=None, timeout=5.0,
+    def __call__(self, url, *, method='GET', headers=None, body=None, timeout=5.0, total_timeout=300.0,
                  max_redirects=5, max_bytes=2 * 1024 * 1024, allowed_private_hosts=None):
         self.calls.append({
             'url': url,

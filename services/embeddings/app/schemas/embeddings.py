@@ -25,16 +25,22 @@ why a second field, not a second model name, carries the
 query-vs-passage distinction.
 """
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 InputType = Literal['query', 'passage']
 
+# Per text, single string or list item. The model only sees the first 512
+# tokens anyway (app/services/encoder.py), but tokenisation runs over the
+# full text first; real inputs are chunks of a few thousand chars or a
+# search query, so 64 000 chars only cuts off abuse.
+InputText = Annotated[str, Field(max_length=64_000)]
+
 
 class EmbeddingsRequest(BaseModel):
     model: str
-    input: str | list[str]
+    input: InputText | list[InputText]
     # Cohere-style optional field (see this service's README): absent or
     # explicit "passage" behave identically, so a stock OpenAI client that
     # has never heard of this field keeps working unchanged.

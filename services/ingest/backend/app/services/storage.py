@@ -102,7 +102,9 @@ def inspect_upload(file: UploadFile) -> InspectedUpload:
     """Validate an upload (extension, declared MIME type, size limit) and
     hash it in one streaming pass over the body Starlette has already
     spooled to the pod's temp directory -- the bytes are never all in
-    memory. Leaves the file rewound for object_store.put_file."""
+    memory. What Starlette spools is capped before that, at max_upload_bytes
+    + 1 MiB per request (app/main.py's BodySizeLimitMiddleware); this is the
+    exact per-file check. Leaves the file rewound for object_store.put_file."""
     suffix = _safe_suffix(file.filename or '')
     _validate_mime(file, suffix)
 

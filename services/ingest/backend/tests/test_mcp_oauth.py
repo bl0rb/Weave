@@ -72,7 +72,8 @@ def test_keycloak_resolves_db_identity_and_ignores_claimed_groups(oauth):
     assert result.status_code == 200
     assert result.json() == {
         'active': True, 'user_id': oauth['user'].id, 'subject': oauth['user'].id,
-        'username': oauth['user'].username, 'teams': [oauth['team'].name],
+        # Team ids, never names.
+        'username': oauth['user'].username, 'teams': [oauth['team'].id],
     }
 
 

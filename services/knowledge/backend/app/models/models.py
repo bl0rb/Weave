@@ -6,6 +6,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     JSON,
     Boolean,
+    CheckConstraint,
     DateTime,
     Enum,
     ForeignKey,
@@ -106,8 +107,9 @@ class Collection(Base):
     # need to duplicate that type here. Still never evaluated by this
     # service, only mirrored (see class docstring).
     visibility: Mapped[str] = mapped_column(String(20), default='restricted', nullable=False)
-    # Team slugs allowed to READ this collection when `visibility` is
-    # 'restricted' -- one of the two additive ACLs (alongside `read_users`)
+    # Weave-Ingest team ids (opaque strings -- never team names)
+    # allowed to READ this collection when `visibility` is 'restricted' --
+    # one of the two additive ACLs (alongside `read_users`)
     # Weave-Retrieval evaluates only in that case, never interpreted here
     # (this service only mirrors the value, it never itself gates on it).
     read_teams: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
@@ -150,6 +152,21 @@ class Document(Base):
     """
 
     __tablename__ = 'documents'
+    # Allow-list in the stored form: the Enum persists member names
+    # ('INDEXED'), see migration 0011_document_status_check.
+    __table_args__ = (
+        CheckConstraint(
+            'status IN ({})'.format(', '.join(f"'{member.name}'" for member in DocumentStatus)),
+            name='ck_documents_status',
+        ),
+        # At most one live (INDEXED) version per (knowledge space,
+        # lineage) -- the database backstop of app/workers/tasks.py's
+        # lineage rule. Migration 0012_document_lineage.
+        Index(
+            'uq_documents_live_lineage', 'lineage_id', text("coalesce(collection_slug, '')"), unique=True,
+            postgresql_where=text("status = 'INDEXED'"), sqlite_where=text("status = 'INDEXED'"),
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     source_job_id: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
@@ -160,6 +177,10 @@ class Document(Base):
     # docstring. NULL for an initial upload, same semantics as the event's
     # own `previous_job_id`.
     previous_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Weave-Ingest's lineage identity (`lineage_id` of document.released
+    # contract v2): the first version's job id, the same for every version of
+    # the document. Job ids here are stored in canonical lower-case form.
+    lineage_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     original_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # The event's markdown_url is retained for audit/display. Released
     # indexing builds its download target locally from release_id instead of
@@ -188,6 +209,7 @@ class Document(Base):
     # run -- NULL until then, which is
     # exactly what `status == 'pending'` means.
     markdown_body: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The Weave-Ingest team id stamped on the document, not a name.
     team: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     department: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     tags: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
@@ -239,7 +261,7 @@ class Document(Base):
     status: Mapped[DocumentStatus] = mapped_column(
         Enum(DocumentStatus, name='document_status', native_enum=False, validate_strings=True),
         default=DocumentStatus.PENDING,
-        server_default=DocumentStatus.PENDING.value,
+        server_default=DocumentStatus.PENDING.name,
         nullable=False,
         index=True,
     )
@@ -399,6 +421,20 @@ class KnowledgeCard(Base):
     generator: Mapped[str | None] = mapped_column(String(32), nullable=True)
     model: Mapped[str | None] = mapped_column(String(255), nullable=True)
     built_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class RegistrySyncState(Base):
+    """One row, id=1: the start time (database clock) of the registry sync
+    whose result the `collections` mirror currently holds. A sync applies
+    its result only when it started later than that (compare-and-set in
+    app/services/collection_sync.py), so an older, slower sync can never
+    overwrite a newer one -- a revoked grant stays revoked.
+    Internal to Weave-Knowledge; not part of the shared read model."""
+
+    __tablename__ = 'registry_sync_state'
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ReindexState(Base):

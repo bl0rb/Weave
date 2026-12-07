@@ -16,10 +16,12 @@ spec:
   {{- end }}
   rules:
     {{- range .Values.ingress.backend.hosts }}
+    {{- include "weave-ingest.requireBackendPaths" .paths }}
     - host: {{ .host | quote }}
       http:
         paths:
-          {{- range .paths }}
+          {{- /* No paths: only the public API paths. */}}
+          {{- range (.paths | default (include "weave-ingest.backendPublicPaths" $ | fromYamlArray)) }}
           - path: {{ .path }}
             pathType: {{ .pathType }}
             backend:

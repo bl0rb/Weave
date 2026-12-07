@@ -9,15 +9,19 @@ request-building, status handling and response parsing run, only the
 network is replaced.
 """
 
+import ipaddress
 import json
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
-from app.core.auth import SESSION_COOKIE_NAME
+from app.core import ratelimit
+from app.core.auth import session_cookie_name
 from app.core.config import settings
 from app.core.security import hash_exchange_code
+from app.main import app
 from app.models.models import Session as SessionModel
 from app.models.models import SessionExchangeCode, User
 from app.services import ingest_identity
@@ -128,14 +132,16 @@ def test_round_trip_provisions_the_user_and_hands_a_code_to_the_chat(configured,
     capture: dict = {}
     _mock_ingest(monkeypatch, capture=capture)
     start = _start_login()
+    state = _state_from(start)
 
-    resp = _callback('handoff-code-1', _state_from(start))
+    resp = _callback('handoff-code-1', state)
 
     assert resp.status_code == 302
-    # The redemption went out server-to-server, with the shared secret.
+    # The redemption went out server-to-server, with the shared secret and
+    # the login state Weave-Ingest bound the code to (ADR 0006).
     assert capture['url'] == f'{INGEST_API_URL}/api/v1/auth/handoff/exchange'
     assert capture['secret'] == HANDOFF_SECRET
-    assert capture['body'] == {'code': 'handoff-code-1'}
+    assert capture['body'] == {'code': 'handoff-code-1', 'state': state}
 
     # ...and the browser goes back to the chat with a one-time code for it.
     location = urlsplit(resp.headers['location'])
@@ -322,7 +328,7 @@ def test_a_return_to_outside_the_allowlist_falls_back_instead_of_leaking_a_code(
     assert resp.headers['location'] == '/'
     # The login itself succeeded (a session cookie for this gateway), but no
     # one-time code was ever minted for anybody to carry away.
-    assert SESSION_COOKIE_NAME in resp.cookies
+    assert session_cookie_name() in resp.cookies
     assert _db().query(SessionExchangeCode).count() == 0
 
 
@@ -375,3 +381,111 @@ def test_native_app_login_via_ingest_binds_the_code_to_pkce(configured, monkeypa
     assert client.post('/v1/auth/session/exchange', json={'code': code}).status_code == 400
     ok = client.post('/v1/auth/session/exchange', json={'code': code, 'code_verifier': verifier})
     assert ok.status_code == 200
+
+
+def test_browser_login_budget_is_per_trusted_client(configured, monkeypatch):
+    monkeypatch.setattr(settings, 'trusted_proxy_ips', [ipaddress.ip_interface('10.2.0.0/24')])
+    monkeypatch.setattr(settings, 'trusted_proxy_hops', 2)
+    monkeypatch.setattr(ratelimit, 'rate_limiter', ratelimit.DatabaseRateLimiter(limit=2, clock=lambda: 120))
+    browser = TestClient(app, client=('10.2.0.4', 1234), base_url='https://gateway.test')
+    headers = {'x-forwarded-for': '192.0.2.1, 10.2.0.3'}
+    start = browser.get('/v1/auth/ingest/login', headers=headers, follow_redirects=False)
+    assert start.status_code == 302
+    assert 'Secure' in start.headers['set-cookie']
+    assert browser.get('/v1/auth/ingest/callback', headers=headers).status_code == 400
+    throttled = browser.get('/v1/auth/ingest/callback', headers=headers,
+                            params={'code': 'test', 'state': _state_from(start)})
+    assert throttled.status_code == 429 and 'retry-after' in throttled.headers
+    headers['x-forwarded-for'] = '192.0.2.2, 10.2.0.3'
+    _mock_ingest(monkeypatch)
+    start = browser.get('/v1/auth/ingest/login', headers=headers, follow_redirects=False)
+    assert start.status_code == 302
+    assert browser.get('/v1/auth/ingest/callback', headers=headers, follow_redirects=False,
+                       params={'code': 'test', 'state': _state_from(start)}).status_code == 302
+
+
+def test_direct_client_cannot_select_a_new_login_bucket(configured, monkeypatch):
+    monkeypatch.setattr(ratelimit, 'rate_limiter', ratelimit.DatabaseRateLimiter(limit=1))
+    browser = TestClient(app, client=('192.0.2.1', 1234))
+    first = browser.get('/v1/auth/ingest/login', headers={'x-forwarded-proto': 'https'}, follow_redirects=False)
+    assert first.status_code == 302 and 'Secure' not in first.headers['set-cookie']
+    assert browser.get('/v1/auth/ingest/login', headers={'x-forwarded-for': '192.0.2.2'}).status_code == 429
+
+
+def test_valid_session_exchange_survives_spent_relay_budget(configured, monkeypatch):
+    monkeypatch.setattr(ratelimit, 'rate_limiter', ratelimit.DatabaseRateLimiter(limit=2))
+    _mock_ingest(monkeypatch)
+    callback = _callback('test', _state_from(_start_login()))
+    code = parse_qs(urlsplit(callback.headers['location']).query)['code'][0]
+    exchange = '/v1/auth/session/exchange'
+    assert [client.post(exchange, json={'code': 'unused'}).status_code for _ in range(3)] == [400, 400, 429]
+    assert client.post(exchange, json={'code': code}).status_code == 200
+    assert client.post(exchange, json={'code': code}).status_code == 429
+
+
+def test_non_ascii_login_state_is_a_client_error(configured):
+    _start_login()
+    assert _callback('unused', 'ä').status_code == 400
+
+
+@pytest.mark.parametrize('tls_source', ['proxy', 'public_url'])
+def test_gateway_sets_secure_cookies_behind_tls(configured, monkeypatch, tls_source):
+    browser = TestClient(app, client=('192.0.2.3', 1234))
+    headers = {}
+    if tls_source == 'proxy':
+        monkeypatch.setattr(settings, 'trusted_proxy_ips', [ipaddress.ip_interface('192.0.2.3')])
+        headers['x-forwarded-proto'] = 'https'
+    else:
+        monkeypatch.setattr(settings, 'weave_api_public_base_url', 'https://gateway.test')
+    response = browser.get('/v1/auth/ingest/login', headers=headers, follow_redirects=False)
+    assert response.status_code == 302 and 'Secure' in response.headers['set-cookie']
+
+
+def _set_cookies(response, name: str) -> list[str]:
+    return [c for c in response.headers.get_list('set-cookie') if c.startswith(f'{name}=')]
+
+
+def test_https_public_base_url_prefixes_every_cookie(configured, monkeypatch):
+    # Behind an https public base URL the browser itself refuses
+    # these cookies unless they are Secure (and, for `__Host-`, Path=/ and
+    # host-only) -- so a sibling subdomain cannot plant or shadow them.
+    monkeypatch.setattr(settings, 'weave_api_public_base_url', 'https://gateway.test')
+    _mock_ingest(monkeypatch)
+    browser = TestClient(app, base_url='https://testserver')
+
+    start = browser.get('/v1/auth/ingest/login', follow_redirects=False)
+    [state_cookie] = _set_cookies(start, '__Secure-weave_api_ingest_state')
+    assert '; secure' in state_cookie.lower() and 'path=/v1/auth/ingest' in state_cookie.lower()
+    assert not _set_cookies(start, 'weave_api_ingest_state')
+
+    resp = browser.get(
+        '/v1/auth/ingest/callback', params={'code': 'c', 'state': _state_from(start)}, follow_redirects=False
+    )
+    assert resp.status_code == 302
+    [cleared] = _set_cookies(resp, '__Secure-weave_api_ingest_state')
+    assert '; secure' in cleared.lower()
+    assert session_cookie_name() == '__Host-weave_api_session'
+    [session_cookie] = _set_cookies(resp, '__Host-weave_api_session')
+    lowered = session_cookie.lower()
+    assert '; secure' in lowered and '; path=/;' in f'{lowered};' and 'domain=' not in lowered
+    assert not _set_cookies(resp, 'weave_api_session')
+
+    # The reader uses the same name: the prefixed cookie authenticates.
+    assert browser.get('/v1/me').status_code == 200
+    logout = browser.post('/v1/auth/logout')
+    [deleted] = _set_cookies(logout, '__Host-weave_api_session')
+    assert '; secure' in deleted.lower() and '; path=/' in deleted.lower()
+
+
+def test_plain_http_public_base_url_keeps_unprefixed_cookie_names(configured, monkeypatch):
+    monkeypatch.setattr(settings, 'weave_api_public_base_url', 'http://gateway.test')
+    _mock_ingest(monkeypatch)
+
+    start = _start_login(return_to=None)
+    assert _set_cookies(start, 'weave_api_ingest_state')
+    resp = _callback('c', _state_from(start))
+
+    assert session_cookie_name() == 'weave_api_session'
+    assert _set_cookies(resp, 'weave_api_session')
+    assert not any(c.startswith('__') for c in resp.headers.get_list('set-cookie'))
+    assert client.get('/v1/me').status_code == 200

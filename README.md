@@ -19,14 +19,18 @@ before anything technical:
 
 | Decision | What it means in practice |
 |---|---|
-| **Nothing is indexed by accident** | A processed document is not a published one. Someone reviews it and releases it explicitly; only then does it become findable. Uploading a folder does not expose it. |
+| **Nothing is indexed by accident** | A processed document is not a published one. Someone reviews it and releases it explicitly; only then does it become findable. Uploading a folder does not expose it. The one opt-in exception: an import (Confluence, website, REST API) started with automatic release (`auto_release`, off by default) releases every finished document of that run and of its syncs without a review; only the portal's release checks (release rights, quality gate) still apply. |
 | **Permissions are part of the search, not a filter afterwards** | What a person may read is decided inside the database query. Someone outside a knowledge space gets no results — not a hidden result, and not an error that reveals one exists. |
 | **No sources, no answer** | When the search finds nothing, the bot says so. It does not produce a fluent, unsourced answer, which is the failure mode that makes such systems untrustworthy in the first place. |
 
 The platform runs on your own infrastructure. The language model is
 exchangeable and can be one you host yourself; out of the box the stack starts
-with placeholder models and reaches no external service at all, so it can be
-evaluated before any data or budget leaves the building.
+with placeholder models and sends no user data to any external service, so it
+can be evaluated before any data or budget leaves the building. The only
+downloads on a default start are container images and model weights: the
+self-hosted embedding and reranker services fetch theirs from `huggingface.co`
+on first start, the OCR worker its PaddleOCR weights (see
+[Outbound connections](#outbound-connections)).
 
 **What it is not:** Weave does not replace the people who know things, and it
 does not decide anything. It answers questions from documents that someone
@@ -308,7 +312,9 @@ If port 3000 is already in use, export `FRONTEND_PORT=3002` and
 `CORS_ORIGINS='["http://localhost:3002"]'` before rendering. `check` reports
 when only one of these values is set. The knowledge portal then opens at
 `http://localhost:3002`, and the chat interface at `http://localhost:3001`.
-The first local administrator is created through the portal setup page.
+For the first administrator, set `BOOTSTRAP_ADMIN_USERNAME`, `BOOTSTRAP_ADMIN_EMAIL`
+and `WEAVE_BOOTSTRAP_ADMIN_PASSWORD` before rendering. Ingest creates the account
+after migrations when the user table is empty.
 
 [docs/betrieb.md](docs/betrieb.md) documents all required and optional values,
 shared-secret relationships, silent misconfiguration risks, authentication,
@@ -316,16 +322,17 @@ real model services, and the end-to-end self-test.
 
 ## Network design
 
-All fourteen containers share **one flat bridge network** (`weave_netbridge`).
-There is no second network and no `internal: true` segment, so any container
-can reach any other on its container port. What separates the services is
-therefore **not the network but the bearer token each one demands** — every
-service token is checked fail-closed, and an unset token yields `503` rather
-than an open door.
+The application containers share **one bridge network** (`weave_netbridge`),
+so any of them can reach any other on its container port. PostgreSQL and Redis
+sit only on a second, `internal: true` network (`weave_data`) together with the
+services that own data. Between the application services, what
+separates them is therefore **not the network but the bearer token each one
+demands** — every service token is checked fail-closed, and an unset token
+yields `503` rather than an open door.
 
-![Weave network topology: browsers and n8n clients reach four services that are meant to be
-published, five internal-only services are published on the host as well, and only PostgreSQL
-and Redis have no host port.](docs/diagrams/network-topology.svg)
+![Weave network topology: browsers, n8n and MCP clients reach the five services published on
+the host; Knowledge, Retrieval, Runtime, Tools REST and the model services have no host port,
+and PostgreSQL and Redis sit on their own internal network.](docs/diagrams/network-topology.svg)
 
 *Source: [docs/diagrams/network-topology.html](docs/diagrams/network-topology.html)*
 
@@ -335,8 +342,8 @@ from the outside.
 
 ### What is published on the host
 
-The Compose stack publishes ten host ports. Only five of them are meant for
-anyone but the stack itself:
+The Compose stack (`deploy/docker-compose.weave.yml`) publishes five host
+ports, one per service that a client outside the stack needs:
 
 | Port | Service | Who needs it |
 |---|---|---|
@@ -344,47 +351,61 @@ anyone but the stack itself:
 | 8000 | Ingest API | **Users** — the portal UI does not proxy; the browser calls this directly, so both 3000 and 8000 must be reachable |
 | 3001 | Chat UI | Users |
 | 8004 | Weave-API gateway | Browsers during the login redirect, plus optional OpenAI-compatible clients |
-| 8005 | Tools REST | Only an n8n flow or MCP client running outside the stack |
-| 8001, 8002, 8003, 8006, 8007 | Knowledge, Retrieval, Runtime, Embeddings, Reranker | **Nobody.** These are internal-only services that the Compose file publishes anyway |
+| 8008 | Tools MCP server (`/mcp`) | MCP clients and agents running outside the stack |
+
+Knowledge, Retrieval, Runtime, Tools REST, Embeddings and Reranker publish no
+host port; they are reachable only on the Compose networks. An n8n
+instance that calls the Tools REST API has to join `weave_netbridge` (it is a
+named network for exactly that purpose); a debug port mapping belongs in a
+local override file.
 
 Two warnings follow from this, and both apply to the shipped configuration:
 
 - **Every published port binds `0.0.0.0`.** No `ports:` entry carries a bind
-  address, so on a reachable host all ten are exposed to the network — including
-  the five that no external client should ever reach. Prefix them with
-  `127.0.0.1:` or keep the host behind a firewall.
+  address, so on a reachable host all five are exposed to the network. Prefix
+  them with `127.0.0.1:` where a port only needs to be reachable locally, or
+  keep the host behind a firewall.
 - **There is no TLS anywhere.** `deploy/` contains no reverse proxy, no ingress
   and no certificate handling; every published port and every internal hop is
   plain HTTP. Terminating TLS in front of the stack is left to the operator
   (see [deploy/README.md](deploy/README.md)).
 
-Only PostgreSQL and Redis have no host port at all.
+PostgreSQL and Redis have no host port either and sit only on the internal
+`weave_data` network.
 
 ### Internal calls and how each one authenticates
 
 | From | To | Purpose | Credential |
 |---|---|---|---|
 | Chat UI | Weave-API | Every chat request; the API base URL never reaches the browser | The user's session, forwarded server-side |
-| Weave-API | Runtime | Run a chat turn, list bots | `RUNTIME_API_TOKEN` |
-| Weave-API | Retrieval | Resolve readable collections (never search) | `RETRIEVAL_API_TOKEN` |
+| Weave-API | Runtime | Run a chat turn, list bots (every `/internal` route except `/internal/bot-configs`) | `RUNTIME_API_TOKEN` |
+| Weave-API | Retrieval | Resolve readable collections and forward search requests (`POST /api/v1/search`), always restricted to the caller's readable collections | `RETRIEVAL_API_TOKEN` |
 | Weave-API | Ingest | Redeem the single-use login handoff code (ADR-0006) | `HANDOFF_SECRET` |
 | Weave-API | Retrieval | Load a cited passage with its neighbouring chunks for the "open at passage" view, within the caller's read rights | `RETRIEVAL_API_TOKEN` |
-| Weave-API | Ingest | Forward anonymous quality signals (answer feedback, unanswered questions) | `INGEST_SERVICE_TOKEN` (= `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
-| Runtime | Retrieval | Hybrid search and collection scope | `RETRIEVAL_API_TOKEN` |
+| Weave-API | Ingest | Forward anonymous quality signals (answer feedback, unanswered questions) and fetch released document images | `INGEST_SERVICE_TOKEN` (= `WEAVE_API_INGEST_TOKEN`, Ingest: `API_INGEST_TOKEN`) |
+| Runtime | Retrieval | Hybrid search, collection scope, memory | `RETRIEVAL_API_TOKEN` (= `WEAVE_RUNTIME_RETRIEVAL_TOKEN`, Retrieval: `RUNTIME_RETRIEVAL_TOKEN`) |
 | Runtime | Ingest | Fresh chat-provider snapshot and the managed n8n bots (ADR-0007) | `CHAT_CONFIG_SERVICE_TOKEN` |
+| Ingest | Runtime | List the YAML bots for the bot administration (`/internal/bot-configs` only) | `INGEST_RUNTIME_TOKEN` (= `WEAVE_INGEST_RUNTIME_TOKEN`) |
+| Ingest | Knowledge | Reindex, inventory, statistics, knowledge-memory status and rebuild (`/api/v1/internal/...`) | `Authorization: Bearer` `KNOWLEDGE_ADMIN_TOKEN` (= `WEAVE_KNOWLEDGE_ADMIN_TOKEN`) |
+| Retrieval | Ingest | Effective retrieval settings (`/internal/retrieval-provider` only) | `INGEST_API_TOKEN` (= `WEAVE_RETRIEVAL_INGEST_TOKEN`, Ingest: `RETRIEVAL_INGEST_TOKEN`) |
 | Runtime | n8n | Delegate a whole turn | `X-Weave-Signature` (HMAC over the exact body) and a target that must match `N8N_ALLOWED_BASE_URLS` |
-| Tools | Retrieval | Search on the caller's behalf | `RETRIEVAL_API_TOKEN` |
+| Tools | Retrieval | Search on the caller's behalf (`/search`, `/collections`) | `RETRIEVAL_API_TOKEN` (= `WEAVE_TOOLS_RETRIEVAL_TOKEN`, Retrieval: `TOOLS_RETRIEVAL_TOKEN`) |
 | Tools | Weave-API | Resolve who owns a personal token | `INTROSPECTION_SERVICE_TOKEN` |
 | Tools | Ingest | Resolve a technical identity or an MCP OAuth access token to a user and scope | `TOOLS_INTROSPECTION_TOKEN` |
-| Ingest | Knowledge | `document.released` (the only regular indexing trigger), `collection.updated`, indexing status | HMAC-SHA256 over the raw body, `X-Weave-Ingest-Signature` |
-| Knowledge | Ingest | Fetch the released Markdown snapshot and the collection registry | `WEAVE_INGEST_API_TOKEN` — must belong to an Ingest **administrator** |
-| Knowledge | Ingest | Report possible contradictions between documents of a space for human review | `WEAVE_INGEST_API_TOKEN` |
-| n8n | Tools | Search as the person who asked | Two headers: `X-Tools-Service-Token` *and* a short-lived delegation token |
+| Ingest | Knowledge | `document.released` (the only regular indexing trigger), `collection.updated`, indexing status | HMAC-SHA256 over the raw body, `X-Weave-Ingest-Signature` (the key is never sent as a header or bearer) |
+| Knowledge | Ingest | Fetch the released Markdown snapshot and the collection registry | `WEAVE_INGEST_API_TOKEN` (= `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
+| Knowledge | Ingest | Report possible contradictions; read the embedding, memory and chat-provider projections | `WEAVE_INGEST_API_TOKEN` |
+| Knowledge, Retrieval | Embeddings, Reranker | Embed chunks and queries (Knowledge, Retrieval); rerank hits (Retrieval). Only once `EMBEDDING_PROVIDER`/`RERANK_PROVIDER` point at these services; the defaults `fake`/`none` never call them | `EMBEDDING_API_KEY` (Embeddings: `EMBEDDINGS_API_TOKEN`), `RERANK_API_KEY` (Reranker: `RERANKER_API_TOKEN`) |
+| n8n | Tools REST | Search as the person who asked | `Authorization: Bearer` with a short-lived delegation token, plus `X-Tools-Service-Token` (`TOOLS_API_TOKEN`) unless `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false` |
+| MCP client, n8n | Tools MCP | Search via MCP | `Authorization: Bearer` only (delegation, personal, technical-identity or MCP OAuth token), resolved on every tool call; no `X-Tools-Service-Token` |
 
 Three of these are effectively master keys and deserve the strictest handling:
 `INTROSPECTION_SERVICE_TOKEN` resolves the identity behind any personal token,
 `WEAVE_INGEST_API_TOKEN` pulls the complete collection access map, and
 `CHAT_CONFIG_SERVICE_TOKEN` retrieves the decrypted LLM provider key.
+Every service token is one caller × one target and opens only that caller's
+routes; no value may serve two of them (`render`/`check` refuse it). The
+matrix lives in [contracts/technical-identities.md](contracts/technical-identities.md).
 
 ### Data stores
 
@@ -422,9 +443,19 @@ Optional, and each one off by default: the LLM endpoint (`LLM_PROVIDER=fake`
 until configured), n8n webhooks (`N8N_ALLOWED_BASE_URLS` empty disables
 n8n-backed bots entirely), OIDC providers, Confluence imports, an
 OpenAI-compatible vision endpoint, hosted embedding or rerank providers, and
-user-configured export webhooks. Every admin-supplied URL goes through an
-SSRF-hardened fetcher that rejects private addresses unless the specific host
-is allowlisted — opening the firewall alone is not enough.
+user-configured export webhooks. Imports (Confluence, websites, REST APIs),
+export webhooks, OIDC discovery and Ingest's own LLM calls (connection test,
+document analysis, transcript refinement) go through an SSRF-hardened fetcher
+that rejects private addresses unless the specific host is allowlisted —
+opening the firewall alone is not enough. The LLM endpoint used by Runtime, the
+embedding and rerank endpoints and the S3 endpoint are not filtered: an admin
+chooses them as trusted targets, and they may be internal. Their secrets are
+bound to the configured target instead: the environment/vault embedding or
+rerank key is only sent while the endpoint equals the environment URL, a stored
+key is dropped when its endpoint changes, the S3 connection test reuses the
+running secret only for the running endpoint and access key ID, and an import
+connection's credential must be re-entered when its base URL or OAuth token URL
+changes.
 
 Optional, AWS only, off by default (`VECTOR_BACKEND=pgvector`):
 

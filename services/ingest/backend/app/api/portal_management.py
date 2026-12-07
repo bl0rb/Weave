@@ -8,7 +8,17 @@ from app.api.deps import get_current_user, require_admin
 from app.api.portal import _apply_quality_grade_filter
 from app.api.routes import _apply_visible_filter, _grant_responses
 from app.database.session import get_db
-from app.models.models import Collection, DocumentRelease, ImportRun, ImportRunStatus, Job, JobStatus, KnowledgeWithdrawal, User
+from app.models.models import (
+    Collection,
+    CollectionRole,
+    DocumentRelease,
+    ImportRun,
+    ImportRunStatus,
+    Job,
+    JobStatus,
+    KnowledgeWithdrawal,
+    User,
+)
 from app.schemas.jobs import CollectionTeamRef
 from app.schemas.portal_management import (
     PortalActivityCounts,
@@ -62,6 +72,14 @@ def _clean_query(value: str | None) -> str | None:
     return cleaned or None
 
 
+def _contains_pattern(q: str) -> str:
+    """LIKE pattern matching `q` literally: escape the escape
+    character, `%` and `_` exactly like portal._apply_document_filters, so
+    callers must pass escape='\\' to like()."""
+    escaped = q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    return f'%{escaped}%'
+
+
 def _build_admin_collections_query(q: str | None = None):
     """Build the collection inventory statement for SQLite or PostgreSQL.
 
@@ -112,8 +130,11 @@ def _build_admin_collections_query(q: str | None = None):
         .outerjoin(User, User.id == Collection.created_by_id)
     )
     if q:
-        pattern = f'%{q}%'
-        query = query.where(or_(func.lower(Collection.name).like(pattern), func.lower(Collection.description).like(pattern)))
+        pattern = _contains_pattern(q)
+        query = query.where(or_(
+            func.lower(Collection.name).like(pattern, escape='\\'),
+            func.lower(Collection.description).like(pattern, escape='\\'),
+        ))
     return query
 
 
@@ -138,10 +159,11 @@ def list_admin_collections(
 
     total_query = select(func.count(Collection.id))
     if cleaned_q:
-        pattern = f'%{cleaned_q}%'
-        total_query = total_query.where(
-            or_(func.lower(Collection.name).like(pattern), func.lower(Collection.description).like(pattern))
-        )
+        pattern = _contains_pattern(cleaned_q)
+        total_query = total_query.where(or_(
+            func.lower(Collection.name).like(pattern, escape='\\'),
+            func.lower(Collection.description).like(pattern, escape='\\'),
+        ))
     total = int(db.scalar(total_query) or 0)
     rows = db.execute(query.order_by(Collection.created_at.desc(), Collection.id.desc()).offset(offset).limit(limit)).all()
 
@@ -162,7 +184,7 @@ def list_admin_collections(
                 name=row[2],
                 description=row[3],
                 visibility=row[4],
-                grants=_grant_responses(collection),
+                grants=_grant_responses(collection, CollectionRole.OWNER),  # admin-only list
                 created_by=created_by,
                 responsible_team=CollectionTeamRef(id=collection.responsible_team.id, name=collection.responsible_team.name)
                 if collection.responsible_team else None,
@@ -203,7 +225,9 @@ def list_activity(
     def apply_activity_filters(statement, *, include_status: bool):
         statement = _apply_visible_filter(statement, user, db=db)
         if cleaned_q:
-            statement = statement.where(func.lower(Job.original_filename).like(f'%{cleaned_q}%'))
+            statement = statement.where(
+                func.lower(Job.original_filename).like(_contains_pattern(cleaned_q), escape='\\')
+            )
         if include_status and status_filter is not None:
             statement = statement.where(Job.status == status_filter)
         if include_status and quality_grade_filter is not None:

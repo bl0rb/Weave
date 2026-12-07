@@ -1208,7 +1208,10 @@ def test_call_vision_chat_api_http_error_omits_api_base_uses_connection_label(mo
             )
 
     message = str(exc_info.value)
-    assert message == 'VL endpoint "Prod VL Connection" returned HTTP 500 for page 3: boom'
+    assert message == 'VL endpoint "Prod VL Connection" returned HTTP 500 for page 3'
+    # The response body stays in the server-side log only.
+    assert 'boom' not in message
+    assert any('boom' in record.getMessage() for record in caplog.records)
     assert secret_host not in message
     assert not any(secret_host in record.getMessage() for record in caplog.records)
     assert any('Prod VL Connection' in record.getMessage() for record in caplog.records)
@@ -1671,3 +1674,293 @@ def test_strip_stray_cjk_keeps_documents_that_are_really_chinese():
 def test_strip_stray_cjk_is_a_noop_for_clean_text():
     markdown = '---\ntitle: a\n---\n# Überschrift\n\nNormaler Text mit Umlauten: äöüß.\n'
     assert paddle_service._strip_stray_cjk(markdown) == (markdown, 0)
+
+
+# --- Parser/container budgets ------------------------------------------
+
+def _paddle_settings(monkeypatch):
+    monkeypatch.setattr(paddle_service, 'get_paddle_settings', lambda: {
+        'default_profile': 'ppocrv6_tiny', 'timeout_seconds': 30,
+    })
+
+
+def _mail_with_attachments(body: str, attachments: list[tuple[str, bytes]]) -> bytes:
+    from email.mime.application import MIMEApplication
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart()
+    msg['Subject'] = body
+    msg['From'] = 'sender@example.com'
+    msg.attach(MIMEText(body, 'plain'))
+    for filename, content in attachments:
+        part = MIMEApplication(content, 'octet-stream')
+        part.add_header('Content-Disposition', 'attachment', filename=filename)
+        msg.attach(part)
+    return msg.as_bytes()
+
+
+def test_eml_nested_mail_attachments_stop_at_the_nesting_limit(tmp_path, monkeypatch):
+    """An .eml attached to an .eml is converted recursively; 30
+    levels (the evidence used 200 from a 1 MiB file) must stop after the
+    uploaded mail plus _EML_MAX_NESTED_MAILS nested ones."""
+    _paddle_settings(monkeypatch)
+    raw = _mail_with_attachments('Body of mail 30', [])
+    for level in range(29, -1, -1):
+        raw = _mail_with_attachments(f'Body of mail {level}', [(f'level{level + 1}.eml', raw)])
+    source = tmp_path / 'nested.eml'
+    source.write_bytes(raw)
+
+    markdown, _ = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+
+    assert paddle_service._EML_MAX_NESTED_MAILS == 2
+    for level in range(3):
+        assert f'Body of mail {level}' in markdown
+    assert 'Body of mail 3' not in markdown
+    assert '(skipped: level3.eml — nested_too_deep)' in markdown
+    # The budget belongs to one outermost conversion only.
+    assert paddle_service._eml_budget.get() is None
+
+
+def test_eml_attachment_count_and_total_bytes_are_budgeted(tmp_path, monkeypatch):
+    _paddle_settings(monkeypatch)
+    many = [(f'note-{index}.md', f'Note number {index}'.encode()) for index in range(paddle_service._EML_MAX_ATTACHMENTS + 3)]
+    source = tmp_path / 'many.eml'
+    source.write_bytes(_mail_with_attachments('Many notes', many))
+    markdown, _ = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert markdown.count('## Attachment: note-') == paddle_service._EML_MAX_ATTACHMENTS
+    assert markdown.count('too_many_attachments') == 3
+
+    # Total decoded attachment bytes across the whole mail: one upload's limit.
+    monkeypatch.setattr(paddle_service.settings, 'max_upload_bytes', 1000)
+    source = tmp_path / 'big.eml'
+    source.write_bytes(_mail_with_attachments('Two notes', [('a.md', b'a' * 600), ('b.md', b'b' * 600)]))
+    markdown, _ = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert '## Attachment: a.md' in markdown
+    assert '(skipped: b.md — attachment_budget_exceeded)' in markdown
+
+
+def _write_xlsx(path: Path, sheet_xml: bytes, *, compression=None) -> None:
+    import zipfile
+
+    with zipfile.ZipFile(path, 'w', compression=compression or zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+        archive.writestr('xl/worksheets/sheet1.xml', sheet_xml)
+
+
+_SHEET_NS = b'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+
+
+def test_xlsx_budget_passes_a_normal_sheet(tmp_path):
+    rows = b''.join(
+        b'<row r="%d"><c r="A%d" t="s"><v>0</v></c><c r="B%d"><v>%d</v></c></row>' % (i, i, i, i) for i in range(1, 2001)
+    )
+    path = tmp_path / 'ok.xlsx'
+    _write_xlsx(path, b'<worksheet xmlns="' + _SHEET_NS + b'"><sheetData>' + rows + b'</sheetData></worksheet>')
+    paddle_service._check_spreadsheet_budget(path)  # 2000 x 2 cells: no error
+
+
+def test_xlsx_decompression_bomb_is_rejected_before_pandas(tmp_path):
+    """20 MiB of sheet XML deflates to a few KiB (ratio ~1000);
+    rejected from the zip directory alone -- pandas (absent in this venv,
+    so reaching it would raise ModuleNotFoundError) is never imported."""
+    padding = b' ' * (20 * 1024 * 1024)
+    path = tmp_path / 'bomb.xlsx'
+    _write_xlsx(path, b'<worksheet xmlns="' + _SHEET_NS + b'"><sheetData>' + padding + b'</sheetData></worksheet>')
+    assert path.stat().st_size < 200 * 1024
+    with pytest.raises(RuntimeError, match='too large'):
+        paddle_service._fallback_spreadsheet_to_markdown(path)
+
+
+def test_xlsx_sparse_grid_bomb_is_rejected(tmp_path):
+    """A few hundred bytes: one cell in the last column and one in the last
+    row make pandas build 1048576 x 16384 padded cells."""
+    sheet = (
+        b'<worksheet xmlns="' + _SHEET_NS + b'"><sheetData>'
+        b'<row r="1"><c r="XFD1"><v>1</v></c></row>'
+        b'<row r="1048576"><c r="A1048576"><v>1</v></c></row>'
+        b'</sheetData></worksheet>'
+    )
+    path = tmp_path / 'sparse.xlsx'
+    _write_xlsx(path, sheet)
+    with pytest.raises(RuntimeError, match='too large'):
+        paddle_service._fallback_spreadsheet_to_markdown(path)
+
+
+def test_xls_grid_is_budgeted(tmp_path, monkeypatch):
+    import xlrd
+
+    class FakeSheet:
+        nrows, ncols = 65536, 256
+
+    class FakeBook:
+        nsheets = 3
+        released = False
+
+        def sheet_by_index(self, index):
+            return FakeSheet()
+
+        def unload_sheet(self, index):
+            pass
+
+        def release_resources(self):
+            FakeBook.released = True
+
+    opened = {}
+
+    def fake_open_workbook(path, **kwargs):
+        opened.update(kwargs)
+        return FakeBook()
+
+    monkeypatch.setattr(xlrd, 'open_workbook', fake_open_workbook)
+    path = tmp_path / 'wide.xls'
+    path.write_bytes(b'not used')
+    with pytest.raises(RuntimeError, match='too large'):
+        paddle_service._fallback_spreadsheet_to_markdown(path)
+    # Real cells only while checking; the book is always released.
+    assert opened == {'on_demand': True, 'ragged_rows': True} and FakeBook.released is True
+
+
+def _blank_pdf(path: Path, pages: int) -> None:
+    from pypdf import PdfWriter
+
+    writer = PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=72, height=72)
+    with path.open('wb') as handle:
+        writer.write(handle)
+
+
+def test_openai_vision_refuses_pdfs_over_the_page_limit_before_any_call(monkeypatch, tmp_path):
+    """Every page is a paid vision call; 1001 tiny pages stop
+    before the first render (convert_to_markdown_with_details then falls
+    back to plain text extraction for the PDF)."""
+    _install_fake_pypdfium2(monkeypatch)
+    source = tmp_path / 'many.pdf'
+    _blank_pdf(source, paddle_service._MAX_PDF_PAGES + 1)
+    calls = []
+    monkeypatch.setattr(paddle_service, '_call_vision_chat_api', lambda **kwargs: calls.append(kwargs) or 'x')
+    monkeypatch.setattr(paddle_service, '_page_to_base64_png', lambda *args: calls.append(args) or 'x')
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_base_url', 'https://api.example.com')
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_bearer_token', 'env-token')
+    with pytest.raises(RuntimeError, match='limited to 1000 pages'):
+        paddle_service._openai_vision_to_structure(source, {}, vl_override=None)
+    assert calls == []
+
+
+def test_paddlevl_refuses_pdfs_over_the_page_limit_before_loading_the_model(monkeypatch, tmp_path):
+    fake = types.ModuleType('paddleocr')
+
+    class PaddleOCRVL:
+        def __init__(self, **kwargs):
+            raise AssertionError('model must not load for an over-limit PDF')
+
+    fake.PaddleOCRVL = PaddleOCRVL
+    monkeypatch.setitem(sys.modules, 'paddleocr', fake)
+    source = tmp_path / 'many.pdf'
+    _blank_pdf(source, paddle_service._MAX_PDF_PAGES + 1)
+    with pytest.raises(RuntimeError, match='limited to 1000 pages'):
+        paddle_service._paddlevl_to_structure(source, {'selected_device': 'cpu'})
+
+
+def test_openai_vision_opens_the_pdf_once_and_caps_render_pixels(monkeypatch, tmp_path):
+    events = []
+
+    class FakeBitmap:
+        def to_pil(self):
+            image = types.SimpleNamespace()
+            image.save = lambda buf, format: buf.write(b'png')
+            return image
+
+        def close(self):
+            events.append('bitmap.close')
+
+    class FakePage:
+        def __init__(self, size):
+            self.size = size
+
+        def get_size(self):
+            return self.size
+
+        def render(self, scale):
+            events.append(('render', scale))
+            return FakeBitmap()
+
+        def close(self):
+            events.append('page.close')
+
+    class FakeDocument:
+        def __init__(self, path):
+            events.append('open')
+            # A normal A4 page and a 14400pt page (28800^2 px at scale 2).
+            self.pages = [FakePage((595.0, 842.0)), FakePage((14400.0, 14400.0))]
+
+        def __getitem__(self, index):
+            return self.pages[index]
+
+        def close(self):
+            events.append('doc.close')
+
+    fake = types.ModuleType('pypdfium2')
+    fake.PdfDocument = FakeDocument
+    monkeypatch.setitem(sys.modules, 'pypdfium2', fake)
+    monkeypatch.setattr(paddle_service, '_call_vision_chat_api', lambda **kwargs: 'page text')
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_base_url', 'https://api.example.com')
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_bearer_token', 'env-token')
+    source = tmp_path / 'two.pdf'
+    _blank_pdf(source, 2)
+
+    page_structures, _ = paddle_service._openai_vision_to_structure(source, {}, vl_override=None)
+
+    assert len(page_structures) == 2
+    assert events.count('open') == 1 and events[-1] == 'doc.close'
+    assert events.count('page.close') == 2 and events.count('bitmap.close') == 2
+    scales = [event[1] for event in events if isinstance(event, tuple)]
+    assert scales[0] == 2.0
+    assert 14400.0 * 14400.0 * scales[1] ** 2 <= paddle_service._MAX_RENDER_PIXELS * 1.0001
+
+
+def test_image_over_the_pixel_limit_fails_before_ocr(monkeypatch, tmp_path):
+    """Pillow's decompression-bomb bound (MAX_IMAGE_PIXELS) is enforced on
+    the header before any pipeline decodes the image. Pillow is a worker
+    dependency only, so a stand-in module provides the header size here."""
+    pil = types.ModuleType('PIL')
+    image_module = types.ModuleType('PIL.Image')
+
+    class DecompressionBombError(Exception):
+        pass
+
+    class FakeImage:
+        width, height = 20_000, 20_000
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    image_module.DecompressionBombError = DecompressionBombError
+    image_module.MAX_IMAGE_PIXELS = 89_478_485
+    image_module.open = lambda path: FakeImage()
+    pil.Image = image_module
+    monkeypatch.setitem(sys.modules, 'PIL', pil)
+    monkeypatch.setitem(sys.modules, 'PIL.Image', image_module)
+    _paddle_settings(monkeypatch)
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+
+    def no_ocr(*args, **kwargs):
+        raise AssertionError('OCR must not run on an oversized image')
+
+    monkeypatch.setattr(paddle_service, '_paddleocr_to_structure', no_ocr)
+    source = tmp_path / 'huge.png'
+    source.write_bytes(b'\x89PNG\r\n\x1a\nfake')
+    with pytest.raises(RuntimeError, match='too large to process'):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+
+    FakeImage.width, FakeImage.height = 2_000, 3_000  # a normal scan passes
+    monkeypatch.setattr(paddle_service, '_paddleocr_to_structure', lambda *args: (
+        [{'parsing_res_list': [{'block_label': 'text', 'block_content': 'scan text', 'block_order': 0, 'block_id': 0}]}],
+        {'raw_outputs': [], 'pdf_chunking': None},
+    ))
+    markdown, _ = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert 'scan text' in markdown

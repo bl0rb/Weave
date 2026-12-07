@@ -10,14 +10,33 @@ nachschieben liesse.
 
 Der MCP-Server (toolsMcp) darf nur nach aussen, wenn er jede Anfrage selbst
 per OAuth prueft (services/tools/app/mcp_auth.py): MCP_OAUTH_ISSUER und
-MCP_OAUTH_RESOURCE_URL muessen in config.tools gesetzt sein, sonst steht
-der Dienst ohne Anmeldung im Netz. Ausserdem muss MCP_ALLOWED_HOSTS den
+MCP_OAUTH_RESOURCE_URL muessen in config.tools gesetzt sein. Sonst gibt es
+am Rand keine OAuth-Pruefung: Verbindungsaufbau und Werkzeugliste gehen
+ohne Token, und nur jeder einzelne Tool-Aufruf prueft das Bearer-Token
+(Delegations-, persoenliches oder Technische-Identitaets-Token). Ausserdem muss MCP_ALLOWED_HOSTS den
 oeffentlichen Hostnamen enthalten -- die Vorgabe kennt nur den
 clusterinternen Service-Namen, und auf einen fremden Host-Header antwortet
 der Dienst mit 421. Clients (VS Code, Claude Code) brauchen ausser /mcp
 auch /.well-known/oauth-protected-resource und
 /.well-known/oauth-protected-resource/mcp, daher die Vorgabe path "/"
 (siehe docs/integrations/vscode-mcp-sso.md).
+
+PFADE
+Ohne hosts[].paths gilt je Dienst eine Vorgabe. Fuer api sind das /v1 und
+/health: die Routen unter /internal (nur fuer Weave-Tools, per
+Service-Token) und /docs bzw. /openapi.json bleiben clusterintern. Fuer
+ingest-backend ist es eine Liste der oeffentlichen /api/v1/<segment>-Pfade
+(weave.ingestBackendPublicPaths): /api/v1/internal und /api/v1/quality
+(nur per Service-Token) liegen mitten in /api/v1 und lassen sich mit dem
+Ingress-API nicht ausschliessen, nur durch Aufzaehlen der uebrigen. Eigene
+paths prueft weave.requireIngressPaths: ein Pfad, der die internen Routen
+wieder abdeckt, bricht das Rendern ab. Die uebrigen drei bekommen "/".
+
+HOSTNAMEN
+Jeder eingeschaltete Ingress braucht eigene Hostnamen: Cookies gelten je
+Host, ohne Port und Pfad. Zwei Dienste auf einem Host saehen gegenseitig
+ihre Sitzungs-Cookies -- das Rendern bricht dann ab
+(weave.requireDistinctIngressHosts).
 
 WARUM EINE DATEI STATT FUENF
 
@@ -44,12 +63,17 @@ zusammengefuehrt.
 */}}
 {{- $ingresses := list
       (dict "key" "ingestFrontend" "component" "ingest-frontend" "workload" "ingestFrontend")
-      (dict "key" "ingestBackend"  "component" "ingest-backend"  "workload" "ingestBackend")
+      (dict "key" "ingestBackend"  "component" "ingest-backend"  "workload" "ingestBackend"
+            "paths" (include "weave.ingestBackendPublicPaths" . | fromYamlArray))
       (dict "key" "chat"           "component" "chat"            "workload" "chat")
-      (dict "key" "api"            "component" "api"             "workload" "api")
+      (dict "key" "api"            "component" "api"             "workload" "api"
+            "paths" (list (dict "path" "/v1" "pathType" "Prefix") (dict "path" "/health" "pathType" "Exact")))
       (dict "key" "toolsMcp"       "component" "tools-mcp"       "workload" "toolsBackend.mcp"
             "values" .Values.toolsBackend.mcp
             "enabled" (and .Values.toolsBackend.enabled .Values.toolsBackend.mcp.enabled)) }}
+{{- $keys := list }}
+{{- range $i := $ingresses }}{{ $keys = append $keys $i.key }}{{ end }}
+{{- include "weave.requireDistinctIngressHosts" (dict "ctx" $ "keys" $keys) }}
 {{- range $i := $ingresses }}
 {{- $ing := get $.Values.ingress $i.key }}
 {{/* Die Pruefung laeuft VOR dem enabled-Zweig, damit ein eingeschalteter
@@ -85,10 +109,11 @@ spec:
   {{- end }}
   rules:
     {{- range $h := $ing.hosts }}
+    {{- include "weave.requireIngressPaths" (dict "name" $i.key "paths" $h.paths) }}
     - host: {{ required (printf "ingress.%s.hosts: jeder Eintrag braucht ein 'host'." $i.key) $h.host | quote }}
       http:
         paths:
-          {{- range $p := (default (list (dict "path" "/" "pathType" "Prefix")) $h.paths) }}
+          {{- range $p := (default ($i.paths | default (list (dict "path" "/" "pathType" "Prefix"))) $h.paths) }}
           - path: {{ default "/" $p.path | quote }}
             pathType: {{ default "Prefix" $p.pathType }}
             backend:

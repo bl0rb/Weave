@@ -22,18 +22,23 @@ class Settings(BaseSettings):
     # pytest suite, exactly like every other Weave backend.
     database_url: str = 'sqlite:///./weave_retrieval.db'
 
-    # --- Service-to-service auth (see app/core/auth.py). A single shared
-    # Bearer token, ADR-0002's "Bearer-Token (wie in PaddleDoc)" pattern for
-    # machine callers -- Weave-Retrieval sits behind Weave-API's gateway and
-    # is only ever called by other Weave services (Weave-Runtime today), so
-    # one static token is enough here, not a per-caller PAT registry.
+    # --- Service-to-service auth (see app/core/auth.py). One static Bearer
+    # token per calling service, ADR-0002's "Bearer-Token (wie in PaddleDoc)"
+    # pattern for machine callers, each accepted only on its caller's routes
+    #Weave-API on every route; Weave-Runtime on /search,
+    # /collections, /memory; Weave-Tools on /search and /collections.
     # Deliberately defaults to empty rather than a dev placeholder: an empty
-    # token means require_service_token() refuses every request with 503
-    # instead of silently accepting an empty bearer token as a match (see
-    # that dependency's docstring) -- a real deployment MUST set this.
+    # token never matches, and a route none of whose callers has a token
+    # answers 503 instead of silently accepting an empty bearer token (see
+    # require_caller()'s docstring) -- a real deployment MUST set all three.
     retrieval_api_token: str = ''
+    runtime_retrieval_token: str = ''
+    tools_retrieval_token: str = ''
+    # Weave-Ingest's GET /api/v1/internal/retrieval-provider, called with
+    # this service's own INGEST_API_TOKEN (Ingest: RETRIEVAL_INGEST_TOKEN),
+    # which opens no other Ingest route.
     chat_config_base_url: str = ''
-    chat_config_service_token: str = ''
+    ingest_api_token: str = ''
 
     # --- Embedding provider. MUST match the model/dimension Weave-Knowledge
     # indexed chunks.embedding with -- a query embedded under a different

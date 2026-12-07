@@ -4,7 +4,6 @@ import copy
 import hashlib
 import logging
 from pathlib import Path
-import re
 import tempfile
 import uuid
 import zipfile
@@ -18,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import flag_modified
 
-from app.api.deps import aware_utc, get_current_user, get_knowledge_reader
+from app.api.deps import aware_utc, get_api_artifact_reader, get_current_user, get_knowledge_reader
 from app.api.import_routes import _can_edit_run
 from app.api.routes import (
     _ARTIFACT_INLINE_CONTENT_TYPES,
@@ -31,6 +30,7 @@ from app.api.routes import (
     _job_folder_path,
     _require_visible,
     _require_visible_collection,
+    _safe_filename_stem,
     _withdraw_and_delete_job,
     dispatch_withdrawals,
     restart_job,
@@ -94,10 +94,18 @@ from app.services.publications import (
     restore_relative_image_urls,
     rewrite_release_image_urls,
 )
+from app.services.security import enforce_rate_limit
 from app.workers import publication_tasks
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/api/v1/portal')
+
+# Dedicated per-user budgets (60 s window) for the two costly portal actions
+#An analysis that reaches the LLM (cache miss or refresh=true,
+# one provider call each) and a collection reindex (re-queues every release
+# of the space). Enough for interactive use, not for a request loop.
+_ANALYSIS_LLM_CALLS_PER_MINUTE = 10
+_COLLECTION_REINDEX_PER_MINUTE = 2
 knowledge_router = APIRouter(prefix='/api/v1/portal')
 _EXPORT_CHUNK_BYTES = 1024 * 1024
 _EXPORT_SPOOL_BYTES = 8 * 1024 * 1024
@@ -422,8 +430,18 @@ def _can_reprocess_light(
     return _job_is_controlled(db, job, collection, user)
 
 
+_NOT_CURRENT_VERSION = 'A newer version of this document exists; only the current version can be released'
+_SUPERSEDED_RELEASE = 'A newer version of this document has been released; this release is no longer delivered'
+
+
+def _can_release_version(db, job: Job, collection: Collection, user: User) -> bool:
+    """can_release as shown to the user: the release preconditions and the
+    lineage head -- an older version is never released."""
+    return _can_release_light(db, job, collection, user) and not _newer_version_exists(db, job)
+
+
 def _newer_version_exists(db, job: Job) -> bool:
-    return db.scalar(select(Job.id).where(Job.previous_job_id == job.id).limit(1)) is not None
+    return document_freshness.has_newer_version(db, job)
 
 
 def _can_edit(db, job: Job, collection: Collection, user: User) -> bool:
@@ -566,10 +584,10 @@ def _safe_markdown_filename(original_filename: str, fallback: str) -> str:
     preserving path separators prevents zip-slip entries even when an old
     database row contains a client supplied relative path.
     """
-    basename = original_filename.replace('\\', '/').rsplit('/', 1)[-1]
-    stem = Path(basename).stem.strip()
-    stem = re.sub(r'[^\w .()\-]+', '_', stem, flags=re.UNICODE).strip(' .')
-    return f'{stem or fallback}.md'
+    return f'{_safe_filename_stem(original_filename) or fallback}.md'
+
+
+_SANDBOX_CSP = "default-src 'none'; sandbox"
 
 
 def _download_headers(filename: str) -> dict[str, str]:
@@ -612,6 +630,8 @@ def _require_publishable(job: Job, collection: Collection, db, user: User, suppl
         raise HTTPException(status_code=409, detail='Document was withdrawn from Knowledge; import a new version')
     if not _job_is_controlled(db, job, collection, user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='User cannot release this document')
+    if _newer_version_exists(db, job):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_NOT_CURRENT_VERSION)
     if job.status != JobStatus.FINISHED:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Job is not finished')
     if not _import_run_finished(db, job):
@@ -679,6 +699,7 @@ def list_portal_documents(
     )
     can_release_expr = and_(
         ~select(KnowledgeWithdrawal.job_id).where(KnowledgeWithdrawal.job_id == Job.id).exists(),
+        ~document_freshness.newer_version_exists(),
         Job.status == JobStatus.FINISHED,
         Job.markdown_nonempty(),
         Job.password_hash.is_(None),
@@ -714,6 +735,8 @@ def list_portal_documents(
             Job.status == JobStatus.FINISHED,
             DocumentRelease.id.is_(None),
             or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
+            # Only the current version waits for a release decision.
+            ~document_freshness.newer_version_exists(),
         )
     if effective_review_state in _DECIDED_REVIEW_STATES:
         query = query.where(func.lower(review_decision_expr) == effective_review_state, DocumentRelease.id.is_(None))
@@ -904,7 +927,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         return PortalDocumentDetail(
             **_item(
                 db, job, collection, user, release,
-                can_release=_can_release_light(db, job, collection, user),
+                can_release=_can_release_version(db, job, collection, user),
                 released_by=released_by,
                 page_state=page_state,
                 mail=mail,
@@ -926,7 +949,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
     return PortalDocumentDetail(
         **_item(
             db, job, collection, user, release,
-            can_release=_can_release_light(db, job, collection, user),
+            can_release=_can_release_version(db, job, collection, user),
             released_by=released_by,
             page_state=page_state,
             mail=mail,
@@ -946,6 +969,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
 @router.post('/documents/{job_id}/analysis', response_model=PortalAnalysisResponse)
 def analyze_portal_document(
     job_id: str,
+    request: Request,
     payload: PortalAnalysisRequest | None = None,
     db=Depends(get_db),
     user: User = Depends(get_current_user),
@@ -983,6 +1007,7 @@ def analyze_portal_document(
             pass
     execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
     quality = execution.get('quality_gate') if isinstance(execution.get('quality_gate'), dict) else {}
+    enforce_rate_limit(request, bucket=f'portal-analysis:{user.id}', per_minute=_ANALYSIS_LLM_CALLS_PER_MINUTE)
     # The LLM call can take up to the provider timeout: don't hold the read
     # transaction open across it (the write below re-reads the row).
     db.rollback()
@@ -1235,12 +1260,14 @@ def reprocess_portal_document(
     if digest != payload.markdown_sha256.lower():
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Markdown changed; refresh the document preview')
 
+    # `_protected` above already refused a password-protected job.
     result = restart_job(
         job_id,
         request,
         JobRestartRequest(profile_id=payload.profile_id),
-        db,
-        user,
+        password=None,
+        db=db,
+        user=user,
     )
     return PortalReprocessResponse(**result)
 
@@ -1409,6 +1436,9 @@ def bulk_portal_documents(
                 if not _can_release_light(db, job, collection, user):
                     errors.append(PortalBulkErrorItem(job_id=job_id, reason='Keine Freigabeberechtigung'))
                     continue
+                if _newer_version_exists(db, job):
+                    errors.append(PortalBulkErrorItem(job_id=job_id, reason='Nicht die aktuelle Version'))
+                    continue
                 try:
                     snapshot, digest, frontmatter = canonical_snapshot(db, job, collection)
                 except PublicationValidationError as exc:
@@ -1503,7 +1533,9 @@ def download_release(release_id: str, db=Depends(get_db), user: User | None = De
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Job not found')
     _protected(job)
-    return PlainTextResponse(release.markdown_snapshot, media_type='text/markdown; charset=utf-8')
+    headers = _download_headers(_safe_markdown_filename(job.original_filename, job.id))
+    headers['Content-Security-Policy'] = _SANDBOX_CSP
+    return PlainTextResponse(release.markdown_snapshot, media_type='text/markdown; charset=utf-8', headers=headers)
 
 
 @knowledge_router.get('/releases/{release_id}/artifacts/{filename}')
@@ -1511,7 +1543,7 @@ def download_release_artifact(
     release_id: str,
     filename: str,
     db=Depends(get_db),
-    user: User | None = Depends(get_knowledge_reader),
+    user: User | None = Depends(get_api_artifact_reader),
 ) -> Response:
     """Serve an image/attachment referenced by a released markdown snapshot.
 
@@ -1542,6 +1574,11 @@ def download_release_artifact(
             'Content-Disposition': _content_disposition(disposition, artifact.filename),
             'X-Content-Type-Options': 'nosniff',
             'Cache-Control': 'private, max-age=3600',
+            # `sandbox` would keep the browser's PDF viewer from rendering
+            # an inline PDF, so PDFs get only `default-src 'none'`.
+            'Content-Security-Policy': (
+                "default-src 'none'" if artifact.content_type == 'application/pdf' else _SANDBOX_CSP
+            ),
         },
     )
 
@@ -1559,6 +1596,11 @@ def retry_release(release_id: str, db=Depends(get_db), user: User = Depends(get_
         return _summary(release, released_by)  # type: ignore[return-value]
     if release.status not in ('pending', 'failed'):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Release cannot be retried')
+    if db.get(KnowledgeWithdrawal, release.job_id) is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Document was withdrawn from Knowledge')
+    job = db.get(Job, release.job_id)
+    if job is not None and document_freshness.has_newer_release(db, job):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_SUPERSEDED_RELEASE)
     release.status = 'pending'
     release.error_message = None
     release.next_attempt_at = datetime.now(timezone.utc)
@@ -1600,6 +1642,8 @@ def reindex_portal_document(job_id: str, db=Depends(get_db), user: User = Depend
     release = db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == job.id))
     if release is None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Document has not been released yet')
+    if document_freshness.has_newer_release(db, job):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_SUPERSEDED_RELEASE)
     released_by = db.get(User, release.owner_id).username if release.owner_id else None
     release.status = 'pending'
     release.error_message = None
@@ -1623,7 +1667,9 @@ def reindex_portal_document(job_id: str, db=Depends(get_db), user: User = Depend
 
 
 @router.post('/collections/{collection_id}/reindex', response_model=PortalReindexCollectionResponse)
-def reindex_collection_documents(collection_id: str, db=Depends(get_db), user: User = Depends(get_current_user)) -> PortalReindexCollectionResponse:
+def reindex_collection_documents(
+    collection_id: str, request: Request, db=Depends(get_db), user: User = Depends(get_current_user)
+) -> PortalReindexCollectionResponse:
     """'Wissensbereich neu indizieren' for every non-withdrawn release of one
     collection (incident 2026-09-22 follow-up). Reuses the same outbox/backoff/
     lease machinery as reindex_portal_document above, scoped by collection via
@@ -1636,6 +1682,7 @@ def reindex_collection_documents(collection_id: str, db=Depends(get_db), user: U
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     if user.role != UserRole.ADMIN and not _can_manage_collection(db, collection, user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='User cannot reindex this collection')
+    enforce_rate_limit(request, bucket=f'portal-reindex:{user.id}', per_minute=_COLLECTION_REINDEX_PER_MINUTE)
     release_ids = requeue_collection_releases_for_reindex(db, collection.id)
     db.commit()
     for release_id in release_ids:

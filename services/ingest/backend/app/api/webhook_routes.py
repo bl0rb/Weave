@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.api.import_routes import _acquire_probe_slot, _probe_semaphore
 from app.api.routes import _require_visible
 from app.core.config import settings
 from app.database.session import get_db
@@ -74,7 +75,12 @@ def _validate_webhook_url(raw: str) -> str:
     the address rather than merely normalize it.
     """
     value = raw.strip()
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+        if parts.port == 0 or parts.netloc.endswith(':'):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='url has an invalid port') from None
     if parts.scheme not in ('http', 'https'):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='url must use http or https')
     if not parts.hostname:
@@ -273,10 +279,19 @@ def test_webhook_connection(
             )
 
     payload = {'event': 'test', 'timestamp': datetime.now(timezone.utc).isoformat()}
-    http_status_code, error_message = send_webhook_request(
-        connection.url, payload, secret,
-        allowed_private_hosts=frozenset(settings.webhook_private_host_allowlist),
-    )
+    # Outbound call on a request thread: bounded by the shared probe slots
+    # (busy -> 429 at once), like the import connection test.
+    # The read transaction ends first, so no pool connection waits on the
+    # network (expire_on_commit=False keeps `connection` loaded).
+    db.commit()
+    _acquire_probe_slot()
+    try:
+        http_status_code, error_message = send_webhook_request(
+            connection.url, payload, secret,
+            allowed_private_hosts=frozenset(settings.webhook_private_host_allowlist),
+        )
+    finally:
+        _probe_semaphore.release()
     if error_message is not None:
         # error_message never carries headers or the secret -- see
         # app/services/webhooks.py's send_webhook_request docstring.

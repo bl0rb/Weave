@@ -28,22 +28,31 @@ request -- a 302 to a private address is exactly as dangerous as the
 original URL pointing there.
 
 Private targets can be selectively permitted via `allowed_private_hosts`
-(admin-managed, e.g. an internal Confluence for the importer). The grant is
-per-host, evaluated for EVERY redirect hop against that hop's hostname
-(and, for `host:port` entries, its effective port) -- an allowlisted host
-that redirects to a non-allowlisted private address is rejected at that
-hop. Cloud-metadata addresses are blocked unconditionally; no allowlist
+(admin-managed, e.g. an internal Confluence for the importer). Every grant
+is a `host:port` entry, evaluated for EVERY redirect hop against that hop's
+hostname and effective port -- an allowlisted host that redirects to a
+non-allowlisted private address (or another port of itself) is rejected at
+that hop. Cloud-metadata addresses are blocked unconditionally; no allowlist
 entry can override that.
+
+Error messages name the host the caller supplied, never the resolved IP or
+the socket error: they reach users through test/probe endpoints, and those
+details would turn them into an internal network scanner. The details go to
+the log instead.
 """
 
 from __future__ import annotations
 
 import http.client
 import ipaddress
+import logging
 import socket
 import ssl
+import time
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
+
+logger = logging.getLogger(__name__)
 
 _ALLOWED_SCHEMES = {'http', 'https'}
 _DEFAULT_PORTS = {'http': 80, 'https': 443}
@@ -60,6 +69,17 @@ _METADATA_NETWORKS = (
     ipaddress.ip_network('fd00:ec2::254/128'),
     ipaddress.ip_network('100.100.100.200/32'),
 )
+
+
+# Total wall-clock budget of one safe_fetch call: connect, TLS handshake,
+# request, response headers and body, across every redirect hop. `timeout`
+# alone only bounds each socket operation, so a server trickling one byte
+# just inside it could hold the call -- and the worker or request thread
+# running it -- open indefinitely. 300 s fits the largest
+# legitimate transfers (20 MiB import attachments, LLM/VL completions whose
+# per-operation timeouts are capped at 300 s); interactive callers pass a
+# smaller `total_timeout`.
+DEFAULT_TOTAL_TIMEOUT_SECONDS = 300.0
 
 
 class SafeFetchError(Exception):
@@ -103,55 +123,63 @@ def _is_metadata_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 def _is_blocked_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     """True if `ip` is anything other than an ordinary public unicast
-    address: loopback (127/8, ::1), link-local (169.254/16 and fe80::/10),
-    private-use (10/8, 172.16/12, 192.168/16), unique-local IPv6
-    (fc00::/7), multicast, reserved, or unspecified (0.0.0.0, ::).
+    address: every address Python does not consider globally routable
+    (loopback, link-local, private-use, unique-local, shared/CGNAT
+    100.64/10, unspecified, ...), plus multicast, reserved and the
+    deprecated IPv6 site-local fec0::/10, which `is_global` does not cover.
     Metadata addresses are handled separately by `_is_metadata_ip`, which
     runs first and is never allowlist-exempted.
     """
     ip = _canonical_ip(ip)
     return (
-        ip.is_loopback
-        or ip.is_link_local
-        or ip.is_private
+        not ip.is_global
         or ip.is_multicast
         or ip.is_reserved
-        or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
     )
 
 
-def _parse_allowlist_entry(entry: str) -> tuple[str, int | None] | None:
-    """Parse an allowlist entry into (hostname, port|None). Accepts
-    `host`, `host:port`, `[ipv6]`, `[ipv6]:port`, and a bare IPv6 literal
-    (treated as host-only). Returns None for malformed entries -- a bad
-    entry must never widen the allowlist."""
+def parse_allowlist_entry(entry: str) -> tuple[str, int] | None:
+    """Parse an allowlist entry into (hostname, port). Only `host:port`
+    and `[ipv6]:port` are accepted: a grant always names one port, because
+    a bare host would open every service on it. Returns None for anything
+    else -- a bad entry must never widen the allowlist (configuration
+    loading rejects such entries up front, app/core/config.py)."""
     entry = entry.strip().lower()
-    if not entry:
+    if any(c.isspace() or c in '/?#@*\\' for c in entry):
         return None
-    if entry.startswith('['):
-        host, bracket, rest = entry[1:].partition(']')
-        if not bracket or not host:
-            return None
-        if not rest:
-            return (host, None)
-        if rest.startswith(':') and rest[1:].isdigit():
-            return (host, int(rest[1:]))
+    try:
+        parts = urlsplit(f'//{entry}')
+        host, port = parts.hostname, parts.port
+    except ValueError:
         return None
-    if entry.count(':') == 1:
-        host, _, port_str = entry.partition(':')
-        if host and port_str.isdigit():
-            return (host, int(port_str))
+    if not host or not port:
         return None
-    if ':' in entry:
-        # Unbracketed IPv6 literal -- the colons are part of the address.
-        return (entry, None)
-    return (entry, None)
+    authority = f'[{host}]' if ':' in host else host
+    if entry.rpartition(':')[0] != authority:
+        return None
+    return host, port
+
+
+def _url_port(parts, scheme: str) -> int | None:
+    """Effective port of a split URL; SafeFetchError (not ValueError ->
+    HTTP 500) for a non-numeric or out-of-range port."""
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise SafeFetchError('URL has an invalid port') from exc
+    if port == 0 or parts.netloc.endswith(':'):
+        raise SafeFetchError('URL has an invalid port')
+    return port if port is not None else _DEFAULT_PORTS.get(scheme)
 
 
 def _credential_origin(url: str) -> tuple[str, str, int | None]:
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise SafeFetchError('invalid URL') from exc
     scheme = parts.scheme.lower()
-    return scheme, (parts.hostname or '').lower(), parts.port or _DEFAULT_PORTS.get(scheme)
+    return scheme, (parts.hostname or '').lower(), _url_port(parts, scheme)
 
 
 def _strips_credentials(
@@ -177,19 +205,12 @@ def _matches_private_host_allowlist(
     port: int | None,
     allowed_private_hosts: frozenset[str],
 ) -> bool:
-    """True if `hostname` matches an allowlist entry. Exact case-insensitive
-    hostname comparison only -- no wildcards, no suffix matching. A bare
-    `host` entry matches any port; a `host:port` entry requires that exact
-    effective port."""
-    host = hostname.lower()
-    for raw_entry in allowed_private_hosts:
-        parsed = _parse_allowlist_entry(raw_entry)
-        if parsed is None:
-            continue
-        entry_host, entry_port = parsed
-        if entry_host == host and (entry_port is None or entry_port == port):
-            return True
-    return False
+    """True if `hostname` and the effective `port` match a `host:port`
+    allowlist entry. Exact case-insensitive hostname comparison only -- no
+    wildcards, no suffix matching."""
+    return (hostname.lower(), port) in {
+        parsed for parsed in map(parse_allowlist_entry, allowed_private_hosts) if parsed is not None
+    }
 
 
 def resolve_and_pin(
@@ -205,15 +226,16 @@ def resolve_and_pin(
     just the first -- a host with mixed public/private A/AAAA records could
     otherwise pass validation on one lookup and connect via another.
 
-    `allowed_private_hosts` (`host` or `host:port` entries, matched against
+    `allowed_private_hosts` (`host:port` entries, matched against
     `hostname` and the effective `port`) exempts this host from the
     private/loopback/link-local/ULA block. Cloud-metadata addresses are
     rejected before the allowlist is consulted and cannot be exempted.
     """
     try:
         addr_infos = socket.getaddrinfo(hostname, None)
-    except socket.gaierror as exc:
-        raise SafeFetchError(f'DNS resolution failed for {hostname!r}: {exc}', transient=True) from exc
+    except (socket.gaierror, UnicodeError, ValueError) as exc:
+        logger.info('safe_fetch: DNS resolution failed for %r: %s', hostname, exc)
+        raise SafeFetchError(f'DNS resolution failed for {hostname!r}', transient=True) from exc
 
     resolved_ips: list[str] = []
     seen: set[str] = set()
@@ -231,30 +253,96 @@ def resolve_and_pin(
 
     for ip_str in resolved_ips:
         ip = ipaddress.ip_address(ip_str)
-        if _is_metadata_ip(ip):
-            raise SafeFetchError(f'{hostname!r} resolves to a cloud metadata address ({ip_str})')
-        if _is_blocked_ip(ip) and not allowlisted:
+        if _is_metadata_ip(ip) or (_is_blocked_ip(ip) and not allowlisted):
+            logger.info('safe_fetch: %r:%s resolves to blocked address %s', hostname, port, ip_str)
             raise SafeFetchError(
-                f'{hostname!r} resolves to a blocked address ({ip_str}): private, loopback, '
-                'link-local and reserved targets are rejected by default even when the network '
-                'route works. To allow this specific host, add it to the integration\'s '
-                'corresponding *_PRIVATE_HOST_ALLOWLIST setting (or Helm value) and restart '
+                f'{hostname!r} is not an allowed target: non-public addresses are rejected by '
+                'default. To allow this specific host and port, add `host:port` to the '
+                'integration\'s *_PRIVATE_HOST_ALLOWLIST setting (or Helm value) and restart '
                 'the backend and worker.'
             )
 
     return resolved_ips[0]
 
 
+def _op_timeout(timeout: float, deadline: float | None) -> float:
+    """Timeout for the next socket operation: the per-operation `timeout`,
+    cut down to what is left until `deadline` (time.monotonic()).
+    TimeoutError (an OSError, reported like any network failure) once the
+    deadline has passed."""
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError('safe_fetch total deadline exceeded')
+    return min(timeout, remaining)
+
+
+class _DeadlineSocketMixin:
+    """Re-arms the socket timeout before every send/receive to
+    `_op_timeout(...)`, so the call's total deadline holds even against a
+    peer that keeps each single read just inside the per-operation timeout.
+    http.client reads status line, headers and body through recv_into (via
+    makefile) and writes through sendall (SSLSocket.sendall loops send)."""
+
+    _per_op_timeout: float = 0.0
+    _deadline: float | None = None
+
+    def _arm(self) -> None:
+        if self._deadline is not None:
+            self.settimeout(_op_timeout(self._per_op_timeout, self._deadline))
+
+    def recv(self, *args, **kwargs):
+        self._arm()
+        return super().recv(*args, **kwargs)
+
+    def recv_into(self, *args, **kwargs):
+        self._arm()
+        return super().recv_into(*args, **kwargs)
+
+    def send(self, *args, **kwargs):
+        self._arm()
+        return super().send(*args, **kwargs)
+
+    def sendall(self, *args, **kwargs):
+        self._arm()
+        return super().sendall(*args, **kwargs)
+
+
+class _DeadlineSocket(_DeadlineSocketMixin, socket.socket):
+    pass
+
+
+class _DeadlineSSLSocket(_DeadlineSocketMixin, ssl.SSLSocket):
+    pass
+
+
+def _pinned_socket(pinned_ip: str, port: int, timeout: float, deadline: float | None) -> socket.socket:
+    """TCP connection to the validated IP, bounded by the deadline, returned
+    as a _DeadlineSocket (so every later operation is bounded too)."""
+    raw = socket.create_connection((pinned_ip, port), timeout=_op_timeout(timeout, deadline))
+    sock = _DeadlineSocket(fileno=raw.detach())
+    sock._per_op_timeout = timeout
+    sock._deadline = deadline
+    # Also bounds the TLS handshake, which CPython runs against one overall
+    # socket-timeout deadline.
+    sock.settimeout(_op_timeout(timeout, deadline))
+    return sock
+
+
 class _PinnedHTTPConnection(http.client.HTTPConnection):
     """HTTPConnection that connects to a pre-validated IP while keeping the
     original hostname for the Host header (set by the caller)."""
 
-    def __init__(self, hostname: str, pinned_ip: str, port: int, timeout: float) -> None:
+    def __init__(
+        self, hostname: str, pinned_ip: str, port: int, timeout: float, deadline: float | None = None
+    ) -> None:
         super().__init__(hostname, port, timeout=timeout)
         self._pinned_ip = pinned_ip
+        self._deadline = deadline
 
     def connect(self) -> None:
-        self.sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
+        self.sock = _pinned_socket(self._pinned_ip, self.port, self.timeout, self._deadline)
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -262,13 +350,26 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     verification against the original hostname, so a validated-but-spoofed
     IP still can't complete a handshake for someone else's certificate."""
 
-    def __init__(self, hostname: str, pinned_ip: str, port: int, timeout: float, context: ssl.SSLContext) -> None:
+    def __init__(
+        self,
+        hostname: str,
+        pinned_ip: str,
+        port: int,
+        timeout: float,
+        context: ssl.SSLContext,
+        deadline: float | None = None,
+    ) -> None:
         super().__init__(hostname, port, timeout=timeout, context=context)
         self._pinned_ip = pinned_ip
+        self._deadline = deadline
 
     def connect(self) -> None:
-        raw_sock = socket.create_connection((self._pinned_ip, self.port), timeout=self.timeout)
-        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        raw_sock = _pinned_socket(self._pinned_ip, self.port, self.timeout, self._deadline)
+        self._context.sslsocket_class = _DeadlineSSLSocket
+        sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        sock._per_op_timeout = self.timeout
+        sock._deadline = self._deadline
+        self.sock = sock
 
 
 def _display_url(url: str) -> str:
@@ -296,7 +397,10 @@ def _single_request(
     max_bytes: int,
     body: bytes | None = None,
     allowed_private_hosts: frozenset[str] = frozenset(),
+    deadline: float | None = None,
 ) -> tuple[int, dict[str, str], bytes, str | None]:
+    if deadline is not None and time.monotonic() >= deadline:
+        raise SafeFetchError(f'request to {_display_url(url)!r} timed out', transient=True)
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
@@ -305,7 +409,7 @@ def _single_request(
         raise SafeFetchError(f'URL has no hostname: {_display_url(url)!r}')
 
     hostname = parts.hostname
-    port = parts.port or _DEFAULT_PORTS[scheme]
+    port = _url_port(parts, scheme)
     # Allowlist evaluated here, per hop, against THIS hop's hostname:port --
     # a redirect off an allowlisted host gets no inherited exemption.
     pinned_ip = resolve_and_pin(hostname, port=port, allowed_private_hosts=allowed_private_hosts)
@@ -315,16 +419,17 @@ def _single_request(
         path = f'{path}?{parts.query}'
 
     request_headers = dict(headers)
-    request_headers.setdefault('Host', hostname if port == _DEFAULT_PORTS[scheme] else f'{hostname}:{port}')
+    host = f'[{hostname}]' if ':' in hostname else hostname
+    request_headers.setdefault('Host', host if port == _DEFAULT_PORTS[scheme] else f'{host}:{port}')
     request_headers.setdefault('Accept-Encoding', 'identity')
     request_headers.setdefault('Connection', 'close')
 
     conn: http.client.HTTPConnection
     if scheme == 'https':
         context = ssl.create_default_context()
-        conn = _PinnedHTTPSConnection(hostname, pinned_ip, port, timeout, context)
+        conn = _PinnedHTTPSConnection(hostname, pinned_ip, port, timeout, context, deadline=deadline)
     else:
-        conn = _PinnedHTTPConnection(hostname, pinned_ip, port, timeout)
+        conn = _PinnedHTTPConnection(hostname, pinned_ip, port, timeout, deadline=deadline)
 
     try:
         conn.request(method, path, body=body, headers=request_headers)
@@ -336,7 +441,8 @@ def _single_request(
             raise SafeFetchError(f'response body exceeds {max_bytes} byte cap')
         location = response_headers.get('Location') or response_headers.get('location')
     except (OSError, http.client.HTTPException) as exc:
-        raise SafeFetchError(f'request to {_display_url(url)!r} failed: {exc}', transient=True) from exc
+        logger.info('safe_fetch: request to %r failed: %s', _display_url(url), exc)
+        raise SafeFetchError(f'request to {_display_url(url)!r} failed', transient=True) from exc
     finally:
         conn.close()
 
@@ -350,6 +456,7 @@ def safe_fetch(
     headers: dict[str, str] | None = None,
     body: bytes | None = None,
     timeout: float = 5.0,
+    total_timeout: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
     max_redirects: int = 5,
     max_bytes: int = 2 * 1024 * 1024,
     allowed_private_hosts: frozenset[str] | None = None,
@@ -358,6 +465,10 @@ def safe_fetch(
 ) -> SafeFetchResponse:
     """Fetch `url`, following redirects manually (each hop re-validated),
     with total size and per-request timeout caps.
+
+    `timeout` bounds each socket operation; `total_timeout` bounds the whole
+    call (connect, headers and body of every redirect hop) -- past it the
+    fetch fails with a transient SafeFetchError like any network error.
 
     `body` (e.g. a form-encoded OAuth token exchange payload) is resent
     unchanged on 307/308 redirects and dropped when a 303 downgrades the
@@ -370,7 +481,7 @@ def safe_fetch(
     cross-origin hop exactly like Authorization/Cookie -- for credentials
     sent in a custom header (e.g. an API key header).
 
-    `allowed_private_hosts` (`host` or `host:port` entries) exempts matching
+    `allowed_private_hosts` (`host:port` entries) exempts matching
     hosts from the private-address block, re-evaluated for every redirect
     hop; cloud-metadata addresses stay blocked regardless. Default
     None/empty keeps today's public-internet-only behavior.
@@ -391,6 +502,8 @@ def safe_fetch(
     origin = _credential_origin(url)
     sensitive_headers = _SENSITIVE_HEADERS | frozenset(name.lower() for name in extra_sensitive_headers)
 
+    deadline = time.monotonic() + total_timeout
+
     for _hop in range(max_redirects + 1):
         status_code, response_headers, response_body, location = _single_request(
             current_url,
@@ -400,10 +513,14 @@ def safe_fetch(
             max_bytes=max_bytes,
             body=request_body,
             allowed_private_hosts=private_hosts,
+            deadline=deadline,
         )
 
         if status_code in (301, 302, 303, 307, 308) and location:
-            current_url = urljoin(current_url, location)
+            try:
+                current_url = urljoin(current_url, location)
+            except ValueError as exc:
+                raise SafeFetchError('invalid redirect URL') from exc
             if status_code == 303:
                 method = 'GET'
                 request_body = None

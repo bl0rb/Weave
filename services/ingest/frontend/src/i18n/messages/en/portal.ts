@@ -97,17 +97,6 @@ export const portal: Record<keyof typeof de, string> = {
   'login.orDivider': 'or through your organization',
   'login.accessDeniedDefault': 'Thank you for your interest in the knowledge portal and the chat. Your account is not yet enabled for Weave. Please request access from your administrators.',
 
-  // src/app/setup/page.tsx
-  'setup.passwordTooShort': 'Password must be at least 8 characters.',
-  'setup.passwordMismatch': 'Passwords do not match.',
-  'setup.serviceUnreachable': 'Could not reach the server. Please try again.',
-  'setup.title': 'Create the first admin account',
-  'setup.subtitle': 'Set up the administrator that will manage users, groups, and sign-in providers.',
-  'setup.passwordPlaceholder': 'At least 8 characters',
-  'setup.confirmPasswordLabel': 'Confirm password',
-  'setup.submitting': 'Creating account …',
-  'setup.submit': 'Create admin account',
-
   // src/components/portal/access-dialog.tsx
   'access.dialog.eyebrow': 'Knowledge space · sharing',
   'access.dialog.intro': 'Owners manage the space and its sharing, members maintain the documents, readers use the knowledge in chat.',
@@ -313,6 +302,14 @@ export const portal: Record<keyof typeof de, string> = {
   'jobs.browser.alert.restartFailed': 'Failed to restart job.',
   'jobs.browser.alert.noLowerProfile': 'No lower profile available for this job.',
   'jobs.browser.alert.retryLowerFailed': 'Failed to retry with lower profile.',
+  'jobs.browser.restartFolderAria': 'Restart folder "{folder}"',
+  'jobs.browser.deleteFolderAria': 'Delete folder "{folder}"',
+  'jobs.browser.confirm.deleteJobTitle': 'Delete "{filename}"?',
+  'jobs.browser.confirm.deleteJobBody': 'The job and its result will be deleted permanently.',
+  'jobs.browser.confirm.deleteFolderTitle': 'Delete folder "{folder}"?',
+  'jobs.browser.confirm.deleteFolderBody': '{count} job in this folder will be deleted permanently with its result.|{count} jobs in this folder will be deleted permanently with their results.',
+  'jobs.browser.confirm.restartFolderTitle': 'Restart folder "{folder}"?',
+  'jobs.browser.confirm.restartFolderBody': '{count} job in this folder will be processed again; its current result will be replaced.|{count} jobs in this folder will be processed again; their current results will be replaced.',
   'jobs.browser.dialog.rerunTitle': 'Re-run "{filename}" with a different profile',
   'jobs.browser.dialog.loadingProfiles': 'Loading profiles …',
   'jobs.browser.dialog.profileLabel': 'Profile',
@@ -833,7 +830,7 @@ export const portal: Record<keyof typeof de, string> = {
   // src/components/markdown/markdown-view.tsx
   'markdownView.imageUnavailable': 'Image unavailable',
   'markdownView.loadingImage': 'Loading image: {filename}',
-  'markdownView.loadExternalImage': 'Load external image from {host}',
+  'markdownView.externalImage': 'External image: {host}',
   'markdownView.downloadFailed': '(download failed — click to retry)',
 
   // src/components/connections/confluence-connections-tab.tsx
@@ -1351,6 +1348,7 @@ export const portal: Record<keyof typeof de, string> = {
   'connections.api.edit': 'Edit',
   'connections.api.editAria': 'Edit {name}',
   'connections.api.credentialKeepPlaceholder': 'Leave empty to keep the stored credential',
+  'connections.api.credentialRetargetHint': 'The address changed: the stored credential is only valid for the previous address and must be entered again.',
   'connections.api.privateTargetDropped': 'The internal-target release was removed because the target changed. Only an administrator can grant it again.',
   'connections.api.deleteDialogTitle': 'Delete API connection',
   'connections.api.presetLabel': 'Preset',
@@ -1399,6 +1397,7 @@ export const portal: Record<keyof typeof de, string> = {
   'connections.api.jsonFixFirst': 'Please fix the JSON configuration first.',
   'connections.api.noSecretsInConfig': 'Keys, passwords and tokens belong only in the credential fields – never in paths, parameters, headers or the JSON configuration. Only those fields are stored encrypted.',
   'connections.api.secretInConfig': 'The configuration contains the credential. Please remove it there – it belongs only in the credential field.',
+  'connections.api.secretNameInConfig': 'Headers, parameters and request body fields whose name looks like a credential (auth, token, key, secret …) are not allowed in the configuration. Credentials belong only in the credential field.',
   'sourceForm.apiOption': 'API / interface',
   'sourceForm.apiHint': 'Records from a REST/JSON API, e.g. Serviceware Knowledge',
   'sourceForm.apiConnectionLabel': 'Your API connection',

@@ -23,8 +23,11 @@ def _serve(monkeypatch, answers: dict[str, object]) -> list[str]:
     """Fake httpx.get: URL -> (status, body) or an exception to raise."""
     calls: list[str] = []
 
-    def fake_get(url, **_):
+    def fake_get(url, headers=None, **_):
         calls.append(url)
+        # Only Knowledge's /workers probe carries a credential.
+        expected = {'Authorization': f'Bearer {settings.knowledge_admin_token}'} if url.endswith('/workers') else None
+        assert headers == expected, url
         answer = answers.get(url, httpx.ConnectError('refused'))
         if isinstance(answer, Exception):
             raise answer
@@ -43,6 +46,7 @@ def test_user_sees_areas_only_and_admin_sees_components(monkeypatch):
     monkeypatch.setattr(settings, 'system_status_targets', [
         'knowledge=http://k:8000', 'retrieval=http://r:8000', 'embeddings=http://e:8000', 'chat=http://c:3000',
     ])
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'knowledge-admin-secret')
     _serve(monkeypatch, {
         'http://k:8000/ready': (200, {'status': 'ready'}),
         'http://k:8000/workers': (200, {'status': 'ok', 'workers': 2}),

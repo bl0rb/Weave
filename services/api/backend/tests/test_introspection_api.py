@@ -126,6 +126,16 @@ def test_wrong_service_token_returns_401(db_session):
     assert response.status_code == 401
 
 
+def test_non_ascii_service_token_returns_401_not_500(db_session):
+    """A non-ASCII bearer must be a plain mismatch (401). Compared as str,
+    `hmac.compare_digest` raises TypeError on it, which surfaced as a 500."""
+    _, raw_token = make_user_with_token(db_session, username='intro-non-ascii-header')
+
+    response = _introspect(raw_token, headers={'Authorization': 'Bearer t\u00f6k\u00e9n'.encode('utf-8')})
+
+    assert response.status_code == 401
+
+
 def test_unconfigured_service_token_returns_503(monkeypatch, db_session):
     monkeypatch.setattr(settings, 'introspection_service_token', '')
     _, raw_token = make_user_with_token(db_session, username='intro-unconfigured')

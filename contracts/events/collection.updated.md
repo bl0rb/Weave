@@ -21,6 +21,12 @@ Weave-Ingest stößt die Benachrichtigung nach einem erfolgreichen Commit an:
 
 - `POST /api/v1/collections`
 - `PATCH /api/v1/collections/{id}`
+- `DELETE /api/v1/collections/{id}`
+- `DELETE /api/v1/auth/admin/users/{user_id}`: je ein Hinweis für jede Collection, in der der gelöschte Benutzer eine Personenfreigabe hatte
+- `DELETE /api/v1/auth/admin/teams/{team_id}`: je ein Hinweis für jede Collection, in der das gelöschte Team freigegeben war
+- `POST /api/v1/admin/knowledge/rebuild` und die Wiederherstellung einer Sicherung: je ein Hinweis für jede Collection mit einer erneut eingereihten Freigabe
+
+Alle Auslöser senden nur, wenn die Veröffentlichung an Knowledge konfiguriert ist.
 
 Ein Fehler beim Einreihen oder Zustellen darf das bereits erfolgreiche Anlegen beziehungsweise Ändern der Collection nicht zurückrollen. Die periodische Synchronisierung stellt die spätere Konvergenz sicher.
 
@@ -32,10 +38,13 @@ Ziel ist der bereits für Veröffentlichungen verwendete interne Endpunkt von We
 POST /api/v1/events/ingest HTTP/1.1
 Content-Type: application/json
 Accept: application/json
-X-Weave-Ingest-Signature: sha256=<hmac-hex>
+X-Weave-Ingest-Event: collection.updated
+X-Weave-Ingest-Timestamp: <Unix-Sekunden>
+X-Weave-Ingest-Event-Id: <32 Hex-Zeichen>
+X-Weave-Ingest-Signature: v2=<hmac-hex>
 ```
 
-Weave-Ingest baut die URL ausschließlich aus `PORTAL_KNOWLEDGE_BASE_URL` und dem festen Pfad `/api/v1/events/ingest`. Die HMAC-SHA256-Signatur wird mit `PORTAL_KNOWLEDGE_WEBHOOK_SECRET` über den rohen JSON-Body berechnet. Weave-Knowledge prüft sie gegen `WEAVE_INGEST_WEBHOOK_SECRET` in konstanter Zeit und antwortet bei fehlender Dienstkonfiguration mit `503`, niemals mit einem unsignierten Fallback.
+Weave-Ingest baut die URL ausschließlich aus `PORTAL_KNOWLEDGE_BASE_URL` und dem festen Pfad `/api/v1/events/ingest`. Signatur, Zeitfenster und Replay-Schutz folgen `document.released` v2 (Abschnitt "Signatur und Idempotenz"): HMAC-SHA256 mit `PORTAL_KNOWLEDGE_WEBHOOK_SECRET` über Kontext, Zeitstempel, Event-Id und rohen Body. Weave-Knowledge prüft sie gegen `WEAVE_INGEST_WEBHOOK_SECRET` in konstanter Zeit und antwortet bei fehlender Dienstkonfiguration oder unerreichbarem Replay-Speicher mit `503`, niemals mit einem unsignierten Fallback.
 
 ## Request Body
 
@@ -53,7 +62,7 @@ Weave-Ingest baut die URL ausschließlich aus `PORTAL_KNOWLEDGE_BASE_URL` und de
 | `timestamp` | ISO-8601 string | Zeitpunkt, an dem Weave-Ingest den Hinweis erzeugt hat. |
 | `slug` | string | Stabile Collection-ID für Diagnose und Korrelation. Weave-Knowledge verwendet sie nicht als Teilaktualisierung, sondern lädt immer die vollständige Registry. |
 
-Absichtlich nicht enthalten sind `name`, `description`, `visibility`, `read_teams`, `read_users`, Dokumentdaten oder Zugangsdaten. Die fachliche Wahrheit stammt ausschließlich aus dem anschließenden Registry-Abruf.
+Absichtlich nicht enthalten sind `name`, `description`, `visibility`, `read_teams` (Weave-Ingest-Team-IDs), `read_users`, Dokumentdaten oder Zugangsdaten. Die fachliche Wahrheit stammt ausschließlich aus dem anschließenden Registry-Abruf.
 
 ## Verarbeitung in Weave-Knowledge
 
@@ -79,4 +88,5 @@ Neue optionale Diagnosefelder wären additiv. Änderungen am Signaturverfahren, 
 ## Änderungsprotokoll
 
 - **v1, Sicherheitskorrektur (2026-09-03):** Die frühere Verteilung über alle benutzerverwalteten Webhooks wurde entfernt. Der Payload enthält keine ACL mehr; nur Weave-Knowledge erhält den signierten Hinweis und liest anschließend die admin-geschützte Registry neu ein.
+- **v2, breaking (2026-12-07):** Signatur v2 mit Kontext, Zeitstempel und Event-Id samt Replay-Schutz; `sha256=` über den Body wird abgewiesen. Payload unverändert.
 - **v1, additiv (2026-09-24):** Die Registry hinter diesem Hinweis führt jetzt zusätzlich `visibility` und `read_users` (personenbezogene Freigabe, siehe `contracts/chunk-store.md`, Tabelle `collections`). Der Hinweis-Payload selbst ändert sich nicht (weiterhin nur `event`/`timestamp`/`slug`, keine ACL jeglicher Art) — additiv, keine Vertrag-Versionserhöhung nötig.

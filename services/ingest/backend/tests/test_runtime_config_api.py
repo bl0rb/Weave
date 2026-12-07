@@ -13,7 +13,7 @@ import app.api.backup as backup_api
 from app.core.config import settings
 from app.models.models import BackupRun, BackupRunStatus, StoredObject, UserRole
 from app.services import object_store
-from conftest import TestingSessionLocal, create_test_user, login_as
+from conftest import DEFAULT_TEST_PASSWORD, TestingSessionLocal, create_test_user, login_as
 
 
 class _Body:
@@ -146,17 +146,37 @@ def test_env_export_leaves_secrets_out(fake_s3):
     assert 'running-secret' not in exported and 'redis-secret' not in exported
 
 
-def test_s3_check_uses_form_values_and_keeps_the_running_secret(fake_s3):
-    resp = _admin().post('/api/v1/admin/config/checks/s3', json={
-        's3_bucket': 'test-bucket', 's3_endpoint_url': 'http://minio:9000', 's3_secret_access_key': '', 's3_sse': 'AES256',
+def test_s3_check_keeps_the_running_secret_only_for_the_running_target(fake_s3, monkeypatch):
+    monkeypatch.setattr(settings, 's3_endpoint_url', 'http://minio:9000')
+    monkeypatch.setattr(settings, 's3_access_key_id', 'running-key-id')
+    admin = _admin()
+    resp = admin.post('/api/v1/admin/config/checks/s3', json={
+        's3_bucket': 'test-bucket', 's3_endpoint_url': 'http://minio:9000/', 's3_access_key_id': 'running-key-id',
+        's3_secret_access_key': '', 's3_sse': 'AES256',
     })
     result = resp.json()
     assert result['ok'] is True, result
     assert [step['id'] for step in result['steps']] == ['config', 'head_bucket', 'put', 'get', 'delete']
-    assert fake_s3.built['endpoint_url'] == 'http://minio:9000'
+    assert fake_s3.built['endpoint_url'] == 'http://minio:9000/'
     assert fake_s3.built['secret_access_key'] == 'running-secret'
     assert fake_s3.put_args['ServerSideEncryption'] == 'AES256'
     assert not fake_s3.objects  # the probe object is gone again
+
+    # Another endpoint or key id without a secret: refused before any client exists.
+    for changed in ({'s3_endpoint_url': 'http://attacker:9000'}, {'s3_access_key_id': 'other-key-id'}):
+        vars(fake_s3).pop('built', None)
+        result = admin.post('/api/v1/admin/config/checks/s3', json={'s3_bucket': 'test-bucket', 's3_secret_access_key': '', **changed}).json()
+        assert result['ok'] is False
+        assert [step['id'] for step in result['steps']] == ['config']
+        assert 'S3_SECRET_ACCESS_KEY' in result['steps'][0]['detail']
+        assert not hasattr(fake_s3, 'built')
+
+    # With the secret entered, the changed endpoint is tested with it.
+    result = admin.post('/api/v1/admin/config/checks/s3', json={
+        's3_bucket': 'test-bucket', 's3_endpoint_url': 'http://other:9000', 's3_secret_access_key': 'form-secret',
+    }).json()
+    assert result['ok'] is True, result
+    assert fake_s3.built['secret_access_key'] == 'form-secret'
 
 
 def test_s3_check_reports_the_failing_step(fake_s3):
@@ -194,7 +214,10 @@ def test_backup_to_s3_lists_validates_and_deletes(fake_s3, monkeypatch):
 
     monkeypatch.setattr(backup_api, 'iter_export_backup', fake_export)
     admin = _admin()
-    started = admin.post('/api/v1/admin/backup/s3/exports', json={'passphrase': 'a-decent-passphrase-1234'})
+    started = admin.post(
+        '/api/v1/admin/backup/s3/exports',
+        json={'passphrase': 'a-decent-passphrase-1234', 'current_password': DEFAULT_TEST_PASSWORD},
+    )
     assert started.status_code == 202, started.text
     run = _wait_for_run(started.json()['id'])
     assert run.status == BackupRunStatus.FINISHED, run.error_message
@@ -207,11 +230,13 @@ def test_backup_to_s3_lists_validates_and_deletes(fake_s3, monkeypatch):
     assert archive['size_bytes'] == run.size_bytes
 
     # force: a populated target is refused before the archive is even fetched.
-    wrong = admin.post(
-        '/api/v1/admin/backup/s3/imports', json={'key': archive['key'], 'passphrase': 'wrong-passphrase', 'force': True}
-    )
+    wrong = admin.post('/api/v1/admin/backup/s3/imports', json={
+        'key': archive['key'], 'passphrase': 'wrong-passphrase', 'force': True, 'current_password': DEFAULT_TEST_PASSWORD,
+    })
     assert wrong.status_code == 422, wrong.text
-    outside = admin.post('/api/v1/admin/backup/s3/imports', json={'key': 'weave-ingest/objects/x', 'passphrase': 'x'})
+    outside = admin.post('/api/v1/admin/backup/s3/imports', json={
+        'key': 'weave-ingest/objects/x', 'passphrase': 'x', 'current_password': DEFAULT_TEST_PASSWORD,
+    })
     assert outside.status_code == 404
 
     assert admin.delete('/api/v1/admin/backup/s3/archives', params={'key': archive['key']}).status_code == 204
@@ -222,5 +247,8 @@ def test_backup_to_s3_needs_a_bucket(monkeypatch):
     monkeypatch.setattr(settings, 's3_bucket', '')
     admin = _admin()
     assert admin.get('/api/v1/admin/backup/s3').json() == {'configured': False, 'location': '', 'archives': []}
-    resp = admin.post('/api/v1/admin/backup/s3/exports', json={'passphrase': 'a-decent-passphrase-1234'})
+    resp = admin.post(
+        '/api/v1/admin/backup/s3/exports',
+        json={'passphrase': 'a-decent-passphrase-1234', 'current_password': DEFAULT_TEST_PASSWORD},
+    )
     assert resp.status_code == 409

@@ -45,24 +45,19 @@ OUTPUT_PATH = _repo_root() / 'contracts' / 'openapi.json'
 # the `from app.main import app` below can resolve.
 sys.path.insert(0, str(BACKEND_DIR))
 
-# backend/tests/conftest.py imports `app.main.app` directly with zero env
-# vars set beforehand and that just works: every Settings field in
-# app/core/config.py has a default, database_url falls back to a local
-# sqlite file when unset, and secret_key auto-resolves to a fixed
-# dev-only value whenever database_url is sqlite (see _resolve_secret_key).
-# Nothing on the app.main import path -- routers, services, models -- talks
-# to a database, Redis, or an external API at import time: SQLAlchemy's
+# app/core/config.py refuses to load without DATABASE_URL and a strong
+# SECRET_KEY (no built-in fallbacks), so both are set below. Nothing on
+# the app.main import path -- routers, services, models -- talks to a
+# database, Redis, or an external API at import time: SQLAlchemy's
 # create_engine() doesn't connect until first use, and the module-level
 # `_redis_client` in app/services/security.py starts out as plain `None`.
 #
-# So strictly nothing needs to be set here. We pin these two anyway,
-# overriding whatever the invoking shell happens to export (e.g. a real
-# DATABASE_URL for docker-compose), so the exported contract is reproducible
+# Both are pinned, overriding whatever the invoking shell happens to
+# export (e.g. a real DATABASE_URL for docker-compose), so the exported contract is reproducible
 # regardless of the environment the script runs in -- not a reflection of
 # whichever backing store a given machine is currently configured for. Both
-# are harmless placeholders in the same spirit as config.py's own
-# _DEV_ONLY_SQLITE_SECRET_KEY: a sqlite DB nothing ever queries, and a
-# secret key that only signs cookies no request in this script sends.
+# are harmless: a sqlite DB nothing ever queries, and a secret key that
+# only signs cookies no request in this script sends.
 #
 # Must be a *file* sqlite URL, not 'sqlite:///:memory:': SQLAlchemy only
 # picks QueuePool (which understands pool_size/max_overflow) for file-based

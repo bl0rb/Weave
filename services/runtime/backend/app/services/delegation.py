@@ -28,8 +28,10 @@ never implemented in this repo) to be able to recompute the same MAC.
 
 `payload` (every key always present, see `mint_delegation_token`):
 
-    {"v": 1, "sub": <user id, str>, "username": <str>, "team": <str | null>,
-     "teams": <list[str]>, "subject": <Weave-Ingest user id, str | null --
+    {"v": 2, "typ": "delegation", "iss": "weave-runtime", "aud": "weave-tools",
+     "sub": <user id, str>, "username": <str>,
+     "team": <Weave-Ingest team id, str | null>,
+     "teams": <list[str] of Weave-Ingest team ids>, "subject": <Weave-Ingest user id, str | null --
      lets Weave-Tools re-check `collections` against the registry's person
      grants on every call, so a revoked grant stops working at once>,
      "collections": <list[str], may include the "__none__" sentinel --
@@ -39,7 +41,8 @@ never implemented in this repo) to be able to recompute the same MAC.
 
 This module only ever MINTS a token -- it is Weave-Runtime's half of the
 contract; VERIFYING one (signature check via `hmac.compare_digest`, then
-`v == 1`, then `exp > now` with no tolerance window larger than 60s, then
+the exact key set, `v == 2`, `typ`/`iss`/`aud`, `iat <= now + 60`,
+`exp > now`, `0 < exp - iat <= DELEGATION_TOKEN_TTL_SECONDS`, then
 "any single failure -> one generic error, never distinguishing which check
 failed" -- see contracts/n8n-flow.md) is Weave-Tools' own responsibility,
 on the other side of an HTTP call this service never makes directly. Both
@@ -66,12 +69,14 @@ import time
 from app.core.config import settings
 from app.schemas.chat import ChatUser
 
-_TOKEN_VERSION = 1
+_TOKEN_VERSION = 2  # contract v3; Weave-Tools rejects every other version
 
 
 class DelegationConfigError(RuntimeError):
     """Raised by `mint_delegation_token` when `settings.weave_delegation_secret`
-    is not configured. A hard failure by design, per this token's own
+    is not configured -- and by `n8n_client._signature_headers` when
+    `settings.weave_n8n_webhook_secret` is empty or equal to the delegation
+    secret (signing key separation). A hard failure by design, per this token's own
     contract ("Nicht konfiguriert -> Ausstellen schlaegt hart fehl -- kein
     unsigniertes Token, kein Fallback"): there is no such thing as an
     unsigned delegation token, so an unconfigured secret can only ever mean
@@ -130,7 +135,7 @@ def mint_delegation_token(
     deployment fails exactly the same way regardless of `user`/
     `collections`/`bot_id`.
     """
-    if not settings.weave_delegation_secret:
+    if not settings.weave_delegation_secret.strip():  # whitespace-only is no key
         raise DelegationConfigError(
             'WEAVE_DELEGATION_SECRET is not configured -- refusing to mint a delegation token (see '
             'app/services/delegation.py: no unsigned token, no fallback)'
@@ -139,6 +144,9 @@ def mint_delegation_token(
     issued_at = int(time.time())
     payload = {
         'v': _TOKEN_VERSION,
+        'typ': 'delegation',
+        'iss': 'weave-runtime',
+        'aud': 'weave-tools',
         'sub': user.id or '',
         'username': user.username or user.id or '',
         'team': user.team,

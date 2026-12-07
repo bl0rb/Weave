@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from './route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 function artifactRequest(): NextRequest {
   return new NextRequest('http://localhost/api/portal-artifacts/0b6f3c1e-2a4d-4e8f-9c1b-5d7e3a2f1c00/x', {
-    headers: { cookie: `${SESSION_COOKIE_NAME}=wt_token` },
+    headers: { cookie: `${sessionCookieName()}=wt_token` },
   });
 }
 

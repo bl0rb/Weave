@@ -11,12 +11,14 @@ overrides: weave.yaml traegt an diesen drei Stellen Docker-Servicenamen
 Das einzige, was dieser Dienst von der Platte liest, ist der Bot-Roster --
 dafuer das optionale PVC unten.
 */}}
-{{- if .Values.runtime.enabled }}
-{{- include "weave.validate" . }}
 {{- $c := .Values.runtime }}
-{{- $auto := .Values.autoscaling.runtime }}
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" "runtime") }}
 {{- $botsClaim := $c.botsPersistence.existingClaim | default (printf "%s-bots" $name | trunc 63 | trimSuffix "-") }}
+{{/* Das PVC haengt bewusst NICHT an runtime.enabled: runtime.enabled=false
+     haelt nur die Pods an und darf den Bot-Roster nicht loeschen (eigener
+     Datenverlustfehler; beibehalten, obwohl der Stopp beim Schluesselwechsel
+     heute per kubectl scale ohne Rendern laeuft). Weg ist es nur mit
+     botsPersistence.enabled=false oder existingClaim. */}}
 {{- if and $c.botsPersistence.enabled (not $c.botsPersistence.existingClaim) }}
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -38,8 +40,11 @@ spec:
   {{- with $c.botsPersistence.storageClassName }}
   storageClassName: {{ . | quote }}
   {{- end }}
----
 {{- end }}
+{{- if .Values.runtime.enabled }}
+{{- include "weave.validate" . }}
+{{- $auto := .Values.autoscaling.runtime }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -70,6 +75,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -108,7 +115,12 @@ spec:
             # keine $(VAR)-Referenz, aber die Regel gilt in jedem Workload,
             # damit sie nicht beim naechsten hinzugekommenen Wert vergessen
             # wird.
-            {{- include "weave.secretEnv" (dict "ctx" $ "service" "runtime") | nindent 12 }}
+            # Runtimes eigenes Retrieval-Token liest der Dienst als
+            # RETRIEVAL_API_TOKEN (wie in der Compose-Datei).
+            {{- include "weave.secretEnv" (dict "ctx" $ "service" "runtime"
+                  "rename" (dict "WEAVE_RUNTIME_RETRIEVAL_TOKEN" "RETRIEVAL_API_TOKEN")) | nindent 12 }}
+            # Beide Schluessel, fest und nie optional (weave.signingKeyEnv).
+            {{- include "weave.signingKeyEnv" (dict "ctx" $ "service" "runtime") | nindent 12 }}
             {{- include "weave.env" (dict "ctx" $ "service" "runtime" "overrides" (dict
                   "RETRIEVAL_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "retrieval"))
                   "CHAT_CONFIG_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend"))

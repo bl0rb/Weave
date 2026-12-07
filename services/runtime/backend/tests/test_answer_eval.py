@@ -83,7 +83,7 @@ def pipeline(monkeypatch):
     return searched
 
 
-LEGAL_USER = ChatUser(team='legal', teams=['legal'])
+LEGAL_USER = ChatUser(team='PLATZHALTER-team-id-legal', teams=['PLATZHALTER-team-id-legal'])
 GOLDEN = [
     GoldenItem(
         query=QUESTION_TERMINATION, relevant=['job-vertrag'],
@@ -397,7 +397,7 @@ def test_evaluate_answers_compares_endpoints_and_passes_them_to_the_pipeline():
         GOLDEN[:1], bot_id='b', endpoints=['klein', 'gross', 'klein'], user=LEGAL_USER, chat_fn=_chat,
     )
 
-    assert seen == [('klein', ['legal'], 'b'), ('gross', ['legal'], 'b')]
+    assert seen == [('klein', ['PLATZHALTER-team-id-legal'], 'b'), ('gross', ['PLATZHALTER-team-id-legal'], 'b')]
     assert evaluation.models == ['klein', 'gross']
     assert evaluation.summary_for('klein').metrics['key_fact_recall'] == 0.0
     assert evaluation.summary_for('gross').metrics['key_fact_recall'] == pytest.approx(1 / 3)
@@ -493,7 +493,7 @@ _GOLDEN_YAML = f"""
 
 def _cli(tmp_path, *extra):
     golden = _write(tmp_path, _GOLDEN_YAML)
-    return eval_cli.main(['answers', '--golden', str(golden), '--bot', 'legal-support', '--team', 'legal', *extra])
+    return eval_cli.main(['answers', '--golden', str(golden), '--bot', 'legal-support', '--team', 'PLATZHALTER-team-id-legal', *extra])
 
 
 def test_cli_prints_the_table_and_writes_json_and_markdown(pipeline, tmp_path, capsys):

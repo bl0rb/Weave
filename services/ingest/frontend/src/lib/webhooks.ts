@@ -156,7 +156,7 @@ export function updateWebhookConnection(
   id: string,
   payload: WebhookConnectionUpdateRequest,
 ): Promise<WebhookConnection> {
-  return apiJson<WebhookConnection>(`${BASE}/connections/${id}`, {
+  return apiJson<WebhookConnection>(`${BASE}/connections/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -164,11 +164,11 @@ export function updateWebhookConnection(
 }
 
 export function deleteWebhookConnection(id: string): Promise<void> {
-  return send(`${BASE}/connections/${id}`, { method: 'DELETE' });
+  return send(`${BASE}/connections/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 export function testWebhookConnection(id: string): Promise<WebhookConnectionTestResponse> {
-  return apiJson<WebhookConnectionTestResponse>(`${BASE}/connections/${id}/test`, { method: 'POST' });
+  return apiJson<WebhookConnectionTestResponse>(`${BASE}/connections/${encodeURIComponent(id)}/test`, { method: 'POST' });
 }
 
 /** GET /webhooks/deliveries -- the caller's own recent deliveries, newest first. */

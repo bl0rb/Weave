@@ -5,6 +5,7 @@ import { GatewayError, weaveApiFetchJson } from '@/lib/weave-api-server';
 import { errorForHttpStatus, errorForNetworkFailure, mappedError } from '@/lib/errors';
 import { isLocale, type Locale } from '@/i18n/config';
 import { rejectCrossSiteRequest } from '@/lib/request-guard';
+import { JSON_BODY_MAX_BYTES, readJsonBody } from '@/lib/json-body';
 
 interface LocaleBody {
   locale?: unknown;
@@ -28,12 +29,9 @@ export async function PUT(request: NextRequest): Promise<NextResponse> {
   const session = requireSessionCredential(request);
   if ('response' in session) return session.response;
 
-  let body: LocaleBody;
-  try {
-    body = (await request.json()) as LocaleBody;
-  } catch {
-    return NextResponse.json(mappedError('validation_error', null), { status: 400 });
-  }
+  const parsed = await readJsonBody(request, JSON_BODY_MAX_BYTES);
+  if (!parsed.ok) return NextResponse.json(mappedError('validation_error', null), { status: parsed.tooLarge ? 413 : 400 });
+  const body = parsed.value as LocaleBody;
 
   if (!isLocale(body.locale)) {
     return NextResponse.json(mappedError('validation_error', null), { status: 400 });

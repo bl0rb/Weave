@@ -1,8 +1,9 @@
 """Tests for app.services.reranker: NoopReranker, FakeReranker,
-HttpReranker (with httpx.post mocked -- no real HTTP calls), and
-get_reranker().
+HttpReranker (with its post_json_within() call mocked; only the time-budget
+test talks to a local server), and get_reranker().
 """
 
+import time
 from unittest.mock import patch
 
 import httpx
@@ -117,7 +118,7 @@ def test_http_reranker_reorders_by_index_field():
     candidates = _candidates('a', 'b', 'c')
     payload = _rerank_payload({2: 0.9, 0: 0.1, 1: 0.5})
 
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(200, payload)) as mock_post:
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(200, payload)) as mock_post:
         result = _reranker().rerank('query', candidates)
 
     assert [c.text for c, _ in result] == ['c', 'b', 'a']
@@ -133,7 +134,7 @@ def test_http_reranker_reorders_by_index_field():
 
 
 def test_http_reranker_empty_candidates_makes_no_request():
-    with patch('app.services.reranker.httpx.post') as mock_post:
+    with patch('app.services.reranker.post_json_within') as mock_post:
         result = _reranker().rerank('query', [])
     assert result == []
     mock_post.assert_not_called()
@@ -146,7 +147,7 @@ def test_http_reranker_retries_429_then_succeeds(monkeypatch):
     candidates = _candidates('only')
     responses = [_FakeResponse(429, text='rate limited'), _FakeResponse(200, _rerank_payload({0: 0.7}))]
 
-    with patch('app.services.reranker.httpx.post', side_effect=responses) as mock_post:
+    with patch('app.services.reranker.post_json_within', side_effect=responses) as mock_post:
         result = _reranker().rerank('query', candidates)
 
     assert [score for _, score in result] == [0.7]
@@ -159,7 +160,7 @@ def test_http_reranker_retries_5xx_then_succeeds(monkeypatch):
     candidates = _candidates('only')
     responses = [_FakeResponse(503, text='unavailable'), _FakeResponse(200, _rerank_payload({0: 0.4}))]
 
-    with patch('app.services.reranker.httpx.post', side_effect=responses) as mock_post:
+    with patch('app.services.reranker.post_json_within', side_effect=responses) as mock_post:
         result = _reranker().rerank('query', candidates)
 
     assert [score for _, score in result] == [0.4]
@@ -177,7 +178,7 @@ def test_http_reranker_retries_transport_error_then_succeeds(monkeypatch):
             raise item
         return item
 
-    with patch('app.services.reranker.httpx.post', side_effect=_side_effect) as mock_post:
+    with patch('app.services.reranker.post_json_within', side_effect=_side_effect) as mock_post:
         result = _reranker().rerank('query', candidates)
 
     assert [score for _, score in result] == [0.2]
@@ -186,7 +187,7 @@ def test_http_reranker_retries_transport_error_then_succeeds(monkeypatch):
 
 def test_http_reranker_400_raises_without_retry():
     candidates = _candidates('only')
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(400, text='bad request')) as mock_post:
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(400, text='bad request')) as mock_post:
         with pytest.raises(RerankError):
             _reranker().rerank('query', candidates)
     assert mock_post.call_count == 1
@@ -194,7 +195,7 @@ def test_http_reranker_400_raises_without_retry():
 
 def test_http_reranker_401_raises_without_retry():
     candidates = _candidates('only')
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(401, text='bad api key')) as mock_post:
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(401, text='bad api key')) as mock_post:
         with pytest.raises(RerankError):
             _reranker().rerank('query', candidates)
     assert mock_post.call_count == 1
@@ -204,17 +205,29 @@ def test_http_reranker_exhausts_retries_and_raises(monkeypatch):
     monkeypatch.setattr('app.services.reranker.time.sleep', lambda seconds: None)
     candidates = _candidates('only')
     with patch(
-        'app.services.reranker.httpx.post', return_value=_FakeResponse(429, text='still limited')
+        'app.services.reranker.post_json_within', return_value=_FakeResponse(429, text='still limited')
     ) as mock_post:
         with pytest.raises(RerankError):
-            _reranker(max_attempts=3).rerank('query', candidates)
-    assert mock_post.call_count == 3
+            _reranker().rerank('query', candidates)
+    assert mock_post.call_count == 2  # at most one retry
+
+
+def test_http_reranker_gives_up_within_its_time_budget(slow_provider):
+    """A reranker that answers at once but drips its body slowly trips no
+    per-phase httpx timeout; the budget still ends the call, so the
+    caller's RRF fallback arrives in time."""
+    _server, base_url, requests = slow_provider  # default mode: drip
+    start = time.monotonic()
+    with pytest.raises(RerankError):
+        _reranker(base_url=base_url, budget_seconds=0.5).rerank('query', _candidates('only'))
+    assert time.monotonic() - start < 1.5
+    assert len(requests) == 1
 
 
 def test_http_reranker_out_of_range_index_raises():
     candidates = _candidates('a', 'b')
     payload = {'results': [{'index': 0, 'relevance_score': 0.5}, {'index': 5, 'relevance_score': 0.1}]}
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(200, payload)):
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(200, payload)):
         with pytest.raises(RerankError):
             _reranker().rerank('query', candidates)
 
@@ -222,7 +235,7 @@ def test_http_reranker_out_of_range_index_raises():
 def test_http_reranker_duplicate_index_raises():
     candidates = _candidates('a', 'b')
     payload = {'results': [{'index': 0, 'relevance_score': 0.5}, {'index': 0, 'relevance_score': 0.1}]}
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(200, payload)):
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(200, payload)):
         with pytest.raises(RerankError):
             _reranker().rerank('query', candidates)
 
@@ -230,14 +243,14 @@ def test_http_reranker_duplicate_index_raises():
 def test_http_reranker_partial_results_raises():
     candidates = _candidates('a', 'b', 'c')
     payload = _rerank_payload({0: 0.5, 1: 0.4})  # missing index 2
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(200, payload)):
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(200, payload)):
         with pytest.raises(RerankError):
             _reranker().rerank('query', candidates)
 
 
 def test_http_reranker_non_json_body_raises():
     candidates = _candidates('only')
-    with patch('app.services.reranker.httpx.post', return_value=_FakeResponse(200, None)):
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(200, None)):
         with pytest.raises(RerankError):
             _reranker().rerank('query', candidates)
 

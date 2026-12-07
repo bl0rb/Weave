@@ -41,6 +41,16 @@ def test_collections_with_wrong_service_token_is_401():
     assert resp.status_code == 401
 
 
+def test_collections_with_non_ascii_service_token_is_401_not_500():
+    # compare_digest on str raises TypeError for non-ASCII input.
+    token = make_delegation_token()
+    resp = client.get(
+        '/api/v1/tools/collections',
+        headers={'X-Tools-Service-Token': 'wr\u00f6ng'.encode('latin-1'), 'Authorization': f'Bearer {token}'},
+    )
+    assert resp.status_code == 401
+
+
 def test_collections_with_unconfigured_tools_api_token_is_503(monkeypatch):
     monkeypatch.setattr(settings, 'tools_api_token', '')
     token = make_delegation_token()
@@ -328,3 +338,73 @@ def test_search_source_url_is_http_only():
         resp = client.post('/api/v1/tools/search', json={'query': 'x'}, headers=_auth_headers(token))
     assert resp.status_code == 200
     assert resp.json()['results'][0]['source']['source_url'] is None
+
+
+# --- request budgets ---------------------------------------------
+
+
+def _raw_post(path: str, headers: list[tuple[bytes, bytes]]) -> list[dict]:
+    """One request straight through the ASGI stack with a receive() that
+    fails the test if anything reads the body -- proves a declared
+    oversized body is refused before any route, auth or parsing runs."""
+    import asyncio
+
+    from app.main import app
+
+    sent: list[dict] = []
+
+    async def receive():
+        raise AssertionError('body must not be read')
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'POST',
+        'scheme': 'http', 'path': path, 'raw_path': path.encode(), 'query_string': b'',
+        'headers': headers, 'client': ('test', 1), 'server': ('test', 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    return sent
+
+
+def test_declared_oversized_body_without_auth_is_413_before_reading():
+    sent = _raw_post(
+        '/api/v1/tools/search',
+        [(b'content-type', b'application/json'), (b'content-length', str(50 * 1024 * 1024).encode())],
+    )
+    assert sent[0]['status'] == 413
+    assert sent[1]['body'] == b'{"detail":"Request body too large"}'
+
+
+def test_chunked_oversized_body_without_auth_is_413():
+    from app.core.body_limit import MAX_REQUEST_BODY_BYTES
+
+    def _chunks():
+        for _ in range(MAX_REQUEST_BODY_BYTES // (64 * 1024) + 1):
+            yield b' ' * (64 * 1024)
+
+    resp = client.post('/api/v1/tools/search', content=_chunks(), headers={'content-type': 'application/json'})
+    assert 'content-length' not in resp.request.headers
+    assert resp.status_code == 413
+    assert resp.json() == {'detail': 'Request body too large'}
+
+
+def test_body_within_limit_still_reaches_auth():
+    resp = client.post('/api/v1/tools/search', json={'query': 'x'})
+    assert resp.status_code == 401
+
+
+def test_search_query_over_2000_chars_is_422_and_never_calls_retrieval():
+    token = make_delegation_token(collections=['handbuch'])
+    with patch('app.services.tools.httpx.post') as mock_post:
+        resp = client.post('/api/v1/tools/search', json={'query': 'x' * 2001}, headers=_auth_headers(token))
+    assert resp.status_code == 422
+    mock_post.assert_not_called()
+
+
+def test_search_query_of_exactly_2000_chars_is_accepted():
+    token = make_delegation_token(collections=['handbuch'])
+    with patch('app.services.tools.httpx.post', return_value=fake_response(200, {'results': []})):
+        resp = client.post('/api/v1/tools/search', json={'query': 'x' * 2000}, headers=_auth_headers(token))
+    assert resp.status_code == 200

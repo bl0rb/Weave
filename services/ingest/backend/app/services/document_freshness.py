@@ -20,7 +20,7 @@ Writers:
   (app/api/document_freshness.py).
 - `run_review_tick`: the document_review_tick
   (app/workers/freshness_tasks.py). For every *current released version*
-  (released, not withdrawn, no newer released version in its chain) due
+  (released, not withdrawn, no newer released version in its lineage) due
   within `document_review_lead_days` it keeps exactly one active
   `review_due` Prüfaufgabe (cluster_key `review_due:<job_id>`, details
   `{review_due_at, overdue, last_reviewed_at}`) via
@@ -114,36 +114,34 @@ def interval_due(collection: Collection | None, now: datetime) -> datetime | Non
 
 
 def ancestors(db: Session, job: Job) -> list[Job]:
-    """Older versions of `job`'s chain (previous_job_id), newest first."""
-    result: list[Job] = []
-    seen = {job.id}
-    current = job
-    while current.previous_job_id and len(seen) < 1000:
-        previous = db.get(Job, current.previous_job_id)
-        if previous is None or previous.id in seen:
-            break
-        seen.add(previous.id)
-        result.append(previous)
-        current = previous
-    return result
+    """Older versions of `job`'s lineage, newest first."""
+    return list(db.scalars(
+        select(Job)
+        .where(Job.lineage_id == job.lineage_id, Job.document_version < job.document_version)
+        .order_by(Job.document_version.desc())
+    ))
+
+
+def has_newer_version(db: Session, job: Job) -> bool:
+    """`job` is not the head of its lineage: a later version exists,
+    released or not. Only the head may be released or edited."""
+    return db.scalar(
+        select(Job.id)
+        .where(Job.lineage_id == job.lineage_id, Job.document_version > job.document_version)
+        .limit(1)
+    ) is not None
 
 
 def has_newer_release(db: Session, job: Job) -> bool:
-    """Any later version of `job`'s chain (successors of successors too,
-    released or not in between) has a release: `job` is superseded. The
-    tick's SQL `newer_release_exists` only looks at the direct successor;
-    the review writers use this stricter check."""
-    seen = {job.id}
-    frontier = [job.id]
-    while frontier and len(seen) < 1000:
-        successors = db.scalars(select(Job.id).where(Job.previous_job_id.in_(frontier))).all()
-        frontier = [successor for successor in successors if successor not in seen]
-        if not frontier:
-            return False
-        seen.update(frontier)
-        if db.scalar(select(DocumentRelease.id).where(DocumentRelease.job_id.in_(frontier)).limit(1)) is not None:
-            return True
-    return False
+    """A later version of `job`'s lineage has a release: `job` is superseded
+    (Knowledge retires it) and is never delivered again. Same rule as the
+    SQL `newer_release_exists`."""
+    return db.scalar(
+        select(DocumentRelease.id)
+        .join(Job, Job.id == DocumentRelease.job_id)
+        .where(Job.lineage_id == job.lineage_id, Job.document_version > job.document_version)
+        .limit(1)
+    ) is not None
 
 
 def apply_release_review(
@@ -208,38 +206,32 @@ def confirm_review(
 
 
 def newer_release_exists():
-    """Correlated EXISTS: a direct successor of Job in its chain has a
-    release (then Job is no longer the version in the chat)."""
-    successor = aliased(Job)
-    successor_release = aliased(DocumentRelease)
+    """Correlated EXISTS: a later version of Job's lineage has a release
+    (then Job is no longer the version in the chat). SQL form of
+    has_newer_release."""
+    newer = aliased(Job)
+    newer_release = aliased(DocumentRelease)  # never correlated with the outer query's release
     return (
-        select(successor.id)
-        .join(successor_release, successor_release.job_id == successor.id)
-        .where(successor.previous_job_id == Job.id)
+        select(newer.id)
+        .join(newer_release, newer_release.job_id == newer.id)
+        .where(newer.lineage_id == Job.lineage_id, newer.document_version > Job.document_version)
+        .exists()
+    )
+
+
+def newer_version_exists():
+    """Correlated EXISTS: Job is not the head of its lineage. SQL form of
+    has_newer_version."""
+    newer = aliased(Job)
+    return (
+        select(newer.id)
+        .where(newer.lineage_id == Job.lineage_id, newer.document_version > Job.document_version)
         .exists()
     )
 
 
 def withdrawn_exists():
     return select(KnowledgeWithdrawal.job_id).where(KnowledgeWithdrawal.job_id == Job.id).exists()
-
-
-def superseded_by_release():
-    """Recursive CTE of every job with a released later version anywhere in
-    its chain (successors of successors too, released or not in between):
-    the SQL form of has_newer_release.
-    UNION (not UNION ALL) stops on a cyclic previous_job_id chain."""
-    superseded = (
-        select(Job.previous_job_id.label('job_id'))
-        .join(DocumentRelease, DocumentRelease.job_id == Job.id)
-        .where(Job.previous_job_id.is_not(None))
-        .cte('superseded_by_release', recursive=True)
-    )
-    older = aliased(Job)
-    return superseded.union(
-        select(older.previous_job_id)
-        .where(older.id == superseded.c.job_id, older.previous_job_id.is_not(None))
-    )
 
 
 def in_chat_conditions() -> list:
@@ -250,7 +242,7 @@ def in_chat_conditions() -> list:
     statistics."""
     return [
         DocumentRelease.status == 'sent',
-        Job.id.not_in(select(superseded_by_release().c.job_id)),
+        ~newer_release_exists(),
         ~withdrawn_exists(),
     ]
 

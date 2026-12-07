@@ -37,8 +37,9 @@ from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 
+from app.core.answer_images import AnswerImageFilter
 from app.core.config import settings
-from app.schemas.chat import ChatStreamErrorEvent, ChatStreamEvent, ChatStreamTraceEvent
+from app.schemas.chat import ChatStreamDeltaEvent, ChatStreamErrorEvent, ChatStreamEvent, ChatStreamStatusEvent, ChatStreamTraceEvent
 from app.services.chat_common import KEEPALIVE, Keepalive
 
 logger = logging.getLogger(__name__)
@@ -116,6 +117,11 @@ class GraphStreamBridge:
 
     def events(self) -> Iterator[ChatStreamEvent | Keepalive]:
         assert self._trace is not None, 'wait_for_trace() must run before events()'
+        # Every answer delta of every branch passes here: images other than
+        # release artifacts never reach a client (app/core/answer_images.py).
+        # A possible image split across deltas is held back until decided;
+        # any event that ends the answer releases what is left.
+        images = AnswerImageFilter()
         try:
             yield self._trace
             while True:
@@ -126,8 +132,18 @@ class GraphStreamBridge:
                     continue
                 kind = item[0]
                 if kind == 'event':
-                    yield item[1]
+                    event = item[1]
+                    if isinstance(event, ChatStreamDeltaEvent):
+                        text = images.feed(event.text)
+                        if text:
+                            yield ChatStreamDeltaEvent(text=text)
+                        continue
+                    if not isinstance(event, ChatStreamStatusEvent) and (rest := images.flush()):
+                        yield ChatStreamDeltaEvent(text=rest)
+                    yield event
                     continue
+                if rest := images.flush():
+                    yield ChatStreamDeltaEvent(text=rest)
                 if kind == 'end':
                     return
                 exc, values = item[1], item[2]

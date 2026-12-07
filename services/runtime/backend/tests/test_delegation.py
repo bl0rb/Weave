@@ -62,7 +62,9 @@ def test_token_is_exactly_two_b64url_segments_joined_by_a_dot():
 def test_payload_contains_exactly_the_documented_field_set():
     token = mint_delegation_token(ChatUser(id='u-1', username='j.schmidt', team='legal'), ['vertraege'], 'legal-agent')
     payload = _decode_payload(token)
-    assert set(payload) == {'v', 'sub', 'username', 'team', 'teams', 'subject', 'collections', 'bot', 'iat', 'exp'}
+    assert set(payload) == {
+        'v', 'typ', 'iss', 'aud', 'sub', 'username', 'team', 'teams', 'subject', 'collections', 'bot', 'iat', 'exp'
+    }
     assert payload['teams'] == ['legal']
 
 
@@ -79,7 +81,7 @@ def test_payload_fields_match_the_given_arguments():
         ChatUser(id='u-1', username='j.schmidt', team='legal'), ['vertraege', '__none__'], 'legal-agent'
     )
     payload = _decode_payload(token)
-    assert payload['v'] == 1
+    assert (payload['v'], payload['typ'], payload['iss'], payload['aud']) == (2, 'delegation', 'weave-runtime', 'weave-tools')
     assert payload['sub'] == 'u-1'
     assert payload['username'] == 'j.schmidt'
     assert payload['team'] == 'legal'
@@ -191,6 +193,14 @@ def test_mint_raises_delegation_config_error_when_secret_is_empty(monkeypatch):
         mint_delegation_token(ChatUser(id='u-1'), ['vertraege'], 'legal-agent')
 
 
+@pytest.mark.parametrize('blank', [' ', '\t\n'])
+def test_mint_raises_delegation_config_error_when_secret_is_whitespace_only(monkeypatch, blank):
+    # A predictable key of blanks is no key.
+    monkeypatch.setattr(settings, 'weave_delegation_secret', blank)
+    with pytest.raises(DelegationConfigError):
+        mint_delegation_token(ChatUser(id='u-1'), ['vertraege'], 'legal-agent')
+
+
 def test_delegation_config_error_is_a_runtime_error():
     assert issubclass(DelegationConfigError, RuntimeError)
 
@@ -206,3 +216,20 @@ def test_mint_never_returns_an_unsigned_token_when_secret_is_empty(monkeypatch):
         assert False, 'expected DelegationConfigError'
     except DelegationConfigError as exc:
         assert 'WEAVE_DELEGATION_SECRET' in str(exc)
+
+
+@pytest.mark.parametrize('ttl', [0, 301, 86400])
+def test_a_ttl_setting_outside_1_to_300_seconds_refuses_to_start(ttl):
+    # Weave-Tools rejects tokens living longer than the shared TTL (<= 300 s).
+    from app.core.config import Settings
+
+    with pytest.raises(ValueError):
+        Settings(delegation_token_ttl_seconds=ttl)
+
+
+def test_a_set_but_short_delegation_secret_refuses_to_start():
+    # One intercepted token must not allow an offline guess.
+    from app.core.config import Settings
+
+    with pytest.raises(ValueError, match='at least 32 characters'):
+        Settings(weave_delegation_secret='short-secret')

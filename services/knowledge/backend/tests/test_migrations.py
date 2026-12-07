@@ -173,7 +173,7 @@ def test_0003_collections_migration_preserves_existing_document_rows(tmp_path, m
     now = datetime.now(timezone.utc)
     with engine.begin() as conn:
         conn.execute(insert(documents).values(
-            id=doc_id, source_job_id='job-preexisting', content_sha256='b' * 64, engine='paddleocr',
+            id=doc_id, source_job_id='0b6f1e2c-3d4a-4e5f-8a9b-0c1d2e3f4a5b', content_sha256='b' * 64, engine='paddleocr',
             frontmatter={'team': 'Kundenservice'}, tags=['pre-existing'],
             processed_at=now, created_at=now, updated_at=now,
         ))
@@ -186,7 +186,7 @@ def test_0003_collections_migration_preserves_existing_document_rows(tmp_path, m
     with engine.begin() as conn:
         row = conn.execute(select(documents).where(documents.c.id == doc_id)).mappings().one()
 
-    assert row['source_job_id'] == 'job-preexisting'
+    assert row['source_job_id'] == '0b6f1e2c-3d4a-4e5f-8a9b-0c1d2e3f4a5b'
     assert row['content_sha256'] == 'b' * 64
     assert row['frontmatter'] == {'team': 'Kundenservice'}
     assert row['tags'] == ['pre-existing']
@@ -201,7 +201,7 @@ def test_0003_collections_migration_preserves_existing_document_rows(tmp_path, m
     with engine.begin() as conn:
         row = conn.execute(select(documents).where(documents.c.id == doc_id)).mappings().one()
 
-    assert row['source_job_id'] == 'job-preexisting'
+    assert row['source_job_id'] == '0b6f1e2c-3d4a-4e5f-8a9b-0c1d2e3f4a5b'
     assert row['content_sha256'] == 'b' * 64
     assert row['frontmatter'] == {'team': 'Kundenservice'}
     assert row['tags'] == ['pre-existing']
@@ -376,3 +376,14 @@ def test_0008_creates_hnsw_index_on_card_embeddings():
     source = (BACKEND_DIR / 'alembic' / 'versions' / '0008_knowledge_cards.py').read_text()
     assert 'ix_knowledge_cards_embedding_hnsw' in source and 'vector_cosine_ops' in source
     assert 'settings.embedding_dimension' in source
+
+
+def test_upgrade_accepts_a_percent_sign_in_the_database_url(tmp_path, monkeypatch):
+    # A URL-encoded password character (%40, %23, ...) must not abort the
+    # migration in Alembic's ini interpolation.
+    db_url = f'sqlite:///{tmp_path / "pass%40word.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+
+    command.upgrade(_alembic_config(), 'head')
+
+    assert 'documents' in inspect(create_engine(db_url, future=True)).get_table_names()

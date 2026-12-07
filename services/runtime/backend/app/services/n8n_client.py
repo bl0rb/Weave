@@ -47,6 +47,8 @@ import hmac
 import json
 import logging
 import threading
+import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 
@@ -119,7 +121,7 @@ def _canonical_body_bytes(payload: dict) -> bytes:
     separators=(',', ':')`, the same convention app/services/delegation.py's
     own `_canonical_json_bytes` uses for the token payload it signs)
     specifically so the `X-Weave-Signature` header computed over these same
-    bytes (see `_signature` below) covers PRECISELY what n8n's flow reads
+    bytes (see `_signature_headers` below) covers PRECISELY what n8n's flow reads
     back off the wire -- letting httpx re-serialize a plain dict via its own
     `json=` kwarg instead would leave the signature covering bytes that were
     never actually transmitted, an easy way to accidentally ship a
@@ -129,31 +131,68 @@ def _canonical_body_bytes(payload: dict) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
 
 
-def _signature(body: bytes) -> str:
-    """`X-Weave-Signature`: HMAC-SHA256 over the raw request body bytes,
-    keyed with the SAME `WEAVE_DELEGATION_SECRET` the embedded delegation
-    token is itself signed with (see app/services/delegation.py) -- a
-    second, independent use of that one shared secret, deliberately: the
-    delegation token proves what the calling HUMAN may read; this signature
-    proves the REQUEST ITSELF genuinely came from Weave-Runtime, not from
-    anyone else who merely learned this bot's webhook_url. Hex-encoded
-    (`.hexdigest()`), not base64url -- an HTTP header value, no need for the
-    delegation token's own URL-safety concerns. See contracts/n8n-flow.md
-    for exactly how n8n's own flow is expected to verify this
-    (`hmac.compare_digest`, constant-time, same discipline as
-    app/core/auth.py's own bearer-token comparison).
+# Contract v3: the only signature scheme. The
+# version tag is part of both the header value and the signed bytes; there is
+# no other version and no fallback.
+_SIGNATURE_VERSION = 'v3'
+
+
+def _signature_headers(body: bytes, bot_id: str) -> dict[str, str]:
+    """The four contract-v3 headers for one webhook request:
+
+        X-Weave-Timestamp: <unix seconds>
+        X-Weave-Event-Id:  <32 lowercase hex chars, random, new per request>
+        X-Weave-Bot-Id:    <bot id the request is meant for>
+        X-Weave-Signature: v3=<hex HMAC-SHA256>
+
+    The HMAC is keyed with `WEAVE_N8N_WEBHOOK_SECRET` -- a key of its own,
+    deliberately NOT the `WEAVE_DELEGATION_SECRET` the embedded delegation
+    token is signed with (see app/services/delegation.py) -- and covers
+
+        b"v3\n" + timestamp + b"\n" + event_id + b"\n" + bot_id + b"\n" + <raw body bytes>
+
+    so the flow can reject a stale request (timestamp), a replay (event ID,
+    recorded atomically in a store shared by every n8n worker) and a request
+    meant for another bot (bot ID) before it does anything. Those checks run
+    in the operator's n8n (contracts/n8n-flow.md, "Signatur-Pruefung"); this
+    function only guarantees that every request carries fresh, signed values.
+    Runtime sends each request exactly once (no retries), so a repeated event
+    ID is always a replay.
     """
-    # Fail closed on its own, independent of call order. run_flow() happens
-    # to mint the delegation token (which refuses an empty secret) before
-    # reaching this function, so today an unset secret can never get here --
-    # but relying on that makes the guarantee a property of one call site
-    # instead of this function. An empty key produces a perfectly valid HMAC,
-    # so anyone who knows the wire format could forge this header.
-    if not settings.weave_delegation_secret:
+    # Fail closed on its own, independent of call order. An empty key
+    # produces a perfectly valid HMAC, so anyone who knows the wire format
+    # could forge this header. A key equal to the delegation secret would
+    # hand every n8n flow the power to mint delegation tokens -- the exact
+    # defect the key separation removes -- so it is refused as well. No fallback. Both keys
+    # must be set: the separation check means nothing against an empty one.
+    secret = settings.weave_n8n_webhook_secret
+    if not secret.strip():  # whitespace-only is no key either
+        raise DelegationConfigError(
+            'WEAVE_N8N_WEBHOOK_SECRET is not configured -- refusing to sign an n8n request'
+        )
+    if not settings.weave_delegation_secret.strip():
         raise DelegationConfigError(
             'WEAVE_DELEGATION_SECRET is not configured -- refusing to sign an n8n request'
         )
-    return hmac.new(settings.weave_delegation_secret.encode('utf-8'), body, hashlib.sha256).hexdigest()
+    # Equal, equal up to surrounding blanks, or one containing the other: in
+    # each case a holder of the webhook key (every n8n flow) would hold the
+    # delegation key too.
+    hook, deleg = secret.strip(), settings.weave_delegation_secret.strip()
+    if hmac.compare_digest(hook.encode('utf-8'), deleg.encode('utf-8')) or deleg in hook or hook in deleg:
+        raise DelegationConfigError(
+            'WEAVE_N8N_WEBHOOK_SECRET equals or contains WEAVE_DELEGATION_SECRET (or vice versa) -- refusing to '
+            'sign an n8n request (the two keys must be separate, see contracts/n8n-flow.md)'
+        )
+    timestamp = str(int(time.time()))
+    event_id = uuid.uuid4().hex
+    signed = f'{_SIGNATURE_VERSION}\n{timestamp}\n{event_id}\n{bot_id}\n'.encode('ascii') + body
+    digest = hmac.new(secret.encode('utf-8'), signed, hashlib.sha256).hexdigest()
+    return {
+        'X-Weave-Timestamp': timestamp,
+        'X-Weave-Event-Id': event_id,
+        'X-Weave-Bot-Id': bot_id,
+        'X-Weave-Signature': f'{_SIGNATURE_VERSION}={digest}',
+    }
 
 
 def _parse_response(data: object, *, webhook_url: str) -> N8nResult:
@@ -241,7 +280,7 @@ def run_flow(
         'tools_base_url': settings.tools_base_url,
     }
     body = _canonical_body_bytes(payload)
-    headers = {'Content-Type': 'application/json', 'X-Weave-Signature': _signature(body)}
+    headers = {'Content-Type': 'application/json', **_signature_headers(body, bot.id)}
     if bot.n8n.auth_token:
         headers['Authorization'] = f'Bearer {bot.n8n.auth_token.get_secret_value()}'
     webhook_url = bot.n8n.webhook_url  # never None here -- see BotConfig's own _n8n_block_matches_provider
@@ -507,8 +546,8 @@ def run_flow_stream(
     True` (app/services/chat.py's `_stream_deferred_n8n` is the one caller).
     Builds and signs the IDENTICAL request `run_flow` does, plus one
     contract-v2 addition: `"stream": true` in the payload, added BEFORE
-    `_canonical_body_bytes`/`_signature` run, so the signature covers
-    exactly the bytes actually sent (same discipline `_signature`'s own
+    `_canonical_body_bytes`/`_signature_headers` run, so the signature covers
+    exactly the bytes actually sent (same discipline `_signature_headers`' own
     docstring describes -- there is no separate signing path for this
     field). Sends `Accept: {_STREAM_ACCEPT!r}` so a flow that content-
     negotiates can pick whichever shape it implements; see
@@ -562,7 +601,7 @@ def run_flow_stream(
     headers = {
         'Content-Type': 'application/json',
         'Accept': _STREAM_ACCEPT,
-        'X-Weave-Signature': _signature(body),
+        **_signature_headers(body, bot.id),
     }
     if bot.n8n.auth_token:
         headers['Authorization'] = f'Bearer {bot.n8n.auth_token.get_secret_value()}'

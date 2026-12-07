@@ -1,10 +1,9 @@
-import hmac
 import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 
-from app.api.deps import origin_guard, require_admin
+from app.api.deps import origin_guard, require_admin, require_service_caller
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import RetrievalProviderConfig, User
@@ -16,6 +15,8 @@ from app.schemas.retrieval_provider import (
     RetrievalProviderInternalResponse,
     RetrievalProviderUpdateRequest,
 )
+from app.services.chat_provider import normalize_base_url
+from app.services.knowledge_admin import knowledge_admin_headers
 from app.services.security import (
     decrypt_retrieval_provider_api_key,
     encrypt_retrieval_provider_api_key,
@@ -52,6 +53,29 @@ def _effective_embedding(row: RetrievalProviderConfig) -> dict[str, object]:
     return {field: getattr(row, field) if override else getattr(settings, field) for field in _EMBEDDING_FIELDS}
 
 
+def _normalized_url(value: str) -> str | None:
+    """`normalize_base_url` for comparisons; None for a value it rejects."""
+    if not value.strip():
+        return ''
+    try:
+        return normalize_base_url(value)
+    except HTTPException:
+        return None
+
+
+def _same_target(a: str, b: str) -> bool:
+    """Whether two provider URLs address the same endpoint. An unparseable
+    value only matches itself verbatim."""
+    if a.strip() == b.strip():
+        return True
+    normalized_a = _normalized_url(a)
+    return normalized_a is not None and normalized_a == _normalized_url(b)
+
+
+def _effective_url(row: RetrievalProviderConfig, field: str) -> str:
+    return getattr(row, field) if row.updated_by_id is not None else getattr(settings, field)
+
+
 def _effective(row: RetrievalProviderConfig) -> dict[str, object]:
     override = row.updated_by_id is not None
     values = {
@@ -71,8 +95,12 @@ def _effective(row: RetrievalProviderConfig) -> dict[str, object]:
         'search_top_k': row.search_top_k,
         'search_final_k': row.search_final_k,
     }
-    embedding_key = decrypt_retrieval_provider_api_key(row.embedding_api_key_encrypted) if row.embedding_api_key_encrypted else settings.embedding_api_key
-    rerank_key = decrypt_retrieval_provider_api_key(row.rerank_api_key_encrypted) if row.rerank_api_key_encrypted else settings.rerank_api_key
+    # The env/vault key was issued for the env URL: it follows only that
+    # target, never an admin-chosen one.
+    env_embedding_key = settings.embedding_api_key if _same_target(values['embedding_base_url'], settings.embedding_base_url) else ''
+    env_rerank_key = settings.rerank_api_key if _same_target(values['rerank_base_url'], settings.rerank_base_url) else ''
+    embedding_key = decrypt_retrieval_provider_api_key(row.embedding_api_key_encrypted) if row.embedding_api_key_encrypted else env_embedding_key
+    rerank_key = decrypt_retrieval_provider_api_key(row.rerank_api_key_encrypted) if row.rerank_api_key_encrypted else env_rerank_key
     values['embedding_key'] = embedding_key
     values['rerank_key'] = rerank_key
     values['embedding_key_source'] = 'admin' if row.embedding_api_key_encrypted else ('env/vault' if embedding_key else 'none')
@@ -103,8 +131,7 @@ def _trigger_knowledge_reindex(error_detail: str, *, only_stale: bool = False) -
     try:
         result = httpx.post(
             f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/reindex',
-            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret},
-            json={'only_stale': only_stale}, timeout=5,
+            headers=knowledge_admin_headers(), json={'only_stale': only_stale}, timeout=5, trust_env=False,
         )
         if result.status_code == 409:
             raise HTTPException(status_code=409, detail=REINDEX_RUNNING_DETAIL)
@@ -117,15 +144,6 @@ def _trigger_knowledge_reindex(error_detail: str, *, only_stale: bool = False) -
         return {}
 
 
-def _require_internal(request: Request) -> None:
-    expected = settings.chat_config_service_token
-    scheme, _, token = request.headers.get('authorization', '').partition(' ')
-    if not expected:
-        raise HTTPException(status_code=503, detail='service misconfigured')
-    if scheme.lower() != 'bearer' or not hmac.compare_digest(token, expected):
-        raise HTTPException(status_code=401, detail='invalid service token')
-
-
 @router_admin.get('', response_model=RetrievalProviderAdminResponse)
 def get_retrieval_provider(request: Request, db: Session = Depends(get_db)) -> RetrievalProviderAdminResponse:
     enforce_rate_limit(request)
@@ -136,17 +154,21 @@ def get_retrieval_provider(request: Request, db: Session = Depends(get_db)) -> R
 def update_retrieval_provider(payload: RetrievalProviderUpdateRequest, request: Request, admin: User = Depends(require_admin), db: Session = Depends(get_db)) -> RetrievalProviderAdminResponse:
     enforce_rate_limit(request)
     row = _row(db)
+    urls = {field: normalize_base_url(getattr(payload, field)) if getattr(payload, field).strip() else '' for field in ('embedding_base_url', 'rerank_base_url')}
+    # Compared against the values in effect (env until the first save), not
+    # the raw row: a stored key moves to a new endpoint only when re-entered.
+    url_changed = {field: not _same_target(_effective_url(row, field), url) for field, url in urls.items()}
     current = _effective_embedding(row)
     if current['embedding_dimension'] != payload.embedding_dimension:
         raise HTTPException(
             status_code=409,
             detail='Eine Änderung der Embedding-Dimension benötigt eine separate Datenbankmigration und ist derzeit nicht über die UI möglich.',
         )
-    embedding_changed = any(current[field] != getattr(payload, field) for field in _EMBEDDING_FIELDS)
+    embedding_changed = url_changed['embedding_base_url'] or any(current[field] != getattr(payload, field) for field in _EMBEDDING_FIELDS if field != 'embedding_base_url')
     if embedding_changed and not payload.confirm_reindex:
         raise HTTPException(status_code=409, detail='Embedding-Änderungen benötigen eine bestätigte Voll-Reindizierung.')
     for field in (*_EMBEDDING_FIELDS, 'rerank_provider', 'rerank_base_url', 'rerank_model', 'rerank_max_documents', 'rerank_batch_size', 'rerank_threads', 'semantic_weight', 'lexical_weight'):
-        setattr(row, field, getattr(payload, field))
+        setattr(row, field, urls[field] if field in urls else getattr(payload, field))
     # Older clients (stale admin bundle) don't send the hit counts at all; keep
     # the stored pair then. Treated as one unit so final_k <= top_k, validated
     # on the payload, can't be broken by mixing payload and stored values.
@@ -156,11 +178,11 @@ def update_retrieval_provider(payload: RetrievalProviderUpdateRequest, request: 
     row.updated_by_id = admin.id
     if payload.embedding_api_key and payload.embedding_api_key.strip():
         row.embedding_api_key_encrypted = encrypt_retrieval_provider_api_key(payload.embedding_api_key.strip())
-    elif payload.clear_embedding_api_key:
+    elif payload.clear_embedding_api_key or url_changed['embedding_base_url']:
         row.embedding_api_key_encrypted = None
     if payload.rerank_api_key and payload.rerank_api_key.strip():
         row.rerank_api_key_encrypted = encrypt_retrieval_provider_api_key(payload.rerank_api_key.strip())
-    elif payload.clear_rerank_api_key:
+    elif payload.clear_rerank_api_key or url_changed['rerank_base_url']:
         row.rerank_api_key_encrypted = None
     db.commit()
     db.refresh(row)
@@ -206,13 +228,13 @@ def reindex_vectors_status(request: Request, db: Session = Depends(get_db)) -> R
     try:
         result = httpx.get(
             f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/reindex/status',
-            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret},
+            headers=knowledge_admin_headers(),
             params={
                 'provider': embedding['embedding_provider'], 'base_url': embedding['embedding_base_url'],
                 'model': embedding['embedding_model'],
             },
             # Counting every chunk of a large corpus mid-re-embed takes a while.
-            timeout=15,
+            timeout=15, trust_env=False,
         )
         result.raise_for_status()
     except (httpx.HTTPError, ValueError) as exc:
@@ -220,7 +242,10 @@ def reindex_vectors_status(request: Request, db: Session = Depends(get_db)) -> R
     return ReindexStatusResponse(**result.json())
 
 
-@router_internal.get('', response_model=RetrievalProviderInternalResponse, dependencies=[Depends(_require_internal)])
+@router_internal.get(
+    '', response_model=RetrievalProviderInternalResponse,
+    dependencies=[Depends(require_service_caller('knowledge', 'retrieval'))],
+)
 def internal_retrieval_provider(response: Response, db: Session = Depends(get_db)) -> RetrievalProviderInternalResponse:
     response.headers['Cache-Control'] = 'no-store'
     row = _row(db)

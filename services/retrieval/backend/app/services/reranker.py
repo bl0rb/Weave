@@ -11,10 +11,9 @@ Three providers implement the Reranker protocol below:
   query/text token-overlap scoring -- no network call, no model, usable in
   tests exactly like FakeEmbeddingProvider is for embeddings.
 - HttpReranker (provider 'api'): talks to a Cohere/Jina-compatible
-  `POST {base_url}/rerank` endpoint over httpx, with the same "retry
-  429/5xx and transport-level failures, give up on the rest" split
-  Weave-Knowledge's app/services/embeddings.py:OpenAICompatibleProvider
-  uses for outbound embedding calls.
+  `POST {base_url}/rerank` endpoint over httpx, with the same time budget
+  and "retry 429/5xx and transport-level failures once, give up on the
+  rest" split app/services/embeddings.py:OpenAICompatibleProvider uses.
 
 get_reranker() is the seam the search pipeline (app/services/search.py,
 built in a parallel stage) is expected to depend on -- mirrors
@@ -39,6 +38,7 @@ from typing import Protocol
 import httpx
 
 from app.core.config import settings
+from app.services.outbound import post_json_within
 
 logger = logging.getLogger(__name__)
 
@@ -119,19 +119,23 @@ class FakeReranker:
 
 # --- HttpReranker ---------------------------------------------------------
 
-_DEFAULT_TIMEOUT_SECONDS = 30.0
-# "max 3" per the task spec: the request is attempted up to 3 times total
-# (the initial attempt plus up to 2 retries), not 3 retries on top of the
-# initial attempt. Same shape as app/services/embeddings.py's
-# OpenAICompatibleProvider (which in turn mirrors Weave-Ingest's
-# app/workers/webhook_tasks.py:_BACKOFF_SECONDS).
-_DEFAULT_MAX_ATTEMPTS = 3
-_RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+# Total time budget of ONE rerank call, retries included. Reranking is the
+# last outbound step of the user-facing search request (Weave-Runtime gives
+# up after 10s; the query embedding and the vector leg ran before it), and
+# a failure is never fatal -- the caller falls back to the RRF order -- so
+# the fallback must come in time to still be useful (budget split: see
+# app/services/embeddings.py's _BUDGET_SECONDS).
+_BUDGET_SECONDS = 3.5
+# At most one retry (429, 5xx, transport failure), after a short pause and
+# only if the budget still leaves _MIN_ATTEMPT_SECONDS for it -- same policy
+# as app/services/embeddings.py's OpenAICompatibleProvider.
+_DEFAULT_MAX_ATTEMPTS = 2
+_RETRY_BACKOFF_SECONDS = 0.2
+_MIN_ATTEMPT_SECONDS = 1.0
 
 
-def _backoff_seconds(attempt: int) -> float:
-    index = min(attempt - 1, len(_RETRY_BACKOFF_SECONDS) - 1)
-    return _RETRY_BACKOFF_SECONDS[max(index, 0)]
+def _can_retry(attempt: int, max_attempts: int, deadline: float) -> bool:
+    return attempt < max_attempts and deadline - time.monotonic() >= _RETRY_BACKOFF_SECONDS + _MIN_ATTEMPT_SECONDS
 
 
 def _parse_rerank_response(
@@ -196,11 +200,13 @@ class HttpReranker:
     directly to get only its best N) to `{base_url}/rerank` with
     `Authorization: Bearer {api_key}`.
 
-    Retry policy per request: a 429, a 5xx, or a transport-level failure
-    (connection refused, timeout, ...) is retried with backoff up to
-    `max_attempts` times total; any other 4xx (bad request, bad API key,
-    unknown model, ...) raises immediately -- retrying it changes nothing.
-    Every failure mode raises RerankError; see this module's docstring for
+    Retry policy per request: the whole call, retries included, must finish
+    within `budget_seconds` (the response body is read against that
+    deadline, see app/services/outbound.py). A 429, a 5xx, or a
+    transport-level failure (connection refused, timeout, ...) is retried
+    once after a short pause if enough of the budget is left; any other 4xx
+    (bad request, bad API key, unknown model, ...) raises immediately --
+    retrying it changes nothing. Every failure mode raises RerankError; see this module's docstring for
     why the caller, not this class, decides whether to fall back.
     """
 
@@ -210,14 +216,14 @@ class HttpReranker:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
-        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        budget_seconds: float = _BUDGET_SECONDS,
         max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
     ) -> None:
         resolved_base_url = base_url if base_url is not None else settings.rerank_base_url
         self._base_url = resolved_base_url.rstrip('/')
         self._api_key = api_key if api_key is not None else settings.rerank_api_key
         self._model = model if model is not None else settings.rerank_model
-        self._timeout = timeout
+        self._budget_seconds = budget_seconds
         self._max_attempts = max(1, max_attempts)
 
     def rerank(
@@ -235,23 +241,24 @@ class HttpReranker:
             'top_n': len(candidates),
         }
 
+        deadline = time.monotonic() + self._budget_seconds
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+                response = post_json_within(url, headers=headers, json=payload, deadline=deadline)
             except httpx.HTTPError as exc:
-                if attempt >= self._max_attempts:
+                if not _can_retry(attempt, self._max_attempts, deadline):
                     raise RerankError(
                         f'rerank request to {url!r} failed after {attempt} attempt(s): {exc}'
                     ) from exc
                 logger.warning('rerank request to %r failed (attempt %d/%d): %s', url, attempt, self._max_attempts, exc)
-                time.sleep(_backoff_seconds(attempt))
+                time.sleep(_RETRY_BACKOFF_SECONDS)
                 continue
 
             if response.status_code == 200:
                 return _parse_rerank_response(response, candidates=candidates)
 
             if response.status_code == 429 or response.status_code >= 500:
-                if attempt >= self._max_attempts:
+                if not _can_retry(attempt, self._max_attempts, deadline):
                     raise RerankError(
                         f'rerank request to {url!r} returned HTTP {response.status_code} '
                         f'after {attempt} attempt(s)'
@@ -260,7 +267,7 @@ class HttpReranker:
                     'rerank request to %r returned HTTP %d (attempt %d/%d); retrying',
                     url, response.status_code, attempt, self._max_attempts,
                 )
-                time.sleep(_backoff_seconds(attempt))
+                time.sleep(_RETRY_BACKOFF_SECONDS)
                 continue
 
             # Any other 4xx (400 bad request, 401/403 bad key, 404 unknown
@@ -270,8 +277,8 @@ class HttpReranker:
                 f'rerank request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}'
             )
 
-        # Unreachable -- the loop above always returns or raises on its
-        # final iteration (attempt == self._max_attempts). Kept as a
+        # Unreachable -- the loop above always returns or raises once no
+        # retry is left (at the latest when attempt == self._max_attempts). Kept as a
         # defensive backstop rather than trusting that invariant silently.
         raise RerankError(f'rerank request to {url!r} did not complete')
 

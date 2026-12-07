@@ -7,7 +7,7 @@
 ## What's Here
 
 Infrastructure:
-- **postgres**: PostgreSQL 16 with pgvector extension. Hosts three databases (`weave_ingest`, `weave_knowledge`, `weave_api`) plus the read-only `weave_retrieval_ro` role — see "Database initialization" below.
+- **postgres**: PostgreSQL 16 with pgvector extension. Hosts three databases (`weave_ingest`, `weave_knowledge`, `weave_api`), each owned by its own non-superuser service role, plus the read-only `weave_retrieval_ro` role — see "Database roles" below.
 - **redis**: Redis 7 for Celery broker/result backend and caching. Used only by Weave-Ingest (logical DB 0) and Weave-Knowledge (logical DB 1) — see `docs/adr/0001`. None of Weave-Retrieval, Weave-Runtime, Weave-Tools, or Weave-API use Redis.
 
 Services, in the order they depend on each other (see "Startup order" below):
@@ -66,7 +66,7 @@ Services, in the order they depend on each other (see "Startup order" below):
 8. `weave-tools-frontend` (needs weave-api — it talks only to the gateway, never to weave-tools-backend, weave-tools-mcp or weave-retrieval directly)
 
 Notes:
-- `postgres`'s own healthcheck (`pg_isready`) only proves the server accepts connections — the three databases and the `weave_retrieval_ro` role come from `postgres-init/01-create-databases.sh` (see "Database initialization"), which runs as part of postgres's *first-ever* startup, before `pg_isready` starts succeeding.
+- `postgres`'s own healthcheck (`pg_isready`) only proves the server accepts connections — the three databases and the service roles come from `postgres-init/01-create-databases.sh` (see "Database initialization"), which runs as part of postgres's *first-ever* startup, before `pg_isready` starts succeeding.
 - `weave-knowledge`'s healthcheck round-trips its own `/health`, which does **not** touch the database (see that service's `app/main.py`) — a healthy `weave-knowledge` proves the process is up, not that Alembic already created `documents`/`chunks`. In practice this is fine because Alembic runs synchronously in `entrypoint.sh` *before* uvicorn starts serving, so "healthy" already implies "migrated". `weave-retrieval`'s own `/health` **does** run a real `SELECT 1` against `weave_knowledge`, so it will report unhealthy (not just slow) if the read-only role or the tables aren't there yet.
 - `weave-runtime` has no database at all — its healthcheck only proves the process answers HTTP.
 
@@ -77,11 +77,11 @@ Once `docker compose ps` shows every service `healthy`:
 1. **Each service's own health:**
    ```bash
    curl -sf http://localhost:8000/api/v1/health   # weave-ingest-backend
-   curl -sf http://localhost:8001/health          # weave-knowledge
-   curl -sf http://localhost:8002/health          # weave-retrieval (SELECT 1 against weave_knowledge)
-   curl -sf http://localhost:8003/health          # weave-runtime
    curl -sf http://localhost:8004/health          # weave-api (SELECT 1 against weave_api)
-   curl -sf http://localhost:8005/health          # weave-tools-backend
+   # Internal services publish no host port; each one answers from inside its own container
+   # (the images have Python, not curl):
+   get() { docker compose -f deploy/docker-compose.weave.yml exec "$1" python -c "import sys,urllib.request as u; print(u.urlopen(sys.argv[1], timeout=5).read().decode())" http://localhost:8000/health; }
+   get weave-knowledge; get weave-retrieval; get weave-runtime; get weave-tools-backend
    ```
    Any non-2xx here means that service itself is broken, before you even get to cross-service auth.
 
@@ -93,14 +93,14 @@ Once `docker compose ps` shows every service `healthy`:
        sh -c 'echo -n "$WEAVE_DELEGATION_SECRET" | sha256sum'
    done
    ```
-   Matching hashes on both lines means `WEAVE_DELEGATION_SECRET` is consistent; repeat the same pattern for `INTROSPECTION_SERVICE_TOKEN` (weave-tools-backend vs. weave-api), `RETRIEVAL_API_TOKEN` (weave-retrieval vs. weave-runtime vs. weave-tools-backend vs. weave-api), and `RUNTIME_API_TOKEN` (weave-runtime vs. weave-api).
+   Matching hashes on both lines means `WEAVE_DELEGATION_SECRET` is consistent; repeat the same pattern for `INTROSPECTION_SERVICE_TOKEN` (weave-tools-backend vs. weave-api), `RETRIEVAL_API_TOKEN` (weave-retrieval vs. weave-api), `RUNTIME_API_TOKEN` (weave-runtime vs. weave-api), and each service-token pair in the table below (e.g. `RUNTIME_RETRIEVAL_TOKEN` in weave-retrieval vs. `RETRIEVAL_API_TOKEN` in weave-runtime).
 
 3. **The read-model itself is live** (the thing `docs/adr/0005` is actually about): ingest a document through Weave-Ingest, wait for Weave-Knowledge to index it (`docker compose logs -f weave-knowledge-worker`), then confirm Weave-Retrieval can see it without going through Weave-Knowledge at all:
    ```bash
-   curl -sf -X POST http://localhost:8002/api/v1/search \
-     -H "Authorization: Bearer $RETRIEVAL_API_TOKEN" \
-     -H "Content-Type: application/json" \
-     -d '{"query": "<something from the document you just ingested>"}'
+   # from inside weave-runtime, with its own Retrieval token (no host port)
+   docker compose -f deploy/docker-compose.weave.yml exec \
+     -e Q="<something from the document you just ingested>" weave-runtime \
+     python -c "import json,os,urllib.request as u; r=u.Request('http://weave-retrieval:8000/api/v1/search', data=json.dumps({'query': os.environ['Q']}).encode(), headers={'Authorization': 'Bearer ' + os.environ['RETRIEVAL_API_TOKEN'], 'Content-Type': 'application/json'}); print(u.urlopen(r, timeout=30).read().decode())"
    ```
    A result here proves the read-only role can actually see rows Weave-Knowledge's writer wrote — the whole point of `docs/adr/0005`.
 
@@ -112,37 +112,48 @@ See the compose file's own "SHARED SECRETS" header comment for the full explanat
 
 | Variable | Set identically on | Wrong value looks like |
 |---|---|---|
-| `WEAVE_DELEGATION_SECRET` | `weave-runtime` (issuer), `weave-tools-backend` (verifier) | every n8n-delegated bot turn fails with one generic error |
+| `WEAVE_DELEGATION_SECRET` | `weave-runtime` (issuer), `weave-tools-backend` and `weave-tools-mcp` (verifiers) — **never** n8n | every n8n-delegated bot turn fails with one generic error |
+| `WEAVE_N8N_WEBHOOK_SECRET` | `weave-runtime` only (+ the n8n flows); must differ from `WEAVE_DELEGATION_SECRET` | n8n rejects every request (`X-Weave-Signature`); empty or equal to the delegation key → Runtime refuses to call n8n |
 | `INTROSPECTION_SERVICE_TOKEN` | `weave-tools-backend` (caller), `weave-api` (verifier) | Personal-Token-scoped Weave-Tools calls fail (503-ish, looks like Weave-Tools misconfiguration) |
 | `TOOLS_INTROSPECTION_TOKEN` | `weave-tools-backend`/`weave-tools-mcp` (caller), `weave-ingest-backend` (verifier) | Schritt 5: technical-identity-scoped Weave-Tools calls (`wti_...` tokens) fail (503-ish) |
-| `RETRIEVAL_API_TOKEN` | `weave-retrieval` (verifier), `weave-runtime`, `weave-tools-backend`, `weave-api` (all callers) | 401/503 from whichever caller has the wrong value |
-| `RUNTIME_API_TOKEN` | `weave-runtime` (verifier), `weave-api` (caller) | weave-api's `/v1/bots` proxy fails with 401/503 |
+| `RETRIEVAL_API_TOKEN` | `weave-retrieval` (verifier), `weave-api` (caller) | weave-api's collection, search and passage calls fail with 401/503 |
+| `WEAVE_RUNTIME_RETRIEVAL_TOKEN` | `weave-retrieval` (`RUNTIME_RETRIEVAL_TOKEN`, verifier: `/search`, `/collections`, `/memory`), `weave-runtime` (`RETRIEVAL_API_TOKEN`, caller) | Chat answers without knowledge |
+| `WEAVE_TOOLS_RETRIEVAL_TOKEN` | `weave-retrieval` (`TOOLS_RETRIEVAL_TOKEN`, verifier: `/search`, `/collections`), `weave-tools-backend`/`weave-tools-mcp` (`RETRIEVAL_API_TOKEN`, caller) | Every Weave-Tools search fails |
+| `RUNTIME_API_TOKEN` | `weave-runtime` (verifier, every `/internal` route except `/internal/bot-configs`), `weave-api` (caller) | weave-api's `/v1/bots` proxy fails with 401/503 |
+| `WEAVE_INGEST_RUNTIME_TOKEN` | `weave-runtime` (verifier, `/internal/bot-configs` only), `weave-ingest-backend` (caller), both `INGEST_RUNTIME_TOKEN` | The bot administration lists only Ingest-managed bots |
+| `CHAT_CONFIG_SERVICE_TOKEN` | `weave-ingest-backend` (verifier: chat provider, `/internal/bots`), `weave-runtime` (caller) | Direct chats fail with 503/502 |
+| `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | `weave-ingest-backend` (`KNOWLEDGE_INGEST_API_TOKEN`, verifier), `weave-knowledge`/`weave-knowledge-worker` (`WEAVE_INGEST_API_TOKEN`, caller) | No new releases get indexed |
+| `WEAVE_API_INGEST_TOKEN` | `weave-ingest-backend` (`API_INGEST_TOKEN`, verifier: release images, quality signals), `weave-api` (`INGEST_SERVICE_TOKEN`, caller) | Source images in chat are missing; quality signals stay queued |
+| `WEAVE_RETRIEVAL_INGEST_TOKEN` | `weave-ingest-backend` (`RETRIEVAL_INGEST_TOKEN`, verifier: `/internal/retrieval-provider`), `weave-retrieval` (`INGEST_API_TOKEN`, caller) | Retrieval falls back to its environment defaults |
+| `WEAVE_KNOWLEDGE_ADMIN_TOKEN` | `weave-knowledge` (verifier: `/api/v1/internal/...`), `weave-ingest-backend` (caller), both `KNOWLEDGE_ADMIN_TOKEN` | Reindex, statistics and knowledge-memory admin views answer 503 |
 
-Generate each with `openssl rand -hex 32`. Never reuse one shared secret's value for another — they protect different trust boundaries.
+Generate each with `openssl rand -hex 32` — `WEAVE_DELEGATION_SECRET` and `WEAVE_N8N_WEBHOOK_SECRET` with two separate calls: `render`, `check` and the chart refuse equal, blank, placeholder or shorter-than-32-character values. Changing those two keys is a hard cutover (`docs/betrieb.md` §9.0: block regular traffic, stop and remove every old instance — Compose: only within this installation's project, selected by project and service label —, replace every source, validate, start recreated — `up -d --force-recreate`, not `restart` — and reopen only after every replica passed the key and token checks). Never reuse one shared secret's value for another — they protect different trust boundaries; `render` and `check` refuse two different secrets with the same value and report only `weave.yaml` positions and a fingerprint.
 
 ### Required (block startup if unset)
 
-- `POSTGRES_PASSWORD` – PostgreSQL password for the `weave` superuser
+- `POSTGRES_PASSWORD` – password of the `weave` superuser. Only the `postgres` container and its init script use it; no application service connects as the superuser
+- `INGEST_DB_PASSWORD`, `KNOWLEDGE_DB_PASSWORD`, `API_DB_PASSWORD` – passwords of the service roles `weave_ingest`, `weave_knowledge`, `weave_api` (see "Database roles"); each goes to `postgres` (init script) and to its one service
 - `REDIS_PASSWORD` – Redis authentication password
 - `SECRET_KEY` – Weave-Ingest's own session signing + credential encryption (`docs/adr/0003`: one `SECRET_KEY` per service, never shared)
-- `RETRIEVAL_DB_PASSWORD` – password for the read-only `weave_retrieval_ro` Postgres role (`docs/adr/0005`); set on **both** `postgres` (consumed by the init script that creates the role) and `weave-retrieval` (its `DATABASE_URL`)
-- `WEAVE_KNOWLEDGE_SECRET_KEY` – Weave-Knowledge's own `SECRET_KEY`
-- `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` – a deployment-generated service credential for the collection registry and approved snapshots. `render` mirrors it into Ingest's `KNOWLEDGE_INGEST_API_TOKEN`; Knowledge receives it as `WEAVE_INGEST_API_TOKEN`; Api receives it as `INGEST_SERVICE_TOKEN`, used to fetch released document images on a chat user's behalf (`GET /v1/portal/releases/{id}/artifacts/{filename}`, proxied to Weave-Chat — see `services/api/backend/app/api/portal_artifacts.py`). No administrator account or UI-issued token is required. With an external Helm Secret, provide all three declared secret keys with the same value.
-- `WEAVE_KNOWLEDGE_WEBHOOK_SECRET` – required: the internal event ingress fails closed (503) while it is unset, since that route writes into the index. `render` mirrors it into Ingest's `PORTAL_KNOWLEDGE_WEBHOOK_SECRET` for `document.released` and the ACL-free `collection.updated` registry hint. Both use the dedicated Ingest→Knowledge channel; no user-managed webhook or n8n configuration is involved
-- `RETRIEVAL_API_TOKEN`, `RUNTIME_API_TOKEN`, `WEAVE_DELEGATION_SECRET`, `INTROSPECTION_SERVICE_TOKEN`, `TOOLS_INTROSPECTION_TOKEN` – see "Shared secrets" above
+- `RETRIEVAL_DB_PASSWORD` – password for the read-only `weave_retrieval_ro` Postgres role (`docs/adr/0005`); set on **both** `postgres` (consumed by the init script that creates the role) and `weave-retrieval` (its `DATABASE_URL`). The role name is fixed
+- `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` – Knowledge's deployment-generated service credential towards Ingest (collection registry, approved snapshots, contradiction reports, internal projections). `render` mirrors it into Ingest's `KNOWLEDGE_INGEST_API_TOKEN`; Knowledge receives it as `WEAVE_INGEST_API_TOKEN`. No administrator account or UI-issued token is required. With an external Helm Secret, provide both declared secret keys with the same value.
+- `WEAVE_API_INGEST_TOKEN` – Api's own credential towards Ingest: `render` writes it as Ingest's `API_INGEST_TOKEN` and Api's `INGEST_SERVICE_TOKEN`, used to fetch released document images on a chat user's behalf (`GET /v1/portal/releases/{id}/artifacts/{filename}` — see `services/api/backend/app/api/portal_artifacts.py`) and to forward quality signals. It opens nothing else on Ingest.
+- `WEAVE_KNOWLEDGE_WEBHOOK_SECRET` – required: the internal event ingress fails closed (503) while it is unset, since that route writes into the index. `render` mirrors it into Ingest's `PORTAL_KNOWLEDGE_WEBHOOK_SECRET` for `document.released` and the ACL-free `collection.updated` registry hint. Both use the dedicated Ingest→Knowledge channel; no user-managed webhook or n8n configuration is involved. It is only an HMAC key — Knowledge's admin routes take `WEAVE_KNOWLEDGE_ADMIN_TOKEN` instead
+- `WEAVE_RETRIEVAL_INGEST_TOKEN`, `WEAVE_KNOWLEDGE_ADMIN_TOKEN`, `WEAVE_INGEST_RUNTIME_TOKEN`, `WEAVE_RUNTIME_RETRIEVAL_TOKEN`, `WEAVE_TOOLS_RETRIEVAL_TOKEN` – per-caller service tokens, see "Shared secrets" above
+- `RETRIEVAL_API_TOKEN`, `RUNTIME_API_TOKEN`, `WEAVE_DELEGATION_SECRET`, `WEAVE_N8N_WEBHOOK_SECRET`, `INTROSPECTION_SERVICE_TOKEN`, `TOOLS_INTROSPECTION_TOKEN` – see "Shared secrets" above
 - `WEAVE_API_SECRET_KEY` – Weave-API's own `SECRET_KEY`: a random value of at least 32 characters (`openssl rand -hex 32`). Weave-API refuses to start with a missing, shorter, or built-in default key. **Upgrade note (Helm):** a `secrets.existingSecret` without this key, or with a shorter value, now crash-loops the `weave-api` pod at startup instead of running on the public default — add/rotate it before upgrading.
 - `TOOLS_API_TOKEN` – gates Weave-Tools' REST surface (not shared with any other service in this compose file — e.g. an n8n HTTP-node credential); not checked when `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false`, where REST callers authenticate with `Authorization: Bearer` alone
 
 ### Optional (have sensible defaults)
 
 - `BOOTSTRAP_ADMIN_USERNAME`, `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_PASSWORD`: set together to provision the first Ingest admin after migrations. The renderer reads the password from `WEAVE_BOOTSTRAP_ADMIN_PASSWORD`. Existing users are never overwritten. Remove bootstrap credentials after provisioning.
+- Helm: `WEBHOOK_PRIVATE_HOST_ALLOWLIST`, `RUNTIME_BOTS_BASE_URL` and the Compose name in `MCP_ALLOWED_HOSTS` follow the release name automatically; `weave.yaml` keeps the Compose names.
 - Provision runtime secrets through the secret manager and `secrets.existingSecret`, never image builds or committed Helm values. Keep them stable across deployments and roll out all consumers on rotation. Replace and revoke any previously used Knowledge administrator PAT.
 
 - `POSTGRES_DB` / `POSTGRES_USER` / `POSTGRES_PORT` – default `weave_ingest` / `weave` / `5432`
-- `BACKEND_PORT` (8000), `FRONTEND_PORT` (3000), `KNOWLEDGE_PORT` (8001), `RETRIEVAL_PORT` (8002), `RUNTIME_PORT` (8003), `API_PORT` (8004), `TOOLS_PORT` (8005), `TOOLS_FRONTEND_PORT` (3001), `EMBEDDINGS_PORT` (8006), `RERANKER_PORT` (8007), `TOOLS_MCP_PORT` (8008)
+- `BACKEND_PORT` (8000), `FRONTEND_PORT` (3000), `API_PORT` (8004), `TOOLS_FRONTEND_PORT` (3001), `TOOLS_MCP_PORT` (8008) – host ports of the five public services. Knowledge, Retrieval, Runtime, Tools-Backend, Embeddings, Reranker, Postgres and Redis publish none; a debug port mapping belongs in a local override file, never in this one
 - `INGEST_TIMEOUT_SECONDS` (10) – HTTP-Timeout für Weave-Tools' Aufrufe der technischen-Identitäten-Introspektion bei Weave-Ingest (Schritt 5)
 - `TECHNICAL_IDENTITY_CACHE_SECONDS` (45) – die eine bewusste Ausnahme von `app/services/scope.py`'s „nie cachen"-Regel, nur für den Technische-Identitäten-Pfad; siehe `services/tools/README.md`
-- `RETRIEVAL_DB_USER` – read-only role name, default `weave_retrieval_ro`
 - `WEAVE_INGEST_TAG`, `WEAVE_KNOWLEDGE_TAG`, `WEAVE_RETRIEVAL_TAG`, `WEAVE_RUNTIME_TAG`, `WEAVE_API_TAG`, `WEAVE_TOOLS_TAG`, `WEAVE_TOOLS_FRONTEND_TAG`, `WEAVE_EMBEDDINGS_TAG`, `WEAVE_RERANKER_TAG` – image tags, default `latest`. All images here are pulled prebuilt from GHCR, never built from this checkout; `latest` (or any tag) is only refreshed by `.github/workflows/release.yml`, which runs on a `vX.Y.Z` tag push or manual `workflow_dispatch` — not on every commit to `main`. A `docker compose pull` will not pick up unreleased source changes; for local development against this stack, build the relevant service from source instead (e.g. `services/ingest/docker-compose.dev.yml` for the Ingest frontend) and point this compose file at that image, or run the service directly.
 - `EMBEDDING_PROVIDER` / `EMBEDDING_BASE_URL` / `EMBEDDING_API_KEY` / `EMBEDDING_MODEL` / `EMBEDDING_DIMENSION` / `EMBEDDING_BATCH_SIZE` – defined ONCE as the `x-embedding-env` anchor at the top of `docker-compose.weave.yml` and merged into `weave-knowledge` (+worker) and `weave-retrieval` with `<<: *embedding-env`, so the three services cannot technically drift from each other; default `fake` / `fake-embed` / `1536`. **Not** in the shared-secrets table above (it's not a credential), but just as cross-service: change it and every service that merges the anchor changes with it, or vector search silently becomes meaningless (see the anchor's own comment).
 - `EMBEDDING_REQUEST_TIMEOUT_SECONDS` (180), `EMBEDDING_MAX_ATTEMPTS` (6) – `weave-knowledge` (+worker) only: client read timeout and retry ceiling for a single call into the embedding provider (incident 2026-09-22 — see `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` below); the timeout must stay above `weave-embeddings`' own `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS`
@@ -162,6 +173,7 @@ Generate each with `openssl rand -hex 32`. Never reuse one shared secret's value
 - `SELF_SERVICE_API_TOKENS_ENABLED` (false) – Weave-API: Selbstverwaltung persönlicher API-Tokens (`/v1/me/tokens`, Knopf „API-Zugang“ im Chat); aus = Knopf ausgeblendet, Endpunkte `403`, bereits ausgestellte Tokens bleiben gültig
 - `WORKER_MEMORY_LIMIT` (3g), `WORKER_CPUS` (2.0), `INGEST_WORKER_CONCURRENCY` (1), `CELERY_PREFETCH_MULTIPLIER` (1), `CELERY_MAX_TASKS_PER_CHILD` (5) – Weave-Ingest OCR worker; rendered into the container as `CELERY_WORKER_CONCURRENCY` (matching `worker.Dockerfile`'s own default fallback), just under a different externally-facing variable name — see the `CELERY_WORKER_CONCURRENCY` entry above
 - `PUBLIC_API_URL`, `WEAVE_INGEST_PUBLIC_API_URL`, `CORS_ORIGINS` – Weave-Ingest frontend/OIDC URLs
+- `TRUSTED_PROXY_IPS`, `TRUSTED_PROXY_HOPS` – reverse proxies (IPs/CIDRs) allowed to set `X-Forwarded-For`/`-Proto` for Weave-Ingest. Empty behind an ingress or load balancer means every client shares one login rate-limit bucket; never wider than the proxy range (see `docs/betrieb.md`, "Stille Fallen")
 
 See `docker-compose.weave.yml` for the complete list and inline documentation — every variable above is documented in place, next to the service that reads it.
 
@@ -171,7 +183,7 @@ Incident 2026-09-22: viele gleichzeitig ausgelieferte Releases ließen den unbeg
 
 ## SSO einrichten
 
-Weave-API kann zusätzlich zum Personal-Token-Login eine browserbasierte OIDC-Anmeldung anbieten (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL`, `OIDC_SCOPES`, `OIDC_TEAM_CLAIM`, `OIDC_POST_LOGIN_ALLOWED_URLS` bei `weave-api`; `WEAVE_API_OIDC_ENABLED` und `WEAVE_API_PUBLIC_BASE_URL` bei `weave-tools-frontend`). Alle diese Variablen sind optional und leer per Default — ohne sie startet der Stack unverändert nur mit Personal-Token-Login. Beim Einrichten zwei Punkte beachten, die erfahrungsgemäß die naheliegendste Fehlkonfiguration sind:
+Weave-API kann zusätzlich zum Personal-Token-Login eine browserbasierte OIDC-Anmeldung anbieten (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_REDIRECT_URL`, `OIDC_SCOPES`, `OIDC_POST_LOGIN_ALLOWED_URLS` bei `weave-api`; `WEAVE_API_OIDC_ENABLED` und `WEAVE_API_PUBLIC_BASE_URL` bei `weave-tools-frontend`). Alle diese Variablen sind optional und leer per Default — ohne sie startet der Stack unverändert nur mit Personal-Token-Login. Beim Einrichten zwei Punkte beachten, die erfahrungsgemäß die naheliegendste Fehlkonfiguration sind:
 
 1. **Redirect-URL**: Die beim OIDC-Provider (Keycloak, Entra, …) für diesen Client hinterlegte Redirect-URI muss byte-genau `OIDC_REDIRECT_URL` entsprechen — sonst lehnt der Provider den Code-Austausch beim Login rundweg ab.
 2. **Callback-URL der Oberfläche**: Die öffentlich erreichbare Callback-URL von `weave-tools-frontend` (dessen eigene `APP_BASE_URL` plus `/api/auth/sso/callback`) muss als Eintrag in `OIDC_POST_LOGIN_ALLOWED_URLS` stehen. Fehlt der Eintrag, gibt es keine Fehlermeldung — `return_to` wird von Weave-API still ignoriert, und der Nutzer landet nach dem Login auf dem Gateway statt zurück in der Oberfläche.
@@ -180,23 +192,44 @@ Für die Desktop-App ([bl0rb/WeaveDesktop](https://github.com/bl0rb/WeaveDesktop
 
 Personal-Tokens für maschinelle Zugriffe (CLI, n8n, MCP, …) bleiben von alledem vollständig unberührt — SSO ist ein rein zusätzlicher Weg für menschliche Browser-Logins.
 
-## Database Initialization
+## Database roles
 
-Three databases live on one Postgres cluster (`docs/adr/0004`):
-- `weave_ingest` — created by the base Postgres image itself (it's `$POSTGRES_DB`).
-- `weave_knowledge` — created by `postgres-init/01-create-databases.sh`, migrated by Weave-Knowledge's own Alembic at container startup.
-- `weave_api` — created by the same init script, migrated by Weave-API's own Alembic at container startup.
+Three databases live on one Postgres cluster (`docs/adr/0004`), and every service connects with its own role. None of them is a superuser; each has `NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`:
 
-Plus the read-only `weave_retrieval_ro` role `docs/adr/0005` specifies for Weave-Retrieval's shared access to `weave_knowledge` — also created by that init script, which grants it `SELECT` on the `weave_knowledge` database (via `ALTER DEFAULT PRIVILEGES`, so tables Alembic creates *after* this script runs are automatically covered, no manual per-table `GRANT` needed).
+| Role | Rights |
+|---|---|
+| `weave_ingest` | owner of `weave_ingest` (`$POSTGRES_DB`) |
+| `weave_knowledge` | owner of `weave_knowledge` |
+| `weave_api` | owner of `weave_api` |
+| `weave_retrieval_ro` | `CONNECT` on `weave_knowledge`, `SELECT` on the contract tables of `contracts/chunk-store.md` only (`collections`, `documents`, `chunks`, `knowledge_memory`, `knowledge_cards`) |
+| `weave_keda_ro` (Helm, KEDA only) | `CONNECT` on `weave_ingest`, `SELECT (status)` on `jobs` |
 
-**This only runs once**, automatically, the first time the `postgres` container initializes an empty `pgdata` volume — it will not re-apply to an already-initialized cluster (that's how the official Postgres image's `docker-entrypoint-initdb.d` mechanism works, not something specific to this script). If you're adding Weave-Retrieval to an existing deployment that already has a populated `pgdata` volume, run the script's SQL by hand instead:
-```bash
-docker compose -f deploy/docker-compose.weave.yml exec postgres \
-  sh /docker-entrypoint-initdb.d/01-create-databases.sh
-```
-(safe to re-run only up to the point where `CREATE DATABASE`/`CREATE ROLE` first succeeds — a second run will error on those two statements already existing; drop into `psql` directly if you need to pick up only the `weave_api` database or only the role).
+`PUBLIC` loses `CONNECT` and `TEMPORARY` on all three databases, so no role reaches another service's database. The superuser (`POSTGRES_USER`, default `weave`) is used by the init script only. Grants on tables that Alembic creates later come from the migrations themselves (Weave-Knowledge `0014`, Weave-Ingest `0070`); there is no default privilege for future tables.
 
-See `postgres-init/01-create-databases.sh` for the exact SQL.
+**New installation (Compose):** `postgres-init/01-create-databases.sh` runs automatically the first time the `postgres` container starts against an empty `pgdata` volume, creates the roles and databases, and installs pgvector. Every statement is idempotent.
+
+**New installation (Helm):** the `db-bootstrap` job (post-install/post-upgrade hook) does the same in all three `postgresql.mode`s and needs the platform secret keys `INGEST_DB_PASSWORD`, `KNOWLEDGE_DB_PASSWORD`, `API_DB_PASSWORD`, `RETRIEVAL_DB_PASSWORD` (plus `KEDA_DB_PASSWORD` with `autoscaling.ingestWorker.engine=keda`).
+
+### Upgrading an installation from before the per-service database roles (manual, once)
+
+Existing installations are **not** converted automatically (hard cut). Until the steps below are done, the services cannot log in with their new roles. Take a backup first.
+
+Compose:
+1. Generate the three new passwords and add them to the secret source: `WEAVE_INGEST_DB_PASSWORD`, `WEAVE_KNOWLEDGE_DB_PASSWORD`, `WEAVE_API_DB_PASSWORD` (`openssl rand -hex 32` each; `[A-Za-z0-9]` only, they go into URLs). Re-render the `.env` (`scripts/weave_config.py render`).
+2. Recreate only `postgres` so it sees the new variables: `docker compose -f deploy/docker-compose.weave.yml up -d --force-recreate postgres`.
+3. Run the init script once by hand — it creates the roles, makes them owners of their databases and transfers every table, sequence, type and function still owned by the superuser (pgvector's own objects stay):
+   ```bash
+   docker compose -f deploy/docker-compose.weave.yml exec postgres \
+     sh /docker-entrypoint-initdb.d/01-create-databases.sh
+   ```
+4. `docker compose -f deploy/docker-compose.weave.yml up -d --force-recreate` for the rest of the stack.
+
+Helm:
+1. Add the four role passwords to the platform secret (`secrets.existingSecret`, or `secrets.values`).
+2. Upgrade **once** with `--set dbBootstrap.adoptExistingObjects=true`. Without it the job finds tables owned by the old shared role, stops with "… gehoeren … nicht …" and changes nothing. With it, it transfers them to the service roles. With `postgresql.mode=cnpg`, the `bootstrap.initdb.owner` default is now `weave_ingest`; an existing cluster keeps its old owner role, which simply no longer owns anything.
+3. Drop the flag again on the next upgrade.
+
+The old `weave` role (Compose: the superuser; Helm `cnpg`/`external`: the former shared owner) is not deleted.
 
 ## Volumes
 
@@ -216,6 +249,39 @@ When deploying to production:
 3. Configure resource limits per environment (dev/staging/prod)
 4. Set up monitoring (Prometheus, ELK, etc.)
 5. Consider Kubernetes deployment for scaling beyond single-host
+
+**Hostnames and cookies.** The plain-HTTP single-host
+setup of this compose file (ports `3000`, `8000`, `8004`, `8008`, `3001`) is
+for local evaluation only. In production:
+
+- Every public service — Ingest UI, Ingest API, Weave-API, chat, MCP — gets
+  its **own hostname behind TLS**, and no other application runs on those
+  hostnames. Browsers scope cookies by host only: splitting services by port
+  or by path does not isolate their session cookies. The Helm chart refuses
+  to render two enabled ingresses on the same host.
+- With `https://` public URLs (`PUBLIC_API_URL`, `WEAVE_API_PUBLIC_BASE_URL`,
+  `APP_BASE_URL`) the session cookies carry the `__Host-` prefix and the
+  short-lived flow cookies `__Secure-`: `__Host-weave_ingest_session`,
+  `__Secure-weave_ingest_oidc_state`, `__Host-weave_api_session`,
+  `__Secure-weave_api_oidc_state`, `__Secure-weave_api_ingest_state`,
+  `__Host-weave_api_token`, `__Host-weave_api_token_kind`,
+  `__Secure-weave_sso_pkce`, `__Secure-weave_sso_conversation`. The Ingest
+  UI's language cookie is now `weave_ingest_lang`. Existing sessions end with
+  the rename; everybody signs in once more.
+- The Helm ingress for the Ingest backend publishes only an allowlist of
+  public `/api/v1` prefixes and refuses `paths` overrides that expose
+  `/api/v1/internal` or `/api/v1/quality`; the Weave-API ingress publishes
+  only `/v1` and `/health`. **Compose publishes the Ingest backend (`8000`)
+  and Weave-API (`8004`) directly with all routes**, including the internal
+  routes protected only by a service token. Residual risk: bind these ports
+  to `127.0.0.1` (or firewall them) and put a TLS reverse proxy with a path
+  allowlist in front.
+- Service-to-service traffic is plain HTTP with static bearer tokens that do
+  not expire; there is no mTLS or service mesh. The only protection is network
+  isolation (see "Network" below; Helm NetworkPolicies need a CNI plugin
+  that enforces them). The residual risk and the conditions for
+  accepting it are described in `docs/adr/0002-auth-strategie.md` and
+  `docs/betrieb.md` section 6.4; manual token changes in section 12.
 
 ### Produktionsbetrieb / Hochverfügbarkeit
 
@@ -259,8 +325,8 @@ gegen eine bereits populierte Instanz ist kein Routine-Rollout.
 ## Architecture References
 
 - **docs/adr/0001** – Queue topology (Celery queues, Redis logical DBs)
-- **docs/adr/0002** – Auth strategy (OIDC, Personal-Tokens, service-to-service tokens)
-- **docs/adr/0003** – Secrets strategy (per-service `SECRET_KEY`)
+- **docs/adr/0002** – Auth strategy (login via Ingest/OIDC, personal tokens, static service-to-service tokens, residual risk)
+- **docs/adr/0003** – Secrets strategy (per-service `SECRET_KEY`, manual key change)
 - **docs/adr/0004** – Data ownership (one database per service, no shared tables)
 - **docs/adr/0005** – The one named exception to 0004: Weave-Retrieval's read-only access to Weave-Knowledge's chunk store
 - **contracts/chunk-store.md** – the full schema contract behind `docs/adr/0005`
@@ -278,7 +344,12 @@ gegen eine bereits populierte Instanz ist kein Routine-Rollout.
 
 ## Network
 
-All services communicate over the `weave_netbridge` bridge network. Services reach each other by container name and their **internal** port (always `8000`/`3000` — the `*_PORT` variables above only remap the **host**-side port, e.g. `http://weave-retrieval:8000`, not `http://weave-retrieval:8002`).
+Two networks:
+
+- `weave_netbridge` – service-to-service traffic and egress. Services reach each other by container name on their **internal** port (always `8000`/`3000`, e.g. `http://weave-retrieval:8000`).
+- `weave_data` – `internal: true`, so it has no route outside the host. Postgres and Redis sit **only** here, together with their consumers (Ingest backend and worker, Knowledge and worker, Retrieval, API). Runtime, Tools, Embeddings, Reranker and the frontends cannot reach the databases at all.
+
+Only five services publish a host port: `weave-ingest-frontend`, `weave-ingest-backend`, `weave-tools-frontend` (chat), `weave-api` and `weave-tools-mcp`. In Helm, `templates/networkpolicy.yaml` applies the same boundary (`networkPolicy.enabled`, default on).
 
 ---
 

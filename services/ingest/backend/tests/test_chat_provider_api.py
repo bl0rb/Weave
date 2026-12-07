@@ -1,9 +1,10 @@
+import uuid
 from unittest.mock import patch
 
 from sqlalchemy import delete
 
 from app.core.config import settings
-from app.models.models import ChatProviderConfig, UserRole
+from app.models.models import ChatProviderConfig, KnowledgeMemoryConfig, ManagedBot, UserRole
 from conftest import TestingSessionLocal, create_test_user, login_as
 
 
@@ -52,6 +53,18 @@ def test_admin_config_is_redacted_and_internal_projection_requires_service_token
     assert internal.json()['api_key'] == 'super-secret-provider-key'
     assert internal.json()['model'] == 'enterprise-chat'
     assert internal.json()['supports_tools'] is True
+
+    # Knowledge's token reads the provider (memory LLM) but not the
+    # endpoint catalog; Retrieval's and Weave-API's tokens read neither.
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', 'retrieval-secret')
+    monkeypatch.setattr(settings, 'api_ingest_token', 'api-secret')
+    knowledge = {'Authorization': 'Bearer knowledge-secret'}
+    assert admin.get('/api/v1/internal/chat-provider', headers=knowledge).status_code == 200
+    assert admin.get('/api/v1/internal/chat-provider/endpoints', headers=knowledge).status_code == 401
+    for other in ('retrieval-secret', 'api-secret'):
+        for url in ('/api/v1/internal/chat-provider', '/api/v1/internal/chat-provider/endpoints'):
+            assert admin.get(url, headers={'Authorization': f'Bearer {other}'}).status_code == 401
 
 
 def test_non_admin_cannot_read_or_change_chat_provider():
@@ -135,3 +148,76 @@ def test_named_endpoints_are_listed_projected_by_id_and_cataloged_without_keys(m
     assert admin.delete('/api/v1/auth/admin/chat-provider/endpoints/default').status_code == 409
     assert admin.delete('/api/v1/auth/admin/chat-provider/endpoints/tools-llm').status_code == 204
     assert admin.get('/api/v1/internal/chat-provider', params={'endpoint': 'tools-llm'}, headers=auth).json()['configured'] is False
+
+
+def _save_endpoint(admin, endpoint_id: str) -> None:
+    saved = admin.put(f'/api/v1/auth/admin/chat-provider/endpoints/{endpoint_id}', json={
+        'name': endpoint_id, 'enabled': True, 'base_url': 'https://ref.example/v1', 'model': 'ref-chat',
+        'supports_tools': True,
+    })
+    assert saved.status_code == 200, saved.text
+
+
+def test_endpoint_delete_is_refused_for_every_bot_reference_kind():
+    """llm_endpoints entries and subagent endpoints block the
+    delete like llm_endpoint does; the '*' wildcard is no reference."""
+    admin, _ = _admin(f'chat-endpoint-ref-{uuid.uuid4().hex[:6]}')
+    suffix = uuid.uuid4().hex[:6]
+    references = {
+        f'main-{suffix}': {'llm_endpoint': f'main-{suffix}'},
+        f'pick-{suffix}': {'llm_endpoints': [f'pick-{suffix}']},
+        f'sub-{suffix}': {
+            'agent_config': {'enabled': True, 'subagents': [{'id': 'helper', 'endpoint': f'sub-{suffix}'}]},
+        },
+    }
+    with TestingSessionLocal() as db:
+        db.add(ManagedBot(id=f'wild-{suffix}', name='Wildcard', kind='llm', collections=[], llm_endpoints=['*']))
+        for endpoint_id, fields in references.items():
+            db.add(ManagedBot(id=f'bot-{endpoint_id}', name='Ref', kind='llm', collections=[], **fields))
+        db.commit()
+
+    try:
+        for endpoint_id in references:
+            _save_endpoint(admin, endpoint_id)
+            blocked = admin.delete(f'/api/v1/auth/admin/chat-provider/endpoints/{endpoint_id}')
+            assert blocked.status_code == 409, endpoint_id
+            assert f'bot-{endpoint_id}' in blocked.json()['detail']
+
+        unused = f'free-{suffix}'
+        _save_endpoint(admin, unused)
+        assert admin.delete(f'/api/v1/auth/admin/chat-provider/endpoints/{unused}').status_code == 204
+    finally:
+        # The sqlite test DB is shared by every module: leave no bots behind.
+        with TestingSessionLocal() as db:
+            db.execute(delete(ManagedBot).where(ManagedBot.id.in_([f'wild-{suffix}', *(f'bot-{e}' for e in references)])))
+            db.execute(delete(ChatProviderConfig).where(ChatProviderConfig.id.in_(list(references))))
+            db.commit()
+
+
+def test_endpoint_delete_is_refused_while_knowledge_memory_uses_it():
+    """The knowledge-memory endpoint is a reference too."""
+    admin, _ = _admin(f'chat-endpoint-memory-{uuid.uuid4().hex[:6]}')
+    endpoint_id = f'memory-{uuid.uuid4().hex[:6]}'
+    _save_endpoint(admin, endpoint_id)
+    with TestingSessionLocal() as db:
+        row = db.get(KnowledgeMemoryConfig, 'default')
+        created = row is None
+        previous = None if created else row.llm_endpoint
+        if created:
+            row = KnowledgeMemoryConfig(id='default')
+            db.add(row)
+        row.llm_endpoint = endpoint_id
+        db.commit()
+    try:
+        blocked = admin.delete(f'/api/v1/auth/admin/chat-provider/endpoints/{endpoint_id}')
+        assert blocked.status_code == 409
+        assert 'Wissensgedächtnis' in blocked.json()['detail']
+    finally:
+        with TestingSessionLocal() as db:
+            row = db.get(KnowledgeMemoryConfig, 'default')
+            if created:
+                db.delete(row)
+            else:
+                row.llm_endpoint = previous
+            db.commit()
+    assert admin.delete(f'/api/v1/auth/admin/chat-provider/endpoints/{endpoint_id}').status_code == 204

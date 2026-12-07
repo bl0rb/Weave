@@ -288,6 +288,64 @@ def test_failure_starts_cooldown_that_skips_s3(s3, monkeypatch):
     assert len(fake.calls) == 2
 
 
+def _request_error():
+    from botocore.exceptions import ClientError
+
+    return ClientError(
+        {
+            'Error': {'Code': 'ValidationException', 'Message': 'filter too large'},
+            'ResponseMetadata': {'HTTPStatusCode': 400},
+        },
+        'QueryVectors',
+    )
+
+
+def _param_error():
+    from botocore.exceptions import ParamValidationError
+
+    return ParamValidationError(report='Invalid length for parameter topK')
+
+
+@pytest.mark.parametrize('make_error', [_request_error, _param_error])
+def test_request_specific_error_does_not_start_cooldown(s3, make_error):
+    """An error caused by THIS request (4xx validation, client-side
+    parameter check) fails only this query; it must not switch S3 Vectors
+    off for every other request for the cooldown window."""
+    fake = s3(FakeS3Vectors(error=make_error()))
+    with pytest.raises(vector_index.VectorIndexError):
+        vector_index.query([1.0], 1, None)
+    fake.error = None
+    assert vector_index.query([1.0], 1, None) == []
+    assert len(fake.calls) == 2
+
+
+@pytest.mark.parametrize('error', [
+    {'Error': {'Code': 'TooManyRequestsException'}, 'ResponseMetadata': {'HTTPStatusCode': 429}},
+    {'Error': {'Code': 'InternalServerException'}, 'ResponseMetadata': {'HTTPStatusCode': 500}},
+    {'Error': {'Code': 'SomethingNew'}, 'ResponseMetadata': {'HTTPStatusCode': 503}},
+])
+def test_throttling_and_server_errors_start_cooldown(s3, error):
+    from botocore.exceptions import ClientError
+
+    fake = s3(FakeS3Vectors(error=ClientError(error, 'QueryVectors')))
+    with pytest.raises(vector_index.VectorIndexError):
+        vector_index.query([1.0], 1, None)
+    fake.error = None
+    with pytest.raises(vector_index.VectorIndexError, match='cooling down'):
+        vector_index.query([1.0], 1, None)
+
+
+def test_transport_error_starts_cooldown(s3):
+    from botocore.exceptions import ReadTimeoutError
+
+    fake = s3(FakeS3Vectors(error=ReadTimeoutError(endpoint_url='https://s3vectors.test')))
+    with pytest.raises(vector_index.VectorIndexError):
+        vector_index.query([1.0], 1, None)
+    fake.error = None
+    with pytest.raises(vector_index.VectorIndexError, match='cooling down'):
+        vector_index.query([1.0], 1, None)
+
+
 def test_client_is_fail_fast_private_session_and_built_once(monkeypatch):
     import threading
 

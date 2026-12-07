@@ -103,9 +103,9 @@ def normalize_page_url(raw: str, *, base: str | None = None) -> str | None:
         return None
     if parts.scheme.lower() not in ('http', 'https') or not hostname:
         return None
-    if parts.username or parts.password:
+    if parts.username or parts.password or port == 0 or parts.netloc.endswith(':'):
         return None
-    netloc = hostname.lower()
+    netloc = f'[{hostname}]' if ':' in hostname else hostname.lower()
     if port and not ((parts.scheme == 'http' and port == 80) or (parts.scheme == 'https' and port == 443)):
         netloc = f'{netloc}:{port}'
     path = parts.path or '/'
@@ -155,18 +155,12 @@ def page_base_url(page_url: str) -> str:
 
 def private_hosts_for(*, kind: str, base_url: str, allow_private_target: bool, global_allowlist) -> frozenset[str]:
     """safe_fetch's allowed_private_hosts for one connection: the global
-    allowlist plus, for a website connection an admin released for an
-    internal target, exactly that connection's host (host:port when the
-    base URL names a port). An API connection's release is always
-    `host:effective_port` (default port written out): a bare host entry
-    would match every port of the released host. Shared by the API's /test
-    and the worker."""
+    allowlist plus, for a website or API connection an admin released for
+    an internal target, exactly that connection's `host:effective_port`
+    (default port written out) -- never the whole host. Shared by the API's
+    /test and the worker."""
     hosts = set(global_allowlist)
-    if kind == 'website' and allow_private_target:
-        host, port = _host_key(base_url)
-        if host:
-            hosts.add(f'{host}:{port}' if port else host)
-    elif kind == 'api' and allow_private_target:
+    if kind in ('website', 'api') and allow_private_target:
         host, port = _host_key(base_url)
         if host:
             scheme = urlsplit(base_url).scheme.lower()

@@ -284,16 +284,20 @@ def build_embedder(settings: Settings) -> Embedder:
     """
     start = time.monotonic()
     cache_dir = settings.embeddings_cache_dir or None
+    revision = settings.resolved_model_revision()
     logger.info(
-        "loading embeddings model %r (cache_dir=%r) -- first run downloads the model and can take a while",
+        "loading embeddings model %r (revision=%r, cache_dir=%r) -- first run downloads the model and can take a while",
         settings.embeddings_model,
+        revision or 'main',
         cache_dir,
     )
 
     tokenizer_path = hf_hub_download(
-        repo_id=settings.embeddings_model, filename='onnx/tokenizer.json', cache_dir=cache_dir
+        repo_id=settings.embeddings_model, filename='onnx/tokenizer.json', revision=revision, cache_dir=cache_dir
     )
-    model_path = hf_hub_download(repo_id=settings.embeddings_model, filename='onnx/model.onnx', cache_dir=cache_dir)
+    model_path = hf_hub_download(
+        repo_id=settings.embeddings_model, filename='onnx/model.onnx', revision=revision, cache_dir=cache_dir
+    )
 
     tokenizer = Tokenizer.from_file(tokenizer_path)
     pad_id, pad_token = _resolve_pad_token(tokenizer)

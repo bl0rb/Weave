@@ -1,24 +1,102 @@
 import logging
+import threading
+import time
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.events import router as events_router
+from app.api.indexing import STATUS_BODY_LIMIT
 from app.api.indexing import router as indexing_router
 from app.api.inventory import router as inventory_router
 from app.api.memory import router as memory_router
 from app.api.reindex import router as reindex_router
 from app.api.routes import router
 from app.api.stats import router as stats_router
+from app.core.auth import require_admin_token
 from app.core.config import settings
 from app.core.db import get_db
 from app.schemas.health import HealthResponse
 from app.workers.celery_app import celery_app
 
-app = FastAPI(title=settings.app_name)
+# Events carry release metadata only (the markdown itself is fetched from
+# Ingest), so 2 MiB leaves ample room; the signed status/diagnostics lookups
+# are bounded far lower. Fixed on purpose -- no sender needs more.
+MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
+_PATH_BODY_LIMITS = (('/api/v1/indexing/', STATUS_BODY_LIMIT),)
+
+
+def _body_limit(path: str) -> int:
+    for prefix, limit in _PATH_BODY_LIMITS:
+        if path.startswith(prefix):
+            return limit
+    return MAX_REQUEST_BODY_BYTES
+
+
+class _BodyTooLarge(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail='Request body too large')
+
+
+class BodySizeLimitMiddleware:
+    """Refuses oversized request bodies with 413 before any route -- and so
+    before the HMAC check -- buffers them. Same pure-ASGI shape
+    as Weave-API's middleware: a declared Content-Length is checked up
+    front, a chunked body is counted while the route reads it."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope['type'] != 'http':
+            await self.app(scope, receive, send)
+            return
+        limit = _body_limit(scope['path'])
+        for name, value in scope['headers']:
+            if name == b'content-length' and value.isdigit() and int(value) > limit:
+                await self._reject(scope, receive, send)
+                return
+
+        received = 0
+        response_started = False
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message['type'] == 'http.request':
+                received += len(message.get('body', b''))
+                if received > limit:
+                    # An HTTPException, so FastAPI answers it as a 413
+                    # from inside the route's own body read.
+                    raise _BodyTooLarge()
+            return message
+
+        async def tracking_send(message: Message) -> None:
+            nonlocal response_started
+            if message['type'] == 'http.response.start':
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _BodyTooLarge:
+            if response_started:
+                raise
+            await self._reject(scope, receive, send)
+
+    @staticmethod
+    async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
+        response = JSONResponse({'detail': 'Request body too large'}, status_code=status.HTTP_413_CONTENT_TOO_LARGE)
+        await response(scope, receive, send)
+
+
+# Internal service: no interactive API docs or OpenAPI schema (404).
+app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodySizeLimitMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 
 
@@ -51,17 +129,36 @@ def readiness(db: Session = Depends(get_db)) -> JSONResponse:
 
 # Worker liveness for Weave-Ingest's system status page: a Celery ping over
 # the broker. Deliberately NOT part of /ready -- a stopped worker must not
-# take this API out of rotation; the queue simply waits for it.
-@app.get('/workers')
-def workers() -> JSONResponse:
+# take this API out of rotation; the queue simply waits for it. Only Ingest
+# calls it, with its internal admin credential; the broadcast
+# result is shared for _WORKERS_CACHE_SECONDS so repeated calls cannot fan
+# out one blocking broker broadcast each. The lock is held while pinging on
+# purpose: concurrent callers wait for the one broadcast in flight.
+_WORKERS_CACHE_SECONDS = 5.0
+_workers_lock = threading.Lock()
+_workers_cached: tuple[float, int, dict] | None = None
+
+
+def _ping_workers() -> tuple[int, dict]:
     try:
         replies = celery_app.control.ping(timeout=1.0) or []
     except Exception:
         logging.getLogger(__name__).warning('workers: broker unavailable', exc_info=True)
-        return JSONResponse(status_code=503, content={'status': 'unavailable', 'workers': 0})
+        return 503, {'status': 'unavailable', 'workers': 0}
     if not replies:
-        return JSONResponse(status_code=503, content={'status': 'unavailable', 'workers': 0})
-    return JSONResponse(status_code=200, content={'status': 'ok', 'workers': len(replies)})
+        return 503, {'status': 'unavailable', 'workers': 0}
+    return 200, {'status': 'ok', 'workers': len(replies)}
+
+
+@app.get('/workers', dependencies=[Depends(require_admin_token)])
+def workers() -> JSONResponse:
+    global _workers_cached
+    with _workers_lock:
+        now = time.monotonic()
+        if _workers_cached is None or now - _workers_cached[0] >= _WORKERS_CACHE_SECONDS:
+            _workers_cached = (now, *_ping_workers())
+        _, status_code, content = _workers_cached
+    return JSONResponse(status_code=status_code, content=content)
 
 
 app.include_router(router)

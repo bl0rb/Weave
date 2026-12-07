@@ -37,10 +37,10 @@ redis:
   enabled: false
   host: your-redis-host.example.com
   port: 6379
-  # auth stays off by default for external redis (back-compatible). To turn
-  # it on, set redis.auth.password, or point redis.auth.existingSecret at a
-  # secret (key "password") you manage separately -- see the chart README's
-  # "Redis authentication" section.
+  # External redis requires auth: a Secret you manage (key "password") with
+  # the redis password -- see the chart README's "Redis authentication".
+  auth:
+    existingSecret: weave-ingest-redis-auth
 
 frontend:
   enabled: true
@@ -60,7 +60,6 @@ ingress:
     enabled: true
     className: nginx
     hosts:
+      # No paths: only the public API paths; the service-token routes
+      # /api/v1/internal and /api/v1/quality stay inside the cluster.
       - host: api.your-domain.example.com
-        paths:
-          - path: /
-            pathType: Prefix

@@ -118,6 +118,20 @@ router = APIRouter(prefix='/api/v1/import', dependencies=[Depends(_require_impor
 # deliberately does not read settings lazily: the cap is fixed at import time.
 _probe_semaphore = threading.BoundedSemaphore(settings.import_probe_concurrency)
 
+
+def _acquire_probe_slot() -> None:
+    """Take a probe slot without waiting: when all are busy, answer 429 at
+    once instead of parking a threadpool thread for up to a fetch timeout.
+    The caller releases `_probe_semaphore` in `finally`. Shared
+    by the import probes, the run-creation title lookup and the webhook
+    connection test."""
+    if not _probe_semaphore.acquire(blocking=False):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail='Too many concurrent connection tests; try again shortly',
+        )
+
+
 # Space-key extraction from pasted space URLs (/wiki/spaces/KEY/...) and
 # from TITLE-LESS /display/KEY overview links only. A /display/KEY/Title
 # value is unambiguously a PAGE link -- treating it as its space would
@@ -134,7 +148,12 @@ _SPACE_KEY_DISPLAY_PATTERN = re.compile(r'/display/([^/?#]+)/?(?:[?#]|$)')
 
 def _normalize_base_url(raw: str) -> str:
     value = raw.strip()
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+        if parts.port == 0 or parts.netloc.endswith(':'):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='base_url has an invalid port') from None
     if parts.scheme not in ('http', 'https'):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='base_url must use http or https')
     if not parts.hostname:
@@ -521,6 +540,9 @@ def update_import_source(
     source = _get_owned_source(db, source_id, user)
 
     connection_changed = False
+    # The stored credential was issued for the current base URL / OAuth
+    # token URL: it never follows a retargeted connection on its own.
+    target_changed = False
     if payload.name is not None:
         name = payload.name.strip()
         if not name:
@@ -536,6 +558,7 @@ def update_import_source(
                 source.allow_private_target = False
             source.base_url = new_base_url
             connection_changed = True
+            target_changed = True
     if payload.auth_type is not None and payload.auth_type != source.auth_type:
         source.auth_type = payload.auth_type
         connection_changed = True
@@ -578,11 +601,10 @@ def update_import_source(
             # Like a changed base URL: the private-target release does not
             # follow a retargeted OAuth token URL unless an admin makes the
             # change.
-            if (
-                _oauth_token_url(new_config) != _oauth_token_url(source.api_config)
-                and source.allow_private_target and user.role != UserRole.ADMIN
-            ):
+            token_url_changed = _oauth_token_url(new_config) != _oauth_token_url(source.api_config)
+            if token_url_changed and source.allow_private_target and user.role != UserRole.ADMIN:
                 source.allow_private_target = False
+            target_changed = target_changed or token_url_changed
             source.api_config = new_config
             connection_changed = True
     elif payload.api_config is not None:
@@ -595,6 +617,18 @@ def update_import_source(
         _require_private_target_admin(user)
         source.allow_private_target = payload.allow_private_target
         connection_changed = True
+    if target_changed and not credential:
+        # Neither carried over silently nor cleared silently: the caller
+        # re-enters it (an undecryptable stored one counts as present).
+        try:
+            stored_credential = security.decrypt_import_credential(source.credential_encrypted)
+        except ValueError:
+            stored_credential = 'undecryptable'
+        if stored_credential:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail='credential must be entered again when the base URL or OAuth token URL changes',
+            )
 
     # A credentialed scheme needs a credential on file: the one just sent,
     # or the stored one (an undecryptable stored one still counts as
@@ -656,11 +690,7 @@ def test_import_source(
             server_kind=None,
         )
 
-    if not _probe_semaphore.acquire(timeout=float(settings.import_fetch_timeout_seconds)):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail='Too many concurrent connection tests; try again shortly',
-        )
+    _acquire_probe_slot()
     try:
         if source.kind == 'api':
             ok, detail = _api_client(source, credential).test_connection()
@@ -753,11 +783,7 @@ def preview_api_source(
         return ApiPreviewResponse(
             ok=False, detail='Stored credential can no longer be decrypted (SECRET_KEY changed?); the credential must be re-entered',
         )
-    if not _probe_semaphore.acquire(timeout=float(settings.import_fetch_timeout_seconds)):
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail='Too many concurrent connection tests; try again shortly',
-        )
+    _acquire_probe_slot()
     try:
         try:
             client = _api_client(
@@ -798,6 +824,7 @@ def _resolve_page_by_title_via_source(source: ImportSource, space_key: str, titl
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail='Stored credential can no longer be decrypted (SECRET_KEY changed?); re-enter it on the source',
         ) from None
+    _acquire_probe_slot()
     try:
         client = create_client(
             base_url=source.base_url,
@@ -812,6 +839,18 @@ def _resolve_page_by_title_via_source(source: ImportSource, space_key: str, titl
         return client.resolve_page_by_title(space_key, title)
     except ConfluenceError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    finally:
+        _probe_semaphore.release()
+
+
+def _require_tested_source(source: ImportSource) -> None:
+    if not source.server_kind:
+        # The worker selects the v1/v2 client by the persisted server_kind, so
+        # a run can only start against a source that passed /test.
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Source connection has not been tested successfully yet; test the connection first',
+        )
 
 
 def _validated_run_options(
@@ -1011,14 +1050,7 @@ def create_import_run(
     # Owner check via the source helper: importing with a teammate's stored
     # credential is forbidden, and non-owned ids 404.
     source = _get_owned_source(db, payload.source_id, user)
-    db.refresh(source, with_for_update=True)
-    if not source.server_kind:
-        # The worker selects the v1/v2 client by the persisted server_kind, so
-        # a run can only start against a source that passed /test.
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail='Source connection has not been tested successfully yet; test the connection first',
-        )
+    _require_tested_source(source)
 
     collection, options = _validated_run_options(db, user, payload.options, source_kind=source.kind)
     _require_api_names_free(source, payload.options.api)
@@ -1049,6 +1081,9 @@ def create_import_run(
                     detail='scope.value must be a numeric page id or a Confluence page URL containing one',
                 )
             space_key, title = display_parts
+            # Outbound HTTP: end the read transaction first so neither a row
+            # lock nor a pool connection waits on the network.
+            db.commit()
             scope_value = _resolve_page_by_title_via_source(source, space_key, title)
     else:
         scope_value = _extract_space_key(payload.scope.value)
@@ -1057,6 +1092,12 @@ def create_import_run(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail='scope.value must be a space key or a Confluence space URL containing one',
             )
+
+    # Serialise run creation per source from here on (the checks and inserts
+    # below) -- taken only now, never across the title lookup above. The
+    # refresh re-reads the row, so re-check what may have changed meanwhile.
+    db.refresh(source, with_for_update=True)
+    _require_tested_source(source)
 
     now = datetime.now(timezone.utc)
     # Active-run cap. A wedged (worker-lost) 'running'/'pending' run still

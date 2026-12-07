@@ -8,6 +8,13 @@ the module docstring).
 
 from __future__ import annotations
 
+import re
+import time
+
+import pytest
+
+from app.schemas.jobs import MAX_MARKDOWN_CHARS
+from app.services import field_validation
 from app.services.field_validation import validate_document
 
 
@@ -311,3 +318,70 @@ def test_combined_document_aggregates_all_checks_independently():
     # only 'Nachname:' is orphan (no value / placeholder-only).
     assert counts['orphan_labels'] == 1 and counts['labelled_lines'] == 4
     assert len(result['issues']) == 3
+
+
+# --- worst-case runtime ------------------------------------------------
+#
+# validate_document runs synchronously in the save request; Python's `re`
+# holds the GIL, so one slow document stalls the whole API. Each input below
+# is as long as a save may be; before the fix they took from seconds
+# (overlap scans) to hours (nested IBAN quantifiers, `\s*:?\s*`).
+
+# The former nested pattern: the reference for which candidates are found.
+_NESTED_IBAN_RE = re.compile(r'\b[A-Za-z]{2}\d{2}(?:[ \t]?[A-Za-z0-9@#$%^&*]{1,4}){2,9}\b')
+
+
+def _at_max_length(unit: str) -> str:
+    return (unit * (MAX_MARKDOWN_CHARS // len(unit) + 1))[:MAX_MARKDOWN_CHARS]
+
+
+def _seconds(function, *args) -> float:
+    start = time.perf_counter()
+    function(*args)
+    return time.perf_counter() - start
+
+
+@pytest.mark.parametrize('text', [
+    'DE89 3704 0044 0532 0130 00',
+    'IBAN DE29@334550122257 Ende',
+    'DE12 ABCD@ x',
+    'DE12 a b c d e f g h i j k l',
+    'DE12 @ @ @ @ @ @ @ @ @ @a DE34 1234',
+    'DE12AB DE12AB DE12AB DE12AB DE12AB DE12AB',
+    'AT61 1904 3002 3457 3201\tGB82 WEST 1234 5698 7654 32',
+    'xDE12 1234 DE1 DE12@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@ DE12 ab',
+    'DE12 1234 5678 9012 3456 7890 1234 5678 90ab',
+])
+def test_iban_candidates_are_those_of_the_nested_pattern(text):
+    assert list(field_validation._iban_candidates(text)) == [m.group(0) for m in _NESTED_IBAN_RE.finditer(text)]
+
+
+@pytest.mark.parametrize('unit', [
+    'DE12' + '@' * 40 + ' ',          # nested quantifiers, failing \b
+    'DE12 @ @ @ @ @ @ @ @ @ @a ',     # more than 9 chunks before the boundary
+    'DE12AB ',                        # one candidate every few characters
+])
+def test_iban_check_is_linear_at_max_length(unit):
+    counts = {'iban_total': 0, 'iban_invalid': 0}
+    assert _seconds(field_validation._check_iban_candidates, _at_max_length(unit), [], counts) < 1
+
+
+def test_labelled_date_is_linear_in_whitespace_after_the_label():
+    text = 'Buchungsdatum' + ' ' * (MAX_MARKDOWN_CHARS - len('Buchungsdatum'))
+    assert _seconds(field_validation._check_storno_before_buchung, text, []) < 1
+
+
+def test_labelled_date_still_reads_colon_and_whitespace_variants():
+    text = 'Buchungsdatum \n : \t10.05.2024 Stornodatum:01.05.2024'
+    assert any('liegt vor' in issue for issue in _issues(text))
+
+
+def test_date_and_icd_overlap_checks_are_not_quadratic_in_matches():
+    dates = _at_max_length('01.02.2024 ')
+    counts = {'date_total': 0, 'date_implausible': 0}
+    assert _seconds(field_validation._check_date_candidates, dates, [], counts) < 1
+    assert counts['date_total'] == len(dates) // len('01.02.2024 ')
+    codes = _at_max_length('A12 ')[:-20_000] + ' 123.4' * 3_000
+    counts = {'icd_total': 0, 'icd_invalid': 0}
+    assert _seconds(field_validation._check_icd_candidates, codes, [], counts) < 1
+    assert counts['icd_invalid'] == 3_000

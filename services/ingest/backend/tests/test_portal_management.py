@@ -298,3 +298,38 @@ def test_activity_serializes_import_enum_and_release_status_and_nulls():
             'quality_recommendation': 'allow',
         }
     ]
+
+
+def test_admin_collection_search_treats_like_wildcards_literally():
+    """'%' and '_' in the search term match only themselves, in
+    both the listed rows and the total."""
+    admin = _user('portal-management-wildcard-admin', role=UserRole.ADMIN)
+    marker = uuid.uuid4().hex[:10]
+    underscore = _collection(None, name=f'Lit {marker}_x')
+    _collection(None, name=f'Lit {marker}ax')
+    percent = _collection(None, name=f'Lit {marker}%y')
+    _collection(None, name=f'Lit {marker}zzy')
+
+    authed = login_as(admin.username)
+    for term, expected in ((f'{marker}_x', underscore.id), (f'{marker}%y', percent.id)):
+        response = authed.get('/api/v1/portal/admin/collections', params={'q': term})
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body['total'] == 1
+        assert [item['collection_id'] for item in body['items']] == [expected]
+
+
+def test_activity_search_treats_like_wildcards_literally():
+    """An underscore in the activity filename search is not a
+    single-character wildcard."""
+    user = _user('portal-activity-wildcard')
+    marker = uuid.uuid4().hex[:10]
+    collection = _collection(user.id, name=f'Activity wildcard {marker}')
+    literal = _job(user.id, filename=f'{marker}_a.pdf', collection_id=collection.id)
+    _job(user.id, filename=f'{marker}ba.pdf', collection_id=collection.id)
+
+    response = login_as(user.username).get('/api/v1/portal/activity', params={'q': f'{marker}_a'})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['total'] == 1
+    assert [item['id'] for item in body['items']] == [literal.id]

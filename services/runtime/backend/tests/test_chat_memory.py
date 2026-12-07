@@ -12,7 +12,7 @@ from tests.conftest import AUTH_HEADERS, client
 from tests.test_chat_e2e import _FakeResponse, _chunk, _readable_collections_response, _search_response
 
 OVERVIEW_QUESTION = 'Was ist im Wissensbereich Vertraege?'
-BODY = {'bot_id': 'legal-support', 'message': OVERVIEW_QUESTION, 'user': {'id': 'u-1', 'team': 'legal'}}
+BODY = {'bot_id': 'legal-support', 'message': OVERVIEW_QUESTION, 'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-legal'}}
 
 MEMORY = {
     'collections': [{
@@ -69,6 +69,8 @@ def _memory_with_search(search: dict, focus_documents=None, cards=None, memory=M
     'Welche Dokumente gibt es zum Thema Urlaub?',
     'Worum geht es in der Reisekostenrichtlinie?',
     'Which documents do you have about travel?',
+    # A greeting no longer hides the question behind it.
+    'Hallo, was weißt du?',
 ])
 def test_overview_questions_route_to_overview_only_with_memory(message):
     bot = real_load_bot('legal-support')
@@ -77,7 +79,6 @@ def test_overview_questions_route_to_overview_only_with_memory(message):
 
 
 @pytest.mark.parametrize('message', [
-    'Hallo, was weißt du?',
     'Wie lang ist die Kündigungsfrist im Arbeitsvertrag?',
     # Detail questions a summary cannot answer: they keep the chunk search and its guard.
     'Welche Dokumente sind für den Visumsantrag nötig?',
@@ -291,7 +292,7 @@ def test_knowledge_cards_are_shown_in_the_orientation_block(monkeypatch):
     }]
     _retrieval(monkeypatch, _FakeResponse(200, _memory_with_search(_search_response(_chunk()), ['doc-1'], cards)))
     bot = _bot_without_filters('legal-support')
-    user = chat_service.ChatUser(id='u-1', team='legal')
+    user = chat_service.ChatUser(id='u-1', team='PLATZHALTER-team-id-legal')
     focus, orientation, hits = chat_service._memory_focus(bot, user, 'q', ['vertraege'], chunks={'top_k': None})
     assert focus == ['doc-1'] and [hit.document_id for hit in hits] == ['doc-1']
     assert '- Q: Wie lang ist die Kündigungsfrist? A: Drei Monate zum Quartalsende.' in orientation

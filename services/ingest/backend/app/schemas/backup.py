@@ -1,8 +1,8 @@
 """Schemas for the disaster-recovery admin surface (app/api/backup.py).
 
 The import request itself is NOT a schema here: `POST .../imports` is a
-multipart upload (file + passphrase + force), read via FastAPI's
-`File`/`Form` params directly in the route, the same way every other
+multipart upload (file + passphrase + force + current_password), read via
+FastAPI's `File`/`Form` params directly in the route, the same way every other
 multipart endpoint in this codebase (e.g. the upload routes in
 app/api/routes.py) has no dedicated Pydantic request model either.
 """
@@ -20,6 +20,9 @@ class BackupExportRequest(BaseModel):
     # so the guarantee holds regardless of entry point (UI, CLI, direct API
     # call).
     passphrase: str = Field(min_length=12, max_length=256)
+    # Step-up: required by the route for an account with a
+    # local password; OIDC-only accounts have none and omit it.
+    current_password: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class BackupRunResponse(BaseModel):
@@ -53,6 +56,8 @@ class S3BackupImportRequest(BaseModel):
     key: str = Field(min_length=1, max_length=1024)
     passphrase: str = Field(min_length=1, max_length=256)
     force: bool = False
+    # See BackupExportRequest.current_password.
+    current_password: str | None = Field(default=None, min_length=1, max_length=256)
 
 
 class S3BackupArchive(BaseModel):

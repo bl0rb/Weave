@@ -1,13 +1,16 @@
-"""Request/response shapes for POST /api/v1/search.
-
-The route itself (app/api/search.py) is a 501 placeholder for now -- these
-schemas exist so Weave-Runtime can integration-test the request/response
-contract and the auth layer (app/core/auth.py) before the actual hybrid-
-search pipeline (vector + fulltext + RRF fusion + optional rerank, see
-README) is filled in during a later stage.
+"""Request/response shapes for POST /api/v1/search (app/api/search.py),
+served by the hybrid-search pipeline in app/services/search.py (vector +
+fulltext + RRF fusion + optional rerank, see README).
 """
 
 from pydantic import BaseModel, Field
+
+# Caps on caller-supplied sizes. Upstream callers already send far less
+# (Weave-API queries <= 2,000 chars, scope lists of one entry per space);
+# these bound what a single token holder can push into the embedding call,
+# websearch_to_tsquery() and the IN/ARRAY filter expressions.
+MAX_QUERY_CHARS = 32_000
+MAX_LIST_ITEMS = 1_000
 
 
 class SearchFilters(BaseModel):
@@ -15,8 +18,10 @@ class SearchFilters(BaseModel):
     ADR-0002's "Metadaten-Filter beim Datenzugriff" (`WHERE team_id IN
     (...)`-style access control lives here, not as a post-hoc result
     filter). Every field is optional; an unset field applies no constraint
-    on that column. Matched against the corresponding `chunks.meta` /
-    `documents` columns -- see contracts/chunk-store.md.
+    on that column. `team`/`department`/`collection`/`document_ids` match
+    `documents` columns (joined), `source`/`language`/`document_type`/`tags`
+    match `chunks.meta` -- see app/services/search.py's apply_filters() and
+    contracts/chunk-store.md.
     """
 
     team: str | None = None
@@ -24,7 +29,7 @@ class SearchFilters(BaseModel):
     source: str | None = None
     language: str | None = None
     document_type: str | None = None
-    tags: list[str] | None = None
+    tags: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     # A pure refinement WITHIN whatever SearchRequest.allowed_collections
     # already authorizes -- see that field's own docstring and
     # app/services/search.py's apply_filters(). It can never widen the
@@ -38,16 +43,17 @@ class SearchFilters(BaseModel):
     # one that is not a UUID at all, simply matches nothing. Weave-Runtime
     # sets it to the documents the knowledge memory ranked for a question
     # (the "focus"), and a subagent's `search_knowledge(document_id=...)`.
-    document_ids: list[str] | None = None
+    document_ids: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
 
 
 class SearchRequest(BaseModel):
-    query: str = Field(min_length=1)
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
     filters: SearchFilters | None = None
     # Teams the calling end user is a member of, propagated down from
     # Weave-API's gateway (ADR-0002: "Sichtbarkeits-Marker setzen, z.B.
-    # X-User-Teams Header"). Stage 2's query is expected to enforce
-    # `chunks.meta['team'] IN allowed_teams` from THIS field, never from
+    # X-User-Teams Header"). app/services/search.py's apply_filters()
+    # enforces `documents.team IN allowed_teams` (joined, not
+    # `chunks.meta['team']`) from THIS field, never from
     # `filters.team` alone -- a caller must not be able to see a document
     # outside its authorized teams merely by omitting the team filter.
     # `None` means the pipeline enforces no team restriction at all (e.g. a
@@ -56,7 +62,7 @@ class SearchRequest(BaseModel):
     # `allowed_collections` below is a concrete list, this gates ONLY
     # legacy documents without a collection: documents inside a space are
     # decided by the grant-derived `allowed_collections` alone (ADR 0008).
-    allowed_teams: list[str] | None = None
+    allowed_teams: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     # The Collections-contract analogue of allowed_teams above -- a HARD
     # boundary app/services/search.py's apply_filters() enforces in SQL
     # before any ranking runs, exactly like allowed_teams, and just as
@@ -77,7 +83,7 @@ class SearchRequest(BaseModel):
     # collection slugs alone does NOT implicitly grant access to unscoped
     # legacy documents -- that would silently leak every pre-Collections
     # document to any caller who can read at least one real collection.
-    allowed_collections: list[str] | None = None
+    allowed_collections: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     # Per-request overrides of settings.search_top_k / settings.search_final_k
     # (see app/core/config.py) -- unset means "use the configured default".
     # Bounded below: 0 or negative limits would turn into silently wrong
@@ -179,6 +185,10 @@ class SearchTrace(BaseModel):
     reranker configured" (`rerank_error=False`, every `scores.rerank is
     None`) apart from "a reranker IS configured but just failed this one
     call" (`rerank_error=True`, same all-None scores) purely from the trace.
+    `embedding_error` is True exactly when embedding the query raised
+    app.services.embeddings.EmbeddingProviderError: the vector leg did not
+    run (`vector_candidates=0`, `vector_backend=None`) and the results come
+    from the fulltext leg alone.
     """
 
     vector_candidates: int = 0
@@ -186,6 +196,7 @@ class SearchTrace(BaseModel):
     fused: int = 0
     reranked: int = 0
     rerank_error: bool = False
+    embedding_error: bool = False
     timings_ms: dict[str, float] = {}
     # The effective parameters this search ran with (request override or
     # settings default) and how many results it returned. `rerank_provider`/
@@ -206,7 +217,8 @@ class SearchTrace(BaseModel):
     # fallback), 's3vectors', 'pgvector-fallback' (S3 Vectors failed and
     # settings.s3vectors_fallback_pgvector re-ran the pgvector leg), or
     # 's3vectors-error' (S3 Vectors failed, fallback off: empty vector leg).
-    # None only for traces not produced by search().
+    # None for traces not produced by search() and when the vector leg did
+    # not run (embedding_error).
     vector_backend: str | None = None
 
 
@@ -235,8 +247,8 @@ class PassageRequest(BaseModel):
     # Neighbouring chunks (by chunk_index, same document) on EACH side of
     # the target -- 0 returns the target chunk alone.
     context: int = Field(default=1, ge=0, le=3)
-    allowed_teams: list[str] | None = None
-    allowed_collections: list[str] | None = None
+    allowed_teams: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    allowed_collections: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
 
 
 class PassageChunk(BaseModel):

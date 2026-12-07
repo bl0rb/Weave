@@ -1,13 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/chat/stream/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
+import { CHAT_BODY_MAX_BYTES } from '@/lib/json-body';
 
 const TOKEN = 'wt_super_secret_personal_token';
 
 function streamRequest(body: unknown, { withCookie = true }: { withCookie?: boolean } = {}): NextRequest {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (withCookie) headers.cookie = `${SESSION_COOKIE_NAME}=${TOKEN}`;
+  if (withCookie) headers.cookie = `${sessionCookieName()}=${TOKEN}`;
   return new NextRequest('http://localhost/api/chat/stream', {
     method: 'POST',
     headers,
@@ -124,5 +125,20 @@ describe('POST /api/chat/stream', () => {
 
     expect(res.status).toBe(400);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('answers 413 for a body over the chat cap without calling fetch, but forwards a maximal message', async () => {
+    const fetchMock = vi.fn(async () => sseUpstream('data: {"type":"done"}\n\n'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const oversized = await POST(streamRequest({ bot_id: 'legal-support', message: 'x'.repeat(CHAT_BODY_MAX_BYTES) }));
+    expect(oversized.status).toBe(413);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // Weave-API's default 8000-character message, every character escaped to
+    // `\u0001` (6 bytes) -- the worst legitimate case must still fit.
+    const maximal = await POST(streamRequest({ bot_id: 'legal-support', message: `a${'\u0001'.repeat(7999)}` }));
+    expect(maximal.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

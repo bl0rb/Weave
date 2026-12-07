@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import logging
 import mimetypes
@@ -56,7 +57,7 @@ from app.schemas.import_ import ApiConnectionConfig, ApiEndpointConfig, ApiReque
 from app.services import json_path
 from app.services.confluence import TRANSIENT_STATUS_CODES, AttachmentMeta, ConfluenceError, Page, PageContext
 from app.services.confluence_markdown import ConversionResult, html_to_markdown, render_frontmatter
-from app.services.safe_fetch import SafeFetchError, SafeFetchResponse, safe_fetch
+from app.services.safe_fetch import DEFAULT_TOTAL_TIMEOUT_SECONDS, SafeFetchError, SafeFetchResponse, safe_fetch
 from app.services.safe_fetch import _display_url as display_url
 from app.services.website import content_version, origin_of, same_origin
 
@@ -514,6 +515,9 @@ class ApiClient:
                 headers=request_headers,
                 body=body,
                 timeout=timeout,
+                # Under a preview deadline the remaining budget bounds the
+                # whole request, not just each socket operation.
+                total_timeout=timeout if self.deadline is not None else DEFAULT_TOTAL_TIMEOUT_SECONDS,
                 max_redirects=max_redirects,
                 max_bytes=max_bytes or self.max_response_bytes,
                 allowed_private_hosts=self.allowed_private_hosts if private_hosts is None else private_hosts,
@@ -648,7 +652,9 @@ class ApiClient:
             raise ConfluenceError(f'{label}: Antwort ist kein JSON')
         try:
             return json.loads(response.body.decode('utf-8-sig'))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        # RecursionError: a deeply nested answer ([[[[...]]]]) is no usable
+        # JSON either, never an unhandled 500 of /test or /api-preview.
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
             raise ConfluenceError(f'{label}: Antwort ist kein JSON') from None
 
     def _check_success(self, doc: Any, label: str) -> None:
@@ -869,6 +875,17 @@ class ApiClient:
         page_signature = version_hash(page_ids)
         repeated = page_signature == state.get('last_page')
         state['last_page'] = page_signature
+        # ... nor against one that cycles through several pages or cursors
+        # (A, B, A, ...): any page seen before in this enumeration ends it as
+        # truncated instead of running to MAX_LIST_REQUESTS. Persisted with
+        # the position, so a re-read after an interrupted chunk is not one.
+        if page_ids:
+            cycle_key = hashlib.sha256('\n'.join(page_ids).encode('utf-8')).hexdigest()[:16]
+            seen_pages = state.setdefault('seen_pages', [])
+            if cycle_key in seen_pages:
+                repeated = True
+            else:
+                seen_pages.append(cycle_key)
         room = max(max_items - len(seen), 0)
         if len(new) > room:
             new = new[:room]
@@ -916,6 +933,8 @@ class ApiClient:
             enumerated = len(seen) + len(new)
             if (repeated and (total is None or enumerated < total)) or (total is not None and enumerated < total):
                 state['truncated'] = True
+        if state['done']:
+            state.pop('seen_pages', None)  # only needed while pages are still read
         return new, state
 
     def enumerate(self, max_items: int, *, heartbeat=None) -> Iterator[ApiItemRef]:

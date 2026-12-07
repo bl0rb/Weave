@@ -1,13 +1,13 @@
 'use client';
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ImgHTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeSanitize from 'rehype-sanitize';
 import { ExternalLink, TextQuote, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/i18n/provider';
-import { toProxiedImageUrl } from '@/lib/portal-artifact-url';
+import { MarkdownImage } from '@/components/chat/markdown-image';
 import type { PassageChunk, PassageResponse, Source } from '@/types/weave-api';
 
 /**
@@ -210,12 +210,6 @@ async function loadPassage(source: Source): Promise<LoadState> {
   return { status: 'ok', passage };
 }
 
-function PassageImage({ src, alt }: ImgHTMLAttributes<HTMLImageElement>) {
-  if (!src || typeof src !== 'string') return null;
-  // eslint-disable-next-line @next/next/no-img-element -- proxied, per-passage remote image, not a static asset
-  return <img src={toProxiedImageUrl(src)} alt={alt ?? ''} className="max-w-full rounded-lg" />;
-}
-
 const FOCUSABLE = 'a[href], button:not([disabled]), textarea, input, select, [tabindex]:not([tabindex="-1"])';
 
 export function PassageDialog({ source, onClose }: { source: Source; onClose: () => void }) {
@@ -344,7 +338,7 @@ export function PassageDialog({ source, onClose }: { source: Source; onClose: ()
                   data-target={isTarget}
                   className={isTarget ? 'passage-target prose-chat' : 'prose-chat text-[var(--muted)]'}
                 >
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]} components={{ img: PassageImage }}>
+                  <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeSanitize]} components={{ img: MarkdownImage }}>
                     {chunk.text}
                   </ReactMarkdown>
                 </section>

@@ -55,7 +55,7 @@ def _doc(db, *, texts, vectors=None, collection_slug=SLUG, status=DocumentStatus
          embedding_model=MODEL, previous_job_id=None, source_job_id=None, heading_path=None):
     vectors = vectors or [BASE] * len(texts)
     document = Document(
-        source_job_id=source_job_id or str(uuid.uuid4()),
+        source_job_id=source_job_id or str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
         previous_job_id=previous_job_id,
         content_sha256='a' * 64,
         engine='paddleocr',
@@ -465,7 +465,7 @@ class _ConstantProvider:
 
 def _pending_doc(db):
     document = Document(
-        source_job_id=str(uuid.uuid4()),
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
         content_sha256='a' * 64,
         engine='paddleocr',
         frontmatter={'_weave_release_id': str(uuid.uuid4()), '_weave_markdown_sha256': 'b' * 64},

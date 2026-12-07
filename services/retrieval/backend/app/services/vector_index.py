@@ -219,18 +219,46 @@ def query(vector: list[float], top_k: int, filter: dict | None) -> list[tuple[in
     are not chunk ids (foreign/garbage vectors) are skipped. Raises
     VectorIndexError for EVERY failure -- boto3/botocore missing, client
     construction, the call itself, an unexpected response -- so the search
-    never fails because of S3 Vectors. After a failure, further calls raise
-    immediately for _FAILURE_COOLDOWN_SECONDS (see above)."""
+    never fails because of S3 Vectors. After a service failure (see
+    _is_service_failure()), further calls raise immediately for
+    _FAILURE_COOLDOWN_SECONDS (see above)."""
     global _cooldown_until
     if time.monotonic() < _cooldown_until:
         raise VectorIndexError('skipped: cooling down after a recent S3 Vectors failure')
     try:
         return _query(vector, top_k, filter)
     except Exception as exc:
-        _cooldown_until = time.monotonic() + _FAILURE_COOLDOWN_SECONDS
+        if _is_service_failure(exc):
+            _cooldown_until = time.monotonic() + _FAILURE_COOLDOWN_SECONDS
         if isinstance(exc, VectorIndexError):
             raise
         raise VectorIndexError(f'{type(exc).__name__}: {exc}') from exc
+
+
+# Error codes of a struggling service (S3 Vectors and AWS-wide), whatever
+# HTTP status a test stub or emulator attaches to them.
+_SERVICE_ERROR_CODES = frozenset({
+    'InternalServerException', 'ServiceUnavailableException', 'ThrottlingException',
+    'TooManyRequestsException', 'RequestTimeoutException', 'SlowDown',
+})
+
+
+def _is_service_failure(exc: Exception) -> bool:
+    """True for failures that would hit the NEXT request too -- transport
+    errors (timeouts, connection failures), throttling and 5xx -- which is
+    what the cooldown is for. A request-specific error (a 4xx such as
+    ValidationException for an oversized filter, a client-side parameter
+    check) fails only this query and must not switch S3 Vectors off for
+    everyone else."""
+    try:
+        from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
+    except ImportError:
+        return False
+    if isinstance(exc, ClientError):
+        status = exc.response.get('ResponseMetadata', {}).get('HTTPStatusCode') or 0
+        code = exc.response.get('Error', {}).get('Code', '')
+        return status >= 500 or status == 429 or code in _SERVICE_ERROR_CODES
+    return isinstance(exc, BotoCoreError) and not isinstance(exc, ParamValidationError)
 
 
 # Safety bound for following QueryVectors pages within one search.

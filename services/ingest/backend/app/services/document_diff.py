@@ -22,7 +22,9 @@ Algorithm:
    other.)
 4. `difflib.SequenceMatcher` per aligned pair, on lines (trailing whitespace
    ignored, blank lines dropped); `equal` hunks are trimmed to 2 lines of
-   context on each side. Unchanged sections are omitted.
+   context on each side. Unchanged sections are omitted. Past a fixed budget
+   of compared line pairs per diff, a section's lines between its common
+   first and last lines become one replaced block (`_MAX_MATCHED_LINE_PAIRS`).
 
 The German `summary` lines are what the portal and the change feed show,
 e.g. „Abschnitt „Reisekosten › Tagegeld“ geändert: 2 Zeilen ersetzt, 1
@@ -36,6 +38,12 @@ import re
 from dataclasses import dataclass, field
 
 CONTEXT_LINES = 2
+# SequenceMatcher(autojunk=False) is exact but takes len(base) * len(target)
+# steps on sections of many identical lines -- seconds for a few thousand
+# lines, minutes for a large document. One diff runs at most this many line
+# pairs through it (about 50 ms); further changed sections are compared by
+# their common leading and trailing lines only (_coarse_opcodes).
+_MAX_MATCHED_LINE_PAIRS = 1_000_000
 _HEADING_RE = re.compile(r'^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$')
 _FENCE_RE = re.compile(r'^[ \t]{0,3}(```|~~~)')
 _ROOT_LABEL = 'Einleitung'
@@ -99,9 +107,36 @@ def _keyed(sections: list[Section]) -> dict[tuple, Section]:
     return result
 
 
-def _hunks(base: list[str], target: list[str]) -> tuple[list[dict], int, int]:
-    matcher = difflib.SequenceMatcher(a=base, b=target, autojunk=False)
-    opcodes = matcher.get_opcodes()
+def _coarse_opcodes(base: list[str], target: list[str]) -> list[tuple[str, int, int, int, int]]:
+    """Common leading and trailing lines as `equal`, everything between as
+    one change -- exact for a single edited block, linear in any case."""
+    limit = min(len(base), len(target))
+    prefix = 0
+    while prefix < limit and base[prefix] == target[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < limit - prefix and base[-1 - suffix] == target[-1 - suffix]:
+        suffix += 1
+    base_end, target_end = len(base) - suffix, len(target) - suffix
+    opcodes = []
+    if prefix:
+        opcodes.append(('equal', 0, prefix, 0, prefix))
+    if prefix < base_end and prefix < target_end:
+        opcodes.append(('replace', prefix, base_end, prefix, target_end))
+    elif prefix < base_end:
+        opcodes.append(('delete', prefix, base_end, prefix, prefix))
+    elif prefix < target_end:
+        opcodes.append(('insert', prefix, prefix, prefix, target_end))
+    if suffix:
+        opcodes.append(('equal', base_end, len(base), target_end, len(target)))
+    return opcodes
+
+
+def _hunks(base: list[str], target: list[str], exact: bool = True) -> tuple[list[dict], int, int]:
+    if exact:
+        opcodes = difflib.SequenceMatcher(a=base, b=target, autojunk=False).get_opcodes()
+    else:
+        opcodes = _coarse_opcodes(base, target)
     hunks: list[dict] = []
     added = removed = 0
     for position, (tag, i1, i2, j1, j2) in enumerate(opcodes):
@@ -163,6 +198,7 @@ def diff_markdown(base_markdown: str | None, target_markdown: str | None) -> dic
     base_sections = _keyed(split_sections(base_markdown))
     target_sections = _keyed(split_sections(target_markdown))
     sections: list[dict] = []
+    budget = _MAX_MATCHED_LINE_PAIRS
     for key, target in target_sections.items():
         base = base_sections.get(key)
         if base is None:
@@ -172,7 +208,13 @@ def diff_markdown(base_markdown: str | None, target_markdown: str | None) -> dic
                 'hunks': [{'op': 'insert', 'base': [], 'target': list(target.lines)}] if target.lines else [],
             })
             continue
-        hunks, added, removed = _hunks(base.lines, target.lines)
+        if base.lines == target.lines:
+            continue
+        pairs = len(base.lines) * len(target.lines)
+        exact = pairs <= budget
+        if exact:
+            budget -= pairs
+        hunks, added, removed = _hunks(base.lines, target.lines, exact)
         if added or removed:
             sections.append({
                 'heading_path': target.heading_path, 'change': 'changed',

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 import { requireSessionCredential } from '@/lib/require-session';
-import { GatewayError, weaveApiFetchJson } from '@/lib/weave-api-server';
+import { GatewayError, NO_STORE_HEADERS, weaveApiFetchJson } from '@/lib/weave-api-server';
 import { errorForHttpStatus, errorForNetworkFailure } from '@/lib/errors';
 import type { Collection } from '@/types/weave-api';
 
@@ -21,12 +21,12 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
 
   try {
     const collections = await weaveApiFetchJson<Collection[]>('/v1/collections', session.credential);
-    return NextResponse.json(collections);
+    return NextResponse.json(collections, { headers: NO_STORE_HEADERS });
   } catch (cause) {
     if (cause instanceof GatewayError) {
       const status = cause.kind === 'unauthorized' ? 401 : 502;
-      return NextResponse.json(errorForHttpStatus(cause.status ?? status, cause.detail), { status });
+      return NextResponse.json(errorForHttpStatus(cause.status ?? status, cause.detail), { status, headers: NO_STORE_HEADERS });
     }
-    return NextResponse.json(errorForNetworkFailure(cause), { status: 502 });
+    return NextResponse.json(errorForNetworkFailure(cause), { status: 502, headers: NO_STORE_HEADERS });
   }
 }

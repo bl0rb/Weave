@@ -59,11 +59,11 @@
   <div class="frame">
     <p class="eyebrow">Architecture · Network topology</p>
     <h1>Where Weave's network boundary actually is</h1>
-    <p class="sub">All fourteen containers share one flat bridge network — data stores included. What separates the services is the bearer token each one demands, not the network.</p>
+    <p class="sub">The application containers share one bridge network; PostgreSQL and Redis sit on their own internal network. Only five services publish a host port. Between the application services, what separates them is the bearer token each one demands, not the network.</p>
 
     <svg viewBox="0 0 1000 624" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="network-topology-title network-topology-desc">
 <title id="network-topology-title">Where Weave's network boundary actually is</title>
-<desc id="network-topology-desc">Browsers and n8n clients reach four Weave services that are meant to be published, while five internal-only services are published on the host as well; only PostgreSQL and Redis have no host port, so the real separation between services is the bearer token each one demands, not the network.</desc>
+<desc id="network-topology-desc">Browsers, n8n and MCP clients reach the five Weave services published on the host (Ingest UI and API, Chat UI, Weave-API, Tools MCP); Knowledge, Retrieval, Runtime, Tools REST and the model services have no host port, and PostgreSQL and Redis sit on their own internal network, so between the application services the real separation is the bearer token each one demands, not the network.</desc>
 
 <defs>
   <marker id="arrow" markerWidth="8" markerHeight="6" refX="7" refY="3" orient="auto">
@@ -81,7 +81,7 @@
 <rect x="32" y="36" width="160" height="12" rx="2" fill="#f8fafc"/>
 <text x="40" y="45" fill="rgba(15,23,42,0.40)" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em">OUTSIDE THE STACK</text>
 
-<rect x="24" y="192" width="952" height="264" rx="8" fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.10)" stroke-width="0.8"/>
+<rect x="24" y="192" width="952" height="128" rx="8" fill="rgba(15,23,42,0.02)" stroke="rgba(15,23,42,0.10)" stroke-width="0.8"/>
 <rect x="32" y="196" width="384" height="12" rx="2" fill="#f8fafc"/>
 <text x="40" y="205" fill="rgba(15,23,42,0.40)" font-size="7" font-family="'Geist Mono', monospace" letter-spacing="0.14em">PUBLISHED ON THE HOST · PLAIN HTTP · BOUND TO 0.0.0.0</text>
 
@@ -169,8 +169,8 @@
 <rect x="728" y="232" width="36" height="12" rx="2" fill="transparent" stroke="rgba(15,23,42,0.40)" stroke-width="0.8"/>
 <text x="746" y="241" fill="#0f172a" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">TOOLS</text>
 <text x="808" y="268" fill="#0f172a" font-size="12" font-weight="600" font-family="'Inter', sans-serif" text-anchor="middle">Weave-Tools</text>
-<text x="808" y="284" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">:8005</text>
-<text x="808" y="296" fill="#64748b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">REST · MCP</text>
+<text x="808" y="284" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">:8008 MCP</text>
+<text x="808" y="296" fill="#64748b" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">REST: no host port</text>
 
 <!-- Internal-only services (FOCAL) -->
 <rect x="272" y="352" width="368" height="80" rx="6" fill="#f8fafc"/>
@@ -178,8 +178,8 @@
 <rect x="280" y="360" width="80" height="12" rx="2" fill="transparent" stroke="rgba(79,70,229,0.40)" stroke-width="0.8"/>
 <text x="320" y="369" fill="#4f46e5" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">INTERNAL ONLY</text>
 <text x="456" y="392" fill="#0f172a" font-size="12" font-weight="600" font-family="'Inter', sans-serif" text-anchor="middle">Knowledge · Retrieval · Runtime · Model services</text>
-<text x="456" y="408" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">:8001 · :8002 · :8003 · :8006 · :8007</text>
-<text x="456" y="422" fill="#4f46e5" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no outside client needs these — published anyway</text>
+<text x="456" y="408" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">container port :8000 · no host port</text>
+<text x="456" y="422" fill="#4f46e5" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">reachable on weave_netbridge only — bearer token per call</text>
 
 <!-- Data stores -->
 <rect x="372" y="496" width="224" height="56" rx="6" fill="#f8fafc"/>
@@ -187,7 +187,7 @@
 <rect x="380" y="504" width="36" height="12" rx="2" fill="transparent" stroke="rgba(71,85,105,0.50)" stroke-width="0.8"/>
 <text x="398" y="513" fill="#475569" font-size="7" font-family="'Geist Mono', monospace" text-anchor="middle" letter-spacing="0.08em">STORE</text>
 <text x="484" y="532" fill="#0f172a" font-size="12" font-weight="600" font-family="'Inter', sans-serif" text-anchor="middle">PostgreSQL · Redis</text>
-<text x="484" y="546" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">no host port — the only sealed hop</text>
+<text x="484" y="546" fill="#475569" font-size="9" font-family="'Geist Mono', monospace" text-anchor="middle">weave_data network · no host port</text>
 
 <!-- ============ LEGEND ============ -->
 <line x1="24" y1="576" x2="976" y2="576" stroke="rgba(15,23,42,0.10)" stroke-width="0.8"/>
@@ -197,7 +197,7 @@
 <text x="124" y="592" fill="#475569" font-size="9" font-family="'Inter', sans-serif">Published service</text>
 
 <rect x="272" y="584" width="14" height="10" rx="2" fill="rgba(79,70,229,0.08)" stroke="#4f46e5" stroke-width="1"/>
-<text x="292" y="592" fill="#475569" font-size="9" font-family="'Inter', sans-serif">Internal-only, exposed</text>
+<text x="292" y="592" fill="#475569" font-size="9" font-family="'Inter', sans-serif">Internal only, no host port</text>
 
 <rect x="440" y="584" width="14" height="10" rx="2" fill="rgba(15,23,42,0.05)" stroke="#475569" stroke-width="1"/>
 <text x="460" y="592" fill="#475569" font-size="9" font-family="'Inter', sans-serif">No host port</text>

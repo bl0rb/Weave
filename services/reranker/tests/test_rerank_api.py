@@ -9,13 +9,19 @@ real model runs in this file. tests/test_rerank_content.py is the one file
 that runs the actual ONNX reranker model.
 """
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
 from fastapi.testclient import TestClient
 
+import app.api.rerank as rerank_module
+import app.main as main_module
 from app.core.config import settings
 from app.main import app
 from app.services.model import reranker_model
 from tests.conftest import AUTH_HEADERS
-
 
 # --- response shape / sorting / top_n --------------------------------------
 
@@ -202,6 +208,92 @@ def test_health_reports_warm_false_while_loading(monkeypatch):
     assert response.json()['warm'] is False
 
 
+def test_failed_model_load_reports_error_and_is_never_ready(monkeypatch):
+    """A load() that raises on the loader thread is recorded and
+    surfaced -- /health says "error" (still 200: liveness), /ready stays 503."""
+    def broken_load():
+        raise OSError('weights download failed')
+
+    monkeypatch.setattr(reranker_model, 'load_error', None)
+    monkeypatch.setattr(reranker_model, 'load', broken_load)
+    was_warm = reranker_model.warm
+    reranker_model._ready.clear()
+    try:
+        main_module._load_model_in_background()
+        test_client = TestClient(app)
+        health = test_client.get('/health')
+        ready = test_client.get('/ready')
+    finally:
+        if was_warm:
+            reranker_model._ready.set()
+
+    assert reranker_model.load_error == 'weights download failed'
+    assert health.status_code == 200 and health.json()['status'] == 'error'
+    assert ready.status_code == 503 and ready.json() == {'status': 'error'}
+
+
+def test_ready_is_503_while_loading_and_200_once_warm():
+    was_warm = reranker_model.warm
+    reranker_model._ready.clear()
+    try:
+        test_client = TestClient(app)
+        loading_ready, loading_health = test_client.get('/ready'), test_client.get('/health')
+        reranker_model._ready.set()
+        warm_ready, warm_health = test_client.get('/ready'), test_client.get('/health')
+    finally:
+        if not was_warm:
+            reranker_model._ready.clear()
+
+    assert loading_ready.status_code == 503 and loading_health.json()['status'] == 'starting'
+    assert warm_ready.status_code == 200 and warm_health.json()['status'] == 'ok'
+
+
+# --- concurrency bound -----------------------------------------
+
+
+def test_concurrent_reranks_are_serialized_and_overflow_gets_503_retry_after(monkeypatch):
+    """At most one scoring at a time; a request that cannot get the slot
+    within the queue wait gets 503 + Retry-After instead of piling up.
+    `with TestClient(app)` gives all requests one event loop, like uvicorn."""
+    monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(rerank_module, '_QUEUE_WAIT_SECONDS', 0.05)
+    # Lifespan starts the loader thread: never touch the real model here.
+    monkeypatch.setattr(reranker_model, 'load', reranker_model._ready.set)
+    lock, current, peak = threading.Lock(), [0], [0]
+
+    def slow_score(query, documents):
+        with lock:
+            current[0] += 1
+            peak[0] = max(peak[0], current[0])
+        try:
+            time.sleep(0.5)
+            return [0.5 for _ in documents]
+        finally:
+            with lock:
+                current[0] -= 1
+
+    monkeypatch.setattr(reranker_model, 'score', slow_score)
+    was_warm = reranker_model.warm
+    try:
+        with TestClient(app) as test_client, ThreadPoolExecutor(max_workers=2) as pool:
+            assert reranker_model.wait_until_warm(timeout=5)
+            futures = [
+                pool.submit(test_client.post, '/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+                for _ in range(2)
+            ]
+            responses = [future.result() for future in futures]
+    finally:
+        if not was_warm:
+            reranker_model._ready.clear()
+
+    assert sorted(response.status_code for response in responses) == [200, 503]
+    overflow = next(response for response in responses if response.status_code == 503)
+    assert overflow.headers.get('Retry-After') == '5'
+    assert overflow.json()['detail'] == 'reranker busy'
+    assert peak[0] == 1
+
+
 def test_bearer_comparison_is_constant_time():
     # Regression: a plain `!=` short-circuits at the first differing byte,
     # leaking through response latency how much of a guess was correct.
@@ -217,3 +309,137 @@ def test_bearer_comparison_is_constant_time():
         line for line in source.splitlines() if not line.lstrip().startswith('#')
     )
     assert '!=' not in code
+
+
+# --- request budgets ---------------------------------------------
+
+def _raw_post(path, headers):
+    """One request straight through the ASGI stack with a receive() that
+    fails the test if anything reads the body -- proves a declared
+    oversized body is refused before any route, auth or JSON parsing."""
+    import asyncio
+
+    sent = []
+
+    async def receive():
+        raise AssertionError('body must not be read')
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        'type': 'http', 'asgi': {'version': '3.0'}, 'http_version': '1.1', 'method': 'POST',
+        'scheme': 'http', 'path': path, 'raw_path': path.encode(), 'query_string': b'',
+        'headers': headers, 'client': ('test', 1), 'server': ('test', 80),
+    }
+    asyncio.run(app(scope, receive, send))
+    return sent
+
+
+def test_declared_oversized_body_without_auth_is_413_before_reading():
+    sent = _raw_post(
+        '/rerank', [(b'content-type', b'application/json'), (b'content-length', str(50 * 1024 * 1024).encode())]
+    )
+    assert sent[0]['status'] == 413
+    assert sent[1]['body'] == b'{"detail":"Request body too large"}'
+
+
+def test_chunked_oversized_body_without_auth_is_413(client):
+    from app.core.body_limit import MAX_REQUEST_BODY_BYTES
+
+    def _chunks():
+        for _ in range(MAX_REQUEST_BODY_BYTES // (1024 * 1024) + 1):
+            yield b' ' * (1024 * 1024)
+
+    response = client.post('/rerank', content=_chunks(), headers={'content-type': 'application/json'})
+    assert 'content-length' not in response.request.headers
+    assert response.status_code == 413
+    assert response.json() == {'detail': 'Request body too large'}
+
+
+def test_body_limit_fits_max_documents_of_real_chunks():
+    # Weave-Knowledge's default chunk_max_chars is 3 000; worst-case JSON
+    # escaping is 6 bytes (\uXXXX) per char.
+    from app.core.body_limit import MAX_REQUEST_BODY_BYTES
+
+    assert MAX_REQUEST_BODY_BYTES >= (settings.reranker_max_documents + 1) * 3_000 * 6 + 1024
+
+
+def test_rerank_overlong_query_returns_422(client, monkeypatch):
+    monkeypatch.setattr(reranker_model, 'score', lambda query, documents: [0.5])
+    response = client.post('/rerank', json={'query': 'x' * 64_001, 'documents': ['a']}, headers=AUTH_HEADERS)
+    assert response.status_code == 422
+
+
+def test_rerank_overlong_document_returns_422(client, monkeypatch):
+    monkeypatch.setattr(reranker_model, 'score', lambda query, documents: [0.5, 0.5])
+    response = client.post(
+        '/rerank', json={'query': 'q', 'documents': ['a', 'x' * 64_001]}, headers=AUTH_HEADERS
+    )
+    assert response.status_code == 422
+
+
+def test_rerank_texts_at_the_length_limit_are_accepted(client, monkeypatch):
+    monkeypatch.setattr(reranker_model, 'score', lambda query, documents: [0.5])
+    response = client.post(
+        '/rerank', json={'query': 'x' * 64_000, 'documents': ['y' * 64_000]}, headers=AUTH_HEADERS
+    )
+    assert response.status_code == 200
+
+
+def test_api_docs_are_not_served(client):
+    # Internal service: Swagger UI, ReDoc and the OpenAPI schema are off.
+    for path in ('/docs', '/redoc', '/openapi.json'):
+        assert client.get(path).status_code == 404, path
+
+
+# --- Hugging Face revision pinning -----------------------------------------
+
+
+def _download_revisions(monkeypatch):
+    """Run RerankerModel.load() up to (not including) tokenizer loading and
+    return the `revision` each hf_hub_download call received."""
+    import huggingface_hub
+    import tokenizers
+
+    from app.services.model import RerankerModel
+
+    calls = []
+
+    def _fake_download(**kwargs):
+        calls.append(kwargs)
+        return '/nonexistent'
+
+    class _Stop(Exception):
+        pass
+
+    def _stop(path):
+        raise _Stop
+
+    monkeypatch.setattr(huggingface_hub, 'hf_hub_download', _fake_download)
+    monkeypatch.setattr(tokenizers.Tokenizer, 'from_file', _stop)
+    with pytest.raises(_Stop):
+        RerankerModel().load()
+    assert [call['filename'] for call in calls] == ['tokenizer.json', settings.reranker_onnx_file]
+    return [call['revision'] for call in calls]
+
+
+def test_default_model_is_pinned_to_its_commit_sha(monkeypatch):
+    from app.core.config import DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_MODEL_REVISION
+
+    monkeypatch.setattr(settings, 'reranker_model', DEFAULT_RERANKER_MODEL)
+    monkeypatch.setattr(settings, 'reranker_model_revision', '')
+    assert _download_revisions(monkeypatch) == [DEFAULT_RERANKER_MODEL_REVISION] * 2
+    assert len(DEFAULT_RERANKER_MODEL_REVISION) == 40
+
+
+def test_overridden_model_does_not_inherit_the_default_sha(monkeypatch):
+    monkeypatch.setattr(settings, 'reranker_model', 'onnx-community/bge-reranker-v2-m3-ONNX')
+    monkeypatch.setattr(settings, 'reranker_model_revision', '')
+    assert _download_revisions(monkeypatch) == [None, None]
+
+
+def test_explicit_revision_wins(monkeypatch):
+    monkeypatch.setattr(settings, 'reranker_model', 'onnx-community/bge-reranker-v2-m3-ONNX')
+    monkeypatch.setattr(settings, 'reranker_model_revision', 'abc123')
+    assert _download_revisions(monkeypatch) == ['abc123', 'abc123']

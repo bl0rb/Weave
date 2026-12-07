@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from app.models.models import LoginHandoffCode
 from app.models.models import Session as SessionModel
 from app.workers import session_cleanup_tasks
 from app.workers.celery_app import celery_app
@@ -103,6 +104,51 @@ def test_delete_expired_sessions_counts_every_expired_row(sent) -> None:
     deleted = delete_expired_sessions()
 
     assert deleted == 3
+
+
+def _make_handoff_code(owner_id: str, *, expires_at: datetime, used: bool = False) -> str:
+    db = _db()
+    try:
+        now = datetime.now(timezone.utc)
+        code = LoginHandoffCode(
+            code_hash=uuid.uuid4().hex,
+            user_id=owner_id,
+            created_at=now,
+            expires_at=expires_at,
+            used_at=now if used else None,
+        )
+        db.add(code)
+        db.commit()
+        db.refresh(code)
+        return code.id
+    finally:
+        db.close()
+
+
+def _handoff_code_exists(code_id: str) -> bool:
+    db = _db()
+    try:
+        return db.get(LoginHandoffCode, code_id) is not None
+    finally:
+        db.close()
+
+
+def test_delete_expired_sessions_also_removes_expired_login_handoff_codes(sent) -> None:
+    """Expired login handoff codes (used or not) are swept with
+    the sessions, so login_handoff_codes does not grow without bound; a
+    still-valid code survives the sweep."""
+    owner = _make_owner()
+    now = datetime.now(timezone.utc)
+
+    expired_unused = _make_handoff_code(owner.id, expires_at=now - timedelta(minutes=5))
+    expired_used = _make_handoff_code(owner.id, expires_at=now - timedelta(minutes=5), used=True)
+    still_valid = _make_handoff_code(owner.id, expires_at=now + timedelta(minutes=1))
+
+    delete_expired_sessions()
+
+    assert not _handoff_code_exists(expired_unused)
+    assert not _handoff_code_exists(expired_used)
+    assert _handoff_code_exists(still_valid)
 
 
 # --- session_cleanup_tick control flow --------------------------------------

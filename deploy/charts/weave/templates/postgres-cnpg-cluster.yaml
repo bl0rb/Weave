@@ -97,8 +97,8 @@ spec:
       owner: {{ $cnpg.bootstrap.initdb.owner | quote }}
       {{- if $cnpg.bootstrap.initdb.secret.name }}
       # kubernetes.io/basic-auth mit username/password. Das Passwort MUSS
-      # dasselbe sein wie POSTGRES_PASSWORD im Plattform-Secret, sonst
-      # kommen die Dienste nicht herein. Genau hier haengt sich ein
+      # dasselbe sein wie INGEST_DB_PASSWORD im Plattform-Secret,
+      # sonst setzen es Job und CNPG gegeneinander. Genau hier haengt sich ein
       # Wrapper-Chart mit dem External Secrets Operator ein und stellt
       # beide Secrets aus derselben Quelle aus.
       secret:

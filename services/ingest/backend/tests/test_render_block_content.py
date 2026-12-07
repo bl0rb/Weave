@@ -469,6 +469,14 @@ def test_render_block_content_table_pipe_in_cell_is_escaped():
 # must not shift every subsequent column in that row out of alignment with
 # rows that don't span. Full rowspan support is explicitly not required.
 
+def test_table_colspan_is_capped():
+    """The table HTML is model output; a huge colspan must not
+    allocate GBs of blank cells (same cap as xml_document)."""
+    cells, _ = paddle_service._table_row_cells('<td colspan="1000000000">x</td><td colspan="' + '9' * 5000 + '">y</td>')
+    assert len(cells) == 2 * paddle_service._MAX_COLSPAN
+    assert cells[0] == 'x' and cells[paddle_service._MAX_COLSPAN] == 'y'
+
+
 def test_render_block_content_table_colspan_expands_and_keeps_content():
     html_table = (
         "<table><tr><td colspan='2'>Merged Header</td></tr>"

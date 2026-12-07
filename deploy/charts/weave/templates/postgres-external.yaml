@@ -4,8 +4,9 @@ postgresql.mode=external -- hier wird ABSICHTLICH NICHTS gerendert.
 Host und Port stehen in postgresql.external, die drei Datenbanknamen in
 postgresql.databases (weave_knowledge, weave_api) bzw. in weave.yaml
 (POSTGRES_DB fuer weave_ingest). Die Zugangsdaten kommen wie in jedem
-anderen Modus aus dem Secret: POSTGRES_PASSWORD fuer die schreibende Rolle,
-RETRIEVAL_DB_PASSWORD fuer weave_retrieval_ro.
+anderen Modus aus dem Secret: INGEST_/KNOWLEDGE_/API_DB_PASSWORD fuer die
+Dienstrollen, RETRIEVAL_DB_PASSWORD fuer weave_retrieval_ro. Die
+Verbindungen laufen mit TLS (postgresql.external.sslMode).
 
 Diese Datei existiert nur, damit der Modus im Chart auffindbar ist und
 damit die beiden Bedingungen, unter denen er nicht funktionieren kann,
@@ -18,7 +19,7 @@ beim Rendern auffallen statt beim ersten Verbindungsversuch:
     Alembic-Lauf ab. Managed-Angebote fuehren pgvector meist, muessen es
     aber oft erst freischalten.
 
-Die drei Datenbanken und die Read-only-Rolle legt auch hier der
+Die drei Datenbanken und die Dienstrollen legt auch hier der
 db-bootstrap-Job an -- er braucht dafuer eine Rolle mit CREATE DATABASE und
 CREATE ROLE, siehe dbBootstrap.superuser in values.yaml.
 */}}

@@ -40,6 +40,7 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave-ingest.serviceAccountName" . }}
+      automountServiceAccountToken: false
       {{- with .Values.worker.runtimeClassName }}
       runtimeClassName: {{ . | quote }}
       {{- end }}
@@ -66,7 +67,7 @@ spec:
                   name: {{ required "database.passwordSecret.name is required" .Values.database.passwordSecret.name }}
                   key: {{ required "database.passwordSecret.key is required" .Values.database.passwordSecret.key }}
             - name: DATABASE_URL
-              value: postgresql+psycopg://{{ required "database.user is required" .Values.database.user }}:$(DATABASE_PASSWORD)@{{ required "database.host is required" .Values.database.host }}:{{ .Values.database.port }}/{{ required "database.database is required" .Values.database.database }}
+              value: {{ include "weave-ingest.databaseUrl" . | quote }}
             - name: DATABASE_SCHEMA
               value: {{ .Values.database.schema | quote }}
             {{- if include "weave-ingest.secretKeyEffective" . }}
@@ -115,14 +116,6 @@ spec:
               value: {{ .Values.worker.log.captureLevel | quote }}
             - name: WORKER_LOG_RETENTION_MAX_ROWS
               value: {{ .Values.worker.log.retentionMaxRows | int64 | quote }}
-            {{- if .Values.mail.maxMessageBytes }}
-            # Mail ingestion itself runs entirely in the backend process; set
-            # here only for parity with SECRET_KEY above -- the worker
-            # imports the same app/core/config.py module and this setting is
-            # otherwise inert on this side.
-            - name: MAX_MAIL_MESSAGE_BYTES
-              value: {{ .Values.mail.maxMessageBytes | quote }}
-            {{- end }}
             # Confluence import: the crawl (and its outbound egress) runs on
             # this worker, so it needs the same IMPORT_* settings as the
             # backend. Credential decryption additionally relies on the
@@ -172,6 +165,9 @@ spec:
             - name: model-cache
               mountPath: /home/weave-ingest
             {{- end }}
+            {{- with include "weave-ingest.databaseCaVolumeMount" . }}
+            {{- . | nindent 12 }}
+            {{- end }}
       volumes:
         # Always mount shared-storage: the worker runs as non-root and cannot
         # create /app/backend/storage inside the root-owned image filesystem.
@@ -180,7 +176,10 @@ spec:
           persistentVolumeClaim:
             claimName: {{ default (printf "%s-storage" (include "weave-ingest.fullname" .)) .Values.persistence.existingClaim }}
           {{- else }}
-          emptyDir: {}
+          # Node-local scratch: bounded by persistence.size so a full upload
+          # directory evicts this pod instead of filling the node disk.
+          emptyDir:
+            sizeLimit: {{ required "persistence.size is required (sizeLimit of the storage emptyDir)" .Values.persistence.size }}
           {{- end }}
         {{- if .Values.worker.modelCache.enabled }}
         - name: model-cache
@@ -189,12 +188,11 @@ spec:
             claimName: {{ default (printf "%s-worker-model-cache" (include "weave-ingest.fullname" .)) .Values.worker.modelCache.persistence.existingClaim }}
           {{- else }}
           emptyDir:
-            {{- if .Values.worker.modelCache.sizeLimit }}
-            sizeLimit: {{ .Values.worker.modelCache.sizeLimit }}
-            {{- else }}
-            {}
-            {{- end }}
+            sizeLimit: {{ required "worker.modelCache.sizeLimit is required for the emptyDir model cache" .Values.worker.modelCache.sizeLimit }}
           {{- end }}
+        {{- end }}
+        {{- with include "weave-ingest.databaseCaVolume" . }}
+        {{- . | nindent 8 }}
         {{- end }}
       {{- with .Values.worker.nodeSelector }}
       nodeSelector:

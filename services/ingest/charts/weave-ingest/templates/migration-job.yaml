@@ -3,6 +3,17 @@
 {{- fail "database.useExternal must be true. This chart supports only external PostgreSQL." }}
 {{- end }}
 {{- include "weave-ingest.requireSecretKey" . }}
+{{- /*
+Pre-install hooks run before any regular resource of the release exists, so
+the hook may only reference objects created outside the release: the
+chart-managed "<release>-auth" Secret (from auth.secretKey.value) and the
+chart's ServiceAccount are not there yet on the first install. Alembic needs
+no redis, so the job gets no redis credentials (and no "<release>-redis-auth"
+dependency) at all.
+*/}}
+{{- if and .Values.auth.secretKey.value (not .Values.auth.secretKey.existingSecret) }}
+{{- fail "migrationJob.enabled=true requires auth.secretKey.existingSecret: the pre-install migration hook runs before the chart-managed <release>-auth Secret (auth.secretKey.value) exists." }}
+{{- end }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -23,7 +34,10 @@ spec:
         app.kubernetes.io/component: migration
     spec:
       restartPolicy: OnFailure
+      {{- if not .Values.serviceAccount.create }}
       serviceAccountName: {{ include "weave-ingest.serviceAccountName" . }}
+      {{- end }}
+      automountServiceAccountToken: false
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -48,7 +62,7 @@ spec:
                   name: {{ required "database.passwordSecret.name is required" .Values.database.passwordSecret.name }}
                   key: {{ required "database.passwordSecret.key is required" .Values.database.passwordSecret.key }}
             - name: DATABASE_URL
-              value: postgresql+psycopg://{{ required "database.user is required" .Values.database.user }}:$(DATABASE_PASSWORD)@{{ required "database.host is required" .Values.database.host }}:{{ .Values.database.port }}/{{ required "database.database is required" .Values.database.database }}
+              value: {{ include "weave-ingest.databaseUrl" . | quote }}
             - name: DATABASE_SCHEMA
               value: {{ .Values.database.schema | quote }}
             {{- if include "weave-ingest.secretKeyEffective" . }}
@@ -61,13 +75,12 @@ spec:
                   name: {{ include "weave-ingest.secretKeySecretName" . }}
                   key: {{ include "weave-ingest.secretKeySecretKey" . }}
             {{- end }}
-            {{- if include "weave-ingest.redisAuthEffective" . }}
-            - name: REDIS_PASSWORD
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "weave-ingest.redisAuthSecretName" . }}
-                  key: {{ include "weave-ingest.redisAuthSecretKey" . }}
-            {{- end }}
-            - name: REDIS_URL
-              value: {{ include "weave-ingest.redisUrl" . | quote }}
+          {{- with include "weave-ingest.databaseCaVolumeMount" . }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "weave-ingest.databaseCaVolume" . }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 {{- end }}

@@ -60,10 +60,13 @@ def user_team_roles(db: Session, user: User) -> dict[str, CollectionRole]:
             user_teams.c.user_id == user.id, user_teams.c.team_id.in_(team_ids)
         )
     ).all()
-    roles = {team_id: CollectionRole.READER if role == 'reader' else CollectionRole.MEMBER for team_id, role in rows}
+    # Fail closed: a stored role other than member/reader (ck_user_teams_role
+    # forbids it) grants nothing, not even the primary-team default.
+    known = {'member': CollectionRole.MEMBER, 'reader': CollectionRole.READER}
+    roles = {team_id: known.get(role) for team_id, role in rows}
     if user.team_id in team_ids:
         roles.setdefault(user.team_id, CollectionRole.MEMBER)
-    return roles
+    return {team_id: role for team_id, role in roles.items() if role is not None}
 
 
 def collection_role(
@@ -145,14 +148,18 @@ def has_explicit_grant(db: Session, user: User) -> bool:
 
 def registry_acl(collection: Collection) -> tuple[list[str], list[str]]:
     """``(read_teams, read_users)`` for the Collections registry contract:
-    every role includes reading, so every granted team name and person id."""
-    read_teams = sorted(grant.team.name for grant in collection.grants if grant.team is not None)
+    every role includes reading, so every granted team id and person id.
+
+    Teams leave Weave-Ingest by their stable id, never their name
+    A renamed team keeps its grants, and a team deleted and
+    recreated under the same name does not inherit the old one's."""
+    read_teams = sorted(grant.team_id for grant in collection.grants if grant.team_id is not None)
     read_users = sorted(grant.user_id for grant in collection.grants if grant.user_id is not None)
     return read_teams, read_users
 
 
 def team_grant_collection_slugs(db: Session, team_id: str) -> list[str]:
-    """Slugs whose registry entry names this team (for rename/delete)."""
+    """Slugs whose registry entry names this team (for delete)."""
     return list(db.scalars(
         select(Collection.slug)
         .join(CollectionGrant, CollectionGrant.collection_id == Collection.id)

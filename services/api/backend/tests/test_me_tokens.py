@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from app.core.auth import SESSION_COOKIE_NAME
+from app.core.auth import session_cookie_name
 from app.core.config import settings
 from app.core.security import hash_session_token
 from app.models.models import ApiToken, User
@@ -28,7 +28,7 @@ def _session_headers(db_session, username: str) -> tuple[User, dict[str, str]]:
         user_id=user.id, token_hash=hash_session_token(raw), expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
     ))
     db_session.commit()
-    return user, {'Cookie': f'{SESSION_COOKIE_NAME}={raw}'}
+    return user, {'Cookie': f'{session_cookie_name()}={raw}'}
 
 
 def test_a_signed_in_user_creates_lists_uses_and_revokes_a_token(db_session):

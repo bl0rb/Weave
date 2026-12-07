@@ -23,7 +23,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import aware_utc, origin_guard, require_admin
+from app.api.deps import aware_utc, origin_guard, require_admin, require_session_admin
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import Collection, TechnicalIdentity, TechnicalIdentityAudit, User
@@ -42,7 +42,9 @@ from app.services.security import enforce_rate_limit, hash_session_token
 router_admin = APIRouter(
     prefix='/api/v1/auth/admin/technical-identities',
     tags=['technical-identities-admin'],
-    dependencies=[Depends(require_admin), Depends(origin_guard)],
+    # Browser session of an admin only: a personal API token must not issue
+    # technical identities.
+    dependencies=[Depends(require_session_admin), Depends(origin_guard)],
 )
 router_internal = APIRouter(prefix='/api/v1/internal/technical-identities', tags=['technical-identities-internal'])
 
@@ -251,7 +253,7 @@ def _require_tools_introspection_token(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service misconfigured')
     authorization = request.headers.get('authorization', '')
     scheme, _, token = authorization.partition(' ')
-    if scheme.lower() != 'bearer' or not token or not hmac.compare_digest(token, expected):
+    if scheme.lower() != 'bearer' or not token or not hmac.compare_digest(token.encode(), expected.encode()):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
 
 

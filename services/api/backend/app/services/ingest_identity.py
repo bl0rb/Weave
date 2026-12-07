@@ -48,7 +48,8 @@ class IngestIdentity:
     `subject` is Weave-Ingest's own user id and the ONLY field this gateway
     may key a local account on -- `username` and `email` are both things an
     admin can change over there without meaning to hand the account to
-    somebody else.
+    somebody else. `team`/`teams` are Weave-Ingest team ids,
+    passed through opaquely -- never display names.
     """
 
     subject: str
@@ -85,13 +86,14 @@ def _client() -> httpx.Client:
     return httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS)
 
 
-def exchange_handoff_code(code: str) -> IngestIdentity:
+def exchange_handoff_code(code: str, state: str) -> IngestIdentity:
     url = settings.ingest_api_url.rstrip('/') + '/api/v1/auth/handoff/exchange'
     try:
         with _client() as client:
             response = client.post(
                 url,
-                json={'code': code},
+                # Weave-Ingest bound the code to this state (ADR 0006).
+                json={'code': code, 'state': state},
                 headers={_HANDOFF_SECRET_HEADER: settings.ingest_handoff_secret},
             )
     except httpx.RequestError as exc:
@@ -171,7 +173,7 @@ def _parse_identity(response: httpx.Response) -> IngestIdentity:
         raise IngestIdentityError('Weave-Ingest handoff exchange returned no usable identity')
 
     teams = payload.get('teams')
-    if 'teams' in payload and (not isinstance(teams, list) or any(not isinstance(team_name, str) or not team_name for team_name in teams)):
+    if 'teams' in payload and (not isinstance(teams, list) or any(not isinstance(team_id, str) or not team_id for team_id in teams)):
         raise IngestIdentityError('Weave-Ingest returned invalid team memberships')
 
     locale = payload.get('locale')

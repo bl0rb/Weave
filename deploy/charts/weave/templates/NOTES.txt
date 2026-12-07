@@ -5,7 +5,10 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
 1. Was jetzt laeuft
 {{ if .Values.dbBootstrap.enabled }}
    Der db-bootstrap-Job legt zuerst die drei Datenbanken und die
-   Read-only-Rolle an. Er ist ein post-install/post-upgrade-Hook, laeuft
+   Dienstrollen an (weave_ingest, weave_knowledge, weave_api,
+   weave_retrieval_ro; mit KEDA weave_keda_ro). Bricht er bei einer
+   Installation von vor den festen Dienstrollen mit "Objekte gehoeren nicht" ab: einmalig mit
+   --set dbBootstrap.adoptExistingObjects=true upgraden (deploy/README.md). Er ist ein post-install/post-upgrade-Hook, laeuft
    also NACH den Deployments -- bis er durch ist, warten Knowledge, API und
    Retrieval auf ihre Datenbank und starten neu. Das ist erwartet.
 
@@ -13,7 +16,8 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
 {{- else }}
    dbBootstrap.enabled=false: die Datenbanken {{ include "weave.postgresIngestDatabase" . }},
    {{ .Values.postgresql.databases.knowledge }} und {{ .Values.postgresql.databases.api }}
-   sowie die Rolle {{ include "weave.retrievalDbUser" . }} muessen von Hand
+   sowie die Dienstrollen weave_ingest, weave_knowledge, weave_api und
+   weave_retrieval_ro muessen von Hand
    existieren, sonst kommt kein Dienst herein. Die noetige SQL steht in
    deploy/postgres-init/01-create-databases.sh und in
    templates/db-bootstrap-job.yaml.
@@ -31,7 +35,7 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
 {{ if .Values.secrets.optional }}
    secrets.optional=true: ein fehlender Schluessel laesst den Pod trotzdem
    starten, und der Dienst sagt beim Start selbst, welche Einstellung ihm
-   fehlt. Auf false setzen, wenn der Pod lieber gar nicht erst starten soll.
+   fehlt (ausser den Datenbank-Passwoertern und REDIS_PASSWORD: nie optional). Auf false setzen, wenn der Pod lieber gar nicht erst starten soll.
 {{- end }}
 {{- else }}
    Dieses Release hat das Secret {{ $fn }}-secrets aus secrets.values angelegt.
@@ -45,7 +49,7 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
 
 3. Von aussen erreichbar
 {{- $exposed := list }}
-{{- range $k := (list "ingestFrontend" "ingestBackend" "chat" "api") }}
+{{- range $k := (list "ingestFrontend" "ingestBackend" "chat" "api" "toolsMcp") }}
 {{- if (get $.Values.ingress $k).enabled }}
 {{- range $h := (get $.Values.ingress $k).hosts }}
 {{- $exposed = append $exposed (printf "%s -> %s" $k $h.host) }}
@@ -63,9 +67,13 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
      kubectl -n {{ $ns }} port-forward svc/{{ $fn }}-chat {{ .Values.chat.service.port }}
      kubectl -n {{ $ns }} port-forward svc/{{ $fn }}-ingest-frontend {{ .Values.ingestFrontend.service.port }}
 
-   Nach aussen gehoeren nur diese vier: ingestFrontend, ingestBackend, chat,
-   api. Retrieval, Runtime und der Tools-Dienst trennt nur ein statisches
-   Bearer-Token; der MCP-Server hat nicht einmal das.
+   Nach aussen gehoeren nur diese fuenf: ingestFrontend, ingestBackend, chat,
+   api und toolsMcp. Retrieval, Runtime und das Tools-REST-Backend trennt nur
+   ein statisches Bearer-Token. Der MCP-Server (toolsMcp) prueft ohne
+   MCP_OAUTH_ISSUER am Rand keine Anmeldung; erst jeder Tool-Aufruf loest
+   seinen Scope aus dem Bearer-Token der Anfrage auf (Delegations-,
+   persoenliches, Technische-Identitaets- oder MCP-OAuth-Token). Nach aussen
+   daher nur mit MCP-OAuth (siehe templates/ingress.yaml).
 {{- end }}
 
 4. Wo die Konfiguration herkommt
@@ -82,8 +90,9 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
 {{- end }}
 
 5. Was dieses Chart NICHT tut
-   Es rendert keine SecretStore-, ExternalSecret- oder
-   NetworkPolicy-Objekte, kennt keine StorageClass und keinen Hostnamen und
+   Es rendert keine SecretStore- oder ExternalSecret-Objekte (NetworkPolicies
+   fuer die internen Dienste schon, networkPolicy.enabled), kennt keine
+   StorageClass und keinen Hostnamen und
    installiert keinen Operator -- weder CloudNativePG noch KEDA noch den
    Prometheus-Operator{{ if eq .Values.postgresql.mode "cnpg" }}. postgresql.mode=cnpg setzt voraus, dass der
    CloudNativePG-Operator schon im Cluster ist; sonst bleibt das

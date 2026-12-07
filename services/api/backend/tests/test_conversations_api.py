@@ -11,7 +11,7 @@ from tests.conftest import auth_headers, client, make_user_with_token
 def test_owner_can_fetch_their_conversation_with_messages(db_session):
     user, raw_token = make_user_with_token(db_session, username='owner')
 
-    conversation = Conversation(user_id=user.id, bot_id='faq-bot', title='VPN-Frage')
+    conversation = Conversation(user_id=user.id, bot_id='faq-bot', title='VPN-Frage', chat_channel=False)
     db_session.add(conversation)
     db_session.flush()
 
@@ -52,7 +52,7 @@ def test_conversation_belonging_to_another_user_returns_404(db_session):
     owner, _ = make_user_with_token(db_session, username='owner-b')
     _, intruder_token = make_user_with_token(db_session, username='intruder')
 
-    conversation = Conversation(user_id=owner.id, bot_id='faq-bot')
+    conversation = Conversation(user_id=owner.id, bot_id='faq-bot', chat_channel=False)
     db_session.add(conversation)
     db_session.commit()
 
@@ -76,9 +76,9 @@ def test_list_conversations_returns_only_the_caller_own_most_recent_first(db_ses
     user, raw_token = make_user_with_token(db_session, username='owner-e')
     other, _ = make_user_with_token(db_session, username='owner-f')
 
-    older = Conversation(user_id=user.id, bot_id='faq-bot', title='Ältere Frage')
-    newer = Conversation(user_id=user.id, bot_id='faq-bot', title='Neuere Frage')
-    not_mine = Conversation(user_id=other.id, bot_id='faq-bot', title='Fremde Frage')
+    older = Conversation(user_id=user.id, bot_id='faq-bot', title='Ältere Frage', chat_channel=False)
+    newer = Conversation(user_id=user.id, bot_id='faq-bot', title='Neuere Frage', chat_channel=False)
+    not_mine = Conversation(user_id=other.id, bot_id='faq-bot', title='Fremde Frage', chat_channel=False)
     db_session.add_all([older, newer, not_mine])
     db_session.commit()
     # Force a distinct updated_at ordering independent of insertion order.
@@ -94,7 +94,7 @@ def test_list_conversations_returns_only_the_caller_own_most_recent_first(db_ses
 
 def test_owner_can_delete_their_conversation_and_its_messages(db_session):
     user, raw_token = make_user_with_token(db_session, username='owner-g')
-    conversation = Conversation(user_id=user.id, bot_id='faq-bot')
+    conversation = Conversation(user_id=user.id, bot_id='faq-bot', chat_channel=False)
     db_session.add(conversation)
     db_session.flush()
     db_session.add(Message(conversation_id=conversation.id, role=MessageRole.USER, content='Hallo'))
@@ -111,8 +111,8 @@ def test_owner_can_delete_their_conversation_and_its_messages(db_session):
 def test_owner_can_delete_their_complete_history_without_affecting_other_users(db_session):
     user, raw_token = make_user_with_token(db_session, username='owner-all')
     other, _ = make_user_with_token(db_session, username='owner-keep')
-    mine = [Conversation(user_id=user.id, bot_id='faq-bot') for _ in range(2)]
-    keep = Conversation(user_id=other.id, bot_id='faq-bot')
+    mine = [Conversation(user_id=user.id, bot_id='faq-bot', chat_channel=False) for _ in range(2)]
+    keep = Conversation(user_id=other.id, bot_id='faq-bot', chat_channel=False)
     db_session.add_all([*mine, keep])
     db_session.commit()
     mine_ids = [conversation.id for conversation in mine]
@@ -129,7 +129,7 @@ def test_owner_can_delete_their_complete_history_without_affecting_other_users(d
 def test_cannot_delete_another_user_conversation(db_session):
     owner, _ = make_user_with_token(db_session, username='owner-h')
     _, intruder_token = make_user_with_token(db_session, username='intruder-b')
-    conversation = Conversation(user_id=owner.id, bot_id='faq-bot')
+    conversation = Conversation(user_id=owner.id, bot_id='faq-bot', chat_channel=False)
     db_session.add(conversation)
     db_session.commit()
     conversation_id = conversation.id

@@ -39,12 +39,14 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 import time
 import uuid
 import httpx
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from pydantic import ValidationError
 from sqlalchemy import Float, Select, Text, and_, bindparam, cast, func, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import array as pg_array
@@ -59,33 +61,103 @@ from app.core.config import settings
 _ENV_SEARCH_DEFAULTS = {'search_top_k': settings.search_top_k, 'search_final_k': settings.search_final_k}
 
 
-def refresh_control_plane() -> None:
-    if not settings.chat_config_base_url or not settings.chat_config_service_token:
+# Settings fields Weave-Ingest's central retrieval-provider config may set
+# here, grouped so a provider's URL, model and key only ever change together
+# (never a new URL with the old key). Its payload also carries keys this
+# service has no use for (rerank_max_documents/rerank_batch_size/
+# rerank_threads, the reranker service's own tuning); those are ignored
+# instead of aborting the refresh.
+_CONTROL_PLANE_GROUPS = (
+    ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size',
+     'embedding_api_key'),
+    ('rerank_provider', 'rerank_base_url', 'rerank_model', 'rerank_api_key'),
+    ('semantic_weight',),
+    ('lexical_weight',),
+)
+
+
+def _apply_control_plane_group(names: tuple[str, ...], values: dict) -> None:
+    """Validate one group's central values against their Settings fields and
+    apply them together; an invalid value is logged (field name only -- it
+    may be an API key) and the whole group keeps its current values, so one
+    bad field never blocks the other groups."""
+    candidate = settings.model_copy()
+    present = [name for name in names if name in values]
+    invalid = []
+    for name in present:
+        try:
+            candidate.__pydantic_validator__.validate_assignment(candidate, name, values[name])
+        except ValidationError:
+            invalid.append(name)
+    if invalid:
+        logger.warning('control plane: invalid %s, keeping the current %s', ', '.join(invalid), ', '.join(present))
         return
+    for name in present:
+        setattr(settings, name, getattr(candidate, name))
+
+
+# Every /search and /memory request calls refresh_control_plane(); the GET
+# to Weave-Ingest runs at most once per interval per process. Admin changes
+# therefore take effect within this many seconds.
+_CONTROL_PLANE_REFRESH_SECONDS = 30.0
+_refresh_lock = threading.Lock()
+_last_refresh: float | None = None
+
+
+def reset_control_plane_refresh() -> None:
+    """Make the next refresh_control_plane() call fetch again (tests)."""
+    global _last_refresh
+    _last_refresh = None
+
+
+def refresh_control_plane() -> None:
+    """Apply Weave-Ingest's central retrieval-provider config, at most once
+    per _CONTROL_PLANE_REFRESH_SECONDS (a failed fetch counts too, so an
+    Ingest outage costs one timeout per interval). Only one thread fetches
+    and writes `settings`; a concurrent request never waits for it and runs
+    with the current settings."""
+    global _last_refresh
+    if not settings.chat_config_base_url or not settings.ingest_api_token:
+        return
+    if not _refresh_lock.acquire(blocking=False):
+        return
+    try:
+        now = time.monotonic()
+        if _last_refresh is not None and now - _last_refresh < _CONTROL_PLANE_REFRESH_SECONDS:
+            return
+        _last_refresh = now
+        _fetch_and_apply_control_plane()
+    finally:
+        _refresh_lock.release()
+
+
+def _fetch_and_apply_control_plane() -> None:
     try:
         response = httpx.get(
             f'{settings.chat_config_base_url.rstrip("/")}/api/v1/internal/retrieval-provider',
-            headers={'Authorization': f'Bearer {settings.chat_config_service_token}'}, timeout=2,
+            headers={'Authorization': f'Bearer {settings.ingest_api_token}'}, timeout=2,
         )
         if response.status_code != 200:
+            logger.warning('control plane: refresh got HTTP %s, keeping the current settings', response.status_code)
             return
         values = response.json()
-        for name in ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size', 'rerank_provider', 'rerank_base_url', 'rerank_model', 'rerank_max_documents', 'rerank_batch_size', 'rerank_threads', 'semantic_weight', 'lexical_weight'):
-            if name in values:
-                setattr(settings, name, values[name])
-        # Central hit-count defaults (admin UI): an int overrides the env
-        # value, null restores it; an older Weave-Ingest sends neither key.
-        for name, env_default in _ENV_SEARCH_DEFAULTS.items():
-            if name in values:
-                value = values[name]
-                setattr(settings, name, value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else env_default)
-        settings.embedding_api_key = values.get('embedding_api_key', settings.embedding_api_key)
-        settings.rerank_api_key = values.get('rerank_api_key', settings.rerank_api_key)
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning('control plane: refresh failed (%s), keeping the current settings', type(exc).__name__)
         return
+    if not isinstance(values, dict):
+        logger.warning('control plane: refresh payload is not an object, keeping the current settings')
+        return
+    for names in _CONTROL_PLANE_GROUPS:
+        _apply_control_plane_group(names, values)
+    # Central hit-count defaults (admin UI): an int overrides the env
+    # value, null restores it; an older Weave-Ingest sends neither key.
+    for name, env_default in _ENV_SEARCH_DEFAULTS.items():
+        if name in values:
+            value = values[name]
+            setattr(settings, name, value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else env_default)
 from app.models.models import Chunk, Document, DocumentStatus
 from app.schemas.search import SearchFilters, SearchRequest, SearchResult, SearchScores, SearchTrace
-from app.services.embeddings import embed_query
+from app.services.embeddings import EmbeddingProviderError, embed_query
 from app.services.reranker import RerankCandidate, RerankError, get_reranker
 from app.services import vector_index
 
@@ -719,8 +791,10 @@ def _to_search_result(
         # `source` has no `documents` column of its own (only
         # `original_filename` does -- see apply_filters()'s docstring for
         # where this was actually verified); the raw source filename/URL
-        # lives in the per-chunk denormalized metadata instead.
-        source=chunk.meta.get('source'),
+        # lives in the per-chunk denormalized metadata instead. Type-checked
+        # like every other meta field: editable frontmatter can carry a
+        # non-string `source`, which must not fail the whole search.
+        source=_meta_str(meta, 'source'),
         source_kind=_meta_str(chunk.meta, 'source_kind'),
         source_url=_meta_str(chunk.meta, 'source_url'),
         uploaded_by=_meta_str(chunk.meta, 'uploaded_by'),
@@ -879,14 +953,24 @@ def search(
         fulltext_future = _executor.submit(_fulltext_leg_own_session, bind, *fulltext_args)
 
     start = time.perf_counter()
+    embedding_error = False
     if query_vec is None:
-        query_vec = embed_query(request.query)
+        # A provider outage costs only the vector leg: the fulltext leg
+        # still answers (trace.embedding_error), like a reranker failure.
+        try:
+            query_vec = embed_query(request.query)
+        except EmbeddingProviderError as exc:
+            logger.warning('query embedding failed, answering from the fulltext leg only: %s', exc)
+            embedding_error = True
     timings_ms['embed'] = (time.perf_counter() - start) * 1000
 
     start = time.perf_counter()
-    vector_results, vector_backend = vector_search_traced(
-        db, query_vec, filters, allowed_teams, allowed_collections, top_k
-    )
+    if embedding_error:
+        vector_results, vector_backend = [], None
+    else:
+        vector_results, vector_backend = vector_search_traced(
+            db, query_vec, filters, allowed_teams, allowed_collections, top_k
+        )
     timings_ms['vector_search'] = (time.perf_counter() - start) * 1000
 
     fulltext = None
@@ -918,17 +1002,21 @@ def search(
 
     final_pairs = reranked[:final_k]
 
-    # One JOIN-free lookup per kept chunk's owning document -- `documents`
-    # is already joined inside vector_search()/fulltext_search()'s own
-    # statements, but that Document instance isn't threaded back through
-    # rrf_fuse() (which only ever sees `(chunk, score)` pairs), so it is
-    # fetched again here via the identity map (already loaded this session
-    # for every row either leg touched, so this is not a fresh SELECT for
-    # any chunk actually present in `final_pairs`).
-    results = [
-        _to_search_result(entry, db.get(Document, entry.chunk.document_id), rerank_score, rank)
-        for rank, (entry, rerank_score) in enumerate(final_pairs, start=1)
-    ]
+    # The owning documents, in ONE query: the Postgres legs (and the
+    # parallel fulltext session) only select Chunk, so per-result db.get()
+    # would be one SELECT each. A document withdrawn since the leg query
+    # (Weave-Knowledge deletes the row) is simply missing here -- its chunk
+    # is skipped instead of failing the request.
+    document_ids = {entry.chunk.document_id for entry, _ in final_pairs}
+    documents = (
+        {document.id: document for document in db.scalars(select(Document).where(Document.id.in_(document_ids)))}
+        if document_ids else {}
+    )
+    results: list[SearchResult] = []
+    for entry, rerank_score in final_pairs:
+        document = documents.get(entry.chunk.document_id)
+        if document is not None:
+            results.append(_to_search_result(entry, document, rerank_score, len(results) + 1))
 
     provider = settings.rerank_provider.strip().lower()
     # _rerank() never calls the provider for an empty pool, so report no
@@ -941,6 +1029,7 @@ def search(
         fused=len(fused),
         reranked=len(kept),
         rerank_error=rerank_error,
+        embedding_error=embedding_error,
         timings_ms=timings_ms,
         top_k=top_k,
         final_k=final_k,

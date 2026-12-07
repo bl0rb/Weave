@@ -1,11 +1,11 @@
 from urllib.parse import urlsplit
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore', hide_input_in_errors=True)
 
     app_name: str = 'Weave Tools'
 
@@ -47,10 +47,11 @@ class Settings(BaseSettings):
     # --- Both scope-resolution paths' onward calls to Weave-Retrieval
     # (app/services/tools.py): listing a caller's readable collections
     # (GET .../api/v1/collections) and running the actual hybrid search
-    # (POST .../api/v1/search). retrieval_api_token is the static Bearer
-    # Weave-Retrieval's own require_service_token expects (see that
-    # service's app/core/auth.py) -- yet another distinct secret from the
-    # two settings above.
+    # (POST .../api/v1/search). retrieval_api_token is this service's own
+    # static Bearer towards Weave-Retrieval (TOOLS_RETRIEVAL_TOKEN there),
+    # accepted on exactly those two routes (that service's
+    # app/core/auth.py `require_caller`) -- yet another distinct secret from
+    # the two settings above.
     retrieval_base_url: str = 'http://localhost:8002'
     retrieval_api_token: str = ''
     retrieval_timeout_seconds: float = 10.0
@@ -72,7 +73,10 @@ class Settings(BaseSettings):
     # the external agent a copy of the user's own long-lived Personal-Token
     # is that the loan expires almost immediately on its own -- it never
     # needs to outlive the single chat turn/tool call it was minted for.
-    delegation_token_ttl_seconds: int = 300
+    # Shared with Weave-Runtime (weave.yaml) and the verifier's ceiling:
+    # a token with `exp - iat` above it is rejected (contract v3). Bounded
+    # to 1..300 s; anything else refuses to start.
+    delegation_token_ttl_seconds: int = Field(default=300, gt=0, le=300)
 
     # --- Technical-identity path of scope resolution (Schritt 5 --
     # app/services/scope.py's third branch). A standalone integration's own
@@ -93,7 +97,7 @@ class Settings(BaseSettings):
     # own state changes, where every OTHER path here still revokes
     # instantly. Kept short (30-60s) so that latency stays a deliberate,
     # bounded trade-off rather than a de facto "never revoked".
-    technical_identity_cache_seconds: int = 45
+    technical_identity_cache_seconds: int = Field(default=45, ge=0, le=60)
 
     # Optional OAuth resource-server discovery for native MCP clients.
     # The external IdP issues access tokens; Ingest validates them and
@@ -119,6 +123,15 @@ class Settings(BaseSettings):
             raise ValueError('OAuth URLs require HTTPS (HTTP allowed only for a loopback MCP resource)')
         if info.field_name == 'mcp_oauth_resource_url' and not url.path.endswith('/mcp'):
             raise ValueError('MCP resource URL must end in /mcp')
+        return value
+
+    @field_validator('tools_api_token', 'weave_delegation_secret')
+    @classmethod
+    def validate_secret_strength(cls, value: str, info) -> str:
+        # Empty stays fail-closed at request time; a set value must be a
+        # generated secret (weave_config.py MIN_KEY_LENGTH).
+        if value and len(value.strip()) < 32:
+            raise ValueError(f'{info.field_name} must be at least 32 characters (openssl rand -hex 32)')
         return value
 
     @field_validator('mcp_oauth_scopes')

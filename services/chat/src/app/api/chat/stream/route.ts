@@ -5,6 +5,7 @@ import { GatewayError, weaveApiFetch } from '@/lib/weave-api-server';
 import { errorForHttpStatus, errorForNetworkFailure } from '@/lib/errors';
 import type { ChatRequestBody } from '@/types/weave-api';
 import { rejectCrossSiteRequest } from '@/lib/request-guard';
+import { CHAT_BODY_MAX_BYTES, readJsonBody } from '@/lib/json-body';
 
 export const dynamic = 'force-dynamic';
 
@@ -45,12 +46,9 @@ export async function POST(request: NextRequest): Promise<Response> {
   const session = requireSessionCredential(request);
   if ('response' in session) return session.response;
 
-  let body: ChatRequestBody;
-  try {
-    body = (await request.json()) as ChatRequestBody;
-  } catch {
-    return NextResponse.json(errorForHttpStatus(422, null), { status: 400 });
-  }
+  const parsed = await readJsonBody(request, CHAT_BODY_MAX_BYTES);
+  if (!parsed.ok) return NextResponse.json(errorForHttpStatus(422, null), { status: parsed.tooLarge ? 413 : 400 });
+  const body = parsed.value as ChatRequestBody;
 
   if (!body || typeof body.bot_id !== 'string' || typeof body.message !== 'string' || !body.message.trim()) {
     return NextResponse.json(errorForHttpStatus(422, null), { status: 400 });

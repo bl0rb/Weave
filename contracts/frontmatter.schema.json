@@ -106,7 +106,7 @@
     },
     "team": {
       "type": "string",
-      "description": "Name des Teams, dem der Uploader angehört"
+      "description": "Weave-Ingest-Team-ID (teams.id) des primären Teams des Uploaders, kein Teamname; Zugriffskontroll-Filter für Dokumente ohne Wissensbereich"
     },
     "tags": {
       "type": "array",

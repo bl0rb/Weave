@@ -5,7 +5,17 @@ double as the MCP tools' own return values, app/services/tools.py, which
 MCP.
 """
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field, field_validator, model_validator
+
+# Shared by the REST request model below and the MCP `search` tool
+# (app/mcp_server.py), so both entry points bound the same arguments. A
+# search query is a question, not a document: 2 000 chars is far above any
+# real one and stops oversized queries from loading embedding, full-text
+# search and reranking downstream.
+SearchQuery = Annotated[str, Field(min_length=1, max_length=2_000)]
+SearchK = Annotated[int, Field(ge=1, le=200)]
 
 
 class CollectionOut(BaseModel):
@@ -28,17 +38,17 @@ class SearchToolRequest(BaseModel):
     consulted for scoping regardless.
     """
 
-    query: str = Field(min_length=1)
+    query: SearchQuery
     # A pure refinement WITHIN the caller's own resolved Scope -- see
     # app/services/tools.py:search_for_scope's own docstring for the
     # intersection rule (a collection outside the Scope yields an empty
     # result, never an error).
     collection: str | None = None
-    top_k: int | None = Field(default=None, ge=1, le=200)
+    top_k: SearchK | None = None
     # How many hits survive reranking; must not exceed top_k (the candidate
     # count) when both are given. Unset -> Weave-Retrieval's own default,
     # capped at the effective top_k.
-    final_k: int | None = Field(default=None, ge=1, le=200)
+    final_k: SearchK | None = None
 
     @model_validator(mode='after')
     def _final_k_within_top_k(self) -> 'SearchToolRequest':

@@ -14,7 +14,9 @@ class ChatRequest(BaseModel):
     own conversations against THIS SAME bot_id (see
     app/services/conversations.py's get_or_create_conversation)."""
 
-    bot_id: str
+    # Bounded like `conversations.bot_id` (VARCHAR(255)): a longer id would
+    # otherwise only fail at the conversation INSERT, as a 500 on PostgreSQL.
+    bot_id: str = Field(min_length=1, max_length=255)
     message: str = Field(min_length=1, max_length=settings.chat_message_max_length)
     conversation_id: uuid.UUID | None = None
     # Per-request Collections FILTER, never a grant -- field-for-field

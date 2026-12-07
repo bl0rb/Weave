@@ -36,8 +36,14 @@ _TIMESTAMP_RE = re.compile(r'(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{3})')
 _TIMING_LINE_RE = re.compile(
     r'^\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{3})'
 )
-_VOICE_TAG_RE = re.compile(r'<v(?:\.[^\s>]*)?\s+([^>]*)>', re.IGNORECASE)
+# A tag runs to the next `>`, so both are only searched up to the last `>`
+# of a cue (see _clean_cue_text): an unterminated `<v <v <v ...` otherwise
+# rescans the rest of the cue from every `<` (quadratic, seconds for 40 KB).
+# The class part stops at `<` for the same reason.
+_VOICE_TAG_RE = re.compile(r'<v(?:\.[^\s<>]*)?\s+([^>]*)>', re.IGNORECASE)
 _ANY_TAG_RE = re.compile(r'</?[A-Za-z][^>]*>|<\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}>')
+# A meeting of several hours is a few MB; also bounds the worker's time.
+_MAX_VTT_CHARS = 20 * 1024 * 1024
 # Zoom-style inline speaker prefix: at most four words, starting with a
 # letter. Only promoted to a speaker when the same prefix recurs across the
 # transcript (see parse_vtt) -- "Hinweis: morgen ist Abgabe" must stay text.
@@ -111,10 +117,11 @@ def _clean_cue_text(raw: str) -> tuple[str | None, str]:
     dropped, entities decoded, whitespace collapsed and non-speech
     annotations removed."""
     speaker: str | None = None
-    voice = _VOICE_TAG_RE.search(raw)
+    tags_end = raw.rfind('>') + 1
+    voice = _VOICE_TAG_RE.search(raw, 0, tags_end)
     if voice:
         speaker = ' '.join(voice.group(1).split()) or None
-    text = _ANY_TAG_RE.sub('', raw)
+    text = _ANY_TAG_RE.sub('', raw[:tags_end]) + raw[tags_end:]
     text = text.replace('&nbsp;', ' ').replace('&amp;', '&').replace('&lt;', '<').replace('&gt;', '>')
     text = _BRACKET_ANNOTATION_RE.sub(' ', text)
     text = _PAREN_ANNOTATION_RE.sub(' ', text)
@@ -218,6 +225,8 @@ def _merge_turns(cues: list[_Cue]) -> list[_Turn]:
 
 def vtt_to_markdown(text: str, title: str | None = None) -> str:
     """Body markdown for a WebVTT transcript (see module docstring)."""
+    if len(text) > _MAX_VTT_CHARS:
+        raise ValueError(f'VTT: Datei zu groß (mehr als {_MAX_VTT_CHARS} Zeichen)')
     cues = parse_vtt(text)
     turns = _merge_turns(cues)
     lines: list[str] = []

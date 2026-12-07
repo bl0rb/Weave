@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET, buildDesktopSetupUrl } from '@/app/api/desktop/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 function desktopRequest({ withCookie = true }: { withCookie?: boolean } = {}): NextRequest {
   const headers: Record<string, string> = {};
-  if (withCookie) headers.cookie = `${SESSION_COOKIE_NAME}=wt_token`;
+  if (withCookie) headers.cookie = `${sessionCookieName()}=wt_token`;
   return new NextRequest('http://localhost/api/desktop', { headers });
 }
 

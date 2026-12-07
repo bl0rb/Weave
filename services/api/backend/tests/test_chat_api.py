@@ -53,7 +53,7 @@ class _RecordingChat:
 
 
 def _seed_conversation(db_session, *, user_id, bot_id: str = 'faq-bot') -> Conversation:
-    conversation = Conversation(user_id=user_id, bot_id=bot_id, title='Erste Frage')
+    conversation = Conversation(user_id=user_id, bot_id=bot_id, title='Erste Frage', chat_channel=False)
     db_session.add(conversation)
     db_session.flush()
     db_session.add_all(
@@ -277,6 +277,26 @@ def test_chat_with_existing_conversation_forwards_history_and_appends_the_new_tu
     assert conversation.title == 'Erste Frage'
 
 
+def test_chat_cuts_long_stored_answers_to_the_runtime_history_cap(db_session, monkeypatch):
+    # Weave-Runtime refuses history items over 32,000 characters with 422;
+    # one long stored answer must not break every later turn.
+    user, raw_token = make_user_with_token(db_session, username='chat-long-answer')
+    conversation = _seed_conversation(db_session, user_id=user.id)
+    db_session.add(Message(conversation_id=conversation.id, role=MessageRole.ASSISTANT, content='x' * 40_000))
+    db_session.commit()
+
+    recorder = _RecordingChat(result={'answer': 'ok', 'sources': None, 'trace': None})
+    monkeypatch.setattr('app.services.runtime_client.chat', recorder)
+
+    response = client.post(
+        '/v1/chat',
+        json={'bot_id': 'faq-bot', 'message': 'Weiter', 'conversation_id': str(conversation.id)},
+        headers=auth_headers(raw_token),
+    )
+    assert response.status_code == 200
+    assert [len(turn['content']) for turn in recorder.calls[0]['history']] == [11, 13, 32_000]
+
+
 def test_chat_on_another_users_conversation_returns_404(db_session, monkeypatch):
     owner, _ = make_user_with_token(db_session, username='chat-owner')
     conversation = _seed_conversation(db_session, user_id=owner.id)
@@ -400,3 +420,31 @@ def test_chat_message_at_the_maximum_configured_length_is_accepted(db_session, m
         '/v1/chat', json={'bot_id': 'faq-bot', 'message': message}, headers=auth_headers(raw_token)
     )
     assert response.status_code == 200
+
+
+@pytest.mark.parametrize('bot_id', ['', 'b' * 256], ids=['empty', 'longer-than-the-column'])
+def test_chat_rejects_a_bot_id_outside_the_column_bounds_before_persisting(db_session, monkeypatch, bot_id):
+    # `conversations.bot_id` is VARCHAR(255). An unbounded id only
+    # failed at the INSERT (a 500 on PostgreSQL); it must be a 422 up front.
+    _, raw_token = make_user_with_token(db_session, username='chat-bad-bot-id')
+    db_session.commit()
+    recorder = _RecordingChat(result={'answer': 'ok', 'sources': None, 'trace': None})
+    monkeypatch.setattr('app.services.runtime_client.chat', recorder)
+
+    response = client.post('/v1/chat', json={'bot_id': bot_id, 'message': 'hallo'}, headers=auth_headers(raw_token))
+
+    assert response.status_code == 422
+    assert recorder.calls == []
+    assert db_session.query(Conversation).count() == 0
+
+
+def test_chat_accepts_a_bot_id_of_exactly_255_characters(db_session, monkeypatch):
+    _, raw_token = make_user_with_token(db_session, username='chat-max-bot-id')
+    db_session.commit()
+    recorder = _RecordingChat(result={'answer': 'ok', 'sources': None, 'trace': None})
+    monkeypatch.setattr('app.services.runtime_client.chat', recorder)
+
+    response = client.post('/v1/chat', json={'bot_id': 'b' * 255, 'message': 'hallo'}, headers=auth_headers(raw_token))
+
+    assert response.status_code == 200
+    assert recorder.calls[0]['bot_id'] == 'b' * 255

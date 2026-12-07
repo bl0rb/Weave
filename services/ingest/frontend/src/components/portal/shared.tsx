@@ -6,6 +6,7 @@ import { ArrowRight, Download, FileText, Info, RefreshCw } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { bulkPortalAction, dateLabel, documentState, documentUrl, portalError, type PortalDocument, type PortalSource } from '@/lib/portal';
 import { useIndexingStatus } from '@/lib/use-indexing-status';
+import { safeExternalUrl } from '@/lib/utils';
 import { useI18n } from '@/i18n/provider';
 
 export function PortalPage({ title, description, eyebrow = null, actions, tabs, children }: {
@@ -155,19 +156,22 @@ export function QualityGradeLegend() {
   </details>;
 }
 
-/** The origin line under a document's name: a link to the original (Confluence) page, "Hochgeladen von anna" for an upload (plus its folder, if it was filed into one), otherwise the source's own label. */
+/** The origin line under a document's name: a link to the original (Confluence) page, "Hochgeladen von anna" for an upload (plus its folder, if it was filed into one), otherwise the source's own label. Only an http(s) URL becomes a link. */
 export function SourceLabel({ source }: { source: PortalSource }) {
   const { t } = useI18n();
-  if (source.url) return <a href={source.url} target="_blank" rel="noopener noreferrer">{source.label}</a>;
+  const url = safeExternalUrl(source.url);
+  if (url) return <a href={url} target="_blank" rel="noopener noreferrer">{source.label}</a>;
   const label = source.kind === 'upload' && source.uploaded_by ? t('portal.documents.uploadedBy', { name: source.uploaded_by }) : source.label;
   return <>{source.path ? `${label} · ${source.path}` : label}</>;
 }
 
-/** Where the document came from: a link to the original (Confluence) page, otherwise its folder path. */
+/** Where the document came from: a link to the original (Confluence) page, otherwise its folder path. Only an http(s) URL becomes a link; any other URL shows the label alone. */
 export function SourceOrigin({ document }: { document: PortalDocument }) {
   const { source } = document;
-  if (source?.url) return <> · <a href={source.url} target="_blank" rel="noopener noreferrer">{source.label}</a></>;
+  const url = safeExternalUrl(source?.url);
+  if (url) return <> · <a href={url} target="_blank" rel="noopener noreferrer">{source?.label}</a></>;
   if (source?.path) return <> · {source.label}: {source.path}</>;
+  if (source?.url) return <> · {source.label}</>;
   return null;
 }
 

@@ -27,8 +27,8 @@ function makeTrace(overrides: Partial<ChatTrace>): ChatTrace {
   };
 }
 
-function renderOpen(trace: ChatTrace) {
-  render(<TracePanel trace={trace} />);
+function renderOpen(trace: ChatTrace, showSources?: boolean) {
+  render(<TracePanel trace={trace} showSources={showSources} />);
   fireEvent.click(screen.getByRole('button', { name: /Trace/ }));
 }
 
@@ -204,6 +204,17 @@ describe('TracePanel', () => {
     expect(items[1].textContent).not.toContain('Volltext');
     expect(items[1].textContent).toContain('nicht verwendet');
     expect(items[1].className).toContain('opacity-60');
+  });
+
+  it('hides the hit list for a bot that hides its sources (show_sources: false)', () => {
+    const hit = {
+      rank: 1, document_id: 'doc-1', chunk_id: 11, original_filename: 'geheim.pdf', title: null, collection: 'legal',
+      heading_path: [], page_start: null, page_end: null, document_version: null, chunk_index: 0, language: null,
+      document_type: null, quality_grade: null, scores: { vector: 0.7, fulltext: null, rrf: 0.03, rerank: null }, used: true,
+    } as RetrievalHit;
+    renderOpen(makeTrace({ retrieval: { candidates: 1, used: 1, collections: ['legal'], hits: [hit] } }), false);
+    expect(screen.queryByText(/geheim\.pdf/)).toBeNull();
+    expect(screen.queryAllByRole('listitem')).toHaveLength(0);
   });
 
   it('shows rerank off and omits reranker tag when no provider ran', () => {

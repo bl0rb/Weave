@@ -41,10 +41,16 @@ die andere allein oder beide nebeneinander gleichermassen richtig.
      Bei den Geheimnissen unterscheiden sie sich um genau eines, siehe beim
      MCP-Deployment unten. In beiden Faellen gilt die verbindliche
      Reihenfolge aus _helpers.tpl: erst secretEnv, dann env. */}}
+{{- /* MCP_ALLOWED_HOSTS nennt in weave.yaml den Compose-Namen
+     weave-tools-mcp; im Cluster heisst der Service nach dem Release. Ein
+     vom Betrieb eingetragener oeffentlicher Hostname bleibt stehen. */}}
+{{- $toolsCfg := get (include "weave.mergedConfig" $ | fromYaml) "tools" | default dict }}
+{{- $mcpHosts := toString (get $toolsCfg "MCP_ALLOWED_HOSTS" | default "[]") | replace "\"weave-tools-mcp:" (printf "\"%s:" (include "weave.componentName" (dict "ctx" $ "component" "tools-mcp"))) }}
 {{- $cfgEnv := include "weave.env" (dict "ctx" $ "service" "tools" "overrides" (dict
       "WEAVE_API_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "api"))
       "RETRIEVAL_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "retrieval"))
       "INGEST_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend"))
+      "MCP_ALLOWED_HOSTS" ($mcpHosts | replace "$" "$$")
     )) }}
 apiVersion: apps/v1
 kind: Deployment
@@ -75,6 +81,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -110,7 +118,12 @@ spec:
               containerPort: 8000
               protocol: TCP
           env:
-            {{- include "weave.secretEnv" (dict "ctx" $ "service" "tools") | nindent 12 }}
+            # Das eigene Retrieval-Token von Tools liest der Dienst als
+            # RETRIEVAL_API_TOKEN (wie in der Compose-Datei).
+            {{- include "weave.secretEnv" (dict "ctx" $ "service" "tools"
+                  "rename" (dict "WEAVE_TOOLS_RETRIEVAL_TOKEN" "RETRIEVAL_API_TOKEN")) | nindent 12 }}
+            # Nur der Delegationsschluessel, fest und nie optional.
+            {{- include "weave.signingKeyEnv" (dict "ctx" $ "service" "tools") | nindent 12 }}
             {{- $cfgEnv | nindent 12 }}
           {{- with $c.resources }}
           resources:
@@ -174,6 +187,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -225,7 +240,9 @@ spec:
             # Geheimnis, das eine Anwendung nicht liest, gehoert auch nicht
             # in ihre Umgebung.
             {{- include "weave.secretEnv" (dict "ctx" $ "service" "tools"
-                  "except" (list "TOOLS_API_TOKEN")) | nindent 12 }}
+                  "except" (list "TOOLS_API_TOKEN")
+                  "rename" (dict "WEAVE_TOOLS_RETRIEVAL_TOKEN" "RETRIEVAL_API_TOKEN")) | nindent 12 }}
+            {{- include "weave.signingKeyEnv" (dict "ctx" $ "service" "tools") | nindent 12 }}
             {{- $cfgEnv | nindent 12 }}
           {{- with $c.mcp.resources }}
           resources:

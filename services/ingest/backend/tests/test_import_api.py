@@ -6,6 +6,7 @@ because source ownership and run visibility join against the real users
 table, exactly like the Step 3 job-authz tests.
 """
 
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -306,6 +307,30 @@ def test_update_source_credential_semantics_and_detection_reset():
     assert security.decrypt_import_credential(row.credential_encrypted) == 'rotated-token'
     assert row.server_kind == ''
     assert row.last_validated_at is None
+
+
+def test_update_source_base_url_change_requires_the_credential_again():
+    user = _user('imp-src-retarget')
+    source = _make_source(user.id, credential='original-token')
+    client = login_as(user.username)
+    old_base_url = _get_source_row(source.id).base_url
+
+    resp = client.patch(f'/api/v1/import/sources/{source.id}', json={'base_url': 'https://other.example.com'})
+    assert resp.status_code == 422
+    assert 'credential' in resp.json()['detail']
+    row = _get_source_row(source.id)
+    assert row.base_url == old_base_url
+    assert security.decrypt_import_credential(row.credential_encrypted) == 'original-token'
+
+    # The same target, written differently, is no retarget.
+    resp = client.patch(f'/api/v1/import/sources/{source.id}', json={'base_url': f'{old_base_url}/'})
+    assert resp.status_code == 200, resp.text
+
+    resp = client.patch(f'/api/v1/import/sources/{source.id}', json={'base_url': 'https://other.example.com', 'credential': 'other-token'})
+    assert resp.status_code == 200, resp.text
+    row = _get_source_row(source.id)
+    assert row.base_url == 'https://other.example.com'
+    assert security.decrypt_import_credential(row.credential_encrypted) == 'other-token'
 
 
 def test_sources_are_owner_private_even_from_admin_and_teammates():
@@ -811,6 +836,40 @@ def test_create_run_space_scope_from_display_link_without_title(monkeypatch):
     )
     assert resp.status_code == 201, resp.text
     assert resp.json()['scope_value'] == 'DOC'
+
+
+def test_busy_probe_slots_answer_429_at_once_instead_of_waiting(monkeypatch):
+    # With every probe slot taken, /test and the
+    # run-creation title lookup refuse immediately -- no threadpool thread
+    # waits on the semaphore, and no outbound request starts.
+    user = _user('imp-probe-busy')
+    untested = _make_source(user.id, server_kind='')
+    source = _make_source(user.id, server_kind='cloud')
+    client = login_as(user.username)
+    monkeypatch.setattr(import_routes.celery_app, 'send_task', lambda *a, **k: None)
+    outbound: list[str] = []
+    monkeypatch.setattr(import_routes, 'detect_server_kind', lambda *a, **k: outbound.append('detect'))
+    monkeypatch.setattr(import_routes, 'create_client', lambda **k: outbound.append('lookup'))
+
+    taken = 0
+    while import_routes._probe_semaphore.acquire(blocking=False):
+        taken += 1
+    try:
+        started = time.monotonic()
+        test_resp = client.post(f'/api/v1/import/sources/{untested.id}/test')
+        run_resp = client.post(
+            '/api/v1/import/runs',
+            json={'source_id': source.id, 'scope': {'type': 'page', 'value': 'https://acme.example.com/display/DOC/Page+Title'}},
+        )
+        elapsed = time.monotonic() - started
+    finally:
+        for _ in range(taken):
+            import_routes._probe_semaphore.release()
+    assert taken == settings.import_probe_concurrency
+    assert test_resp.status_code == 429, test_resp.text
+    assert run_resp.status_code == 429, run_resp.text
+    assert elapsed < 5  # not import_fetch_timeout_seconds per request
+    assert outbound == []
 
 
 def test_active_run_cap_and_stale_run_reaping(monkeypatch):

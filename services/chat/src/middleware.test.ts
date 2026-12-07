@@ -1,9 +1,13 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { middleware } from '@/middleware';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 describe('middleware', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   it.each([
     ['/', 'http://localhost/login'],
     ['/?conversation=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f', 'http://localhost/login?conversation=3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f'],
@@ -17,8 +21,16 @@ describe('middleware', () => {
 
   it('lets a request with a session cookie through', () => {
     const res = middleware(
-      new NextRequest('http://localhost/?conversation=conv-1', { headers: { cookie: `${SESSION_COOKIE_NAME}=x` } }),
+      new NextRequest('http://localhost/?conversation=conv-1', { headers: { cookie: `${sessionCookieName()}=x` } }),
     );
     expect(res.headers.get('location')).toBeNull();
+  });
+
+  it('behind an https APP_BASE_URL reads only the __Host- prefixed cookie', () => {
+    vi.stubEnv('APP_BASE_URL', 'https://chat.example.com');
+    const prefixed = middleware(new NextRequest('http://localhost/', { headers: { cookie: '__Host-weave_api_token=x' } }));
+    expect(prefixed.headers.get('location')).toBeNull();
+    const plain = middleware(new NextRequest('http://localhost/', { headers: { cookie: 'weave_api_token=x' } }));
+    expect(plain.headers.get('location')).toBe('http://localhost/login');
   });
 });

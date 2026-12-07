@@ -1,7 +1,8 @@
 """GET /api/v1/collections -- the Collections read-authority endpoint.
 
-Behind `require_service_token` (see app/core/auth.py), exactly like
-POST /api/v1/search (app/api/search.py) -- this is a service-to-service
+Behind `require_caller` (see app/core/auth.py), exactly like
+POST /api/v1/search (app/api/search.py): /collections for Weave-API,
+Weave-Runtime and Weave-Tools, /releases/{id}/collection for Weave-API only -- this is a service-to-service
 surface, never called directly by an end user. The actual "which
 collections may this team read" logic lives in app/services/collections.py;
 this module is just the HTTP shell around it, same split as search.py's own
@@ -18,15 +19,17 @@ apply_filters() is the one hard boundary that actually enforces it.
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.auth import require_service_token
+from app.core.auth import require_caller
 from app.core.db import get_db
 from app.schemas.collections import CollectionOut, ReleaseCollectionOut
 from app.services.collections import readable_collections, release_document
 
-router = APIRouter(prefix='/api/v1', dependencies=[Depends(require_service_token)])
+router = APIRouter(prefix='/api/v1')
 
 
-@router.get('/collections', response_model=list[CollectionOut])
+@router.get(
+    '/collections', response_model=list[CollectionOut], dependencies=[Depends(require_caller('api', 'runtime', 'tools'))]
+)
 def list_collections(
     team: str | None = Query(default=None),
     teams: list[str] | None = Query(default=None),
@@ -38,7 +41,7 @@ def list_collections(
     # No `team` query param at all -- not merely an empty string -- means
     # "no team context", i.e. only PUBLIC collections (plus any matched via
     # `user`) come back (see readable_collections()'s own `team=None`
-    # semantics). A caller that actually knows the requesting team's slug
+    # semantics). A caller that actually knows the requesting team's id
     # is expected to always pass it; this is not a way to escalate to
     # "every collection", only ever a narrower view than passing a real
     # team would give. `user`, when given, is the caller's Weave-Ingest
@@ -58,7 +61,10 @@ def list_collections(
     ]
 
 
-@router.get('/releases/{release_id}/collection', response_model=ReleaseCollectionOut)
+@router.get(
+    '/releases/{release_id}/collection', response_model=ReleaseCollectionOut,
+    dependencies=[Depends(require_caller('api'))],
+)
 def get_release_collection(release_id: str, db: Session = Depends(get_db)) -> ReleaseCollectionOut:
     """The space the document released as `release_id` belongs to -- what
     Weave-API checks against the caller's readable collections (above)

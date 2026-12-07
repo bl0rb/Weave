@@ -12,42 +12,52 @@ PaddleDoc nutzt heute eine einzige Default-Celery-Queue für alle asynchronen Ta
 - Schwierigkeiten bei unabhängiger Skalierung der Worker pro Service
 - Ressourcen-Konflikten (z.B. Memory-intensive Ingest-Tasks blockieren Knowledge-Worker)
 
+**Überarbeitet:** 2026-12-07 (an die umgesetzte Topologie
+angeglichen; die frühere Fassung nannte Queues und Redis-DBs, die es nie gab)
+
 ## Entscheidung
 
-Gemeinsame Redis-Instanz für alle Weave-Services, aber:
+Eine gemeinsame Redis-Instanz, aber nur zwei Dienste nutzen Celery:
+Weave-Ingest und Weave-Knowledge. Weave-Retrieval, Weave-Runtime, Weave-Tools
+und Weave-API sind zustandslose HTTP-Dienste ohne eigenen Worker und ohne
+Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
 
-1. **Pro Service eine EIGENE benannte Celery-Queue:**
-   - `weave.ingest.process` für Weave-Ingest
-   - `weave.knowledge.index` für Weave-Knowledge
-   - `weave.retrieval.search` für Weave-Retrieval
-   - `weave.runtime.execute` für Weave-Runtime
-   - `weave.tools.validate` für Weave-Tools
-   - `weave.api.notify` für Weave-API
+1. **Pro Dienst eigene benannte Celery-Queues:**
+   - Weave-Ingest (`app/workers/celery_app.py`): `weave.ingest.ocr` für die
+     OCR-Verarbeitung (`process_job`, eigener Worker-Pool) und
+     `weave.ingest.default` für alles andere (Import, Webhooks,
+     Release-Auslieferung, Ticks). Ein Worker wählt seine Queues mit `-Q`
+     (`CELERY_QUEUES`).
+   - Weave-Knowledge (`app/workers/celery_app.py`): `weave.knowledge.index`.
 
-2. **Getrennte Redis-Logical-DBs für Broker, Result-Backend, Cache:**
-   - DB 0: Broker (Task-Queues)
-   - DB 1: Result-Backend (Task-Ergebnisse)
-   - DB 2: Cache (temporäre Daten)
+2. **Eine logische Redis-DB je Dienst, Broker und Result-Backend zusammen:**
+   - DB 0: Weave-Ingest (Broker, Ergebnisse, Ratenbegrenzung)
+   - DB 1: Weave-Knowledge (Broker, Ergebnisse)
 
-3. **Explizites Task-Routing via `task_routes`:**
-   ```python
-   CELERY_TASK_ROUTES = {
-       'weave.ingest.*': {'queue': 'weave.ingest.process'},
-       'weave.knowledge.*': {'queue': 'weave.knowledge.index'},
-   }
-   ```
+   Ein eigenes Cache-DB gibt es nicht.
+
+3. **Explizites Task-Routing via `task_routes`** in jedem der beiden Dienste
+   (`process_job` → `weave.ingest.ocr`, `weave.knowledge.*` →
+   `weave.knowledge.index`).
+
+4. **Zugang:** ein gemeinsames Redis-Passwort (`REDIS_PASSWORD`,
+   `--requirepass`) für beide Dienste. Es gibt keine Redis-ACL-Benutzer je
+   Dienst; die Trennung der DBs verhindert Kollisionen, aber keinen Zugriff:
+   wer das Passwort kennt, kann jede DB lesen und schreiben.
 
 ## Konsequenzen
 
 **Positiv:**
-- Services können unabhängig skaliert werden
+- OCR blockiert die übrigen Ingest-Aufgaben nicht; Worker lassen sich je
+  Queue getrennt skalieren
 - Task-Routing ist explizit und deklarativ
-- Keine gegenseitige Task-Konkurrenz
-- Klare Ressourcen-Isolierung pro Service
+- Keine gegenseitige Task-Konkurrenz zwischen Ingest und Knowledge
 
 **Negativ:**
-- Höherer Verwaltungsaufwand (pro Service ein Worker-Pool)
-- Migration auf getrennte Redis-Instanzen später möglich, aber noch nicht nötig
+- Höherer Verwaltungsaufwand (pro Dienst ein Worker-Pool)
+- Keine Zugriffsisolation zwischen den Diensten in Redis (ein Passwort)
+- Migration auf getrennte Redis-Instanzen oder ACL-Benutzer später möglich,
+  aber noch nicht nötig
 
 ## Alternativen
 

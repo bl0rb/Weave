@@ -5,7 +5,15 @@ reranker.py in that repo) sends and parses; see README.md for the full
 field-by-field trace back to that module.
 """
 
+from typing import Annotated
+
 from pydantic import BaseModel, Field
+
+# Per query and per document. The model truncates its input pair to 512
+# tokens (app/services/model.py), but tokenisation runs over the full text
+# first; Weave-Retrieval sends a search query and chunks of a few thousand
+# chars, so 64 000 chars only cuts off abuse.
+RerankText = Annotated[str, Field(max_length=64_000)]
 
 
 class RerankRequest(BaseModel):
@@ -19,8 +27,8 @@ class RerankRequest(BaseModel):
     # A value that does not match the loaded model is logged, not
     # rejected -- see app/api/rerank.py.
     model: str | None = None
-    query: str = Field(min_length=1)
-    documents: list[str] = Field(min_length=1)
+    query: RerankText = Field(min_length=1)
+    documents: list[RerankText] = Field(min_length=1)
     # None means "rank all of them". HttpReranker always sends
     # top_n=len(documents) explicitly and requires exactly that many
     # results back (see this module's docstring), but a direct Cohere-

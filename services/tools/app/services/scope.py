@@ -63,12 +63,16 @@ byte-identical bytes for the same payload, or a correct signature computed
 by one would fail verification by the other for no security reason at all.
 
 `payload`:
-    v:           int, always 1 today (DELEGATION_TOKEN_VERSION). Bumped only
-                 on a breaking wire-format change; resolve_scope() rejects
-                 anything else.
+    v:           int, always 2 (DELEGATION_TOKEN_VERSION, contract v3).
+                 resolve_scope() rejects anything else, v1 included.
+    typ:         str, always "delegation" (DELEGATION_TOKEN_TYPE).
+    iss:         str, always "weave-runtime" (DELEGATION_TOKEN_ISSUER).
+    aud:         str, always "weave-tools" (DELEGATION_TOKEN_AUDIENCE).
     sub:         str, the human's own Weave-API user id.
     username:    str.
-    team:        str | None.
+    team:        str | None, the human's Weave-Ingest team id (an
+                 opaque string, never a team name).
+    teams:       list[str], every Weave-Ingest team id of the human.
     subject:     str | None, the human's Weave-Ingest user id --
                  what the re-check against Weave-Retrieval matches
                  `read_users` (person grants) with. Null = team/public
@@ -87,6 +91,9 @@ by one would fail verification by the other for no security reason at all.
     iat:         int, unix seconds, when this token was minted.
     exp:         int, unix seconds, when this token stops being accepted.
 
+Every one of these keys is mandatory and no other key is accepted
+(DELEGATION_TOKEN_KEYS); `team`/`subject`/`bot` are present but may be null.
+
 Both `sub`/`username`/`team`/`collections` here are the issuer's (Weave-
 Runtime's) own already-resolved answer to "what may this human read right
 now" -- baking them into the signed payload, rather than a bare user id this
@@ -100,10 +107,12 @@ the signature does, and only lets Weave-Retrieval's current registry narrow
 hmac.compare_digest for the signature (constant-time; a byte-length branch
 elsewhere in this function is fine since the payload's length is not a
 secret, but a byte-by-byte comparison of the signature itself must never
-let response timing leak how many leading bytes matched). `v == 1`, then
-`exp > now` with NO clock-skew leeway at all (0 seconds) -- comfortably
-under the contract's own "no window bigger than 60s" ceiling, and simpler to
-reason about than picking a nonzero number for no concrete reason.
+let response timing leak how many leading bytes matched). Then the exact
+key set, `v == 2`, `typ`/`iss`/`aud`, and the time claims: `iat` and `exp`
+are ints, `iat <= now + 60` (the only clock-skew allowance, contract v3),
+`exp > now` with no leeway, and `0 < exp - iat <= DELEGATION_TOKEN_TTL_SECONDS`
+-- the TTL Weave-Runtime mints with (shared setting, at most 300 s), so a
+holder of the key cannot mint a long-lived token that is accepted either.
 
 Every failure mode -- bad base64, invalid JSON, a missing/wrong-typed field,
 wrong version, a bad signature, or an expired token -- raises the exact same
@@ -131,11 +140,15 @@ docstring.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
 import logging
+import re
+import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -153,14 +166,23 @@ _BEARER_PREFIX = 'Bearer '
 # module ever logs a raw token (see resolve_scope's docstring).
 _GENERIC_AUTH_ERROR = 'invalid or expired token'
 
-DELEGATION_TOKEN_VERSION = 1
+DELEGATION_TOKEN_VERSION = 2
+DELEGATION_TOKEN_TYPE = 'delegation'
+DELEGATION_TOKEN_ISSUER = 'weave-runtime'
+DELEGATION_TOKEN_AUDIENCE = 'weave-tools'
+DELEGATION_TOKEN_KEYS = frozenset(
+    {'v', 'typ', 'iss', 'aud', 'sub', 'username', 'team', 'teams', 'subject', 'collections', 'bot', 'iat', 'exp'}
+)
+# Only `iat` may lie this far in the future (clock skew Runtime -> Tools);
+# `exp` gets no leeway at all.
+_IAT_CLOCK_SKEW_SECONDS = 60
 
 
 class ScopeError(Exception):
     """Raised for any failure resolving an Authorization header to a Scope.
     Always carries `_GENERIC_AUTH_ERROR` -- see this module's own docstring.
     The FastAPI layer (app/api/deps.py) turns this into a 401; app/mcp_server.py
-    turns it into a plain ValueError with the same generic text.
+    turns it into the MCP SDK's ToolError with the same generic text.
     """
 
 
@@ -214,20 +236,33 @@ class Scope:
     still be passed through as such, never treated as "unset".
 
     `kind` is 'personal', 'delegated', 'technical', or 'oauth' -- carried for
-    logging/observability only (e.g. telling apart "a human is asking
-    directly" from "an agent is asking on a human's behalf" from "a
-    standalone integration is asking under its own grant" in an audit
-    trail); no code path in this service is allowed to branch
-    access-control decisions on it, since the whole point of a
-    Delegations-Token is that it grants EXACTLY the delegating human's own
-    rights, never a different or wider set -- and a technical identity's
-    `allowed_collections` already IS the full and only grant, enforced the
-    same generic way as every other kind (see app/services/tools.py).
+    logging/observability (e.g. telling apart "a human is asking directly"
+    from "an agent is asking on a human's behalf" from "a standalone
+    integration is asking under its own grant" in an audit trail). The
+    `allowed_collections` intersection is enforced the same generic way for
+    every kind (see app/services/tools.py); exactly two documented branches
+    in app/services/tools.py read `kind`, and neither widens that boundary:
+
+    - 'technical': search_for_scope forwards `allowed_teams=None` (no team
+      filter -- a technical identity has no team dimension), leaving
+      `allowed_collections` as its only boundary. Relies on the invariant
+      that a technical identity's `allowed_collections` never contains
+      NO_COLLECTION_SENTINEL ("__none__"): Weave-Ingest only grants slugs of
+      existing collections, so legacy uncollected documents (the only rows
+      `allowed_teams` applies to) stay out of reach.
+    - 'delegated': list_collections_for_scope asks Weave-Retrieval with
+      `include_chat_only=true` (a chat turn's loan may carry "Nur im Chat"
+      spaces); the listing is then still cut down to `allowed_collections`.
+
+    A Delegations-Token still grants EXACTLY the delegating human's own
+    rights, never a different or wider set, and a technical identity's
+    `allowed_collections` IS its full and only grant.
     """
 
     kind: str
     user_id: str
     username: str
+    # Weave-Ingest team ids, opaque strings -- never team names.
     team: str | None
     allowed_collections: list[str]
     bot_id: str | None = None
@@ -266,7 +301,7 @@ def _canonical_json(payload: dict[str, Any]) -> bytes:
 
 def _sign(part1: str) -> bytes:
     secret = settings.weave_delegation_secret
-    if not secret:
+    if not secret.strip():  # whitespace-only is no key either
         # Never compute an HMAC with an empty key -- see ScopeConfigurationError's
         # own docstring for why. _verify_delegation_token already checks this
         # up front and never reaches here with an empty secret; this is the
@@ -287,7 +322,7 @@ def warn_if_delegation_secret_unconfigured() -> None:
     silently rejecting everything, for a long time before anyone notices in
     an operator's own startup log.
     """
-    if not settings.weave_delegation_secret:
+    if not settings.weave_delegation_secret.strip():
         logger.warning(
             'WEAVE_DELEGATION_SECRET is not configured -- every Delegations-Token '
             'verification will be rejected (503) until this is set, and it must '
@@ -324,6 +359,9 @@ def issue_delegation_token(
     now = int(time.time())
     payload = {
         'v': DELEGATION_TOKEN_VERSION,
+        'typ': DELEGATION_TOKEN_TYPE,
+        'iss': DELEGATION_TOKEN_ISSUER,
+        'aud': DELEGATION_TOKEN_AUDIENCE,
         'sub': user_id,
         'username': username,
         'team': team,
@@ -360,7 +398,7 @@ def _verify_delegation_token(token: str) -> dict[str, Any]:
     not a property of any particular token, so it is checked once, up front,
     for every verification attempt.
     """
-    if not settings.weave_delegation_secret:
+    if not settings.weave_delegation_secret.strip():
         raise ScopeConfigurationError(_SERVICE_MISCONFIGURED_ERROR)
     try:
         part1, part2 = token.split('.')
@@ -370,38 +408,37 @@ def _verify_delegation_token(token: str) -> dict[str, Any]:
             raise ScopeError(_GENERIC_AUTH_ERROR)
 
         payload = json.loads(_b64url_decode(part1))
-        if not isinstance(payload, dict):
+        if not isinstance(payload, dict) or set(payload) != DELEGATION_TOKEN_KEYS:
             raise ScopeError(_GENERIC_AUTH_ERROR)
-        if payload.get('v') != DELEGATION_TOKEN_VERSION:
-            raise ScopeError(_GENERIC_AUTH_ERROR)
-
-        exp = payload.get('exp')
-        # bool is an int subclass in Python; excluding it here is cheap
-        # insurance against a payload where `exp` was somehow `True`
-        # comparing as `1` below rather than being rejected outright.
-        if not isinstance(exp, int) or isinstance(exp, bool):
-            raise ScopeError(_GENERIC_AUTH_ERROR)
-        # No leeway at all (see this module's own docstring) -- comfortably
-        # inside the contract's "no window bigger than 60s" ceiling.
-        if exp <= int(time.time()):
+        if (
+            not isinstance(payload['v'], int)
+            or payload['v'] != DELEGATION_TOKEN_VERSION
+            or payload['typ'] != DELEGATION_TOKEN_TYPE
+            or payload['iss'] != DELEGATION_TOKEN_ISSUER
+            or payload['aud'] != DELEGATION_TOKEN_AUDIENCE
+        ):
             raise ScopeError(_GENERIC_AUTH_ERROR)
 
-        collections = payload.get('collections')
+        iat, exp = payload['iat'], payload['exp']
+        # bool is an int subclass in Python; excluded so `True` never
+        # compares as `1` below.
+        if any(not isinstance(t, int) or isinstance(t, bool) for t in (iat, exp)):
+            raise ScopeError(_GENERIC_AUTH_ERROR)
+        now = int(time.time())
+        if iat > now + _IAT_CLOCK_SKEW_SECONDS or exp <= now:
+            raise ScopeError(_GENERIC_AUTH_ERROR)
+        if not 0 < exp - iat <= settings.delegation_token_ttl_seconds:
+            raise ScopeError(_GENERIC_AUTH_ERROR)
+
+        collections = payload['collections']
         if not isinstance(collections, list) or not all(isinstance(slug, str) for slug in collections):
             raise ScopeError(_GENERIC_AUTH_ERROR)
-        if not isinstance(payload.get('sub'), str) or not isinstance(payload.get('username'), str):
+        if not isinstance(payload['sub'], str) or not isinstance(payload['username'], str):
             raise ScopeError(_GENERIC_AUTH_ERROR)
-        team = payload.get('team')
-        if team is not None and not isinstance(team, str):
-            raise ScopeError(_GENERIC_AUTH_ERROR)
-        if 'teams' in payload:
-            _validated_teams(payload['teams'])
-        subject = payload.get('subject')
-        if subject is not None and not isinstance(subject, str):
-            raise ScopeError(_GENERIC_AUTH_ERROR)
-        bot_id = payload.get('bot')
-        if bot_id is not None and not isinstance(bot_id, str):
-            raise ScopeError(_GENERIC_AUTH_ERROR)
+        _validated_teams(payload['teams'])
+        for nullable in ('team', 'subject', 'bot'):
+            if payload[nullable] is not None and not isinstance(payload[nullable], str):
+                raise ScopeError(_GENERIC_AUTH_ERROR)
 
         return payload
     except ScopeError:
@@ -429,11 +466,8 @@ def _currently_delegated_collections(payload: dict[str, Any]) -> list[str]:
     NO_COLLECTION_SENTINEL is no registry row and is carried through --
     Weave-Retrieval gates those legacy documents by `allowed_teams`.
     """
-    teams = payload.get('teams')
     readable = set(
-        _fetch_readable_collection_slugs(
-            teams if teams is not None else payload.get('team'), user=payload.get('subject'), include_chat_only=True
-        )
+        _fetch_readable_collection_slugs(payload['teams'], user=payload['subject'], include_chat_only=True)
     )
     return [slug for slug in payload['collections'] if slug == _NO_COLLECTION_SENTINEL or slug in readable]
 
@@ -493,24 +527,38 @@ def _fetch_readable_collection_slugs(
         timeout=settings.retrieval_timeout_seconds,
     )
     response.raise_for_status()
-    return [collection['slug'] for collection in response.json()]
+    # A malformed answer is an upstream failure like an unreachable one
+    #Every caller's `except httpx.HTTPError` handles it, never
+    # an unhandled 500.
+    try:
+        body = response.json()
+    except ValueError:
+        raise httpx.DecodingError('collections response is not JSON') from None
+    if not isinstance(body, list) or not all(
+        isinstance(item, dict) and isinstance(item.get('slug'), str) for item in body
+    ):
+        raise httpx.DecodingError('collections response has an unexpected shape')
+    return [item['slug'] for item in body]
 
 
 def _resolve_personal_scope(token: str) -> Scope:
     """Introspect a raw Personal-Token against Weave-API, then resolve its
     readable collections against Weave-Retrieval. Two outbound calls, every
-    time (see module docstring for why there is no cache).
+    time (see module docstring for why there is no cache) -- except a
+    short-lived negative cache, see `_check_introspectable`.
     """
+    cache_key = _check_introspectable(token, _OPAQUE_TOKEN_RE)
     try:
-        response = httpx.post(
-            f'{settings.weave_api_base_url}/internal/tokens/introspect',
-            json={'token': token},
-            headers={'Authorization': f'Bearer {settings.introspection_service_token}'},
-            timeout=settings.weave_api_timeout_seconds,
-        )
+        with _introspection_slot():
+            response = httpx.post(
+                f'{settings.weave_api_base_url}/internal/tokens/introspect',
+                json={'token': token},
+                headers={'Authorization': f'Bearer {settings.introspection_service_token}'},
+                timeout=settings.weave_api_timeout_seconds,
+            )
         response.raise_for_status()
         data = response.json()
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         # An unreachable/misbehaving Weave-API is an infrastructure failure,
         # not "this token is invalid" -- still never anything but the one
         # generic auth message reaches the caller (see get_scope, app/mcp_
@@ -523,10 +571,16 @@ def _resolve_personal_scope(token: str) -> Scope:
     # an unknown/expired/disabled-user token comes back as plain
     # `{"active": false}`, HTTP 200 -- never a 401/404 this service would
     # have to specially interpret.
-    if not data.get('active'):
+    if not isinstance(data, dict) or not data.get('active'):
+        if isinstance(data, dict):
+            _remember_rejected(cache_key)
         raise ScopeError(_GENERIC_AUTH_ERROR)
 
+    # Shape checks before use: a malformed answer is the same
+    # generic ScopeError, never a KeyError/500.
     team = data.get('team')
+    if team is not None and not isinstance(team, str):
+        raise ScopeError(_GENERIC_AUTH_ERROR)
     teams = _validated_teams(data['teams']) if 'teams' in data else None
     # Weave-Ingest user id (only for accounts provisioned via Weave-Ingest):
     # without it, person grants (`read_users`) would be ignored on this
@@ -534,11 +588,18 @@ def _resolve_personal_scope(token: str) -> Scope:
     subject = data.get('subject')
     if subject is not None and not isinstance(subject, str):
         raise ScopeError(_GENERIC_AUTH_ERROR)
-    allowed_collections = _fetch_readable_collection_slugs(teams if teams is not None else team, user=subject)
+    user_id, username = data.get('user_id'), data.get('username')
+    if not isinstance(user_id, (str, int)) or isinstance(user_id, bool) or not isinstance(username, str) or not username:
+        raise ScopeError(_GENERIC_AUTH_ERROR)
+    try:
+        allowed_collections = _fetch_readable_collection_slugs(teams if teams is not None else team, user=subject)
+    except httpx.HTTPError:
+        logger.exception('collections lookup against Weave-Retrieval failed')
+        raise ScopeError(_GENERIC_AUTH_ERROR) from None
     return Scope(
         kind='personal',
-        user_id=str(data['user_id']),
-        username=data['username'],
+        user_id=str(user_id),
+        username=username,
         team=team,
         teams=teams,
         allowed_collections=allowed_collections,
@@ -552,18 +613,88 @@ _TECHNICAL_IDENTITY_PREFIX = 'wti_'
 # cache" rule (see module docstring) -- keyed by sha256(token), never the
 # raw token itself, purely so a heap dump/debugger inspecting this dict
 # never shows a live bearer credential in the clear. Value is
-# (expires_at_monotonic, Scope | None); None caches a NEGATIVE result too
-# (an unknown/revoked/expired/disabled token) so a misbehaving or malicious
-# caller retrying a bad token in a hot loop doesn't turn into a hot loop of
-# outbound calls to Weave-Ingest either.
+# (expires_at_monotonic, Scope | None). Negative results live in the
+# separate `_rejected_token_cache` (see `_check_introspectable`), so a flood
+# of made-up `wti_...` tokens can never evict a valid identity from here.
 _technical_scope_cache: dict[str, tuple[float, Scope | None]] = {}
-# Bounded: negative entries are keyed by whatever token a caller sends, so
-# without a cap a stream of made-up `wti_...` tokens would grow this dict
-# for the process's whole lifetime.
+# Tool calls run in worker threads; every read, write and eviction of the
+# cache holds this lock.
+_technical_scope_lock = threading.Lock()
+# Bounded as a second line of defense (only valid identities land here now).
 _TECHNICAL_SCOPE_CACHE_MAX_ENTRIES = 10_000
+
+# --- Introspection guards ---------------------------------------
+# MCP has no service gate, so every bearer a caller sends could otherwise
+# trigger an outbound introspection. Three cheap guards run before one:
+#
+# 1. Shape: real tokens are `secrets.token_urlsafe(32)` (43 chars; `wti_` +
+#    the same for technical identities) or a compact JWT. Anything else is
+#    rejected locally, without any outbound call.
+_OPAQUE_TOKEN_RE = re.compile(r'[A-Za-z0-9_-]{32,256}')
+_TECHNICAL_TOKEN_RE = re.compile(_TECHNICAL_IDENTITY_PREFIX + r'[A-Za-z0-9_-]{32,256}')
+_JWT_RE = re.compile(r'[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+')
+_JWT_MAX_LENGTH = 8192  # upper bound for every introspected shape
+# 2. Negative cache: a definitive "inactive" answer is remembered briefly
+#    (sha256 key, never the raw token) so retrying a bad token does not
+#    re-introspect. Kept apart from the positive cache, with its own bound.
+_REJECTED_TOKEN_CACHE_SECONDS = 30.0
+_REJECTED_TOKEN_CACHE_MAX_ENTRIES = 10_000
+_rejected_token_cache: dict[str, float] = {}
+_rejected_token_lock = threading.Lock()
+# 3. At most this many introspections in flight per process; a caller that
+#    cannot get a slot quickly is treated like an unreachable upstream (fail
+#    closed, never cached), not as holding a valid token.
+_MAX_CONCURRENT_INTROSPECTIONS = 16
+_INTROSPECTION_SLOT_WAIT_SECONDS = 2.0
+_introspection_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_INTROSPECTIONS)
+
+
+def _check_introspectable(token: str, shape: re.Pattern[str]) -> str:
+    """Reject a malformed or recently rejected token without any outbound
+    call; otherwise return its cache key for `_remember_rejected`."""
+    if len(token) > _JWT_MAX_LENGTH or not shape.fullmatch(token):
+        raise ScopeError(_GENERIC_AUTH_ERROR)
+    cache_key = _technical_cache_key(token)
+    with _rejected_token_lock:
+        expires_at = _rejected_token_cache.get(cache_key)
+        if expires_at is not None:
+            if expires_at > time.monotonic():
+                raise ScopeError(_GENERIC_AUTH_ERROR)
+            del _rejected_token_cache[cache_key]
+    return cache_key
+
+
+def _remember_rejected(cache_key: str) -> None:
+    with _rejected_token_lock:
+        if len(_rejected_token_cache) >= _REJECTED_TOKEN_CACHE_MAX_ENTRIES:
+            now = time.monotonic()
+            for key in [k for k, expires_at in _rejected_token_cache.items() if expires_at <= now]:
+                del _rejected_token_cache[key]
+            while len(_rejected_token_cache) >= _REJECTED_TOKEN_CACHE_MAX_ENTRIES:
+                del _rejected_token_cache[next(iter(_rejected_token_cache))]
+        _rejected_token_cache[cache_key] = time.monotonic() + _REJECTED_TOKEN_CACHE_SECONDS
+
+
+@contextlib.contextmanager
+def _introspection_slot() -> Iterator[None]:
+    """Hold one of `_MAX_CONCURRENT_INTROSPECTIONS` slots around an outbound
+    introspection. Raises httpx.PoolTimeout when none frees up in time, so
+    every path's existing upstream-failure handling (fail closed, logged,
+    never cached) applies unchanged."""
+    if not _introspection_slots.acquire(timeout=_INTROSPECTION_SLOT_WAIT_SECONDS):
+        raise httpx.PoolTimeout('introspection concurrency limit reached')
+    try:
+        yield
+    finally:
+        _introspection_slots.release()
 
 
 def _store_technical_scope(cache_key: str, entry: tuple[float, Scope | None]) -> None:
+    with _technical_scope_lock:
+        _store_technical_scope_locked(cache_key, entry)
+
+
+def _store_technical_scope_locked(cache_key: str, entry: tuple[float, Scope | None]) -> None:
     if len(_technical_scope_cache) >= _TECHNICAL_SCOPE_CACHE_MAX_ENTRIES:
         now = time.monotonic()
         for key in [k for k, (expires_at, _) in _technical_scope_cache.items() if expires_at <= now]:
@@ -605,15 +736,17 @@ def _resolve_technical_scope(token: str) -> Scope:
     logged and raises the one generic ScopeError, never a distinguishable
     error for the caller.
     """
-    cache_key = _technical_cache_key(token)
-    cached = _technical_scope_cache.get(cache_key)
+    cache_key = _check_introspectable(token, _TECHNICAL_TOKEN_RE)
+    with _technical_scope_lock:
+        cached = _technical_scope_cache.get(cache_key)
+        if cached is not None and cached[0] <= time.monotonic():
+            _technical_scope_cache.pop(cache_key, None)
+            cached = None
     if cached is not None:
-        expires_at, cached_scope = cached
-        if expires_at > time.monotonic():
-            if cached_scope is None:
-                raise ScopeError(_GENERIC_AUTH_ERROR)
-            return cached_scope
-        del _technical_scope_cache[cache_key]
+        cached_scope = cached[1]
+        if cached_scope is None:
+            raise ScopeError(_GENERIC_AUTH_ERROR)
+        return cached_scope
 
     def _cache_and_return(scope: Scope | None) -> Scope | None:
         _store_technical_scope(
@@ -622,15 +755,16 @@ def _resolve_technical_scope(token: str) -> Scope:
         return scope
 
     try:
-        response = httpx.post(
-            f'{settings.ingest_base_url}/api/v1/internal/technical-identities/introspect',
-            json={'token': token},
-            headers={'Authorization': f'Bearer {settings.tools_introspection_token}'},
-            timeout=settings.ingest_timeout_seconds,
-        )
+        with _introspection_slot():
+            response = httpx.post(
+                f'{settings.ingest_base_url}/api/v1/internal/technical-identities/introspect',
+                json={'token': token},
+                headers={'Authorization': f'Bearer {settings.tools_introspection_token}'},
+                timeout=settings.ingest_timeout_seconds,
+            )
         response.raise_for_status()
         data = response.json()
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError):
         # Infrastructure failure, not "this token is invalid" -- same
         # reasoning as _resolve_personal_scope's identical try/except.
         # Deliberately NOT cached: a transient Weave-Ingest outage must not
@@ -638,18 +772,22 @@ def _resolve_technical_scope(token: str) -> Scope:
         logger.exception('introspection call to Weave-Ingest failed')
         raise ScopeError(_GENERIC_AUTH_ERROR) from None
 
-    if not data.get('active'):
-        _cache_and_return(None)
+    if not isinstance(data, dict) or not data.get('active'):
+        if isinstance(data, dict):
+            _remember_rejected(cache_key)
         raise ScopeError(_GENERIC_AUTH_ERROR)
 
     collections = data.get('allowed_collections')
     if not isinstance(collections, list) or not all(isinstance(slug, str) for slug in collections):
         raise ScopeError(_GENERIC_AUTH_ERROR)
+    identity_id, name = data.get('identity_id'), data.get('name')
+    if not isinstance(identity_id, str) or not identity_id or (name is not None and not isinstance(name, str)):
+        raise ScopeError(_GENERIC_AUTH_ERROR)
 
     scope = Scope(
         kind='technical',
-        user_id=str(data['identity_id']),
-        username=data.get('name') or str(data['identity_id']),
+        user_id=identity_id,
+        username=name or identity_id,
         team=None,
         teams=None,
         allowed_collections=list(collections),
@@ -662,13 +800,15 @@ def _resolve_oauth_scope(token: str) -> Scope:
     """Validate an IdP JWT via Ingest; resolve current grants on every call."""
     if not settings.tools_introspection_token:
         raise ScopeConfigurationError(_SERVICE_MISCONFIGURED_ERROR)
+    cache_key = _check_introspectable(token, _JWT_RE)
     try:
-        response = httpx.post(
-            f'{settings.ingest_base_url}/api/v1/internal/mcp-oauth/introspect',
-            json={'token': token, 'issuer': settings.mcp_oauth_issuer},
-            headers={'Authorization': f'Bearer {settings.tools_introspection_token}'},
-            timeout=settings.ingest_timeout_seconds,
-        )
+        with _introspection_slot():
+            response = httpx.post(
+                f'{settings.ingest_base_url}/api/v1/internal/mcp-oauth/introspect',
+                json={'token': token, 'issuer': settings.mcp_oauth_issuer},
+                headers={'Authorization': f'Bearer {settings.tools_introspection_token}'},
+                timeout=settings.ingest_timeout_seconds,
+            )
         if response.status_code != 200:
             raise ScopeConfigurationError(_SERVICE_MISCONFIGURED_ERROR)
         data = response.json()
@@ -677,6 +817,7 @@ def _resolve_oauth_scope(token: str) -> Scope:
     if isinstance(data, dict) and data.get('error') == 'insufficient_scope':
         raise ScopeInsufficientScopeError(_GENERIC_AUTH_ERROR)
     if not isinstance(data, dict) or data.get('active') is not True:
+        _remember_rejected(cache_key)
         raise ScopeError(_GENERIC_AUTH_ERROR)
     for name in ('user_id', 'username', 'subject'):
         if not isinstance(data.get(name), str) or not data[name]:

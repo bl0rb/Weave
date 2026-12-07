@@ -44,7 +44,7 @@ def _make_document(
     db = _db()
     try:
         document = Document(
-            source_job_id=str(uuid.uuid4()),
+            source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
             content_sha256='a' * 64,
             engine='paddleocr',
             processed_at=updated_at,

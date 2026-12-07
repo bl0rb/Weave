@@ -15,7 +15,7 @@ def test_embedding_roundtrips_through_json_fallback():
     db = TestingSessionLocal()
     try:
         doc = Document(
-            source_job_id=str(uuid.uuid4()),
+            source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
             content_sha256='c' * 64,
             engine='paddleocr',
             frontmatter={},
@@ -56,7 +56,7 @@ def test_embedding_is_nullable():
     db = TestingSessionLocal()
     try:
         doc = Document(
-            source_job_id=str(uuid.uuid4()),
+            source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
             content_sha256='d' * 64,
             engine='paddleocr',
             frontmatter={},

@@ -120,8 +120,8 @@ def list_collections(
 
 
 def has_explicit_collection_access(*, team: str | list[str] | None, user: str | None) -> bool:
-    """Whether at least one knowledge space grants the caller access by
-    name -- a person grant on `user` or a team grant on one of `team`.
+    """Whether at least one knowledge space grants the caller access
+    explicitly -- a person grant on `user` or a team grant on one of `team`.
     Public spaces alone do not count. Raises `RetrievalClientError` like
     `list_collections` when Weave-Retrieval cannot answer."""
     return bool(list_collections(team=team, user=user, explicit=True, include_chat_only=True))

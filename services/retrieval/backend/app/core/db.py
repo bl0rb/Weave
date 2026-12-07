@@ -4,6 +4,12 @@ from sqlalchemy.orm import DeclarativeBase, sessionmaker
 from app.core.config import settings
 
 
+# Server-side cap on any single statement of this read-only service. Far
+# above a healthy search (callers give up after ~10 s), it only ends
+# runaway queries that would otherwise hold a pooled connection.
+STATEMENT_TIMEOUT_MS = 30_000
+
+
 class Base(DeclarativeBase):
     pass
 
@@ -33,6 +39,7 @@ def _engine_kwargs(database_url: str) -> dict:
         max_overflow=settings.db_max_overflow,
         pool_recycle=settings.db_pool_recycle_seconds,
         pool_timeout=settings.db_pool_timeout_seconds,
+        connect_args={'options': f'-c statement_timeout={STATEMENT_TIMEOUT_MS}'},
     )
     return kwargs
 

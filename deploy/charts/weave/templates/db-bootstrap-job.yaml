@@ -1,55 +1,47 @@
 {{/*
 ===========================================================================
-Legt die drei Datenbanken und die Read-only-Rolle an -- in ALLEN DREI
+Legt die drei Datenbanken und die Dienstrollen an -- in ALLEN DREI
 Postgres-Modi.
+
+Rollen -- feste Namen, eine je Dienst, keine davon Superuser:
+  weave_ingest       Eigentuemer der Ingest-Datenbank
+  weave_knowledge    Eigentuemer von weave_knowledge
+  weave_api          Eigentuemer von weave_api
+  weave_retrieval_ro CONNECT auf weave_knowledge, SELECT nur auf den
+                     Vertragstabellen aus contracts/chunk-store.md (ADR-0005)
+  weave_keda_ro      nur mit KEDA (autoscaling.ingestWorker.engine=keda):
+                     CONNECT auf die Ingest-Datenbank, SELECT auf jobs.status
+Die Rolle, mit der dieser Job verbindet (dbBootstrap.superuser bzw. die
+abgeleitete), benutzt sonst niemand. Gleiche Rollen und Listen wie
+deploy/postgres-init/01-create-databases.sh (Compose), Weave-Knowledge-
+Migration 0014 und Weave-Ingest-Migration 0070; scripts/tests/
+test_chart_render.py prueft, dass die Listen uebereinstimmen.
 
 WARUM ES DIESEN JOB GIBT
 
-Weave braucht drei Datenbanken (ADR-0004: eine je Dienst mit eigenem
-Schema) -- weave_ingest, weave_knowledge, weave_api -- und die Rolle
-weave_retrieval_ro, mit der Weave-Retrieval in weave_knowledge NUR liest
-(ADR-0005, contracts/chunk-store.md).
+CNPGs bootstrap.initdb legt genau eine Datenbank an, postInitSQL laeuft nur
+in der postgres-Datenbank, und im Modus external gibt es gar keinen
+Init-Haken. Ein Job, der sich als Rolle mit CREATE DATABASE und CREATE ROLE
+verbindet und danach in jede Datenbank einzeln geht, funktioniert in allen
+drei Modi.
 
-Im Compose-Stack macht das deploy/postgres-init/01-create-databases.sh,
-das das offizielle Image einmalig beim ersten Start gegen ein leeres
-Datenverzeichnis ausfuehrt. Im Cluster gibt es diesen Haken nicht in allen
-Modi, und im wichtigsten Modus reicht er auch nicht:
+BESTEHENDE INSTALLATIONEN (harter Schnitt, keine automatische Migration)
 
-  - CNPGs bootstrap.initdb legt GENAU EINE Datenbank an. Fuer die anderen
-    beiden ist dort kein Platz.
-  - CNPGs postInitSQL laeuft ausschliesslich in der postgres-Datenbank.
-    Die entscheidende Anweisung hier -- ALTER DEFAULT PRIVILEGES -- ist
-    aber datenbank- UND schemagebunden: sie muss IN weave_knowledge
-    laufen, sonst betrifft sie die falsche Datenbank und weave_retrieval_ro
-    sieht spaeter keine einzige Tabelle.
-  - Im Modus external gehoert der Server jemand anderem; einen
-    Init-Container-Haken gibt es dort ueberhaupt nicht.
-
-Ein Job, der sich als Rolle mit CREATE DATABASE und CREATE ROLE verbindet
-und danach eine zweite Verbindung IN weave_knowledge aufmacht, ist deshalb
-der einzige Weg, der in allen drei Modi funktioniert.
-
-WARUM 'FOR ROLE' BEI ALTER DEFAULT PRIVILEGES
-
-ALTER DEFAULT PRIVILEGES ohne FOR ROLE gilt fuer kuenftige Objekte der
-AUSFUEHRENDEN Rolle. Im Compose-Skript ist das dieselbe Rolle, unter der
-spaeter Alembic die Tabellen anlegt, deshalb steht dort kein FOR ROLE.
-Hier ist es das nicht: dieser Job verbindet sich im Modus cnpg als
-postgres, Alembic laeuft als der Anwendungs-Owner. Ohne FOR ROLE wuerde
-die Voreinstellung fuer Tabellen gelten, die postgres anlegt -- also fuer
-keine einzige -- und der Fehler faellt erst auf, wenn eine Suche nichts
-findet, nicht beim Anlegen. Deshalb FOR ROLE <owner>.
+Vor den festen Dienstrollen gehoerten alle Tabellen der einen Rolle aus
+config.postgres.POSTGRES_USER, und weave_retrieval_ro las ueber ein
+Default-Privileg jede Tabelle von weave_knowledge. Findet der Job in einer
+der Datenbanken ein Objekt, das nicht dem neuen Eigentuemer gehoert, bricht
+er ab und aendert an den Tabellen nichts. Der Betrieb setzt fuer GENAU EIN
+Upgrade dbBootstrap.adoptExistingObjects=true (deploy/README.md,
+"Datenbankrollen"); dann uebertraegt der Job Tabellen, Sequenzen, Typen und
+Funktionen an die Dienstrolle. Danach wieder false.
 
 IDEMPOTENZ
 
-Der Job laeuft als post-install- UND post-upgrade-Hook, also mehrfach.
-CREATE DATABASE und CREATE ROLE nur, wenn es sie nicht schon gibt; das
-Passwort der Read-only-Rolle wird bei jedem Lauf neu gesetzt, damit eine
-Rotation des Secrets ankommt. Zusaetzlich zu ALTER DEFAULT PRIVILEGES
-(kuenftige Tabellen) ein GRANT SELECT ON ALL TABLES (bereits vorhandene) --
-das braucht der Compose-Pfad nicht, weil dort beim Init noch nichts
-existiert, dieser Job dagegen laeuft nach jedem Upgrade und damit nach
-Migrationen, die neue Tabellen mitgebracht haben.
+post-install- und post-upgrade-Hook, laeuft also mehrfach. CREATE nur, wenn
+es das Objekt noch nicht gibt; Passwoerter und Rollenattribute werden bei
+jedem Lauf neu gesetzt, damit eine Rotation ankommt und keine Rolle ein
+Recht behaelt, das sie nicht haben darf.
 ===========================================================================
 */}}
 {{- if .Values.dbBootstrap.enabled }}
@@ -88,6 +80,8 @@ spec:
     spec:
       restartPolicy: Never
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -122,9 +116,8 @@ spec:
             - name: PGPORT
               value: {{ include "weave.postgresPort" . | quote }}
             # Die Rolle, mit der dieser Job arbeitet: sie braucht CREATE
-            # DATABASE und CREATE ROLE. Im Modus cnpg ist das postgres (der
-            # von bootstrap.initdb angelegte Owner darf beides nicht), sonst
-            # die Rolle aus weave.yaml.
+            # DATABASE und CREATE ROLE. Im Modus cnpg ist das postgres, sonst
+            # die Rolle aus config.postgres.POSTGRES_USER.
             - name: PGUSER
               value: {{ include "weave.dbBootstrapUser" . | quote }}
             - name: PGPASSWORD
@@ -132,26 +125,38 @@ spec:
                 secretKeyRef:
                   name: {{ include "weave.dbBootstrapSecretName" . | quote }}
                   key: {{ include "weave.dbBootstrapSecretKey" . | quote }}
-            # Die Wartungsdatenbank, mit der sich der Job zuerst verbindet.
-            # Sie existiert in jedem Postgres-Cluster.
             - name: PGDATABASE
               value: postgres
-            # Der Eigentuemer der drei Datenbanken und die Rolle, unter der
-            # spaeter Alembic seine Tabellen anlegt -- entscheidend fuer das
-            # FOR ROLE weiter unten.
-            - name: OWNER
-              value: {{ include "weave.postgresUser" . | quote }}
+            {{- if eq .Values.postgresql.mode "external" }}
+            # Fremder Server: verschluesselt, wie die Dienste.
+            - name: PGSSLMODE
+              value: {{ include "weave.postgresSslMode" . | quote }}
+            {{- if include "weave.postgresCaEnabled" . }}
+            - name: PGSSLROOTCERT
+              value: {{ include "weave.postgresCaFile" . | quote }}
+            {{- else if eq (include "weave.postgresSslMode" .) "verify-full" }}
+            - name: PGSSLROOTCERT
+              value: system
+            {{- end }}
+            {{- end }}
             - name: DB_INGEST
               value: {{ include "weave.postgresIngestDatabase" . | quote }}
             - name: DB_KNOWLEDGE
               value: {{ .Values.postgresql.databases.knowledge | quote }}
             - name: DB_API
               value: {{ .Values.postgresql.databases.api | quote }}
-            - name: RO_USER
-              value: {{ include "weave.retrievalDbUser" . | quote }}
-            # Aus dem Plattform-Secret, nicht aus dem Superuser-Secret: es
-            # ist dasselbe Passwort, das Weave-Retrieval spaeter benutzt.
-            {{- include "weave.secretEnv" (dict "ctx" $ "service" "postgres" "only" (list "RETRIEVAL_DB_PASSWORD")) | nindent 12 }}
+            - name: ADOPT_EXISTING
+              value: {{ ternary "true" "false" (eq ($j.adoptExistingObjects | toString) "true") | quote }}
+            # Die Passwoerter der Dienstrollen aus dem Plattform-Secret --
+            # dieselben, mit denen die Dienste spaeter verbinden.
+            {{- include "weave.secretEnv" (dict "ctx" $ "service" "postgres" "only" (list "INGEST_DB_PASSWORD" "KNOWLEDGE_DB_PASSWORD" "API_DB_PASSWORD" "RETRIEVAL_DB_PASSWORD")) | nindent 12 }}
+            {{- if eq (include "weave.kedaEnabled" .) "true" }}
+            - name: KEDA_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "weave.secretName" . | quote }}
+                  key: KEDA_DB_PASSWORD
+            {{- end }}
             - name: WAIT_RETRIES
               value: {{ $j.wait.retries | quote }}
             - name: WAIT_INTERVAL
@@ -165,16 +170,13 @@ spec:
             - -ec
             - |
               # --- Wartestrecke -------------------------------------------
-              # pg_isready allein reicht nicht: es meldet einen lauschenden
-              # Server auch dann, wenn die Anmeldung noch nicht geht (ein
-              # frisch angelegtes CNPG-Cluster faehrt erst initdb). Deshalb
-              # wird auf eine echte Abfrage gewartet.
+              # Auf eine echte Abfrage warten, nicht nur auf pg_isready: ein
+              # frisch angelegtes CNPG-Cluster lauscht, bevor die Anmeldung geht.
               i=0
               until psql -qtAX -c 'SELECT 1' >/dev/null 2>&1; do
                 i=$((i + 1))
                 if [ "$i" -ge "$WAIT_RETRIES" ]; then
                   echo "Postgres unter ${PGHOST}:${PGPORT} als ${PGUSER} nach ${WAIT_RETRIES} Versuchen nicht erreichbar." >&2
-                  echo "Letzter Versuch im Klartext:" >&2
                   psql -qtAX -c 'SELECT 1' || true
                   exit 1
                 fi
@@ -183,57 +185,135 @@ spec:
               done
               echo "Postgres erreichbar."
 
-              if [ -z "${RETRIEVAL_DB_PASSWORD:-}" ]; then
-                echo "RETRIEVAL_DB_PASSWORD ist leer. Die Rolle ${RO_USER} bekaeme ein leeres Passwort und Weave-Retrieval kaeme nicht herein." >&2
-                echo "Der Schluessel RETRIEVAL_DB_PASSWORD fehlt im Secret, aus dem dieses Release liest." >&2
-                exit 1
+              for var in INGEST_DB_PASSWORD KNOWLEDGE_DB_PASSWORD API_DB_PASSWORD RETRIEVAL_DB_PASSWORD; do
+                eval "value=\${$var:-}"
+                if [ -z "$value" ]; then
+                  echo "$var ist leer -- keine Rolle ohne Passwort. Der Schluessel fehlt im Secret, aus dem dieses Release liest." >&2
+                  exit 1
+                fi
+              done
+              KEDA_ROLE=""
+              if [ -n "${KEDA_DB_PASSWORD+x}" ]; then
+                if [ -z "$KEDA_DB_PASSWORD" ]; then
+                  echo "KEDA_DB_PASSWORD ist leer -- keine Rolle ohne Passwort." >&2
+                  exit 1
+                fi
+                KEDA_ROLE=weave_keda_ro
               fi
 
-              # --- Die drei Datenbanken -----------------------------------
-              # CREATE DATABASE laeuft nicht in einer Transaktion und nimmt
-              # keine Parameter, also der \gexec-Weg: die Abfrage baut die
-              # Anweisung als Text und liefert KEINE Zeile, wenn die
-              # Datenbank schon existiert -- damit ist der Lauf idempotent.
-              # %I quotiert Bezeichner korrekt.
-              for db in "$DB_INGEST" "$DB_KNOWLEDGE" "$DB_API"; do
-                psql -v ON_ERROR_STOP=1 -qtAX -v db="$db" -v owner="$OWNER" <<'SQL'
-              SELECT format('CREATE DATABASE %I OWNER %I', :'db', :'owner')
-              WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = :'db')\gexec
-              SQL
-                echo "Datenbank ${db}: vorhanden."
-              done
-
-              # --- Die Read-only-Rolle ------------------------------------
-              # %L erzeugt ein korrekt maskiertes Literal, das Passwort geht
-              # als psql-Variable herein und nicht per Textersetzung in die
-              # SQL -- anders als im Compose-Init-Skript, das ein
-              # Anfuehrungszeichen im Passwort nicht ueberlebt.
-              # ALTER ROLE laeuft bei JEDEM Lauf, damit eine Rotation des
-              # Secrets bei der Rolle ankommt.
+              # --- Rollen und Datenbanken (Wartungsverbindung) --------------
+              # Passwoerter gehen als psql-Variablen hinein; %L/%I maskieren.
               psql -v ON_ERROR_STOP=1 -qtAX \
-                   -v ro_user="$RO_USER" -v ro_password="$RETRIEVAL_DB_PASSWORD" <<'SQL'
-              SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'ro_user', :'ro_password')
-              WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = :'ro_user')\gexec
-              SELECT format('ALTER ROLE %I WITH LOGIN PASSWORD %L', :'ro_user', :'ro_password')\gexec
+                   -v ingest_pw="$INGEST_DB_PASSWORD" -v knowledge_pw="$KNOWLEDGE_DB_PASSWORD" \
+                   -v api_pw="$API_DB_PASSWORD" -v ro_pw="$RETRIEVAL_DB_PASSWORD" \
+                   -v keda_role="$KEDA_ROLE" -v keda_pw="${KEDA_DB_PASSWORD:-}" \
+                   -v ingest_db="$DB_INGEST" -v knowledge_db="$DB_KNOWLEDGE" -v api_db="$DB_API" <<'SQL'
+              CREATE TEMP TABLE wanted(r text, pw text);
+              INSERT INTO wanted VALUES ('weave_ingest', :'ingest_pw'), ('weave_knowledge', :'knowledge_pw'),
+                                        ('weave_api', :'api_pw'), ('weave_retrieval_ro', :'ro_pw');
+              INSERT INTO wanted SELECT :'keda_role', :'keda_pw' WHERE :'keda_role' <> '';
+              SELECT format('CREATE ROLE %I', r) FROM wanted WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = r)\gexec
+              SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', r, pw) FROM wanted\gexec
+              SELECT format('CREATE DATABASE %I OWNER %I', d, o)
+              FROM (VALUES (:'ingest_db', 'weave_ingest'), (:'knowledge_db', 'weave_knowledge'), (:'api_db', 'weave_api')) AS t(d, o)
+              WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = d)\gexec
+              SELECT format('ALTER DATABASE %I OWNER TO %I', d, o)
+              FROM (VALUES (:'ingest_db', 'weave_ingest'), (:'knowledge_db', 'weave_knowledge'), (:'api_db', 'weave_api')) AS t(d, o)\gexec
+              SELECT format('REVOKE CONNECT, TEMPORARY ON DATABASE %I FROM PUBLIC', d)
+              FROM unnest(ARRAY[:'ingest_db', :'knowledge_db', :'api_db']) AS d\gexec
+              SELECT format('GRANT CONNECT ON DATABASE %I TO weave_retrieval_ro', :'knowledge_db')\gexec
+              SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'ingest_db', :'keda_role') WHERE :'keda_role' <> ''\gexec
               SQL
-              echo "Rolle ${RO_USER}: vorhanden."
+              echo "Rollen und Datenbanken: vorhanden."
 
-              # --- Die Rechte, und zwar IN weave_knowledge ----------------
-              # Der eigentliche Grund fuer diesen Job. Diese Anweisungen
-              # wirken nur in der Datenbank, in der sie laufen -- deshalb
-              # eine zweite Verbindung mit --dbname.
-              psql -v ON_ERROR_STOP=1 -qtAX --dbname "$DB_KNOWLEDGE" \
-                   -v ro_user="$RO_USER" -v owner="$OWNER" -v db="$DB_KNOWLEDGE" <<'SQL'
-              SELECT format('GRANT CONNECT ON DATABASE %I TO %I', :'db', :'ro_user')\gexec
-              SELECT format('GRANT USAGE ON SCHEMA public TO %I', :'ro_user')\gexec
-              -- FOR ROLE :owner, nicht die ausfuehrende Rolle: Alembic legt
-              -- die Tabellen als :owner an, und nur fuer dessen kuenftige
-              -- Tabellen soll das SELECT-Recht automatisch gelten.
-              SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public GRANT SELECT ON TABLES TO %I', :'owner', :'ro_user')\gexec
-              -- Fuer alles, was beim Wiederholungslauf schon da ist: ALTER
-              -- DEFAULT PRIVILEGES wirkt ausschliesslich in die Zukunft.
-              SELECT format('GRANT SELECT ON ALL TABLES IN SCHEMA public TO %I', :'ro_user')\gexec
+              # --- Objekte, die nicht dem Dienst gehoeren -------------------
+              # Erweiterungsobjekte (pgvector) bleiben, wo sie sind; Sequenzen
+              # einer Spalte folgen ihrer Tabelle.
+              adopt() {
+                db="$1"; owner="$2"
+                foreign=$(psql -v ON_ERROR_STOP=1 -qtAX --dbname "$db" -v owner="$owner" <<'SQL'
+              SELECT count(*) FROM (
+                SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+                  AND pg_get_userbyid(c.relowner) <> :'owner'
+                  AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')
+                UNION ALL
+                SELECT p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                WHERE n.nspname = 'public' AND pg_get_userbyid(p.proowner) <> :'owner'
+                  AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')
+              ) AS x;
               SQL
-              echo "Rechte fuer ${RO_USER} in ${DB_KNOWLEDGE}: gesetzt."
+                )
+                if [ "$foreign" = "0" ]; then
+                  return 0
+                fi
+                if [ "$ADOPT_EXISTING" != "true" ]; then
+                  echo "In ${db} gehoeren ${foreign} Objekte nicht ${owner}: eine Installation von vor den festen Dienstrollen." >&2
+                  echo "Nichts wurde an den Tabellen geaendert. Einmalig mit --set dbBootstrap.adoptExistingObjects=true upgraden (deploy/README.md, Datenbankrollen)." >&2
+                  exit 1
+                fi
+                psql -v ON_ERROR_STOP=1 -qtAX --dbname "$db" -v owner="$owner" <<'SQL'
+              SELECT format('ALTER %s %I.%I OWNER TO %I',
+                            CASE c.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+                                           WHEN 'S' THEN 'SEQUENCE' WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END,
+                            n.nspname, c.relname, :'owner')
+              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+                AND pg_get_userbyid(c.relowner) <> :'owner'
+                AND NOT (c.relkind = 'S' AND EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid AND d.deptype IN ('a', 'i')))
+                AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = c.oid AND d.deptype = 'e')\gexec
+              SELECT format('ALTER TYPE %I.%I OWNER TO %I', n.nspname, t.typname, :'owner')
+              FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+              WHERE n.nspname = 'public' AND t.typtype IN ('e', 'd', 'r', 'm')
+                AND pg_get_userbyid(t.typowner) <> :'owner'
+                AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = t.oid AND d.deptype = 'e')\gexec
+              SELECT format('ALTER ROUTINE %s OWNER TO %I', p.oid::regprocedure, :'owner')
+              FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE n.nspname = 'public' AND p.prokind IN ('f', 'p')
+                AND pg_get_userbyid(p.proowner) <> :'owner'
+                AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')\gexec
+              SQL
+                echo "${db}: ${foreign} Objekte an ${owner} uebertragen."
+              }
+              adopt "$DB_INGEST" weave_ingest
+              adopt "$DB_API" weave_api
+
+              # --- weave_knowledge ------------------------------------------
+              # pgvector braucht zum Anlegen einen Superuser; Weave-Knowledges
+              # eigenes CREATE EXTENSION IF NOT EXISTS findet sie dann vor.
+              psql -v ON_ERROR_STOP=1 -qtAX --dbname "$DB_KNOWLEDGE" -c 'CREATE EXTENSION IF NOT EXISTS vector'
+              adopt "$DB_KNOWLEDGE" weave_knowledge
+              # Das alte "jede kuenftige Tabelle"-Default-Privileg faellt weg,
+              # egal fuer welche Rolle es gesetzt war; SELECT nur auf den
+              # Vertragstabellen, die es schon gibt (eine frische Installation
+              # bekommt sie von Weave-Knowledge-Migration 0014).
+              psql -v ON_ERROR_STOP=1 -qtAX --dbname "$DB_KNOWLEDGE" <<'SQL'
+              SELECT format('ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public REVOKE ALL ON TABLES FROM weave_retrieval_ro', pg_get_userbyid(d.defaclrole))
+              FROM pg_default_acl d
+              WHERE d.defaclnamespace = 'public'::regnamespace AND d.defaclobjtype = 'r'
+                AND EXISTS (SELECT FROM aclexplode(d.defaclacl) a WHERE a.grantee = 'weave_retrieval_ro'::regrole)\gexec
+              REVOKE ALL ON ALL TABLES IN SCHEMA public FROM weave_retrieval_ro;
+              REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM weave_retrieval_ro;
+              GRANT USAGE ON SCHEMA public TO weave_retrieval_ro;
+              SELECT format('GRANT SELECT ON public.%I TO weave_retrieval_ro', t)
+              FROM unnest(ARRAY['collections', 'documents', 'chunks', 'knowledge_memory', 'knowledge_cards']) AS t
+              WHERE to_regclass(format('public.%I', t)) IS NOT NULL\gexec
+              SQL
+
+              # --- KEDA: nur jobs.status ----------------------------------
+              if [ -n "$KEDA_ROLE" ]; then
+                psql -v ON_ERROR_STOP=1 -qtAX --dbname "$DB_INGEST" <<'SQL'
+              GRANT USAGE ON SCHEMA public TO weave_keda_ro;
+              SELECT 'GRANT SELECT (status) ON public.jobs TO weave_keda_ro' WHERE to_regclass('public.jobs') IS NOT NULL\gexec
+              SQL
+              fi
               echo "db-bootstrap fertig."
+          {{- with include "weave.postgresCaVolumeMount" $ }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "weave.postgresCaVolume" $ }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 {{- end }}

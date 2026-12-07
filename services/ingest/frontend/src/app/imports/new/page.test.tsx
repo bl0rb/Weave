@@ -88,6 +88,20 @@ it('edits an import configuration in place and can sync it right away', async ()
   expect(api.mock.calls.some(([path]) => path === '/api/v1/import/runs')).toBe(false);
 });
 
+// ?from= and ?sync= are single path segments; a crafted link with
+// '../' or an encoded '/' must not reach another path of the API.
+it('encodes ?from= and ?sync= as one path segment each', async () => {
+  navigation.query = 'from=../../admin/users&sync=..%2Fsecret%3Fx%23y';
+  const api = vi.mocked(apiJson);
+  api.mockImplementation(async () => ({ items: [], profiles: [] }));
+  render(<NewImportPage />);
+  await waitFor(() => expect(api.mock.calls.some(([path]) => path.startsWith('/api/v1/import/syncs/'))).toBe(true));
+  const paths = api.mock.calls.map(([path]) => path);
+  expect(paths).toContain('/api/v1/import/runs/..%2F..%2Fadmin%2Fusers');
+  expect(paths).toContain('/api/v1/import/syncs/..%2Fsecret%3Fx%23y');
+  expect(paths.some(path => path.includes('../') || path.includes('/admin/users') || path.includes('?x'))).toBe(false);
+});
+
 it('requires a target knowledge space for a new import', async () => {
   navigation.query = 'source=source-1';
   const api = vi.mocked(apiJson);

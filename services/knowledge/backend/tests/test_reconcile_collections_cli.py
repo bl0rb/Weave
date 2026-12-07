@@ -36,7 +36,7 @@ def _make_document(*, collection_slug=None, status=DocumentStatus.INDEXED) -> tu
     db = TestingSessionLocal()
     try:
         document = Document(
-            source_job_id=str(uuid.uuid4()), content_sha256='e' * 64, engine='paddleocr',
+            source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()), content_sha256='e' * 64, engine='paddleocr',
             frontmatter={'title': 'Altbestand', 'team': 'support'}, tags=[], team='support',
             collection_slug=collection_slug, processed_at=datetime.now(timezone.utc), status=status,
         )

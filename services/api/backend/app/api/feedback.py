@@ -20,11 +20,12 @@ fails because of it.
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.auth import authenticated_by_session
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageFeedback, MessageRole, User
@@ -38,9 +39,13 @@ router = APIRouter(prefix='/v1', tags=['feedback'])
 _MAX_MESSAGE_ID = 2**31 - 1
 
 
-def _own_assistant_message(db: Session, message_id: str, user: User) -> tuple[Message, Conversation]:
+def _own_assistant_message(
+    db: Session, message_id: str, user: User, *, chat_channel: bool
+) -> tuple[Message, Conversation]:
     """The assistant message `message_id` in one of `user`'s own
-    conversations, with that conversation -- else 404 (see module docstring)."""
+    conversations, with that conversation -- else 404 (see module docstring).
+    With an API token (`chat_channel=False`) a Weave chat thread does not
+    exist."""
     not_found = HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Message not found')
     try:
         parsed_id = int(message_id)
@@ -56,7 +61,7 @@ def _own_assistant_message(db: Session, message_id: str, user: User) -> tuple[Me
     if row is None:
         raise not_found
     message, conversation = row
-    if message.role != MessageRole.ASSISTANT:
+    if message.role != MessageRole.ASSISTANT or (conversation.chat_channel and not chat_channel):
         raise not_found
     return message, conversation
 
@@ -82,11 +87,14 @@ def _upsert(db: Session, message: Message, user: User, body: FeedbackRequest) ->
 def put_feedback(
     message_id: str,
     body: FeedbackRequest,
+    request: Request,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> FeedbackResponse:
-    message, conversation = _own_assistant_message(db, message_id, user)
+    message, conversation = _own_assistant_message(
+        db, message_id, user, chat_channel=authenticated_by_session(request)
+    )
     try:
         feedback = _upsert(db, message, user, body)
     except IntegrityError:
@@ -111,11 +119,14 @@ def put_feedback(
 @router.delete('/messages/{message_id}/feedback', status_code=status.HTTP_204_NO_CONTENT)
 def delete_feedback(
     message_id: str,
+    request: Request,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> None:
-    message, conversation = _own_assistant_message(db, message_id, user)
+    message, conversation = _own_assistant_message(
+        db, message_id, user, chat_channel=authenticated_by_session(request)
+    )
     feedback = _own_feedback(db, message, user)
     if feedback is None:
         return

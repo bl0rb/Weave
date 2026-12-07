@@ -1,4 +1,4 @@
-# `document.released` v1
+# `document.released` v2
 
 Weave-Ingest sendet dieses signierte Event, wenn für einen Job ein
 unveränderlicher, freigegebener Markdown-Snapshot bereitsteht. Knowledge darf
@@ -10,6 +10,11 @@ Das JSON entspricht `document.processed` einschließlich `event`, `job_id`,
 `document_version`, `previous_job_id`, `content_sha256`, `original_filename`,
 `frontmatter`, `quality`, `engine` und `processed_at` und enthält zusätzlich:
 
+- `lineage_id` (Pflicht seit v2): UUID der Dokument-Linie, die Job-ID
+  ihrer ersten Version. Ingest vergibt sie beim Anlegen einer Version einmalig
+  und ändert sie nie; `(lineage_id, document_version)` ist in Ingest eindeutig.
+  `job_id`, `previous_job_id` und `lineage_id` sind UUIDs; Knowledge speichert
+  sie kanonisch klein geschrieben.
 - `release_id`: UUID der Freigabe.
 - `markdown_sha256`: kleingeschriebener hexadezimaler SHA-256 des UTF-8-Inhalts
   des freigegebenen Snapshots.
@@ -41,18 +46,60 @@ folgt keinen Redirects und verwendet dieselbe Timeout-, Retry- und
 Fehlerklassifizierung wie der bisherige Markdown-Abruf. Vor dem Chunking muss
 der UTF-8-SHA-256 dem top-level `markdown_sha256` entsprechen.
 
+## Gültige Version
+
+Je Linie und Wissensbereich ist höchstens eine Version durchsuchbar
+(`status = INDEXED`, erzwungen durch `uq_documents_live_lineage`). Es gilt die
+höchste indizierte `document_version`:
+
+- Ingest gibt nur die neueste Version einer Linie frei (`409` sonst) und stellt
+  eine Freigabe nie mehr zu, sobald eine neuere Version der Linie freigegeben
+  ist (Retry, Neu indizieren, Index-Neuaufbau und Zustellung selbst).
+- Knowledge indiziert je Linie seriell. Wird eine Version indiziert, werden alle
+  älteren Versionen derselben Linie im selben Wissensbereich in derselben
+  Transaktion `SUPERSEDED` (Chunks gelöscht) -- auch über nie zugestellte
+  Zwischenversionen hinweg. Trifft eine ältere Version ein, während eine neuere
+  bereits indiziert ist, wird sie ohne Abruf `SUPERSEDED`. Eine `SUPERSEDED`
+  Version wird nie wieder indiziert; eine fehlgeschlagene oder gesperrte neuere
+  Version lässt die ältere durchsuchbar.
+- Widerspricht ein Event dem gespeicherten Stand -- ein bekannter Job mit
+  anderer `lineage_id`, ein Vorgänger im selben Wissensbereich mit anderer
+  `lineage_id`, oder dieselbe Version derselben Linie unter anderer `job_id` --,
+  antwortet Knowledge `409` und ändert nichts. Eine Freigabe für eine
+  `SUPERSEDED` Version ebenfalls `409`.
+- `team`, `department`, `tags` übernimmt Knowledge beim Indizieren aus dem
+  hash-geprüften Snapshot. `team` ist die Weave-Ingest-Team-ID (`teams.id`)
+  des primären Teams des Besitzers, kein Teamname. Nennt der Snapshot einen anderen Wissensbereich als
+  das Event, wird das Dokument `FAILED` statt verschoben.
+
 ## Signatur und Idempotenz
 
-Der Request-Body wird vor jeder Event-Verarbeitung mit
-`X-Weave-Ingest-Signature: sha256=<HMAC-SHA256>` und dem konfigurierten
-Webhook-Secret geprüft. Fehlt das Secret, bleibt die Prüfung fail closed.
+Gilt für jedes Event an `POST /api/v1/events/ingest` (`document.released`,
+`document.withdrawn`, `collection.updated`, `document.processed`). Ingest sendet:
+
+```
+X-Weave-Ingest-Event: <event>
+X-Weave-Ingest-Timestamp: <Unix-Sekunden>
+X-Weave-Ingest-Event-Id: <32 Hex-Zeichen, je Zustellversuch neu>
+X-Weave-Ingest-Signature: v2=<HMAC-SHA256-Hex>
+```
+
+Signiert wird `weave.ingest-event.v2\n<Timestamp>\n<Event-Id>\n<roher Body>`
+mit `PORTAL_KNOWLEDGE_WEBHOOK_SECRET` (Ingest) = `WEAVE_INGEST_WEBHOOK_SECRET`
+(Knowledge). Knowledge prüft in konstanter Zeit, verwirft Zeitstempel außerhalb
+von ±60 Sekunden (`401`) und reserviert die Event-Id atomar für 300 Sekunden in
+Redis (`SET NX EX`, alle API-Replikate teilen sie): eine zweite Zustellung
+derselben signierten Anfrage ist ein Replay (`409`). Fehlt das Secret oder ist
+Redis nicht erreichbar, bleibt die Prüfung fail closed (`503`). Die
+v1-Signatur `sha256=<HMAC über den Body>` wird nicht mehr angenommen (harter
+Schnitt, kein Parallelbetrieb).
 
 Der Deduplication-Key ist `release:<release_id>`. Eine erneute Zustellung darf
 weder neu indexieren noch bestehende Daten überschreiben und wird mit
 `200 {"status":"duplicate"}` beantwortet -- sofern `reindex` nicht `true` ist:
 in dem Fall überschreibt die Zustellung den bereits indizierten Stand
 (gleicher `release_id`/`markdown_sha256`) atomar, statt sie als Duplikat zu
-verwerfen. In v1 darf ein `job_id` nur eine Freigabe haben; eine andere
+verwerfen. Ein `job_id` darf nur eine Freigabe haben; eine andere
 Freigabe für denselben Job wird konservativ mit HTTP 409 abgewiesen, auch bei
 gleichzeitiger Zustellung.
 
@@ -67,3 +114,10 @@ Ein signiertes `document.processed` wird mit
 `200 {"status":"awaiting_release"}` quittiert. Dabei werden kein
 `IngestEvent`, kein `Document` und kein Index-Task erzeugt. Unfreigegebenes
 Material wird dadurch nicht veröffentlicht.
+
+## Änderungsprotokoll
+
+- v2 (2026-12-07): Pflichtfeld `lineage_id`, gültige Version je
+  Linie, Signatur v2 mit Kontext, Zeitstempel und Event-Id samt
+  Replay-Schutz. Breaking: Knowledge vor Ingest ausrollen; v1-Events werden
+  abgewiesen (`docs/betrieb.md` Abschnitt 6.3).

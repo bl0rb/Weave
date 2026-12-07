@@ -56,6 +56,9 @@ class RerankerModel:
         self._input_names: set[str] = set()
         self._ready = threading.Event()
         self.load_seconds: float | None = None
+        # Set by app/main.py's loader thread when load() raised; GET /health
+        # then reports status "error" (the model will never become warm).
+        self.load_error: str | None = None
 
     @property
     def warm(self) -> bool:
@@ -80,14 +83,19 @@ class RerankerModel:
         from tokenizers import Tokenizer
 
         start = time.monotonic()
+        revision = settings.resolved_model_revision()
         logger.info(
-            'loading reranker model %r (%s, cache_dir=%r, threads=%d)',
-            settings.reranker_model, settings.reranker_onnx_file, settings.reranker_cache_dir, settings.reranker_threads,
+            'loading reranker model %r (%s, revision=%r, cache_dir=%r, threads=%d)',
+            settings.reranker_model, settings.reranker_onnx_file, revision or 'main', settings.reranker_cache_dir,
+            settings.reranker_threads,
         )
         cache_dir = settings.reranker_cache_dir or None
-        tokenizer_path = hf_hub_download(repo_id=settings.reranker_model, filename='tokenizer.json', cache_dir=cache_dir)
+        tokenizer_path = hf_hub_download(
+            repo_id=settings.reranker_model, filename='tokenizer.json', revision=revision, cache_dir=cache_dir
+        )
         model_path = hf_hub_download(
-            repo_id=settings.reranker_model, filename=settings.reranker_onnx_file, cache_dir=cache_dir
+            repo_id=settings.reranker_model, filename=settings.reranker_onnx_file, revision=revision,
+            cache_dir=cache_dir,
         )
 
         tokenizer = Tokenizer.from_file(tokenizer_path)

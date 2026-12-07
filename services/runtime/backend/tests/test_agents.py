@@ -197,6 +197,24 @@ def test_timeout_stops_the_loop_and_returns_partial():
     assert result.searches_used == 0
 
 
+def test_no_closing_llm_call_once_the_deadline_passed_or_cancelled():
+    # Past the caller's deadline (or cancelled) the loop must
+    # return what it gathered without the closing summary LLM call.
+    import threading
+    import time
+
+    scripted = [LLMToolResult(content=None, tool_calls=[_tool_call()], model='fake-chat')]
+    for kwargs in ({'deadline': time.monotonic() - 1}, {'cancel': threading.Event()}):
+        if 'cancel' in kwargs:
+            kwargs['cancel'].set()
+        fake_llm = FakeLLM(tool_responses=list(scripted))
+        with patch.object(fake_llm, 'chat_with_tools', wraps=fake_llm.chat_with_tools) as llm_calls:
+            result = agents.run_subagent(_BOT, _subagent(), 'q', ['it-docs'], fake_llm, model='fake-chat', **kwargs)
+        assert llm_calls.call_count == 0
+        assert result.status == 'failed'
+        assert result.facts == []
+
+
 # --- invalid tool arguments: corrected by the model within retries -----------
 
 def test_invalid_tool_arguments_produce_a_tool_error_the_model_can_recover_from():
@@ -402,6 +420,31 @@ def test_memory_lookup_is_not_offered_without_memory_or_with_filters():
             result = agents.run_subagent(_BOT, subagent, 'q', ['it-docs'], fake_llm, model='fake-chat', **kwargs)
         mock_memory.assert_not_called()
         assert result.memory_lookups == 0 and result.status == 'complete'
+
+
+def test_subagent_tool_allow_list_limits_offered_and_executed_tools():
+    # `SubagentConfig.tools` is enforced -- a tool missing from it
+    # is neither offered nor executed, even when the model calls it anyway.
+    for allowed, expected_offer in ((['search_knowledge'], ['search_knowledge']), ([], [])):
+        fake_llm = FakeLLM(tool_responses=_lookup_then_search_then_answer())
+        offers = []
+        original = fake_llm.chat_with_tools
+
+        def recording(messages, tools, _original=original, _offers=offers, **kwargs):
+            _offers.append([tool['function']['name'] for tool in tools])
+            return _original(messages, tools=tools, **kwargs)
+
+        fake_llm.chat_with_tools = recording
+        with patch('app.services.retrieval_client.memory') as mock_memory, \
+                patch('app.services.retrieval_client.search', return_value=[_chunk()]) as mock_search:
+            result = agents.run_subagent(
+                _BOT, _subagent(tools=allowed), 'q', ['it-docs'], fake_llm, model='fake-chat', memory=True,
+            )
+        assert offers[0] == expected_offer
+        mock_memory.assert_not_called()
+        assert result.memory_lookups == 0
+        assert mock_search.called is ('search_knowledge' in allowed)
+        assert result.searches_used == (1 if allowed else 0)
 
 
 def test_memory_lookup_with_an_empty_or_foreign_scope_never_reaches_retrieval():

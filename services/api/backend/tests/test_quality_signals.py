@@ -255,7 +255,7 @@ def test_ingest_down_never_fails_the_chat_turn(db_session, monkeypatch, ingest):
 
 def test_feedback_is_flushed_to_ingest_after_the_response(db_session, ingest):
     user, token = make_user_with_token(db_session, username='qs-feedback-flush')
-    conversation = Conversation(user_id=user.id, bot_id='hr-bot')
+    conversation = Conversation(user_id=user.id, bot_id='hr-bot', chat_channel=False)
     db_session.add(conversation)
     db_session.flush()
     db_session.add(Message(conversation_id=conversation.id, role=MessageRole.USER, content='Frage'))
@@ -582,3 +582,27 @@ def test_deleting_all_conversations_retracts_their_signals(db_session, monkeypat
     rows = _outbox(db_session)
     assert len(rows) == 2
     assert all(row.payload['retracted'] is True and row.payload['question'] is None for row in rows)
+
+
+def test_deleting_a_conversation_retracts_signals_whose_outbox_row_expired(db_session, monkeypatch):
+    """The outbox row of a forwarded signal is deleted after
+    FORWARDED_RETENTION -- deleting the conversation later must still queue a
+    text-free retraction under the same key, or Weave-Ingest keeps the question."""
+    user, token = make_user_with_token(db_session, username='qs-delete-expired', team='Personal')
+    db_session.commit()
+    _stub_runtime_chat(monkeypatch, NO_CONTEXT_TRACE)
+    response = client.post('/v1/chat', json={'bot_id': 'general-assistant', 'message': 'Alte Frage?'}, headers=auth_headers(token))
+    assert response.status_code == 200
+    (row,) = _outbox(db_session)
+    key = row.signal_key
+    db_session.delete(row)
+    db_session.commit()
+
+    assert client.delete(f"/v1/conversations/{response.json()['conversation_id']}", headers=auth_headers(token)).status_code == 204
+
+    (row,) = _outbox(db_session)
+    assert row.signal_key == key
+    assert row.payload['retracted'] is True
+    assert row.payload['kind'] == 'unanswered'
+    assert 'question' not in row.payload
+    assert row.forwarded_at is None

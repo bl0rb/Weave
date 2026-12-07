@@ -1,14 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { DELETE, PUT } from '@/app/api/messages/[id]/feedback/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
+import { JSON_BODY_MAX_BYTES } from '@/lib/json-body';
 
 const TOKEN = 'wt_super_secret_personal_token';
 type FetchMock = ReturnType<typeof vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>>;
 
 function feedbackRequest(method: 'PUT' | 'DELETE', body?: unknown, { withCookie = true } = {}): NextRequest {
   const headers: Record<string, string> = {};
-  if (withCookie) headers.cookie = `${SESSION_COOKIE_NAME}=${TOKEN}`;
+  if (withCookie) headers.cookie = `${sessionCookieName()}=${TOKEN}`;
   if (method === 'PUT') headers['content-type'] = 'application/json';
   return new NextRequest('http://localhost/api/messages/42/feedback', {
     method,
@@ -90,6 +91,13 @@ describe('PUT /api/messages/{id}/feedback', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     },
   );
+
+  it('answers 413 for a body over the 64 KiB cap without calling Weave-API', async () => {
+    const fetchMock = stubFetch(() => json({}));
+    const res = await PUT(feedbackRequest('PUT', { rating: 'helpful', comment: 'x'.repeat(JSON_BODY_MAX_BYTES) }), params('42'));
+    expect(res.status).toBe(413);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 
   it("passes Weave-API's 404 (someone else's or a user message) through as 404", async () => {
     stubFetch(() => json({ detail: 'Message not found' }, 404));

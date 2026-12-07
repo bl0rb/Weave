@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -29,6 +30,10 @@ if TYPE_CHECKING:
     from app.models.models import ImportRun, Job
 
 _REQUEST_TIMEOUT_SECONDS = 15.0
+# Whole delivery (all hops, headers and the capped 64 KiB reply): a small
+# JSON POST needs seconds, and the test endpoint runs this on a request
+# thread -- a slow-dripping receiver must not hold it for minutes.
+_TOTAL_TIMEOUT_SECONDS = 30.0
 _MAX_RESPONSE_BYTES = 64 * 1024
 _ERROR_DETAIL_MAX_CHARS = 500
 
@@ -38,6 +43,45 @@ def _sign_body(body: bytes, secret: str) -> str:
     'sha256=<hex>' shape sent as X-Weave-Ingest-Signature."""
     mac = hmac.new(secret.encode('utf-8'), body, hashlib.sha256).hexdigest()
     return f'sha256={mac}'
+
+
+# Ingest->Knowledge event contract v2 (contracts/events/document.released.md,
+# "Signatur"): the signature binds a fixed context, the send time and a fresh
+# event id to the raw body; Knowledge checks the time window and reserves the
+# id once (replay protection). The context keeps it apart from every other use
+# of the same key (indexing-status signatures).
+KNOWLEDGE_EVENT_CONTEXT = b'weave.ingest-event.v2\n'
+
+
+def sign_knowledge_event(body: bytes, secret: str, timestamp: str, event_id: str) -> str:
+    message = KNOWLEDGE_EVENT_CONTEXT + f'{timestamp}\n{event_id}\n'.encode('ascii') + body
+    return 'v2=' + hmac.new(secret.encode('utf-8'), message, hashlib.sha256).hexdigest()
+
+
+def send_knowledge_event(
+    url: str,
+    payload: dict,
+    secret: str,
+    allowed_private_hosts: frozenset[str],
+) -> tuple[int, str | None]:
+    """POST one Ingest->Knowledge event (contract v2). Each call is a new
+    delivery with its own timestamp and event id, so a retry is never a
+    replay. Refuses to send without a key (fail closed). Same return shape
+    as send_webhook_request."""
+    if not secret or not secret.strip():
+        return 0, 'Knowledge event key is not configured'
+    body = json.dumps(payload).encode('utf-8')
+    timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+    event_id = uuid.uuid4().hex
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'X-Weave-Ingest-Event': str(payload.get('event', '')),
+        'X-Weave-Ingest-Timestamp': timestamp,
+        'X-Weave-Ingest-Event-Id': event_id,
+        'X-Weave-Ingest-Signature': sign_knowledge_event(body, secret, timestamp, event_id),
+    }
+    return _post(url, body, headers, allowed_private_hosts)
 
 
 def send_webhook_request(
@@ -66,7 +110,10 @@ def send_webhook_request(
     }
     if secret:
         headers['X-Weave-Ingest-Signature'] = _sign_body(body, secret)
+    return _post(url, body, headers, allowed_private_hosts)
 
+
+def _post(url: str, body: bytes, headers: dict, allowed_private_hosts: frozenset[str]) -> tuple[int, str | None]:
     try:
         response = safe_fetch(
             url,
@@ -74,6 +121,7 @@ def send_webhook_request(
             headers=headers,
             body=body,
             timeout=_REQUEST_TIMEOUT_SECONDS,
+            total_timeout=_TOTAL_TIMEOUT_SECONDS,
             max_bytes=_MAX_RESPONSE_BYTES,
             allowed_private_hosts=allowed_private_hosts,
         )
@@ -83,10 +131,9 @@ def send_webhook_request(
     if 200 <= response.status_code < 300:
         return response.status_code, None
 
-    detail = response.body.decode('utf-8', errors='replace').strip()
-    if not detail:
-        detail = f'HTTP {response.status_code}'
-    return response.status_code, detail[:_ERROR_DETAIL_MAX_CHARS]
+    # Status only: the receiver's error body may be an internal service's
+    # page, and this detail is shown to whoever configured the webhook.
+    return response.status_code, f'HTTP {response.status_code}'
 
 
 def _job_download_url(job_id: str) -> str:

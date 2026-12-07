@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST } from '@/app/api/session/login/route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 function loginRequest(body: unknown, init: { url?: string; headers?: Record<string, string> } = {}): NextRequest {
   return new NextRequest(init.url ?? 'http://localhost/api/session/login', {
@@ -23,6 +23,7 @@ function stubAcceptingWeaveApi(): void {
 describe('POST /api/session/login', () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
   });
 
   it('rejects an empty token without ever calling fetch', async () => {
@@ -55,7 +56,7 @@ describe('POST /api/session/login', () => {
 
     const setCookie = res.headers.get('set-cookie');
     expect(setCookie).not.toBeNull();
-    expect(setCookie).toContain(`${SESSION_COOKIE_NAME}=${TOKEN}`);
+    expect(setCookie).toContain(`${sessionCookieName()}=${TOKEN}`);
     expect(setCookie).toMatch(/HttpOnly/i);
 
     const rawBody = await res.clone().text();
@@ -87,6 +88,29 @@ describe('POST /api/session/login', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get('set-cookie')).toMatch(/Secure/i);
+  });
+
+  it('behind an https APP_BASE_URL, sets __Host- prefixed cookies WITH Secure and Path=/', async () => {
+    stubAcceptingWeaveApi();
+    vi.stubEnv('APP_BASE_URL', 'https://chat.example.com');
+
+    const res = await POST(loginRequest({ token: 'a-token' }));
+
+    expect(res.status).toBe(200);
+    const cookies = res.headers.getSetCookie();
+    expect(cookies).toHaveLength(2);
+    expect(cookies[0]).toMatch(/^__Host-weave_api_token=a-token; Path=\/; .*; Secure;/);
+    expect(cookies[1]).toMatch(/^__Host-weave_api_token_kind=bearer; Path=\/; .*; Secure;/);
+    expect(cookies.join('\n')).not.toMatch(/Domain=/i);
+  });
+
+  it('behind a plain-http APP_BASE_URL, keeps the unprefixed cookie names', async () => {
+    stubAcceptingWeaveApi();
+    vi.stubEnv('APP_BASE_URL', 'http://localhost:3001');
+
+    const cookies = (await POST(loginRequest({ token: 'a-token' }))).headers.getSetCookie();
+
+    expect(cookies.map(cookie => cookie.split('=')[0])).toEqual(['weave_api_token', 'weave_api_token_kind']);
   });
 
   it('reads only the ORIGINAL scheme out of a proxy chain', async () => {

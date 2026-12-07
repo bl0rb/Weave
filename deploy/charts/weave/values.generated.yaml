@@ -31,7 +31,7 @@
 
 config:
   api:
-    API_DOCS_ENABLED: "true"
+    API_DOCS_ENABLED: "false"
     API_PORT: "8004"
     CHAT_PUBLIC_URL: "http://localhost:3001"
     HISTORY_MAX_MESSAGES: "20"
@@ -44,11 +44,12 @@ config:
     OIDC_POST_LOGIN_ALLOWED_URLS: "[]"
     OIDC_REDIRECT_URL: ""
     OIDC_SCOPES: "openid email profile"
-    OIDC_TEAM_CLAIM: ""
     POSTGRES_PORT: "5432"
-    POSTGRES_USER: "weave"
     RATE_LIMIT_PER_MINUTE: "30"
     SELF_SERVICE_API_TOKENS_ENABLED: "false"
+    TRUSTED_PROXY_HOPS: "1"
+    TRUSTED_PROXY_IPS: "[]"
+    WEAVE_API_PUBLIC_BASE_URL: ""
     WEAVE_API_TAG: "latest"
   chat:
     CHAT_APP_BASE_URL: "http://localhost:3001"
@@ -64,18 +65,17 @@ config:
     EMBEDDINGS_MAX_INPUTS: "256"
     EMBEDDINGS_MODEL: "intfloat/multilingual-e5-small"
     EMBEDDINGS_NORMALIZE: "true"
-    EMBEDDINGS_PORT: "8006"
     EMBEDDINGS_QUEUE_TIMEOUT_SECONDS: "90"
     EMBEDDINGS_THREADS: "0"
     WEAVE_EMBEDDINGS_TAG: "latest"
   ingest:
-    API_DOCS_ENABLED: "true"
+    API_DOCS_ENABLED: "false"
     BACKEND_PORT: "8000"
     BOOTSTRAP_ADMIN_EMAIL: ""
     BOOTSTRAP_ADMIN_USERNAME: ""
     CELERY_MAX_TASKS_PER_CHILD: "5"
     CELERY_PREFETCH_MULTIPLIER: "1"
-    CHAT_LLM_PRIVATE_HOST_ALLOWLIST: "[\"host.docker.internal\",\"ollama\",\"vllm\",\"llm\"]"
+    CHAT_LLM_PRIVATE_HOST_ALLOWLIST: "[]"
     CORS_ORIGINS: "[\"http://localhost:3000\"]"
     EMBEDDING_BASE_URL: ""
     EMBEDDING_BATCH_SIZE: "64"
@@ -93,7 +93,6 @@ config:
     PORTAL_KNOWLEDGE_BASE_URL: "http://weave-knowledge:8000"
     POSTGRES_DB: "weave_ingest"
     POSTGRES_PORT: "5432"
-    POSTGRES_USER: "weave"
     PUBLIC_API_URL: "http://localhost:8000"
     RERANK_BASE_URL: ""
     RERANK_MODEL: ""
@@ -109,9 +108,11 @@ config:
     S3_SSE: ""
     SERVICE_NAME: "ingest-worker"
     SYSTEM_STATUS_TARGETS: "[\"ingest-frontend=http://weave-ingest-frontend:3000\",\"knowledge=http://weave-knowledge:8000\",\"embeddings=http://weave-embeddings:8000\",\"retrieval=http://weave-retrieval:8000\",\"reranker=http://weave-reranker:8000\",\"runtime=http://weave-runtime:8000\",\"api=http://weave-api:8000\",\"tools=http://weave-tools-backend:8000\",\"tools-mcp=http://weave-tools-mcp:8000\",\"chat=http://weave-tools-frontend:3000\"]"
+    TRUSTED_PROXY_HOPS: "1"
+    TRUSTED_PROXY_IPS: "[]"
     WEAVE_INGEST_PUBLIC_API_URL: ""
     WEAVE_INGEST_TAG: "latest"
-    WEBHOOK_PRIVATE_HOST_ALLOWLIST: "[\"weave-knowledge\"]"
+    WEBHOOK_PRIVATE_HOST_ALLOWLIST: "[\"weave-knowledge:8000\"]"
     WORKER_CPUS: "2.0"
     WORKER_MEMORY_LIMIT: "3g"
   knowledge:
@@ -124,10 +125,8 @@ config:
     EMBEDDING_PROVIDER: "fake"
     EMBEDDING_REQUEST_TIMEOUT_SECONDS: "180"
     KNOWLEDGE_MEMORY_MODE: "off"
-    KNOWLEDGE_PORT: "8001"
     KNOWLEDGE_VECTOR_BACKEND: "pgvector"
     POSTGRES_PORT: "5432"
-    POSTGRES_USER: "weave"
     REINDEX_STALE_SECONDS: "300"
     S3VECTORS_ACCESS_KEY_ID: ""
     S3VECTORS_BUCKET: ""
@@ -144,7 +143,6 @@ config:
     RERANKER_MAX_DOCUMENTS: "50"
     RERANKER_MODEL: "onnx-community/gte-multilingual-reranker-base"
     RERANKER_ONNX_FILE: "onnx/model_int8.onnx"
-    RERANKER_PORT: "8007"
     RERANKER_THREADS: "4"
     WEAVE_RERANKER_TAG: "latest"
   retrieval:
@@ -156,8 +154,6 @@ config:
     RERANK_BASE_URL: ""
     RERANK_MODEL: ""
     RERANK_PROVIDER: "none"
-    RETRIEVAL_DB_USER: "weave_retrieval_ro"
-    RETRIEVAL_PORT: "8002"
     RETRIEVAL_VECTOR_BACKEND: "pgvector"
     RRF_K: "60"
     S3VECTORS_ACCESS_KEY_ID: ""
@@ -183,7 +179,6 @@ config:
     N8N_ALLOWED_BASE_URLS: "[]"
     RETRIEVAL_TIMEOUT_SECONDS: "10"
     ROUTER_MODE: "rules"
-    RUNTIME_PORT: "8003"
     TOOLS_BASE_URL: "http://weave-tools-backend:8000"
     WEAVE_RUNTIME_TAG: "latest"
   tools:
@@ -195,18 +190,17 @@ config:
     MCP_OAUTH_SCOPES: "[\"mcp.read\"]"
     RETRIEVAL_TIMEOUT_SECONDS: "10"
     TECHNICAL_IDENTITY_CACHE_SECONDS: "45"
-    TOOLS_PORT: "8005"
     TOOLS_REST_REQUIRE_SERVICE_TOKEN: "true"
     WEAVE_API_TIMEOUT_SECONDS: "10"
     WEAVE_TOOLS_TAG: "latest"
 
 secrets:
   api:
+    - API_DB_PASSWORD
     - INGEST_HANDOFF_SECRET
     - INGEST_SERVICE_TOKEN
     - INTROSPECTION_SERVICE_TOKEN
     - OIDC_CLIENT_SECRET
-    - POSTGRES_PASSWORD
     - RETRIEVAL_API_TOKEN
     - RUNTIME_API_TOKEN
     - WEAVE_API_SECRET_KEY
@@ -214,30 +208,35 @@ secrets:
   embeddings:
     - EMBEDDINGS_API_TOKEN
   ingest:
+    - API_INGEST_TOKEN
     - BOOTSTRAP_ADMIN_PASSWORD
     - CHAT_CONFIG_SERVICE_TOKEN
     - EMBEDDING_API_KEY
     - HANDOFF_SECRET
+    - INGEST_DB_PASSWORD
+    - INGEST_RUNTIME_TOKEN
+    - KNOWLEDGE_ADMIN_TOKEN
     - KNOWLEDGE_INGEST_API_TOKEN
     - PORTAL_KNOWLEDGE_WEBHOOK_SECRET
-    - POSTGRES_PASSWORD
     - REDIS_PASSWORD
     - RERANK_API_KEY
-    - RUNTIME_API_TOKEN
+    - RETRIEVAL_INGEST_TOKEN
     - S3_SECRET_ACCESS_KEY
     - SECRET_KEY
     - TOOLS_INTROSPECTION_TOKEN
   knowledge:
-    - CHAT_CONFIG_SERVICE_TOKEN
     - EMBEDDING_API_KEY
+    - KNOWLEDGE_ADMIN_TOKEN
     - KNOWLEDGE_API_TOKEN
-    - POSTGRES_PASSWORD
+    - KNOWLEDGE_DB_PASSWORD
     - REDIS_PASSWORD
     - S3VECTORS_SECRET_ACCESS_KEY
     - WEAVE_KNOWLEDGE_INGEST_API_TOKEN
-    - WEAVE_KNOWLEDGE_SECRET_KEY
     - WEAVE_KNOWLEDGE_WEBHOOK_SECRET
   postgres:
+    - API_DB_PASSWORD
+    - INGEST_DB_PASSWORD
+    - KNOWLEDGE_DB_PASSWORD
     - POSTGRES_PASSWORD
     - RETRIEVAL_DB_PASSWORD
   redis:
@@ -245,21 +244,22 @@ secrets:
   reranker:
     - RERANKER_API_TOKEN
   retrieval:
-    - CHAT_CONFIG_SERVICE_TOKEN
     - EMBEDDING_API_KEY
+    - INGEST_API_TOKEN
     - RERANK_API_KEY
     - RETRIEVAL_API_TOKEN
     - RETRIEVAL_DB_PASSWORD
+    - RUNTIME_RETRIEVAL_TOKEN
     - S3VECTORS_SECRET_ACCESS_KEY
+    - TOOLS_RETRIEVAL_TOKEN
   runtime:
     - CHAT_CONFIG_SERVICE_TOKEN
+    - INGEST_RUNTIME_TOKEN
     - LLM_API_KEY
-    - RETRIEVAL_API_TOKEN
     - RUNTIME_API_TOKEN
-    - WEAVE_DELEGATION_SECRET
+    - WEAVE_RUNTIME_RETRIEVAL_TOKEN
   tools:
     - INTROSPECTION_SERVICE_TOKEN
-    - RETRIEVAL_API_TOKEN
     - TOOLS_API_TOKEN
     - TOOLS_INTROSPECTION_TOKEN
-    - WEAVE_DELEGATION_SECRET
+    - WEAVE_TOOLS_RETRIEVAL_TOKEN

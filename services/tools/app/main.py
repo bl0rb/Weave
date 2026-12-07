@@ -8,11 +8,14 @@ import logging
 from fastapi import FastAPI
 
 from app.api.tools import router as tools_router
+from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import settings
 from app.schemas.health import HealthResponse
 from app.services.scope import warn_if_delegation_secret_unconfigured
 
-app = FastAPI(title=settings.app_name)
+# Internal service: no interactive API docs or OpenAPI schema (404).
+app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(BodySizeLimitMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 
 # Logged once, at process start (this module is its own standalone

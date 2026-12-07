@@ -434,13 +434,21 @@ def run_subagent(
     allowed_teams: list[str] | None = None,
     cancel: threading.Event | None = None,
     memory: bool = False,
+    deadline: float | None = None,
 ) -> SubagentResult:
     """Run `subagent`'s bounded tool-calling research loop for `question`
     and return a `SubagentResult`.
 
+    `deadline` (optional): an absolute `time.monotonic()` value from the
+    caller (the multi-agent graph's turn deadline) that caps this loop's
+    own `timeout_seconds`. Once it or the subagent's own timeout has passed,
+    or `cancel` is set, no further LLM call is made at all -- not even the
+    closing summary -- and whatever was gathered so far is returned.
+
     `memory` (ADR-0009 §10b): True when the knowledge memory is on for this
     turn. The `memory_lookup` tool is then offered -- unless the bot or
-    this subagent sets `filters`, which the memory cannot apply -- and
+    this subagent sets `filters`, which the memory cannot apply, or the
+    subagent's `tools` allow-list omits it -- and
     calls Weave-Retrieval's `POST /api/v1/memory` with exactly this loop's
     `effective_scope`/`allowed_teams`; an empty scope never reaches the
     memory at all. False (the default) leaves the loop byte-for-byte as
@@ -504,7 +512,11 @@ def run_subagent(
     limits = subagent.limits
     max_searches = max(0, limits.max_searches)
     max_results = max(1, limits.max_results)
-    deadline = time.monotonic() + max(1, limits.timeout_seconds)
+    own_deadline = time.monotonic() + max(1, limits.timeout_seconds)
+    deadline = own_deadline if deadline is None else min(own_deadline, deadline)
+
+    def _stopped() -> bool:
+        return time.monotonic() >= deadline or (cancel is not None and cancel.is_set())
 
     # Merge bot-level and subagent-level metadata filters -- the rollout
     # plan's "team limits and extra search filters keep applying" applies
@@ -517,10 +529,15 @@ def run_subagent(
         **bot.retrieval.filters.model_dump(exclude_none=True),
         **subagent.filters.model_dump(exclude_none=True),
     } or None
-    memory_offered = memory and filters is None
-    tools = [search_knowledge_tool_schema()]
+    # Only the tools on the subagent's own allow-list are offered, and only
+    # offered tools are executed below.
+    allowed = set(subagent.tools)
+    memory_offered = memory and filters is None and MEMORY_LOOKUP_TOOL in allowed
+    offered = {SEARCH_KNOWLEDGE_TOOL} & allowed
+    tools = [search_knowledge_tool_schema()] if offered else []
     system_prompt = _SUBAGENT_SYSTEM_PROMPT_TEMPLATE.format(name=subagent.name, mission=subagent.mission)
     if memory_offered:
+        offered.add(MEMORY_LOOKUP_TOOL)
         tools.append(memory_lookup_tool_schema())
         system_prompt += _MEMORY_LOOKUP_PROMPT
 
@@ -541,10 +558,11 @@ def run_subagent(
     max_attempts = max(1, max_searches) * 2 + 2
 
     while True:
-        if time.monotonic() >= deadline or (cancel is not None and cancel.is_set()):
+        if _stopped():
+            # Out of time or cancelled: no closing LLM call.
             return _finish_on_budget_exhaustion(
                 llm_provider, messages, hits, hits_by_ref, searches_used, subagent.id, model, temperature,
-                memory_lookups=memory_lookups, searches=searches,
+                memory_lookups=memory_lookups, searches=searches, summarize=False,
             )
         attempts += 1
         if attempts > max_attempts:
@@ -564,9 +582,11 @@ def run_subagent(
             )
 
         if not result.tool_calls:
-            content = _reask_for_structured_answer(
-                llm_provider, messages, result.content or '', hits_by_ref, model, temperature, subagent.id,
-            )
+            content = result.content or ''
+            if not _stopped():
+                content = _reask_for_structured_answer(
+                    llm_provider, messages, content, hits_by_ref, model, temperature, subagent.id,
+                )
             facts, open_points = _parse_subagent_answer(content, hits_by_ref)
             return SubagentResult(
                 agent_id=subagent.id, status='complete', facts=facts, open_points=open_points,
@@ -587,7 +607,7 @@ def run_subagent(
         })
 
         for index, call in enumerate(result.tool_calls):
-            if call.name != SEARCH_KNOWLEDGE_TOOL and not (memory_offered and call.name == MEMORY_LOOKUP_TOOL):
+            if call.name not in offered:
                 messages.append({
                     'role': 'tool', 'tool_call_id': call.id,
                     'content': json.dumps({'error': f'unknown tool {call.name!r}'}),
@@ -746,20 +766,24 @@ def _finish_on_budget_exhaustion(
     *,
     memory_lookups: int = 0,
     searches: list[SearchRecord] | None = None,
+    summarize: bool = True,
 ) -> SubagentResult:
     """Ask the subagent's own LLM ONE more time -- with no tools offered,
     so it cannot keep researching past its own exhausted budget -- to
     summarize whatever it already found into the same structured shape,
     rather than returning an empty result outright the moment budget/
-    timeout/attempt-cap is hit."""
-    try:
-        final = llm_provider.chat_with_tools(
-            messages + [{'role': 'user', 'content': _BUDGET_EXHAUSTED_PROMPT}],
-            tools=[], model=model, temperature=temperature,
-        )
-        facts, open_points = _parse_subagent_answer(final.content or '', hits_by_ref)
-    except llm_service.LLMError:
-        facts, open_points = [], []
+    attempt-cap is hit. `summarize=False` (deadline passed or cancelled)
+    skips that call and returns only the hits gathered so far."""
+    facts, open_points = [], []
+    if summarize:
+        try:
+            final = llm_provider.chat_with_tools(
+                messages + [{'role': 'user', 'content': _BUDGET_EXHAUSTED_PROMPT}],
+                tools=[], model=model, temperature=temperature,
+            )
+            facts, open_points = _parse_subagent_answer(final.content or '', hits_by_ref)
+        except llm_service.LLMError as exc:
+            logger.warning('subagent %r closing summary failed: %s', agent_id, exc)
 
     status = 'failed' if not facts and not hits else 'partial'
     return SubagentResult(

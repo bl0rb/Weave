@@ -96,17 +96,6 @@ export const portal = {
   'login.orDivider': 'oder über eure Organisation',
   'login.accessDeniedDefault': 'Vielen Dank für dein Interesse an der Wissensverwaltung und dem Chat. Dein Konto ist noch nicht für Weave freigeschaltet. Bitte beantrage den Zugriff bei deiner Administration.',
 
-  // src/app/setup/page.tsx
-  'setup.passwordTooShort': 'Das Passwort muss mindestens 8 Zeichen haben.',
-  'setup.passwordMismatch': 'Die Passwörter stimmen nicht überein.',
-  'setup.serviceUnreachable': 'Der Server ist nicht erreichbar. Bitte versuche es erneut.',
-  'setup.title': 'Ersten Administrator-Account anlegen',
-  'setup.subtitle': 'Richte den Administrator ein, der Benutzer, Gruppen und Anmeldeanbieter verwaltet.',
-  'setup.passwordPlaceholder': 'Mindestens 8 Zeichen',
-  'setup.confirmPasswordLabel': 'Passwort bestätigen',
-  'setup.submitting': 'Wird angelegt …',
-  'setup.submit': 'Account anlegen',
-
   // src/components/portal/access-dialog.tsx
   'access.dialog.eyebrow': 'Wissensbereich · Freigabe',
   'access.dialog.intro': 'Besitzer verwalten den Bereich und seine Freigaben, Mitglieder pflegen die Dokumente, Leser nutzen das Wissen im Chat.',
@@ -312,6 +301,14 @@ export const portal = {
   'jobs.browser.alert.restartFailed': 'Auftrag konnte nicht neu gestartet werden.',
   'jobs.browser.alert.noLowerProfile': 'Kein niedrigeres Profil für diesen Auftrag verfügbar.',
   'jobs.browser.alert.retryLowerFailed': 'Erneuter Versuch mit niedrigerem Profil fehlgeschlagen.',
+  'jobs.browser.restartFolderAria': 'Ordner „{folder}“ neu starten',
+  'jobs.browser.deleteFolderAria': 'Ordner „{folder}“ löschen',
+  'jobs.browser.confirm.deleteJobTitle': '„{filename}“ löschen?',
+  'jobs.browser.confirm.deleteJobBody': 'Der Auftrag und sein Ergebnis werden endgültig gelöscht.',
+  'jobs.browser.confirm.deleteFolderTitle': 'Ordner „{folder}“ löschen?',
+  'jobs.browser.confirm.deleteFolderBody': '{count} Auftrag in diesem Ordner wird mit seinem Ergebnis endgültig gelöscht.|{count} Aufträge in diesem Ordner werden mit ihren Ergebnissen endgültig gelöscht.',
+  'jobs.browser.confirm.restartFolderTitle': 'Ordner „{folder}“ neu starten?',
+  'jobs.browser.confirm.restartFolderBody': '{count} Auftrag in diesem Ordner wird neu verarbeitet; sein bisheriges Ergebnis wird ersetzt.|{count} Aufträge in diesem Ordner werden neu verarbeitet; ihre bisherigen Ergebnisse werden ersetzt.',
   'jobs.browser.dialog.rerunTitle': '„{filename}“ mit einem anderen Profil erneut ausführen',
   'jobs.browser.dialog.loadingProfiles': 'Profile werden geladen …',
   'jobs.browser.dialog.profileLabel': 'Profil',
@@ -832,7 +829,7 @@ export const portal = {
   // src/components/markdown/markdown-view.tsx
   'markdownView.imageUnavailable': 'Bild nicht verfügbar',
   'markdownView.loadingImage': 'Bild wird geladen: {filename}',
-  'markdownView.loadExternalImage': 'Externes Bild von {host} laden',
+  'markdownView.externalImage': 'Externes Bild: {host}',
   'markdownView.downloadFailed': '(Download fehlgeschlagen — zum erneuten Versuch klicken)',
 
   // src/components/connections/confluence-connections-tab.tsx
@@ -1349,6 +1346,7 @@ export const portal = {
   'connections.api.edit': 'Bearbeiten',
   'connections.api.editAria': '{name} bearbeiten',
   'connections.api.credentialKeepPlaceholder': 'Leer lassen, um die gespeicherten Zugangsdaten zu behalten',
+  'connections.api.credentialRetargetHint': 'Die Adresse wurde geändert: Die gespeicherten Zugangsdaten gelten nur für die bisherige Adresse und müssen neu eingegeben werden.',
   'connections.api.privateTargetDropped': 'Die Freigabe des internen Ziels wurde entfernt, weil sich das Ziel geändert hat. Nur die Administration kann sie erneut erteilen.',
   'connections.api.deleteDialogTitle': 'API-Verbindung löschen',
   'connections.api.presetLabel': 'Vorlage',
@@ -1397,6 +1395,7 @@ export const portal = {
   'connections.api.jsonFixFirst': 'Bitte zuerst die JSON-Konfiguration korrigieren.',
   'connections.api.noSecretsInConfig': 'Schlüssel, Passwörter und Tokens gehören nur in die Felder für Zugangsdaten – nie in Pfade, Parameter, Header oder die JSON-Konfiguration. Nur diese Felder werden verschlüsselt gespeichert.',
   'connections.api.secretInConfig': 'Die Konfiguration enthält die Zugangsdaten. Bitte dort entfernen – sie gehören nur in das Feld für Zugangsdaten.',
+  'connections.api.secretNameInConfig': 'Header, Parameter und Felder im Request-Body, deren Name nach Zugangsdaten aussieht (auth, token, key, secret …), sind in der Konfiguration nicht erlaubt. Zugangsdaten gehören nur in das Feld für Zugangsdaten.',
   'sourceForm.apiOption': 'API / Schnittstelle',
   'sourceForm.apiHint': 'Datensätze aus einer REST/JSON-Schnittstelle, z. B. Serviceware Knowledge',
   'sourceForm.apiConnectionLabel': 'Deine API-Verbindung',

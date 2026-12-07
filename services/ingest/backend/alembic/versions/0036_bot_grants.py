@@ -88,15 +88,29 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Team grants become the team list again. A restricted bot without a
+    # team grant would fall back to the old "empty = every team" and widen
+    # its audience -- the old model cannot express it, so refuse.
+    bind = op.get_bind()
+    team_name = dict(bind.execute(sa.select(_teams.c.id, _teams.c.name)).all())
+    with_team = {
+        bot_id for bot_id, team_id in bind.execute(
+            sa.select(_grants.c.bot_id, _grants.c.team_id).where(_grants.c.team_id.is_not(None))
+        ).all() if team_id in team_name
+    }
+    widened = sorted(
+        bot_id for bot_id, public in bind.execute(sa.select(_bots.c.id, _bots.c.public)).all()
+        if not public and bot_id not in with_team
+    )
+    if widened:
+        raise RuntimeError(
+            f'{len(widened)} restricted bots have no team grant ({", ".join(widened[:5])}); downgrading below '
+            '0036_bot_grants would open them to every team. Grant them a team or make them public first.'
+        )
+
     with op.batch_alter_table('managed_bots') as batch_op:
         batch_op.add_column(sa.Column('teams', sa.JSON(), nullable=False, server_default=sa.text("'[]'")))
 
-    # Best effort: team grants become the team list again. A bot that was
-    # restricted to persons only has no team to name and falls back to the
-    # old "empty = every team", so the downgrade widens it -- the old model
-    # simply cannot express it.
-    bind = op.get_bind()
-    team_name = dict(bind.execute(sa.select(_teams.c.id, _teams.c.name)).all())
     names_by_bot: dict[str, list[str]] = {}
     for bot_id, team_id in bind.execute(
         sa.select(_grants.c.bot_id, _grants.c.team_id).where(_grants.c.team_id.is_not(None))

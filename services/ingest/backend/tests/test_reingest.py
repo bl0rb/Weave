@@ -320,9 +320,10 @@ def test_released_document_becomes_a_new_version_and_is_released_again(env):
     with env.db() as db:
         version = db.get(Job, item.new_job_id)
         release = db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == version.id))
-        # Released as the person who released the previous version; grade C
-        # confirmed by the admin's choice.
-        assert release.owner_id == owner.id
+        # Released as the admin who started the run (the run's
+        # releaser, never the previous version's); grade C confirmed by the
+        # admin's choice.
+        assert release.owner_id == admin.id
         assert release.payload.get('quality_override') is True
         assert release.payload['frontmatter']['uploaded_at'] == '2026-01-30T10:00:00+00:00'
         assert version.processing_info['settings']['webhook_connection_id'] == 'hook-1'
@@ -656,7 +657,7 @@ def test_connection_is_force_reimported_and_released_pages_released_again(env):
         item = db.get(ReingestItem, item.id)
         assert (item.status, item.result) == ('done', 'reimported')
         release = db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == new_page.id))
-        assert release is not None and release.owner_id == owner.id
+        assert release is not None and release.owner_id == admin.id
 
 
 def test_failed_forced_run_is_rolled_back(env):

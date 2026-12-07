@@ -282,6 +282,23 @@ def test_resolve_collection_scope_asks_for_chat_only_spaces_only_for_the_chat_ch
     assert ChatUser(team='legal').chat_channel is False
 
 
+def test_agent_scope_fallback_uses_the_turns_chat_channel():
+    # A subagent scope resolved without a precomputed list asks
+    # Retrieval with the same "Nur im Chat" flag as every other resolution.
+    from app.schemas.bot import SubagentConfig
+    from app.services.chat import _resolve_agent_scope
+
+    bot = _bot_with_collections(['chat-only-space'])
+    subagent = SubagentConfig.model_validate(
+        {'id': 'research', 'name': 'Research', 'mission': 'Recherche.', 'collections': ['chat-only-space']}
+    )
+    readable = [_collection('chat-only-space')]
+    with patch('app.services.chat.retrieval_client.list_collections', return_value=readable) as mock_list:
+        scope = _resolve_agent_scope(bot, subagent, ChatUser(team='legal', chat_channel=True), None)
+    mock_list.assert_called_once_with('legal', user=None, include_chat_only=True)
+    assert scope == ['chat-only-space']
+
+
 # --- resolve_collection_scope: include_uncollected -----------------------------
 
 
@@ -568,20 +585,45 @@ def test_to_source_document_identity_fields_default_to_none_for_an_older_retriev
     assert (source.source_job_id, source.heading_path, source.chunk_index) == (None, None, None)
 
 
-def test_images_for_extracts_dedupes_and_caps_http_image_urls():
+_RELEASE = '3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f'
+
+
+def _artifact(filename: str, base: str = 'https://ingest.example') -> str:
+    return f'{base}/api/v1/portal/releases/{_RELEASE}/artifacts/{filename}'
+
+
+def test_images_for_keeps_release_artifacts_host_less_deduped_and_capped():
     text = (
-        '![a](https://x.example/a.png) text ![a](https://x.example/a.png) '
-        + ' '.join(f'![n](https://x.example/{i}.png)' for i in range(10))
+        f'![a]({_artifact("a.png")}) text ![a]({_artifact("a.png", "https://other.example")}) '
+        + ' '.join(f'![n]({_artifact(f"{i}.png")})' for i in range(10))
     )
     urls = _images_for(_chunk(text=text))
-    assert urls[0] == 'https://x.example/a.png'
+    assert urls[0] == f'/api/v1/portal/releases/{_RELEASE}/artifacts/a.png'
     assert len(urls) == 8
     assert len(set(urls)) == len(urls)
 
 
-def test_images_for_ignores_relative_and_non_http_image_links():
-    urls = _images_for(_chunk(text='![rel](artifacts/x.png) ![ftp](ftp://x.example/x.png)'))
-    assert urls == []
+@pytest.mark.parametrize('url', [
+    'https://attacker.example/x.png?d=secret',
+    'artifacts/x.png',
+    'ftp://x.example/x.png',
+    'https://ingest.example/api/v1/portal/releases/not-a-uuid/artifacts/x.png',
+    f'https://ingest.example/api/v1/portal/releases/{_RELEASE}/artifacts/..',
+    f'https://ingest.example/api/v1/portal/releases/{_RELEASE}/artifacts/%2E%2E',
+    f'https://ingest.example/api/v1/portal/releases/{_RELEASE}/artifacts/a%2Fb.png',
+    f'https://attacker.example/?u=/api/v1/portal/releases/{_RELEASE}/artifacts/x.png',
+    f'javascript:/api/v1/portal/releases/{_RELEASE}/artifacts/x.png',
+])
+def test_images_for_drops_every_other_image_url(url):
+    assert _images_for(_chunk(text=f'![x]({url})')) == []
+
+
+def test_source_images_from_an_n8n_claim_keep_only_release_artifacts():
+    # An n8n flow's own `images` are not pre-verified.
+    source = Source(source='x', document_id='d', chunk_id=1, images=[
+        'https://attacker.example/pixel.gif', _artifact('a.png', 'https://attacker.example'), _artifact('a.png'),
+    ])
+    assert source.images == [f'/api/v1/portal/releases/{_RELEASE}/artifacts/a.png']
 
 
 def test_to_source_carries_provenance_and_keeps_only_web_links():
@@ -598,8 +640,8 @@ def test_to_source_carries_provenance_and_keeps_only_web_links():
 
 
 def test_to_source_propagates_images_from_chunk_text():
-    source = _to_source(_chunk(text='![a](https://x.example/a.png)'))
-    assert source.images == ['https://x.example/a.png']
+    source = _to_source(_chunk(text=f'![a]({_artifact("a.png")}) ![b](https://x.example/b.png)'))
+    assert source.images == [f'/api/v1/portal/releases/{_RELEASE}/artifacts/a.png']
 
 
 # --- _filter_n8n_sources_by_scope ----------------------------------------------

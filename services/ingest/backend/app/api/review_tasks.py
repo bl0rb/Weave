@@ -5,8 +5,9 @@ Two routers:
 - `router_service` -- POST /api/v1/quality/signals: service-to-service
   intake of Weave-API's anonymous quality-signal outbox (feedback,
   unanswered questions), and POST /api/v1/quality/contradictions: Weave-
-  Knowledge's possible-contradiction reports. Only the service bearer
-  (`require_service_token` in app/api/deps.py) is accepted, never a user
+  Knowledge's possible-contradiction reports. Only the calling service's
+  own bearer (`require_service_caller` in app/api/deps.py: Weave-API on
+  /signals, Weave-Knowledge on /contradictions) is accepted, never a user
   session. Processing lives in app/services/quality_tasks.py.
 - `router` -- /api/v1/portal/review-tasks and /api/v1/portal/quality/summary:
   the knowledge owners' inbox. Registered in app/main.py behind the same
@@ -25,7 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.api.deps import get_current_user, require_service_token
+from app.api.deps import get_current_user, require_service_caller
 from app.database.session import get_db
 from app.models.models import (
     REVIEW_TASK_ACTIVE_STATUSES,
@@ -61,7 +62,7 @@ from app.services import document_freshness, quality_tasks
 from app.services.collection_access import collection_role, member_collection_filter, role_at_least
 
 router = APIRouter(prefix='/api/v1/portal')
-router_service = APIRouter(prefix='/api/v1/quality', dependencies=[Depends(require_service_token)])
+router_service = APIRouter(prefix='/api/v1/quality')
 
 _SUMMARY_DAYS = 90
 _SUMMARY_DOCUMENTS = 10
@@ -69,7 +70,9 @@ _STATUS_ORDER = {'open': 0, 'in_progress': 1, 'done': 2, 'dismissed': 3}
 _TASK_NOT_FOUND = 'Review task not found'
 
 
-@router_service.post('/signals', response_model=QualitySignalBatchResponse)
+@router_service.post(
+    '/signals', response_model=QualitySignalBatchResponse, dependencies=[Depends(require_service_caller('api'))]
+)
 def receive_quality_signals(payload: QualitySignalBatch, db: Session = Depends(get_db)) -> QualitySignalBatchResponse:
     """Idempotent upsert of a batch of signals by `signal_key`. Malformed
     signals are skipped and not counted in `accepted`; the batch as a whole
@@ -79,7 +82,10 @@ def receive_quality_signals(payload: QualitySignalBatch, db: Session = Depends(g
     return QualitySignalBatchResponse(accepted=accepted)
 
 
-@router_service.post('/contradictions', response_model=QualitySignalBatchResponse)
+@router_service.post(
+    '/contradictions', response_model=QualitySignalBatchResponse,
+    dependencies=[Depends(require_service_caller('knowledge'))],
+)
 def receive_contradictions(payload: ContradictionBatch, db: Session = Depends(get_db)) -> QualitySignalBatchResponse:
     """Create/update one `contradiction` Prüfaufgabe per unordered document
     pair. Reports naming an unknown space or job are ignored (not counted

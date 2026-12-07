@@ -21,6 +21,7 @@ enforcement, and that it never appears in a log record.
 
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
@@ -29,7 +30,8 @@ from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from joserfc import jwt as joserfc_jwt
 from joserfc.jwk import RSAKey
 
-from app.core.auth import SESSION_COOKIE_NAME
+from app.api import auth as auth_api
+from app.core.auth import session_cookie_name
 from app.core.config import settings
 from app.core.security import hash_exchange_code, hash_session_token
 from app.models.models import Session as SessionModel
@@ -74,7 +76,6 @@ def oidc_settings(monkeypatch):
     monkeypatch.setattr(settings, 'oidc_client_secret', CLIENT_SECRET)
     monkeypatch.setattr(settings, 'oidc_redirect_url', REDIRECT_URL)
     monkeypatch.setattr(settings, 'oidc_scopes', 'openid email profile')
-    monkeypatch.setattr(settings, 'oidc_team_claim', '')
 
 
 @pytest.fixture
@@ -223,7 +224,7 @@ def test_oidc_login_provisions_a_new_user_and_creates_a_session(db_session, prov
     response = _callback(state=state)
     assert response.status_code == 302
     assert response.headers['location'] == '/'
-    assert SESSION_COOKIE_NAME in response.cookies
+    assert session_cookie_name() in response.cookies
 
     user = db_session.query(User).filter(User.oidc_subject == 'sub-alice').one()
     assert user.username == 'alice.oidc'
@@ -239,14 +240,11 @@ def test_oidc_login_provisions_a_new_user_and_creates_a_session(db_session, prov
     assert replay.status_code == 400
 
 
-def test_oidc_login_with_team_claim_resolves_team_from_a_list_valued_claim(db_session, provider, monkeypatch):
-    monkeypatch.setattr(settings, 'oidc_issuer', ISSUER)
-    monkeypatch.setattr(settings, 'oidc_client_id', CLIENT_ID)
-    monkeypatch.setattr(settings, 'oidc_client_secret', CLIENT_SECRET)
-    monkeypatch.setattr(settings, 'oidc_redirect_url', REDIRECT_URL)
-    monkeypatch.setattr(settings, 'oidc_scopes', 'openid email profile')
-    monkeypatch.setattr(settings, 'oidc_team_claim', 'groups')
-
+def test_oidc_login_never_derives_a_team_from_idp_group_names(db_session, provider, oidc_settings):
+    """IdP group names are not Weave team grants -- a direct
+    OIDC login grants no team, and clears one a former login had stored."""
+    db_session.add(User(username='bob.oidc', oidc_subject='sub-bob', team='Legal', teams=['Legal']))
+    db_session.commit()
     key = RSAKey.generate_key(2048, parameters={'kid': 'key-1'}, private=True)
     nonce_holder: dict[str, str] = {}
     provider.handle(
@@ -267,8 +265,11 @@ def test_oidc_login_with_team_claim_resolves_team_from_a_list_valued_claim(db_se
     response = _callback(state=state)
     assert response.status_code == 302
 
+    db_session.expire_all()
     user = db_session.query(User).filter(User.oidc_subject == 'sub-bob').one()
-    assert user.team == 'Legal'  # first element of the list-valued claim
+    assert user.team is None
+    assert not user.teams
+    assert user.oidc_validated_at is not None
 
 
 def test_session_cookie_authenticates_ordinary_endpoints(db_session, provider, oidc_settings):
@@ -418,6 +419,108 @@ def test_callback_rejects_a_wrongly_signed_id_token(provider, oidc_settings):
     assert response.status_code == 502
 
 
+def test_callback_rejects_a_discovery_document_naming_another_issuer(db_session, provider, oidc_settings):
+    """The configured OIDC_ISSUER is the trust anchor -- a
+    discovery document naming another issuer is refused even when the ID
+    token's `iss` matches that document."""
+    key = RSAKey.generate_key(2048, parameters={'kid': 'key-1'}, private=True)
+    nonce_holder: dict[str, str] = {}
+    inner = _make_handler(
+        publish_key=key,
+        id_token_factory=lambda: _sign_id_token(
+            key, kid='key-1', issuer='https://evil.example.test', subject='sub-issuer', nonce=nonce_holder.get('nonce')
+        ),
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/.well-known/openid-configuration':
+            return httpx.Response(200, json={**_discovery_document(), 'issuer': 'https://evil.example.test'})
+        return inner(request)
+
+    provider.handle(handler)
+    state, nonce = _login_and_extract_state_and_nonce()
+    nonce_holder['nonce'] = nonce
+
+    assert _callback(state=state).status_code == 502
+    assert db_session.query(User).filter(User.oidc_subject == 'sub-issuer').count() == 0
+
+
+def test_callback_rejects_an_id_token_issued_to_another_client(db_session, provider, oidc_settings):
+    """`azp` naming another client (or several audiences without
+    `azp`) is refused."""
+    key = RSAKey.generate_key(2048, parameters={'kid': 'key-1'}, private=True)
+    nonce_holder: dict[str, str] = {}
+    provider.handle(
+        _make_handler(
+            publish_key=key,
+            id_token_factory=lambda: _sign_id_token(
+                key,
+                kid='key-1',
+                subject='sub-azp',
+                nonce=nonce_holder.get('nonce'),
+                extra_claims={'azp': 'some-other-client'},
+            ),
+        )
+    )
+    state, nonce = _login_and_extract_state_and_nonce()
+    nonce_holder['nonce'] = nonce
+
+    assert _callback(state=state).status_code == 502
+    assert db_session.query(User).filter(User.oidc_subject == 'sub-azp').count() == 0
+
+
+def test_a_session_ends_twelve_hours_after_login(db_session, provider, oidc_settings):
+    """A fixed session lifetime of 12 hours, also for a session
+    row whose `expires_at` still lies in the future."""
+    from datetime import datetime, timedelta, timezone
+
+    key = RSAKey.generate_key(2048, parameters={'kid': 'key-1'}, private=True)
+    nonce_holder: dict[str, str] = {}
+    provider.handle(
+        _make_handler(
+            publish_key=key,
+            id_token_factory=lambda: _sign_id_token(key, kid='key-1', subject='sub-old', nonce=nonce_holder.get('nonce')),
+        )
+    )
+    state, nonce = _login_and_extract_state_and_nonce()
+    nonce_holder['nonce'] = nonce
+    assert _callback(state=state).status_code == 302
+    assert client.get(f'/v1/conversations/{uuid.uuid4()}').status_code == 404
+
+    user = db_session.query(User).filter(User.oidc_subject == 'sub-old').one()
+    session_row = db_session.query(SessionModel).filter(SessionModel.user_id == user.id).one()
+    now = datetime.now(timezone.utc)
+    assert session_row.expires_at.replace(tzinfo=timezone.utc) <= now + timedelta(hours=12, minutes=1)
+    session_row.created_at = now - timedelta(hours=12, minutes=1)
+    session_row.expires_at = now + timedelta(days=6)
+    db_session.commit()
+
+    assert client.get(f'/v1/conversations/{uuid.uuid4()}').status_code == 401
+    assert db_session.query(SessionModel).filter(SessionModel.user_id == user.id).count() == 0
+
+
+def test_a_direct_oidc_token_lapses_without_a_recent_idp_login(db_session):
+    """A direct-OIDC account's API token counts only within 12 hours
+    of its last login at the provider -- a person removed there loses access
+    by then, token or not."""
+    from datetime import datetime, timedelta, timezone
+
+    from tests.conftest import auth_headers, make_user_with_token
+
+    user, token = make_user_with_token(db_session, username='direct-oidc', oidc_subject='sub-direct')
+    user.oidc_validated_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    db_session.commit()
+    assert client.get('/v1/conversations', headers=auth_headers(token)).status_code == 200
+
+    user.oidc_validated_at = datetime.now(timezone.utc) - timedelta(hours=12, minutes=1)
+    db_session.commit()
+    assert client.get('/v1/conversations', headers=auth_headers(token)).status_code == 401
+
+    user.oidc_validated_at = None
+    db_session.commit()
+    assert client.get('/v1/conversations', headers=auth_headers(token)).status_code == 401
+
+
 def test_callback_rejects_login_for_a_disabled_user(db_session, provider, oidc_settings):
     key = RSAKey.generate_key(2048, parameters={'kid': 'key-1'}, private=True)
     existing = User(username='gina.disabled', oidc_subject='sub-gina', disabled=True)
@@ -463,7 +566,7 @@ def test_callback_rejects_a_sub_in_the_weave_ingest_namespace(db_session, provid
 
     response = _callback(state=state)
     assert response.status_code == 502
-    assert SESSION_COOKIE_NAME not in response.cookies
+    assert session_cookie_name() not in response.cookies
     assert db_session.query(SessionModel).filter(SessionModel.user_id == victim.id).count() == 0
 
 
@@ -598,7 +701,7 @@ def test_expired_session_cookie_returns_401(db_session, expired_timestamp):
     db_session.commit()
 
     response = client.get(
-        f'/v1/conversations/{uuid.uuid4()}', headers={'Cookie': f'{SESSION_COOKIE_NAME}=a-raw-session-token'}
+        f'/v1/conversations/{uuid.uuid4()}', headers={'Cookie': f'{session_cookie_name()}=a-raw-session-token'}
     )
     assert response.status_code == 401
     assert db_session.query(SessionModel).filter(SessionModel.user_id == user.id).count() == 0
@@ -681,7 +784,7 @@ def test_allowlisted_return_to_redirects_with_a_code_and_sets_no_session_cookie(
     # The exchange code is the handoff's only credential: a gateway cookie
     # here would be unreadable for the UI and outlive the UI's logout (see
     # app/api/auth.py's "Cross-origin post-login handoff" docstring).
-    assert SESSION_COOKIE_NAME not in response.cookies
+    assert session_cookie_name() not in response.cookies
 
     location = response.headers['location']
     assert location.startswith(f'{_ALLOWED_UI_ORIGIN}/after-login?code=')
@@ -702,7 +805,7 @@ def test_allowlisted_return_to_redirects_with_a_code_and_sets_no_session_cookie(
     # (not 401) proves it worked, same discipline as every other
     # cookie-auth test in this file.
     auth_check = client.get(
-        f'/v1/conversations/{uuid.uuid4()}', headers={'Cookie': f'{SESSION_COOKIE_NAME}={body["session_token"]}'}
+        f'/v1/conversations/{uuid.uuid4()}', headers={'Cookie': f'{session_cookie_name()}={body["session_token"]}'}
     )
     assert auth_check.status_code == 404
 
@@ -731,6 +834,84 @@ def test_expired_exchange_code_is_rejected(db_session, expired_timestamp, oidc_s
 
     response = client.post('/v1/auth/session/exchange', json={'code': raw_code})
     assert response.status_code == 400
+
+
+def _seed_stale_and_live_auth_rows(db_session, expired_timestamp, username: str) -> User:
+    """One expired and one live row each of `Session` and `SessionExchangeCode`."""
+    user = User(username=username)
+    db_session.add(user)
+    db_session.flush()
+    live_until = datetime.now(timezone.utc) + timedelta(hours=1)
+    db_session.add_all([
+        SessionModel(user_id=user.id, token_hash=hash_session_token(f'{username}-stale'), expires_at=expired_timestamp),
+        SessionModel(user_id=user.id, token_hash=hash_session_token(f'{username}-live'), expires_at=live_until),
+        SessionExchangeCode(
+            user_id=user.id, code_hash=hash_exchange_code(f'{username}-stale'), expires_at=expired_timestamp,
+            used_at=expired_timestamp,
+        ),
+        SessionExchangeCode(user_id=user.id, code_hash=hash_exchange_code(f'{username}-live'), expires_at=live_until),
+    ])
+    db_session.commit()
+    return user
+
+
+def _remaining_auth_hashes(db_session, user: User) -> tuple[set[str], set[str]]:
+    db_session.expire_all()
+    sessions = {row.token_hash for row in db_session.query(SessionModel).filter(SessionModel.user_id == user.id)}
+    codes = {row.code_hash for row in db_session.query(SessionExchangeCode).filter(SessionExchangeCode.user_id == user.id)}
+    return sessions, codes
+
+
+def test_session_exchange_prunes_expired_sessions_and_exchange_codes(
+    db_session, expired_timestamp, oidc_settings, monkeypatch
+):
+    """Probabilistic pruning (app/api/auth.py's `_maybe_prune_expired_auth_rows`),
+    forced to always run: expired rows go, live ones -- including the code
+    this very exchange just claimed -- stay."""
+    monkeypatch.setattr(auth_api, '_AUTH_PRUNE_PROBABILITY', 1.0)
+    user = _seed_stale_and_live_auth_rows(db_session, expired_timestamp, 'prune-exchange')
+    redeemed = 'prune-exchange-redeemed'
+    db_session.add(SessionExchangeCode(
+        user_id=user.id, code_hash=hash_exchange_code(redeemed), expires_at=datetime.now(timezone.utc) + timedelta(seconds=30),
+    ))
+    db_session.commit()
+
+    response = client.post('/v1/auth/session/exchange', json={'code': redeemed})
+    assert response.status_code == 200
+
+    sessions, codes = _remaining_auth_hashes(db_session, user)
+    assert hash_session_token('prune-exchange-stale') not in sessions
+    assert hash_session_token('prune-exchange-live') in sessions
+    assert hash_session_token(response.json()['session_token']) in sessions
+    assert codes == {hash_exchange_code('prune-exchange-live'), hash_exchange_code(redeemed)}
+
+
+def test_session_exchange_skips_pruning_when_the_draw_misses(
+    db_session, expired_timestamp, oidc_settings, monkeypatch
+):
+    monkeypatch.setattr(auth_api, '_AUTH_PRUNE_PROBABILITY', 0.0)
+    user = _seed_stale_and_live_auth_rows(db_session, expired_timestamp, 'prune-skip')
+
+    response = client.post('/v1/auth/session/exchange', json={'code': 'prune-skip-live'})
+    assert response.status_code == 200
+
+    sessions, codes = _remaining_auth_hashes(db_session, user)
+    assert hash_session_token('prune-skip-stale') in sessions
+    assert hash_exchange_code('prune-skip-stale') in codes
+
+
+def test_oidc_login_prunes_expired_sessions_and_exchange_codes(
+    db_session, expired_timestamp, provider, oidc_settings, monkeypatch
+):
+    monkeypatch.setattr(auth_api, '_AUTH_PRUNE_PROBABILITY', 1.0)
+    user = _seed_stale_and_live_auth_rows(db_session, expired_timestamp, 'prune-login')
+
+    response = _run_login_and_callback(provider, return_to=None, subject='sub-prune-login')
+    assert response.status_code == 302
+
+    sessions, codes = _remaining_auth_hashes(db_session, user)
+    assert sessions == {hash_session_token('prune-login-live')}
+    assert codes == {hash_exchange_code('prune-login-live')}
 
 
 def test_unknown_exchange_code_gives_the_identical_generic_response_as_an_expired_one(
@@ -1090,3 +1271,41 @@ def test_exchange_rejects_a_verifier_outside_rfc7636_charset(oidc_settings, veri
     # malformed verifier is a plain 422 before any lookup now.
     response = client.post('/v1/auth/session/exchange', json={'code': 'any-code', 'code_verifier': verifier})
     assert response.status_code == 422
+
+
+def test_oidc_entrypoints_share_the_browser_budget(oidc_settings, monkeypatch):
+    from app.core import ratelimit
+
+    monkeypatch.setattr(ratelimit, 'rate_limiter', ratelimit.DatabaseRateLimiter(limit=1))
+    assert client.get('/v1/auth/oidc/callback', follow_redirects=False).status_code == 400
+    for route in ('/v1/auth/oidc/login', '/v1/auth/oidc/callback'):
+        assert client.get(route, follow_redirects=False).status_code == 429
+
+
+@pytest.mark.parametrize(
+    ('base_url', 'state_cookie'),
+    [('https://gateway.test', '__Secure-weave_api_oidc_state'), ('http://gateway.test', 'weave_api_oidc_state')],
+)
+def test_oidc_state_cookie_name_follows_the_public_base_url(provider, oidc_settings, monkeypatch, base_url, state_cookie):
+    # The name is decided by configuration alone; the reader and
+    # the deleter (state mismatch below) use the same one.
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    monkeypatch.setattr(settings, 'weave_api_public_base_url', base_url)
+    key = RSAKey.generate_key(2048, parameters={'kid': 'key-1'}, private=True)
+    provider.handle(
+        _make_handler(publish_key=key, id_token_factory=lambda: _sign_id_token(key, kid='key-1', nonce='irrelevant'))
+    )
+    browser = TestClient(app, base_url='https://testserver')
+
+    login = browser.get('/v1/auth/oidc/login', follow_redirects=False)
+    [set_cookie] = login.headers.get_list('set-cookie')
+    assert set_cookie.startswith(f'{state_cookie}=')
+    assert 'path=/v1/auth/oidc' in set_cookie.lower() and '; secure' in set_cookie.lower()
+
+    mismatch = browser.get('/v1/auth/oidc/callback', params={'code': 'x', 'state': 'wrong'}, follow_redirects=False)
+    assert mismatch.json()['detail'] == 'OIDC state mismatch'  # the cookie was found under that name
+    [cleared] = mismatch.headers.get_list('set-cookie')
+    assert cleared.startswith(f'{state_cookie}=') and '; secure' in cleared.lower()

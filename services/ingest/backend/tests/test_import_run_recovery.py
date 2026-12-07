@@ -452,6 +452,109 @@ def test_retryable_crash_leaves_the_run_running_instead_of_failing_it(sent, clie
     assert run.updated_at == _get_run(run_id).updated_at
 
 
+def _record_outcomes(monkeypatch) -> list:
+    recorded: list = []
+    real = import_tasks._record_refresh_outcome
+
+    def _spy(db, run, *, error):
+        recorded.append((run.id, error))
+        real(db, run, error=error)
+
+    monkeypatch.setattr(import_tasks, '_record_refresh_outcome', _spy)
+    return recorded
+
+
+def test_non_retryable_crash_fails_the_run_while_the_lease_is_owned(sent, client_holder, monkeypatch) -> None:
+    """The fenced terminal write still fails a run this execution
+    owns, and records the sync outcome."""
+    client_holder['client'] = _three_page_tree()
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    recorded = _record_outcomes(monkeypatch)
+
+    def _bug(*args, **kwargs):
+        raise ValueError('programming error')
+
+    monkeypatch.setattr(import_tasks, '_finalize_run', _bug)
+    import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FAILED
+    assert run.error_message == 'programming error'
+    assert run.finished_at is not None
+    assert recorded == [(run_id, 'programming error')]
+
+
+def test_non_retryable_crash_after_lease_loss_does_not_fail_the_new_owners_run(
+    sent, client_holder, monkeypatch
+) -> None:
+    """An execution superseded by a stale reclaim (chunk_seq moved
+    on) that then hits a non-retryable error must not flip the run, which
+    another execution now owns, to FAILED."""
+    client_holder['client'] = _three_page_tree()
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    recorded = _record_outcomes(monkeypatch)
+
+    def _reclaimed_then_bug(db, run, state, claimed_seq):
+        db.rollback()
+        other = _db()
+        try:
+            other.execute(
+                update(ImportRun).where(ImportRun.id == run_id).values(chunk_seq=ImportRun.chunk_seq + 1)
+            )
+            other.commit()
+        finally:
+            other.close()
+        raise ValueError('programming error')
+
+    monkeypatch.setattr(import_tasks, '_finalize_run', _reclaimed_then_bug)
+    import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.finished_at is None
+    assert run.error_message in (None, '')
+    assert recorded == []
+
+
+def test_non_retryable_failure_inside_the_claim_fails_an_unclaimed_run(sent, monkeypatch) -> None:
+    """Failure before the claim: no lease is held yet, so the run
+    is failed only while it still sits at the seq this delivery was sent to
+    claim."""
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    def _bug(*args, **kwargs):
+        raise ValueError('claim bug')
+
+    monkeypatch.setattr(import_tasks, '_claim_chunk', _bug)
+    import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FAILED
+    assert run.error_message == 'claim bug'
+
+
+def test_non_retryable_failure_inside_the_claim_leaves_a_run_claimed_elsewhere(sent, monkeypatch) -> None:
+    """Failure before the claim: if another execution already
+    claimed the run (chunk_seq moved past this delivery's seq), the failing
+    delivery must not touch it."""
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    _set_run(run_id, status=ImportRunStatus.RUNNING, chunk_seq=1)
+
+    def _bug(*args, **kwargs):
+        raise ValueError('claim bug')
+
+    monkeypatch.setattr(import_tasks, '_claim_chunk', _bug)
+    import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.finished_at is None
+
+
 def test_local_os_errors_are_not_retryable() -> None:
     assert not import_tasks._is_retryable_failure(PermissionError('read-only tmp dir'))
     assert not import_tasks._is_retryable_failure(FileNotFoundError('gone'))

@@ -22,7 +22,7 @@ import pytest
 from app.core.config import settings
 from app.models.models import Chunk, Document, DocumentStatus
 from app.services.embeddings import FakeEmbeddingProvider
-from tests.conftest import AUTH_HEADERS, TestingSessionLocal, client, make_chunk, make_document
+from tests.conftest import AUTH_HEADERS, RUNTIME_HEADERS, TOOLS_HEADERS, TestingSessionLocal, client, make_chunk, make_document
 
 _BODY = {'query': 'hello'}
 
@@ -55,13 +55,58 @@ def test_search_with_wrong_token_is_401():
     assert resp.status_code == 401
 
 
+@pytest.mark.parametrize('token', ['t\u00f6k\u00e9n', '\u20ac' * 32, 'wrong-\u4e2d\u6587'])
+def test_search_with_non_ascii_token_is_401_not_500(token):
+    # compare_digest raises TypeError on non-ASCII str; the guard compares
+    # bytes, so such a bearer is a plain mismatch.
+    resp = client.post('/api/v1/search', json=_BODY, headers={'Authorization': f'Bearer {token}'.encode('utf-8')})
+    assert resp.status_code == 401
+
+
 def test_search_with_empty_configured_token_is_503(monkeypatch):
     # A misconfigured deployment (RETRIEVAL_API_TOKEN unset) must refuse
     # every request with 503, even one carrying what *was* a valid token a
     # moment ago -- never fall back to "auth disabled".
-    monkeypatch.setattr(settings, 'retrieval_api_token', '')
+    for name in ('retrieval_api_token', 'runtime_retrieval_token', 'tools_retrieval_token'):
+        monkeypatch.setattr(settings, name, '')
     resp = client.post('/api/v1/search', json=_BODY, headers=AUTH_HEADERS)
     assert resp.status_code == 503
+
+
+def test_an_unset_caller_token_never_matches_and_never_locks_out_another_caller(monkeypatch):
+    monkeypatch.setattr(settings, 'tools_retrieval_token', '')
+    assert client.post('/api/v1/search', json=_BODY, headers={'Authorization': 'Bearer '}).status_code == 401
+    assert client.post('/api/v1/search', json=_BODY, headers=RUNTIME_HEADERS).status_code == 200
+
+
+# Each caller's token opens only the routes that caller needs.
+_ROUTES = {
+    'search': ('POST', '/api/v1/search', _BODY),
+    'collections': ('GET', '/api/v1/collections', None),
+    'memory': ('POST', '/api/v1/memory', {'query': 'x', 'allowed_collections': []}),
+    'passage': ('POST', '/api/v1/passage', {'document_id': '00000000-0000-0000-0000-000000000000', 'chunk_id': 1}),
+    'release': ('GET', '/api/v1/releases/unknown-release/collection', None),
+}
+
+
+def _call(route: str, headers: dict) -> int:
+    method, url, body = _ROUTES[route]
+    return client.request(method, url, json=body, headers=headers).status_code
+
+
+def test_each_caller_token_opens_exactly_its_own_routes():
+    allowed = {
+        'api': ({'search', 'collections', 'passage', 'release'}, AUTH_HEADERS),
+        'runtime': ({'search', 'collections', 'memory'}, RUNTIME_HEADERS),
+        'tools': ({'search', 'collections'}, TOOLS_HEADERS),
+    }
+    for caller, (routes, headers) in allowed.items():
+        for route in _ROUTES:
+            status_code = _call(route, headers)
+            if route in routes:
+                assert status_code not in (401, 503), (caller, route, status_code)
+            else:
+                assert status_code == 401, (caller, route, status_code)
 
 
 # --- request validation --------------------------------------------------------
@@ -148,7 +193,7 @@ def test_search_uses_freshly_refreshed_central_top_k(monkeypatch, central_top_k,
 
     _cleanup()
     monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest')
-    monkeypatch.setattr(settings, 'chat_config_service_token', 'token')
+    monkeypatch.setattr(settings, 'ingest_api_token', 'token')
     monkeypatch.setattr(settings, 'search_top_k', 20)
     monkeypatch.setattr(search_module.httpx, 'get', lambda *a, **k: _Response())
     resp = client.post('/api/v1/search', json={'query': 'hello', 'final_k': final_k}, headers=AUTH_HEADERS)
@@ -385,7 +430,7 @@ def test_search_falls_back_to_rrf_order_when_reranker_fails(monkeypatch):
         db.commit()
         db.refresh(chunk)
 
-        with patch('app.services.reranker.httpx.post', return_value=_AlwaysFailsResponse()):
+        with patch('app.services.reranker.post_json_within', return_value=_AlwaysFailsResponse()):
             resp = client.post('/api/v1/search', json={'query': text}, headers=AUTH_HEADERS)
 
         assert resp.status_code == 200
@@ -396,6 +441,47 @@ def test_search_falls_back_to_rrf_order_when_reranker_fails(monkeypatch):
         assert all(r['scores']['rerank'] is None for r in body['results'])
         assert body['trace']['rerank_error'] is True
         assert body['trace']['reranked'] == len(body['results'])
+    finally:
+        db.query(Chunk).delete()
+        db.query(Document).delete()
+        db.commit()
+        db.close()
+
+
+def test_search_answers_from_the_fulltext_leg_when_the_query_embedding_fails(monkeypatch):
+    """An embedding-provider outage used to fail the whole search (500)
+    although the fulltext leg could answer: it now costs only the vector
+    leg, flagged as trace.embedding_error (like rerank_error)."""
+    from app.services import embeddings as embeddings_module
+    from app.services.embeddings import EmbeddingProviderError
+
+    class _DownProvider:
+        def embed_query(self, text):
+            raise EmbeddingProviderError('provider down')
+
+    monkeypatch.setattr(embeddings_module, 'get_provider', lambda: _DownProvider())
+    db = TestingSessionLocal()
+    try:
+        text = 'Der Drucker im dritten Stock hat keine Tinte mehr.'
+        doc = make_document(status=DocumentStatus.INDEXED)
+        db.add(doc)
+        db.flush()
+        chunk = make_chunk(
+            doc, text=text, embedding=FakeEmbeddingProvider().embed_query(text),
+            embedding_model=settings.embedding_model, meta={'team': doc.team},
+        )
+        db.add(chunk)
+        db.commit()
+
+        resp = client.post('/api/v1/search', json={'query': 'Drucker Tinte'}, headers=AUTH_HEADERS)
+
+        assert resp.status_code == 200
+        body = resp.json()
+        assert [r['chunk_id'] for r in body['results']] == [chunk.id]
+        assert body['results'][0]['scores']['vector'] is None
+        assert body['trace']['embedding_error'] is True
+        assert body['trace']['vector_candidates'] == 0
+        assert body['trace']['vector_backend'] is None
     finally:
         db.query(Chunk).delete()
         db.query(Document).delete()
@@ -460,3 +546,84 @@ def test_search_result_carries_document_and_chunk_metadata():
         db.query(Document).delete()
         db.commit()
         db.close()
+
+
+# --- request budgets --------------------------------------------------
+
+
+def test_oversized_body_is_413_before_auth():
+    from app.main import MAX_REQUEST_BODY_BYTES
+
+    body = b'{"query": "' + b'x' * MAX_REQUEST_BODY_BYTES + b'"}'
+    # Declared Content-Length: refused up front, even without a token.
+    resp = client.post('/api/v1/search', content=body, headers={'Content-Type': 'application/json'})
+    assert resp.status_code == 413
+    assert resp.json() == {'detail': 'Request body too large'}
+
+    # Chunked body without Content-Length: counted while it is read.
+    def chunks():
+        for start in range(0, len(body), 64 * 1024):
+            yield body[start:start + 64 * 1024]
+
+    resp = client.post('/api/v1/search', content=chunks(), headers={**AUTH_HEADERS, 'Content-Type': 'application/json'})
+    assert resp.status_code == 413
+    assert resp.json() == {'detail': 'Request body too large'}
+
+
+def test_query_and_scope_lists_are_length_capped():
+    from app.schemas.search import MAX_LIST_ITEMS, MAX_QUERY_CHARS, SearchRequest
+
+    too_long = {'query': 'x' * (MAX_QUERY_CHARS + 1)}
+    too_many = [f'space-{i}' for i in range(MAX_LIST_ITEMS + 1)]
+    for body in (
+        too_long,
+        {'query': 'hello', 'allowed_collections': too_many},
+        {'query': 'hello', 'allowed_teams': too_many},
+        {'query': 'hello', 'filters': {'document_ids': too_many}},
+        {'query': 'hello', 'filters': {'tags': too_many}},
+    ):
+        assert client.post('/api/v1/search', json=body, headers=AUTH_HEADERS).status_code == 422
+    for body in (too_long, {'query': 'hello', 'allowed_collections': too_many}):
+        resp = client.post('/api/v1/memory', json={'allowed_collections': [], **body}, headers=RUNTIME_HEADERS)
+        assert resp.status_code == 422
+    assert client.post(
+        '/api/v1/passage', json={'document_id': 'x', 'chunk_id': 1, 'allowed_teams': too_many}, headers=AUTH_HEADERS
+    ).status_code == 422
+
+    # The maximum itself is still a valid request.
+    SearchRequest(query='x' * MAX_QUERY_CHARS, allowed_collections=too_many[:MAX_LIST_ITEMS])
+
+
+def test_postgres_engine_sets_statement_timeout_sqlite_does_not():
+    from app.core.db import STATEMENT_TIMEOUT_MS, _engine_kwargs
+
+    kwargs = _engine_kwargs('postgresql+psycopg://reader@db/weave_knowledge')
+    assert kwargs['connect_args'] == {'options': f'-c statement_timeout={STATEMENT_TIMEOUT_MS}'}
+    assert 'connect_args' not in _engine_kwargs('sqlite:///./x.db')
+
+
+# --- result assembly ---------------------------------------------------
+
+
+@pytest.mark.parametrize('bad_source', [1, ['x.pdf'], {'name': 'x.pdf'}, ''])
+def test_non_string_source_in_chunk_meta_does_not_fail_the_search(bad_source):
+    """Editable frontmatter can put any YAML type into `source`; Knowledge
+    copies it into chunks.meta unchanged. It used to reach SearchResult.source
+    (str | None) unchecked and turn every search hitting the chunk into 500."""
+    db = TestingSessionLocal()
+    try:
+        text = 'Kundennummer 4711 steht oben rechts.'
+        doc = make_document(status=DocumentStatus.INDEXED)
+        db.add(doc)
+        db.flush()
+        db.add(make_chunk(
+            doc, text=text, embedding=FakeEmbeddingProvider().embed_query(text),
+            embedding_model=settings.embedding_model, meta={'team': doc.team, 'source': bad_source},
+        ))
+        db.commit()
+
+        resp = client.post('/api/v1/search', json={'query': text}, headers=AUTH_HEADERS)
+        assert resp.status_code == 200
+        assert resp.json()['results'][0]['source'] is None
+    finally:
+        _cleanup()

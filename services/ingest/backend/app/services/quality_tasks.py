@@ -495,15 +495,8 @@ def collection_for_job(db: Session, job: Job) -> Collection | None:
 
 
 def lineage_root_id(db: Session, job: Job) -> str:
-    """Id of the first version of `job`'s version chain (previous_job_id)."""
-    current, seen = job, {job.id}
-    while current.previous_job_id and len(seen) < 1000:
-        previous = db.get(Job, current.previous_job_id)
-        if previous is None or previous.id in seen:
-            break
-        seen.add(previous.id)
-        current = previous
-    return current.id
+    """Lineage identity of `job` (Job.lineage_id, the first version's id)."""
+    return job.lineage_id
 
 
 def _collections(db: Session, slugs: list[str]) -> list[Collection]:

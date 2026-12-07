@@ -58,3 +58,20 @@ def require_service_token(authorization: str | None = Header(default=None)) -> N
     provided = authorization[len(_BEARER_PREFIX):]
     if not hmac.compare_digest(provided, settings.knowledge_api_token):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')
+
+
+def require_admin_token(authorization: str | None = Header(default=None)) -> None:
+    """`Authorization: Bearer <KNOWLEDGE_ADMIN_TOKEN>` on the internal admin
+    routes only Weave-Ingest calls (/api/v1/internal/{reindex, documents,
+    stats, memory}). Its own token: never KNOWLEDGE_API_TOKEN (read
+    API) and never the publication webhook secret (HMAC key only, no
+    header). Same order as `require_service_token`: unset 503, then 401."""
+    expected = settings.knowledge_admin_token
+    if not expected:
+        logger.error('KNOWLEDGE_ADMIN_TOKEN is not configured; refusing all internal admin requests')
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='service token not configured')
+    if not authorization or not authorization.startswith(_BEARER_PREFIX):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='missing or malformed bearer token')
+    provided = authorization[len(_BEARER_PREFIX):]
+    if not hmac.compare_digest(provided.encode(), expected.encode()):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='invalid service token')

@@ -7,6 +7,8 @@ from starlette.requests import Request
 from app.core.config import settings
 from app.services.security import (
     _client_id_from_request,
+    _rate_limit_redis,
+    _RATE_LIMIT_KEY_PREFIX,
     decrypt_client_secret,
     encrypt_client_secret,
     generate_session_token,
@@ -400,3 +402,29 @@ def test_job_password_check_does_not_reveal_whether_a_job_is_protected() -> None
         messages.add(exc_info.value.detail)
 
     assert messages == {'Invalid password'}
+
+
+@pytest.mark.parametrize('forwarded', ['192.0.2.1', 'not-an-ip, 10.0.0.6'])
+def test_invalid_or_incomplete_proxy_chain_uses_peer(_trust_single_proxy, monkeypatch, forwarded):
+    monkeypatch.setattr(settings, 'trusted_proxy_hops', 2)
+    request = _make_request([(b'x-forwarded-for', forwarded.encode())], ('10.0.0.5', 50000))
+    assert _client_id_from_request(request) == '10.0.0.5'
+
+
+def test_login_window_expires_from_first_request(monkeypatch):
+    from app.services import security
+
+    client = _rate_limit_redis()
+    real_pipeline = client.pipeline
+    transactions = []
+    def pipeline(*, transaction):
+        transactions.append(transaction)
+        return real_pipeline(transaction)
+
+    monkeypatch.setattr(client, 'pipeline', pipeline)
+    monkeypatch.setattr(security, '_RATE_LIMIT_WINDOW_SECONDS', 30)
+    rate_limiter.check('window')
+    monkeypatch.setattr(security, '_RATE_LIMIT_WINDOW_SECONDS', 90)
+    rate_limiter.check('window')
+    assert 0 < client.ttl(_RATE_LIMIT_KEY_PREFIX + 'window') <= 30
+    assert transactions == [True, True]

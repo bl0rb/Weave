@@ -31,13 +31,13 @@ Jeder ADR folgt dem Standard-Format:
 ## Übersicht der Entscheidungen
 
 ### 0001: Queue-Topologie
-Zentrale Redis-Instanz mit pro-Service benannten Celery-Queues und separaten Logical-DBs. Verhindert gegenseitiges Task-Konsumieren zwischen Services.
+Zentrale Redis-Instanz; nur Weave-Ingest (Queues `weave.ingest.ocr`/`weave.ingest.default`, DB 0) und Weave-Knowledge (`weave.knowledge.index`, DB 1) nutzen Celery, Broker und Ergebnisse jeweils in derselben DB. Ein gemeinsames Redis-Passwort, keine ACL-Benutzer je Dienst. Verhindert gegenseitiges Task-Konsumieren zwischen Services.
 
 ### 0002: Auth-Strategie
-Menschen nutzen OIDC am Gateway; Maschinen Personal-API-Tokens; Service-zu-Service Kommunikation mit kurzzeitigen signierten Tokens. Zentrale Authentifizierung, dezentralisierte Autorisierung.
+Menschen melden sich über Weave-Ingest (föderiert, ADR-0006) oder direkt per OIDC an; Maschinen nutzen Personal-API-Tokens. Service-zu-Service mit statischen Bearer-Tokens je Aufrufer × Ziel über unverschlüsseltes HTTP im isolierten internen Netz – keine kurzlebigen Tokens, kein mTLS. Das Restrisiko daraus ist dokumentiert; seine Annahme ist eine offene Entscheidung des Betreibers.
 
 ### 0003: Secrets-Strategie
-Pro Service eigener SECRET_KEY. Fernet + HKDF-SHA256 Verschlüsselung. Neu: Versionierte Key-Liste für transparente Key-Rotation ohne Datenverlust.
+Pro Service eigener SECRET_KEY. Fernet + HKDF-SHA256, ein abgeleiteter Schlüssel je Zweck. Keine automatische Rotation: Ein Schlüsselwechsel ist ein dokumentierter manueller Vorgang mit Ausfallzeit (Sicherung exportieren, Schlüssel wechseln, Sicherung einspielen).
 
 ### 0004: Datenhaltung
 Ein Postgres-Cluster, aber separate Datenbank pro Service. Kein Sharing von Tabellen. Datenaustausch nur über APIs und Events. Ermöglicht unabhängige Migrationen und Skalierung. Eine benannte Ausnahme dazu: siehe ADR-0005.
@@ -55,7 +55,7 @@ Weave-Ingest speichert den OpenAI-kompatiblen Endpoint, Modellnamen und den vers
 Rechte an Wissensbereichen entstehen nur über Freigaben an Personen (lokal oder SSO) oder Teams mit den Rollen Besitzer, Mitglied und Leser; Bots kennen Besitzer und Nutzer. Beim Anlegen werden Zweck, zuständiges Team und Ersteller erfasst. Bots antworten nur aus Bereichen, die der Fragende selbst lesen darf; SSO-Personen sind nach ihrer ersten Anmeldung freigebbar.
 
 ### 0009: Wissensgedächtnis
-Weave-Knowledge verdichtet nach jeder Änderung an einem Wissensbereich (entprellt, über den bestehenden Sync-Tick) jedes Dokument zu Titel, Typ, Kurzfassung und Kernpunkten und jeden Bereich zu einer Übersicht – per zentralem Chat-Provider oder ohne LLM extraktiv (`KNOWLEDGE_MEMORY_MODE`, Standard `off`). Weave-Retrieval liest die neue Tabelle `knowledge_memory` über dasselbe Rechteprädikat wie die Chunk-Suche; Runtime beantwortet Überblicksfragen (Intent `overview`) daraus mit Quellen und fällt sonst auf die Chunk-Suche zurück. Ergänzt 2026-10-23: Weave-Tools reicht das Gedächtnis an MCP-Clients durch (`list_collections` mit Übersicht, `memory_lookup`, `search` mit `document_id`/`document_type`), und die Dokumentart des Gedächtnisses wird zur zweiten Quelle des Filters `document_type`.
+Weave-Knowledge verdichtet nach jeder Änderung an einem Wissensbereich (entprellt, über den bestehenden Sync-Tick) jedes Dokument zu Titel, Typ, Kurzfassung und Kernpunkten und jeden Bereich zu einer Übersicht – per zentralem Chat-Provider oder ohne LLM extraktiv (`KNOWLEDGE_MEMORY_MODE`, Standard `off`). Weave-Retrieval liest die neue Tabelle `knowledge_memory` über dasselbe Rechteprädikat wie die Chunk-Suche; Runtime beantwortet Überblicksfragen (Intent `overview`) daraus mit Quellen und fällt sonst auf die Chunk-Suche zurück. Ergänzt 2026-10-23: Die Dokumentart des Gedächtnisses wird zur zweiten Quelle des Filters `document_type`. Ebenfalls beschlossen, aber nicht umgesetzt (§11): Weave-Tools reicht das Gedächtnis an MCP-Clients durch (`list_collections` mit Übersicht, `memory_lookup`, `search` mit `document_id`/`document_type`).
 
 ### 0010: Amazon S3 Vectors als optionaler Vektorindex
 Optional und standardmäßig aus (`VECTOR_BACKEND=pgvector`). Mit `s3vectors` spiegelt Weave-Knowledge als einziger Schreiber die Chunk-Embeddings best effort in einen S3-Vectors-Index; Weave-Retrieval holt dort Kandidaten und prüft jeden Treffer mit derselben `apply_filters()`-Abfrage in Postgres nach. Postgres bleibt maßgeblich, bei S3-Fehlern fällt die Suche auf pgvector zurück. Umstellung in fester Reihenfolge: erst Knowledge, `s3vectors init`/`sync`, dann Retrieval.

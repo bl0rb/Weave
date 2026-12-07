@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET } from './route';
-import { SESSION_COOKIE_NAME } from '@/lib/session';
+import { sessionCookieName } from '@/lib/session';
 
 const CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
 const SVG = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"/>');
@@ -87,7 +87,7 @@ describe('GET /api/branding/assets/[kind]', () => {
   it('forwards If-None-Match and passes a 304 through without a body, and never sends a credential', async () => {
     const fetchMock = upstream(304, { etag: '"sha"' });
 
-    const res = await GET(...assetRequest('busy', { 'if-none-match': '"sha"', cookie: `${SESSION_COOKIE_NAME}=wt_token` }));
+    const res = await GET(...assetRequest('busy', { 'if-none-match': '"sha"', cookie: `${sessionCookieName()}=wt_token` }));
 
     expect(res.status).toBe(304);
     expect(res.headers.get('etag')).toBe('"sha"');

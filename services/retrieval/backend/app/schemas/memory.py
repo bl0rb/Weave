@@ -8,13 +8,13 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from app.schemas.search import SearchResponse
+from app.schemas.search import MAX_LIST_ITEMS, MAX_QUERY_CHARS, SearchResponse
 
 
 class MemoryRequest(BaseModel):
-    query: str = Field(min_length=1)
-    allowed_collections: list[str]
-    allowed_teams: list[str] | None = None
+    query: str = Field(min_length=1, max_length=MAX_QUERY_CHARS)
+    allowed_collections: list[str] = Field(max_length=MAX_LIST_ITEMS)
+    allowed_teams: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     # Refinement within allowed_collections, like SearchFilters.collection.
     collection: str | None = None
     limit: int = Field(default=8, ge=1, le=50)

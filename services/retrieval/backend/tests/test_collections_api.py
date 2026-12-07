@@ -6,7 +6,9 @@ own readable_collections() unit tests cover the underlying logic in
 isolation).
 """
 
-from app.models.models import Collection, Document
+import pytest
+
+from app.models.models import Collection, Document, DocumentStatus
 from tests.conftest import AUTH_HEADERS, TestingSessionLocal, client, make_collection, make_document
 
 
@@ -149,8 +151,13 @@ def test_release_collection_resolves_the_documents_space():
     release_id = '0b6c1f9e-2a4d-4a7e-9a55-6f0f3c2d1e10'
     db = TestingSessionLocal()
     try:
-        db.add(make_document(collection_slug='vorstand', frontmatter={'_weave_release_id': release_id, 'collection': 'vorstand'}))
-        db.add(make_document(collection_slug='other', frontmatter={'_weave_release_id': 'another-release'}))
+        db.add(make_document(
+            collection_slug='vorstand', frontmatter={'_weave_release_id': release_id, 'collection': 'vorstand'},
+            status=DocumentStatus.INDEXED,
+        ))
+        db.add(make_document(
+            collection_slug='other', frontmatter={'_weave_release_id': 'another-release'}, status=DocumentStatus.INDEXED
+        ))
         db.commit()
 
         resp = client.get(f'/api/v1/releases/{release_id}/collection', headers=AUTH_HEADERS)
@@ -159,6 +166,23 @@ def test_release_collection_resolves_the_documents_space():
 
         assert client.get('/api/v1/releases/unknown-release/collection', headers=AUTH_HEADERS).status_code == 404
         assert client.get(f'/api/v1/releases/{release_id}/collection').status_code == 401
+    finally:
+        db.query(Document).delete()
+        db.commit()
+        db.close()
+
+
+@pytest.mark.parametrize('status', [DocumentStatus.PENDING, DocumentStatus.BLOCKED, DocumentStatus.FAILED])
+def test_release_collection_does_not_resolve_a_release_that_is_not_indexed(status):
+    """Weave-API opens a release's artifacts to readers of the
+    space this lookup names. A pending, failed or quality-blocked release is
+    never searchable, so it must not resolve (404) either."""
+    release_id = '7d1e2f3a-4b5c-4d6e-8f70-81a2b3c4d5e6'
+    db = TestingSessionLocal()
+    try:
+        db.add(make_document(collection_slug='vorstand', frontmatter={'_weave_release_id': release_id}, status=status))
+        db.commit()
+        assert client.get(f'/api/v1/releases/{release_id}/collection', headers=AUTH_HEADERS).status_code == 404
     finally:
         db.query(Document).delete()
         db.commit()

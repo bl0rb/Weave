@@ -16,6 +16,7 @@ keep importing them from there).
 import re
 import time
 
+from app.core.answer_images import release_artifact_path
 from app.schemas.chat import Source
 from app.services.retrieval_client import RetrievedChunk
 
@@ -80,16 +81,18 @@ def _score_for(chunk: RetrievedChunk) -> float | None:
     return scores.rerank if scores.rerank is not None else scores.rrf
 
 
-_IMAGE_MARKDOWN_RE = re.compile(r'!\[[^\]]*\]\((https?://[^)\s]+)\)')
+_IMAGE_MARKDOWN_RE = re.compile(r'!\[[^\]]*\]\(([^)\s]+)\)')
 _MAX_IMAGES_PER_SOURCE = 8
 
 
 def _images_for(chunk: RetrievedChunk) -> list[str]:
-    """Absolute http(s) image URLs found in `chunk.text`'s own markdown,
-    deduplicated (order preserved) and capped at `_MAX_IMAGES_PER_SOURCE`.
+    """Release-artifact images found in `chunk.text`'s own markdown, as
+    host-less paths (app/core/answer_images.py), deduplicated (order
+    preserved) and capped at `_MAX_IMAGES_PER_SOURCE`; every other image
+    URL is dropped.
     """
-    urls = dict.fromkeys(_IMAGE_MARKDOWN_RE.findall(chunk.text or ''))
-    return list(urls)[:_MAX_IMAGES_PER_SOURCE]
+    paths = (release_artifact_path(url) for url in _IMAGE_MARKDOWN_RE.findall(chunk.text or ''))
+    return list(dict.fromkeys(path for path in paths if path is not None))[:_MAX_IMAGES_PER_SOURCE]
 
 
 def fact_with_evidence(fact, hits: list[RetrievedChunk]) -> str:

@@ -18,7 +18,7 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 # job_id is always a Weave-Ingest Job UUID string (see
 # contracts/events/document.processed.md's `job_id` field); content_sha256
@@ -79,6 +79,9 @@ class DocumentReleasedEvent(_DocumentEventBase):
     """
 
     event: Literal['document.released']
+    # Contract v2: the document's lineage identity, required.
+    lineage_id: str = Field(pattern=_UUID_PATTERN)
+    previous_job_id: str | None = Field(default=None, pattern=_UUID_PATTERN)
     release_id: UUID
     markdown_sha256: str = Field(pattern=_SHA256_HEX_PATTERN)
     quality_override: bool = Field(default=False, strict=True)
@@ -87,3 +90,10 @@ class DocumentReleasedEvent(_DocumentEventBase):
     # full re-index even though release_id/markdown_sha256 already match an
     # INDEXED document -- see app/workers/tasks.py's _run_pipeline.
     reindex: bool = Field(default=False, strict=True)
+
+    @field_validator('job_id', 'previous_job_id', 'lineage_id')
+    @classmethod
+    def _canonical_job_id(cls, value: str | None) -> str | None:
+        # One spelling per id: ledger keys, locks and lineage lookups compare
+        # strings.
+        return str(UUID(value)) if value is not None else None

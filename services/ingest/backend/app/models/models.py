@@ -23,14 +23,24 @@ from sqlalchemy import (
     func,
     inspect,
     or_,
+    select,
 )
 from sqlalchemy import text as sql_text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, object_session, relationship
 from sqlalchemy.orm import Session as OrmSession
 
 
 class Base(DeclarativeBase):
     pass
+
+
+def _one_of(table: str, column: str, allowed) -> CheckConstraint:
+    """DB-side allow-list for a stored enum/role column (migration 0067).
+    `allowed` is what the column's Enum persists: member names unless the
+    Enum uses values_callable."""
+    values = ', '.join(f"'{value}'" for value in allowed)
+    return CheckConstraint(f'{column} IN ({values})', name=f'ck_{table}_{column}')
 
 
 def _offloaded_text(column: str, object_column: str) -> property:
@@ -104,6 +114,42 @@ def _offload_text(session, flush_context, instances) -> None:
             cache_offloaded(obj, object_column, object_id, value)
 
 
+@event.listens_for(OrmSession, 'before_flush')
+def _assign_job_lineage(session, flush_context, instances) -> None:
+    """Every new Job gets its lineage identity: the predecessor's
+    lineage for a new version (previous_job_id), its own id for a first
+    version. Set once at insert and never derived again, so deleting an old
+    version (previous_job_id -> NULL) does not change the identity of the
+    later ones. An explicit lineage_id (backup restore) is kept."""
+    pending = {obj.id: obj for obj in session.new if isinstance(obj, Job) and obj.id}
+    for obj in list(session.new):
+        if not isinstance(obj, Job) or obj.lineage_id:
+            continue
+        if not obj.id:
+            obj.id = str(uuid.uuid4())
+        obj.lineage_id = _lineage_of(session, pending, obj, set())
+
+
+def _lineage_of(session, pending: dict, job: 'Job', seen: set) -> str:
+    if job.lineage_id:
+        return job.lineage_id
+    if not job.previous_job_id:
+        return job.id
+    if job.id in seen:
+        raise ValueError('job version chain contains a cycle')
+    seen.add(job.id)
+    previous = pending.get(job.previous_job_id)
+    if previous is not None:
+        return _lineage_of(session, pending, previous, seen)
+    with session.no_autoflush:
+        lineage = session.execute(
+            select(Job.lineage_id).where(Job.id == job.previous_job_id)
+        ).scalar_one_or_none()
+    if lineage is None:
+        raise ValueError('predecessor job of a new version does not exist')
+    return lineage
+
+
 job_tags = Table(
     'job_tags',
     Base.metadata,
@@ -122,6 +168,8 @@ user_teams = Table(
     # (AuthProvider.sync_groups); NULL = assigned by hand. Only synced
     # memberships are ever removed by a later login.
     Column('oidc_provider_id', String(36), ForeignKey('auth_providers.id', ondelete='SET NULL'), nullable=True),
+    # Read fail-closed as well (collection_access.user_team_roles).
+    _one_of('user_teams', 'role', ('member', 'reader')),
 )
 
 
@@ -187,6 +235,9 @@ class JobStatus(str, enum.Enum):
 
 class Job(Base):
     __tablename__ = 'jobs'
+    # One row per version of a document: the lineage has exactly one
+    # head, its highest document_version.
+    __table_args__ = (UniqueConstraint('lineage_id', 'document_version', name='uq_jobs_lineage_version'),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -229,7 +280,8 @@ class Job(Base):
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     recovery_count: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
-    processing_info: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # JSONB on PostgreSQL since 0002_job_processing_info.
+    processing_info: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), 'postgresql'), nullable=True)
     password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # NULL = legacy job predating auth (2026-08 migration); visible to admins
     # only until claimed via POST /auth/admin/jobs/claim-ownerless.
@@ -282,6 +334,11 @@ class Job(Base):
     previous_job_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey('jobs.id', ondelete='SET NULL'), nullable=True, index=True
     )
+    # Lineage identity of the document (migration 0068): the id of the
+    # chain's first version, assigned once at insert (_assign_job_lineage)
+    # and immutable. Sent to Knowledge as `lineage_id`; (lineage_id,
+    # document_version) is unique, so the chain head is the highest version.
+    lineage_id: Mapped[str] = mapped_column(String(36), nullable=False)
     # Periodic review ('Prüfung & Aktualität', migration 0063): when this
     # version is due for a content review and when/by whom it was last
     # reviewed. Set on release (frontmatter `review_due` or the space's
@@ -648,7 +705,7 @@ class ManagedBot(Base):
     system_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
     retrieval_enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
-    retrieval_filters: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    retrieval_filters: Mapped[dict] = mapped_column(JSON, default=dict, server_default=sql_text("'{}'"), nullable=False)
     # NULL = not sent to Weave-Retrieval, which uses its central default.
     top_k: Mapped[int | None] = mapped_column(Integer, nullable=True)
     final_k: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -746,6 +803,7 @@ class BotGrant(Base):
         UniqueConstraint('bot_id', 'team_id', name='uq_bot_grants_team'),
         CheckConstraint('(user_id IS NULL) <> (team_id IS NULL)', name='ck_bot_grants_subject'),
         CheckConstraint("team_id IS NULL OR role <> 'owner'", name='ck_bot_grants_team_role'),
+        _one_of('bot_grants', 'role', [member.value for member in BotRole]),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -800,6 +858,7 @@ class User(Base):
     __table_args__ = (
         UniqueConstraint('oidc_provider_id', 'oidc_subject', name='uq_users_oidc_provider_subject'),
         UniqueConstraint('oidc_provider_id', 'oidc_object_id', name='uq_users_oidc_provider_object'),
+        _one_of('users', 'role', [member.name for member in UserRole]),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -819,9 +878,8 @@ class User(Base):
     failed_login_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False, server_default='0')
     last_failed_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # native_enum=False: plain VARCHAR + CHECK constraint on every dialect
-    # (sqlite has no native enum type; this also sidesteps the manual
-    # CREATE TYPE / DROP TYPE dance used for jobstatus in 0001_init).
+    # native_enum=False: plain VARCHAR (no CREATE TYPE / DROP TYPE dance as
+    # for jobstatus in 0001_init); the allow-list is ck_users_role above.
     role: Mapped[UserRole] = mapped_column(
         Enum(UserRole, name='user_role', native_enum=False, validate_strings=True, length=16),
         default=UserRole.USER,
@@ -841,6 +899,10 @@ class User(Base):
     # only such a role is taken away again by a later login. Cleared when an
     # admin sets the role by hand.
     role_from_oidc: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default='0')
+    # Last successful login at this account's identity provider.
+    # An OIDC account's credentials are honoured only within
+    # deps.IDENTITY_REVALIDATION_WINDOW of it; NULL = not since the upgrade.
+    oidc_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # UI language preference ('de' | 'en'); NULL = no explicit choice (client
     # falls back to browser/Accept-Language). Plain string + application-
     # level validation (UserResponse / PATCH /auth/me), not a DB enum -- see
@@ -893,6 +955,10 @@ class Session(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
     user_agent: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    # `auth_time` the identity provider confirmed for a re-authentication
+    # started from THIS session: the step-up of
+    # accounts without a local password before backup export/import.
+    reauthenticated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped[User] = relationship(back_populates='sessions')
 
@@ -969,6 +1035,7 @@ class Collection(Base):
     """
 
     __tablename__ = 'collections'
+    __table_args__ = (_one_of('collections', 'visibility', [member.value for member in CollectionVisibility]),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     slug: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
@@ -1044,6 +1111,7 @@ class CollectionGrant(Base):
         UniqueConstraint('collection_id', 'team_id', name='uq_collection_grants_team'),
         CheckConstraint('(user_id IS NULL) <> (team_id IS NULL)', name='ck_collection_grants_subject'),
         CheckConstraint("team_id IS NULL OR role <> 'owner'", name='ck_collection_grants_team_role'),
+        _one_of('collection_grants', 'role', [member.value for member in CollectionRole]),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -1145,6 +1213,7 @@ class ImportSource(Base):
     """
 
     __tablename__ = 'import_sources'
+    __table_args__ = (_one_of('import_sources', 'auth_type', [member.name for member in ImportAuthType]),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     owner_id: Mapped[str] = mapped_column(
@@ -1283,6 +1352,7 @@ class ImportRun(Base):
     """
 
     __tablename__ = 'import_runs'
+    __table_args__ = (_one_of('import_runs', 'status', [member.name for member in ImportRunStatus]),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     source_id: Mapped[str | None] = mapped_column(
@@ -1705,6 +1775,7 @@ class WebhookDelivery(Base):
     """
 
     __tablename__ = 'webhook_deliveries'
+    __table_args__ = (Index('ix_webhook_deliveries_owner_id_created_at', 'owner_id', 'created_at'),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     connection_id: Mapped[str | None] = mapped_column(
@@ -1950,15 +2021,19 @@ class BackupRun(Base):
     """
 
     __tablename__ = 'backup_runs'
+    __table_args__ = (
+        _one_of('backup_runs', 'kind', [member.name for member in BackupRunKind]),
+        _one_of('backup_runs', 'status', [member.name for member in BackupRunStatus]),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     kind: Mapped[BackupRunKind] = mapped_column(
-        Enum(BackupRunKind, name='backup_run_kind', native_enum=False, validate_strings=True), nullable=False
+        Enum(BackupRunKind, name='backup_run_kind', native_enum=False, validate_strings=True, length=16), nullable=False
     )
     status: Mapped[BackupRunStatus] = mapped_column(
-        Enum(BackupRunStatus, name='backup_run_status', native_enum=False, validate_strings=True),
+        Enum(BackupRunStatus, name='backup_run_status', native_enum=False, validate_strings=True, length=16),
         default=BackupRunStatus.QUEUED,
-        server_default='queued',
+        server_default=BackupRunStatus.QUEUED.name,
         nullable=False,
         index=True,
     )
@@ -2013,12 +2088,13 @@ class ReingestRun(Base):
     """
 
     __tablename__ = 'reingest_runs'
+    __table_args__ = (_one_of('reingest_runs', 'status', [member.name for member in ReingestRunStatus]),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     status: Mapped[ReingestRunStatus] = mapped_column(
-        Enum(ReingestRunStatus, name='reingest_run_status', native_enum=False, validate_strings=True),
+        Enum(ReingestRunStatus, name='reingest_run_status', native_enum=False, validate_strings=True, length=16),
         default=ReingestRunStatus.RUNNING,
-        server_default='running',
+        server_default=ReingestRunStatus.RUNNING.name,
         nullable=False,
         index=True,
     )

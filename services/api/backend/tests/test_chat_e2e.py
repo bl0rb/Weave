@@ -19,7 +19,9 @@ import json
 import httpx
 import pytest
 
+from app.core.config import settings
 from app.models.models import Conversation, Message
+from app.schemas.openai import OPENAI_MESSAGE_CONTENT_MAX_LENGTH, OPENAI_MESSAGES_MAX_ITEMS
 from app.services import runtime_client
 from tests.conftest import auth_headers, client, make_user_with_token
 
@@ -206,7 +208,7 @@ def test_chat_forwards_conversation_history_in_the_real_shape(db_session, runtim
     from app.models.models import MessageRole
 
     user, raw_token = make_user_with_token(db_session, username='e2e-chat-history')
-    conversation = Conversation(user_id=user.id, bot_id='legal-support')
+    conversation = Conversation(user_id=user.id, bot_id='legal-support', chat_channel=False)
     db_session.add(conversation)
     db_session.flush()
     db_session.add_all(
@@ -318,6 +320,89 @@ def test_chat_completions_passes_through_runtime_error_status(db_session, runtim
     openai_request = {'model': 'no-such-bot', 'messages': [{'role': 'user', 'content': 'Hallo?'}]}
     resp = client.post('/v1/chat/completions', json=openai_request, headers=auth_headers(raw_token))
     assert resp.status_code == 404
+
+
+def _never_called(request: httpx.Request) -> httpx.Response:
+    raise AssertionError('Weave-Runtime must never be called for a rejected shim request')
+
+
+@pytest.mark.parametrize(
+    'messages',
+    [
+        # The turn being asked is held to POST /v1/chat's own message cap.
+        [{'role': 'user', 'content': 'x' * (settings.chat_message_max_length + 1)}],
+        # Any single replayed turn is capped too.
+        [
+            {'role': 'assistant', 'content': 'x' * (OPENAI_MESSAGE_CONTENT_MAX_LENGTH + 1)},
+            {'role': 'user', 'content': 'Und?'},
+        ],
+        # So is the number of turns in one request.
+        [{'role': 'user', 'content': 'hi'}] * (OPENAI_MESSAGES_MAX_ITEMS + 1),
+    ],
+    ids=['current-message-too-long', 'history-turn-too-long', 'too-many-turns'],
+)
+def test_chat_completions_rejects_oversized_requests_with_422(db_session, runtime, messages):
+    # The shim used to forward any length and any
+    # number of turns to Weave-Runtime (and on to the LLM).
+    _, raw_token = make_user_with_token(db_session, username='e2e-shim-oversized')
+    db_session.commit()
+    runtime.handle(_never_called)
+
+    resp = client.post(
+        '/v1/chat/completions', json={'model': 'legal-support', 'messages': messages}, headers=auth_headers(raw_token)
+    )
+    assert resp.status_code == 422
+    assert runtime.requests == []
+
+
+def test_chat_completions_accepts_a_message_at_the_maximum_length(db_session, runtime):
+    _, raw_token = make_user_with_token(db_session, username='e2e-shim-max-length')
+    db_session.commit()
+    runtime.handle(lambda request: httpx.Response(200, json=_runtime_chat_response()))
+
+    message = 'x' * settings.chat_message_max_length
+    resp = client.post(
+        '/v1/chat/completions',
+        json={'model': 'legal-support', 'messages': [{'role': 'user', 'content': message}]},
+        headers=auth_headers(raw_token),
+    )
+    assert resp.status_code == 200
+    assert _request_json(runtime.requests[0])['message'] == message
+
+
+def test_chat_completions_replays_only_the_most_recent_history(db_session, runtime, monkeypatch):
+    # Same depth POST /v1/chat replays (settings.history_max_messages).
+    monkeypatch.setattr(settings, 'history_max_messages', 3)
+    _, raw_token = make_user_with_token(db_session, username='e2e-shim-history')
+    db_session.commit()
+    runtime.handle(lambda request: httpx.Response(200, json=_runtime_chat_response()))
+
+    turns = [{'role': 'user' if i % 2 == 0 else 'assistant', 'content': f'turn {i}'} for i in range(10)]
+    resp = client.post(
+        '/v1/chat/completions',
+        json={'model': 'legal-support', 'messages': [*turns, {'role': 'user', 'content': 'jetzt'}]},
+        headers=auth_headers(raw_token),
+    )
+    assert resp.status_code == 200
+    sent = _request_json(runtime.requests[0])
+    assert sent['message'] == 'jetzt'
+    assert sent['history'] == turns[-3:]
+
+
+def test_chat_completions_returns_an_answer_longer_than_the_request_cap(db_session, runtime):
+    # The cap is request-side only: the answer reuses the plain message model.
+    _, raw_token = make_user_with_token(db_session, username='e2e-shim-long-answer')
+    db_session.commit()
+    answer = 'a' * (OPENAI_MESSAGE_CONTENT_MAX_LENGTH + 1)
+    runtime.handle(lambda request: httpx.Response(200, json=_runtime_chat_response(answer=answer)))
+
+    resp = client.post(
+        '/v1/chat/completions',
+        json={'model': 'legal-support', 'messages': [{'role': 'user', 'content': 'lang bitte'}]},
+        headers=auth_headers(raw_token),
+    )
+    assert resp.status_code == 200
+    assert resp.json()['choices'][0]['message']['content'] == answer
 
 
 def test_chat_completions_requires_authentication():

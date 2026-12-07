@@ -57,6 +57,8 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
+      # Kein Dienst spricht mit der Kubernetes-API.
+      automountServiceAccountToken: false
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -100,17 +102,16 @@ spec:
             */}}
             {{- include "weave.secretEnv" (dict "ctx" $ "service" "retrieval") | nindent 12 }}
             {{- /*
-            RETRIEVAL_DB_USER geht nur in die DATABASE_URL ein, nicht als
-            eigene Variable in den Container -- der Dienst liest ohnehin
-            nur die fertige URL. Datenbank ist weave_knowledge, also die
-            FREMDE Datenbank, Rolle ist die Read-only-Rolle (ADR-0005),
+            Datenbank ist weave_knowledge, also die FREMDE Datenbank, Rolle
+            die feste Read-only-Rolle weave_retrieval_ro (ADR-0005:
+            SELECT nur auf den Vertragstabellen),
             Passwort bleibt als $(VAR) stehen und steht so nie im
             gerenderten Manifest.
             */}}
             {{- $ov := dict
                   "DATABASE_URL" (include "weave.databaseUrl" (dict "ctx" $
                       "database" $.Values.postgresql.databases.knowledge
-                      "user" (include "weave.retrievalDbUser" $)
+                      "user" "weave_retrieval_ro"
                       "passwordVar" "RETRIEVAL_DB_PASSWORD"))
                   "CHAT_CONFIG_BASE_URL" (include "weave.internalUrl" (dict "ctx" $ "component" "ingestBackend")) }}
             {{- /*
@@ -165,4 +166,12 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with include "weave.postgresCaVolumeMount" $ }}
+          volumeMounts:
+            {{- . | nindent 12 }}
+          {{- end }}
+      {{- with include "weave.postgresCaVolume" $ }}
+      volumes:
+        {{- . | nindent 8 }}
+      {{- end }}
 {{- end }}

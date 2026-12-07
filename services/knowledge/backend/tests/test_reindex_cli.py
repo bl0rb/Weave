@@ -39,7 +39,7 @@ def _cleanup_tables():
 
 def _make_document(db, **overrides) -> Document:
     defaults = dict(
-        source_job_id=str(uuid.uuid4()),
+        source_job_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()),
         content_sha256='e' * 64,
         engine='paddleocr',
         frontmatter={},

@@ -49,23 +49,22 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
 {{/*
-Redis auth is optional/back-compatible: it's effectively on only when either
-(a) we're managing the bundled redis (redis.enabled=true) -- so we always
-have somewhere to point --requirepass at -- or (b) the operator explicitly
-opted in for an external redis by setting redis.auth.password or
-redis.auth.existingSecret. This keeps existing external-redis deployments
-(redis.enabled=false, no auth fields set) rendering byte-for-byte the same
-unauthenticated REDIS_URL as before, even though redis.auth.enabled
-defaults to true.
+Redis auth is mandatory, for the bundled and an external redis alike: the
+password comes from redis.auth.existingSecret (wins when set) or
+redis.auth.password, otherwise rendering fails. The chart does not generate
+one: a generated password differs on every `helm template`,
+`--dry-run` and GitOps render (Argo CD), so backend, worker and redis could
+end up with different values. redis.auth.enabled=false is the only, explicit
+opt-out for a trusted, network-isolated redis.
 */}}
 {{- define "weave-ingest.redisAuthEffective" -}}
 {{- if not .Values.redis.auth.enabled -}}
+{{- else if or .Values.redis.auth.existingSecret .Values.redis.auth.password -}}
+true
 {{- else if .Values.redis.enabled -}}
-true
-{{- else if .Values.redis.auth.password -}}
-true
-{{- else if .Values.redis.auth.existingSecret -}}
-true
+{{- fail (printf "redis.enabled=true (bundled redis) requires a stable redis password: set redis.auth.existingSecret (name of a pre-existing Secret, key redis.auth.existingSecretKey) or redis.auth.password. The chart no longer generates one. An installation from an earlier chart version keeps its generated Secret %s-redis-auth (resource-policy keep): name it in redis.auth.existingSecret to keep the password." (include "weave-ingest.fullname" .)) -}}
+{{- else -}}
+{{- fail "redis.enabled=false (external redis) requires redis authentication: set redis.auth.existingSecret (name of a pre-existing Secret, key redis.auth.existingSecretKey) or redis.auth.password. Set redis.auth.enabled=false only for a trusted, network-isolated redis." -}}
 {{- end -}}
 {{- end -}}
 
@@ -82,29 +81,6 @@ true
 {{- end -}}
 
 {{/*
-Only used inside templates/redis-secret.yaml, and only when we own the
-secret (redis.auth.existingSecret is empty) -- so this is evaluated exactly
-once per release, never duplicated across files. Everything else (redis
-requirepass, backend/worker/migration REDIS_PASSWORD) reads the resulting
-value back via secretKeyRef rather than recomputing it, so a fresh
-randAlphaNum on every `include` call can't produce mismatched passwords
-across resources.
-*/}}
-{{- define "weave-ingest.redisGeneratedPassword" -}}
-{{- if .Values.redis.auth.password -}}
-{{- .Values.redis.auth.password -}}
-{{- else -}}
-{{- $secretName := printf "%s-redis-auth" (include "weave-ingest.fullname" .) -}}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace $secretName -}}
-{{- if $existing -}}
-{{- index $existing.data "password" | b64dec -}}
-{{- else -}}
-{{- randAlphaNum 32 -}}
-{{- end -}}
-{{- end -}}
-{{- end -}}
-
-{{/*
 REDIS_URL as an env `value:`, relying on Kubernetes' $(VAR) env-substitution
 (the same trick backend/worker/migration-job already use for
 DATABASE_URL/$(DATABASE_PASSWORD)) so the real password -- read from a
@@ -116,6 +92,124 @@ kubelet, never re-derived here.
 redis://:$(REDIS_PASSWORD)@{{ include "weave-ingest.redisHost" . }}:{{ .Values.redis.port }}/0
 {{- else -}}
 redis://{{ include "weave-ingest.redisHost" . }}:{{ .Values.redis.port }}/0
+{{- end -}}
+{{- end -}}
+
+{{/*
+TLS to the external PostgreSQL server, appended to DATABASE_URL
+in backend, worker and migration job. verify-full (default) checks the
+certificate chain and the hostname -- against the system CAs
+(sslrootcert=system, libpq >= 16) or, with database.caSecret.name, against
+that CA mounted read-only at /etc/weave/pg-ca; require only encrypts (with a
+caSecret libpq still verifies the chain). Plaintext is not offered: this
+chart only ever talks to a database on a network it does not control.
+*/}}
+{{- define "weave-ingest.databaseSslQuery" -}}
+{{- $mode := .Values.database.sslMode | default "verify-full" -}}
+{{- if not (has $mode (list "verify-full" "require")) -}}
+{{- fail "database.sslMode: allowed are verify-full (default) and require. A plaintext connection to the database is not offered." -}}
+{{- end -}}
+{{- if .Values.database.caSecret.name -}}
+?sslmode={{ $mode }}&sslrootcert=/etc/weave/pg-ca/ca.crt
+{{- else if eq $mode "verify-full" -}}
+?sslmode=verify-full&sslrootcert=system
+{{- else -}}
+?sslmode={{ $mode }}
+{{- end -}}
+{{- end -}}
+
+{{- define "weave-ingest.databaseUrl" -}}
+postgresql+psycopg://{{ required "database.user is required" .Values.database.user }}:$(DATABASE_PASSWORD)@{{ required "database.host is required" .Values.database.host }}:{{ .Values.database.port }}/{{ required "database.database is required" .Values.database.database }}{{ include "weave-ingest.databaseSslQuery" . }}
+{{- end -}}
+
+{{/* volumeMounts / volumes entry for database.caSecret; empty without it. */}}
+{{- define "weave-ingest.databaseCaVolumeMount" -}}
+{{- if .Values.database.caSecret.name -}}
+- name: pg-ca
+  mountPath: /etc/weave/pg-ca
+  readOnly: true
+{{- end -}}
+{{- end -}}
+
+{{- define "weave-ingest.databaseCaVolume" -}}
+{{- if .Values.database.caSecret.name -}}
+- name: pg-ca
+  secret:
+    secretName: {{ .Values.database.caSecret.name | quote }}
+    items:
+      - key: {{ .Values.database.caSecret.key | default "ca.crt" | quote }}
+        path: ca.crt
+{{- end -}}
+{{- end -}}
+
+{{/*
+Public backend paths: every /api/v1/<segment> that browsers, the
+frontend and API clients call -- NOT /api/v1/internal (service-token routes
+for chat, runtime, tools, knowledge) and NOT /api/v1/quality (service-token
+quality signals), no docs paths. Used when an ingress.backend.hosts entry has
+no paths. Same list as weave.ingestBackendPublicPaths in
+deploy/charts/weave; services/ingest/backend/tests/test_ingress_allowlist.py
+checks both against the app's routes.
+*/}}
+{{- define "weave-ingest.backendPublicPaths" -}}
+- path: /api/v1/admin
+  pathType: Prefix
+- path: /api/v1/auth
+  pathType: Prefix
+- path: /api/v1/bots
+  pathType: Prefix
+- path: /api/v1/branding
+  pathType: Prefix
+- path: /api/v1/collections
+  pathType: Prefix
+- path: /api/v1/directory
+  pathType: Prefix
+- path: /api/v1/folders
+  pathType: Prefix
+- path: /api/v1/health
+  pathType: Exact
+- path: /api/v1/import
+  pathType: Prefix
+- path: /api/v1/jobs
+  pathType: Prefix
+- path: /api/v1/paddle
+  pathType: Prefix
+- path: /api/v1/portal
+  pathType: Prefix
+- path: /api/v1/ready
+  pathType: Exact
+- path: /api/v1/search
+  pathType: Prefix
+- path: /api/v1/source-catalog
+  pathType: Prefix
+- path: /api/v1/stats
+  pathType: Prefix
+- path: /api/v1/system-status
+  pathType: Prefix
+- path: /api/v1/upload
+  pathType: Prefix
+- path: /api/v1/vl-connections
+  pathType: Prefix
+- path: /api/v1/webhooks
+  pathType: Prefix
+{{- end -}}
+
+{{/*
+Operator-supplied ingress.backend paths must not re-expose the internal
+routes: no "/", "/api", "/api/v1" (a prefix on those covers
+/api/v1/internal too) and nothing under /api/v1/internal or /api/v1/quality.
+Only Prefix and Exact: an ImplementationSpecific path (a regex with
+ingress-nginx) cannot be checked this way.
+*/}}
+{{- define "weave-ingest.requireBackendPaths" -}}
+{{- range $p := . -}}
+{{- $path := default "/" $p.path -}}
+{{- if not (has $p.pathType (list "Prefix" "Exact")) -}}
+{{- fail "ingress.backend.hosts[].paths: pathType must be Prefix or Exact." -}}
+{{- end -}}
+{{- if or (has (trimSuffix "/" $path) (list "" "/api" "/api/v1")) (hasPrefix "/api/v1/internal" $path) (hasPrefix "/api/v1/quality" $path) -}}
+{{- fail (printf "ingress.backend.hosts[].paths: %q would publish the internal routes /api/v1/internal or /api/v1/quality (service token only). Leave paths empty to use the default list of public paths." $path) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 

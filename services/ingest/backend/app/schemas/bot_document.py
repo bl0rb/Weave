@@ -46,7 +46,7 @@ class N8nConfig(BaseModel):
     webhook_url: str
     auth_token: SecretStr | None = None
     streaming: bool = False
-    timeout_seconds: int = 120
+    timeout_seconds: int = Field(default=120, ge=1, le=14400)
 
 
 class RetrievalFilters(BaseModel):
@@ -70,7 +70,7 @@ class RetrievalConfig(BaseModel):
     rerank: bool = True
     memory: bool = True
     query_rewrite: bool | None = None
-    collections: list[str] = Field(default_factory=list)
+    collections: list[str] = Field(default_factory=list, max_length=1000)
     include_uncollected: bool = True
 
 
@@ -82,6 +82,10 @@ class SubagentLimits(BaseModel):
     timeout_seconds: int = 60
 
 
+# Mirrors Runtime's SUBAGENT_TOOLS: the only tool names a subagent may list.
+SUBAGENT_TOOLS = ('search_knowledge', 'memory_lookup')
+
+
 class SubagentConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
@@ -89,10 +93,10 @@ class SubagentConfig(BaseModel):
     name: str
     description: str | None = None
     mission: str
-    collections: list[str] = Field(default_factory=list)
+    collections: list[str] = Field(default_factory=list, max_length=1000)
     filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
     include_uncollected: bool = False
-    tools: list[str] = Field(default_factory=lambda: ['search_knowledge'])
+    tools: list[str] = Field(default_factory=lambda: list(SUBAGENT_TOOLS))
     model: ModelConfig | None = None
     endpoint: str | None = None
     limits: SubagentLimits = Field(default_factory=SubagentLimits)
@@ -105,6 +109,14 @@ class SubagentConfig(BaseModel):
                 f"'{value}' is not a valid subagent id: expected a slug of lowercase letters, digits and "
                 "hyphens (e.g. 'it-support')"
             )
+        return value
+
+    @field_validator('tools')
+    @classmethod
+    def _known_tools_only(cls, value: list[str]) -> list[str]:
+        unknown = sorted(set(value) - set(SUBAGENT_TOOLS))
+        if unknown:
+            raise ValueError(f'unknown subagent tool(s) {unknown}: expected a subset of {list(SUBAGENT_TOOLS)}')
         return value
 
     @model_validator(mode='after')
@@ -130,7 +142,7 @@ class AgentConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     enabled: bool = False
-    subagents: list[SubagentConfig] = Field(default_factory=list)
+    subagents: list[SubagentConfig] = Field(default_factory=list, max_length=50)
     limits: AgentLimits = Field(default_factory=AgentLimits)
 
     @model_validator(mode='after')

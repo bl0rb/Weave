@@ -47,6 +47,7 @@ from app.schemas.admin_statistics import (
     StorageBackendStatistics,
 )
 from app.services.document_freshness import in_chat_conditions
+from app.services.knowledge_admin import knowledge_admin_headers
 from app.services.security import enforce_rate_limit
 
 router = APIRouter(
@@ -122,7 +123,7 @@ def _knowledge_statistics() -> tuple[KnowledgeStats | None, str | None]:
     try:
         result = httpx.get(
             f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/stats',
-            headers={'X-Weave-Reindex-Token': settings.portal_knowledge_webhook_secret}, timeout=5,
+            headers=knowledge_admin_headers(), timeout=5, trust_env=False,
         )
         result.raise_for_status()
         return KnowledgeStats.model_validate(result.json()), None

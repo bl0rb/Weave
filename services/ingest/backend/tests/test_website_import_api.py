@@ -113,7 +113,7 @@ def test_private_target_release_is_admin_only():
     assert resp.status_code == 422
     with _db() as db:
         row = db.scalar(select(ImportSource).where(ImportSource.owner_id == admin.id, ImportSource.kind == 'website'))
-        assert import_routes._private_hosts_for(row) == frozenset({'intranet.local'})
+        assert import_routes._private_hosts_for(row) == frozenset({'intranet.local:80'})
         released_id = row.id
     # The release is bound to the host an admin looked at: an owner who is
     # not an admin cannot retarget it by changing the base URL.

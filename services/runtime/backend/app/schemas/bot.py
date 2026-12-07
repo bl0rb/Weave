@@ -104,8 +104,9 @@ class N8nConfig(BaseModel):
     # app/services/n8n_client.py's own docstring) webhook call -- an n8n
     # agent flow doing real tool/search work is expected to take
     # meaningfully longer than a single LLM completion, hence the much
-    # longer default than settings.llm_timeout_seconds' own 60s.
-    timeout_seconds: int = 120
+    # longer default than settings.llm_timeout_seconds' own 60s. Same
+    # bounds as the managed-bot form in Weave-Ingest (schemas/managed_bots.py).
+    timeout_seconds: int = Field(default=120, ge=1, le=14400)
 
     @field_validator('auth_token')
     @classmethod
@@ -128,6 +129,8 @@ class RetrievalFilters(BaseModel):
 
     model_config = ConfigDict(extra='forbid')
 
+    # Matched against Document.team, which holds the stamping Weave-Ingest
+    # team id -- so this must be a team id, not a team name.
     team: str | None = None
     department: str | None = None
     tags: list[str] | None = None
@@ -186,7 +189,7 @@ class RetrievalConfig(BaseModel):
     # = None` (genuinely unrestricted, bypassing the Collections boundary
     # entirely) is reserved for service-internal callers, never something
     # Weave-Runtime forwards on behalf of one end user's chat turn.
-    collections: list[str] = Field(default_factory=list)
+    collections: list[str] = Field(default_factory=list, max_length=1000)
 
     # Whether documents that predate the Collections feature altogether
     # (`Document.collection_slug IS NULL` -- Weave-Retrieval's own
@@ -253,6 +256,12 @@ class SubagentLimits(BaseModel):
     timeout_seconds: int = 60
 
 
+# The tool names a subagent's `tools` allow-list may contain -- the two
+# tools app/services/agents.py implements (SEARCH_KNOWLEDGE_TOOL,
+# MEMORY_LOOKUP_TOOL there).
+SUBAGENT_TOOLS = ('search_knowledge', 'memory_lookup')
+
+
 class SubagentConfig(BaseModel):
     """One research profile inside an agent-mode bot's roster (rollout
     plan's "Subagents are research profiles managed inside the main bot") --
@@ -291,7 +300,7 @@ class SubagentConfig(BaseModel):
     # everything": the whole point of "explicitly allowed collections" per
     # the rollout plan is that a subagent's own reach is always named, not
     # defaulted.
-    collections: list[str] = Field(default_factory=list)
+    collections: list[str] = Field(default_factory=list, max_length=1000)
     filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
     # Whether documents with NO collection at all (pre-Collections legacy
     # content, `NO_COLLECTION_SENTINEL`) stay visible to THIS subagent, on
@@ -304,11 +313,11 @@ class SubagentConfig(BaseModel):
     include_uncollected: bool = False
     # Which tools this subagent may call -- a plain allow-list of tool
     # NAMES, not JSON schemas (those live in app/services/agents.py, next
-    # to the one function that actually builds/executes them). Only
-    # 'search_knowledge' exists in this rollout round; the field is a list
-    # already so a later rollout round can add more without a schema
-    # migration.
-    tools: list[str] = Field(default_factory=lambda: ['search_knowledge'])
+    # to the one function that actually builds/executes them). Only the
+    # names listed are ever offered or executed (`run_subagent`);
+    # 'memory_lookup' is additionally offered only while the knowledge
+    # memory is on and no `filters` apply. Unknown names are rejected.
+    tools: list[str] = Field(default_factory=lambda: list(SUBAGENT_TOOLS))
     # Falls back to the main bot's own `BotConfig.model` when unset (see
     # app/services/chat.py's own `subagent.model or bot.model` pattern) --
     # a subagent researching with a smaller/cheaper model than the main
@@ -331,6 +340,14 @@ class SubagentConfig(BaseModel):
                 f"'{value}' is not a valid subagent id: expected a slug of lowercase letters, digits and "
                 "hyphens (e.g. 'it-support')"
             )
+        return value
+
+    @field_validator('tools')
+    @classmethod
+    def _known_tools_only(cls, value: list[str]) -> list[str]:
+        unknown = sorted(set(value) - set(SUBAGENT_TOOLS))
+        if unknown:
+            raise ValueError(f'unknown subagent tool(s) {unknown}: expected a subset of {list(SUBAGENT_TOOLS)}')
         return value
 
     @model_validator(mode='after')
@@ -374,7 +391,7 @@ class AgentConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
     enabled: bool = False
-    subagents: list[SubagentConfig] = Field(default_factory=list)
+    subagents: list[SubagentConfig] = Field(default_factory=list, max_length=50)
     limits: AgentLimits = Field(default_factory=AgentLimits)
 
     @model_validator(mode='after')
@@ -395,10 +412,11 @@ class AgentConfig(BaseModel):
 class PermissionsConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    # Teams whose members may use this bot (matched against ChatRequest.user.team,
+    # Weave-Ingest team ids (opaque strings -- never team names)
+    # whose members may use this bot (matched against ChatRequest.user.team,
     # see app/schemas/chat.py) -- an empty list means every team may, NOT
     # "no team may"; that's why general-assistant.yaml leaves this empty
-    # while legal-support.yaml restricts it to ['legal', 'management'].
+    # while legal-support.yaml restricts it to two team ids.
     teams: list[str] = Field(default_factory=list)
     # Weave-Ingest user ids (ChatUser.subject) granted this bot individually
     # (ADR 0008).
@@ -736,6 +754,7 @@ class BotSummary(BaseModel):
     description: str | None = None
     retrieval: BotRetrievalSummary
     kind: str = 'llm'
+    # permissions.teams verbatim: Weave-Ingest team ids.
     teams: list[str] = Field(default_factory=list)
     # Deliberately no `permissions.users`: this listing is passed through to
     # every signed-in chat user, who must not learn who else was granted.

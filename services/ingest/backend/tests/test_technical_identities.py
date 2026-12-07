@@ -227,6 +227,16 @@ def test_introspection_requires_service_token():
     assert wrong_token.status_code == 401
 
 
+@pytest.mark.parametrize('token', ['geheim-ä'.encode('utf-8'), b'\xff\xfe', 'säcret'.encode('latin-1')])
+def test_non_ascii_introspection_bearer_is_a_401_not_a_500(token: bytes):
+    """compare_digest on two str raises TypeError for a
+    non-ASCII header value, which surfaced as a 500."""
+    client = admin_client(f'non-ascii-{token.hex()}')
+    resp = client.post(INTROSPECT_URL, json={'token': 'wti_whatever'}, headers={'Authorization': b'Bearer ' + token})
+    assert resp.status_code == 401
+    assert resp.json()['detail'] == 'invalid service token'
+
+
 def test_introspection_fails_closed_when_unconfigured(monkeypatch):
     monkeypatch.setattr(settings, 'tools_introspection_token', '')
     client = admin_client('unconfigured')

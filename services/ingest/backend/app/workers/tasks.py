@@ -13,7 +13,7 @@ from sqlalchemy import and_, case, func, or_, select, update
 
 from app.core.config import settings
 from app.database.session import SessionLocal, engine
-from app.models.models import ImportRun, ImportRunStatus, Job, JobStatus, Team, User, VlConnection
+from app.models.models import ImportRun, ImportRunStatus, Job, JobStatus, User, VlConnection
 from app.services.paddle_service import (
     convert_to_markdown_with_details,
     get_paddle_settings,
@@ -689,15 +689,15 @@ def process_job(
         # without paddle_service needing its own DB access. profile_id and
         # engine are deliberately NOT set here: only paddle_service knows
         # which pipeline/fallback actually ran for this conversion.
+        # The 'team' stamp is the owner's primary team ID, never its name
+        #Retrieval compares it to the ids of the asking user.
         owner_username: str | None = None
-        team_name: str | None = None
+        owner_team_id: str | None = None
         if job.owner_id:
             owner = db.get(User, job.owner_id)
             if owner is not None:
                 owner_username = owner.username
-                if owner.team_id:
-                    owner_team = db.get(Team, owner.team_id)
-                    team_name = owner_team.name if owner_team is not None else None
+                owner_team_id = owner.team_id
 
         # Collection identity (see app/api/routes.py's upload_document_to_
         # collection/start_collection_processing, which stamp both into
@@ -717,7 +717,7 @@ def process_job(
             'content_sha256': job.content_sha256,
             'previous_job_id': job.previous_job_id,
             'uploaded_by': owner_username,
-            'team': team_name,
+            'team': owner_team_id,
             'tags': sorted(tag.name for tag in job.tags),
             'collection_slug': collection_slug if isinstance(collection_slug, str) else None,
             'collection_name': collection_name if isinstance(collection_name, str) else None,

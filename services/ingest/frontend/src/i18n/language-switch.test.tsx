@@ -22,7 +22,7 @@ afterEach(() => {
   cleanup();
   apiJsonMock.mockReset();
   document.documentElement.lang = 'de';
-  document.cookie = 'weave_lang=; path=/; max-age=0';
+  document.cookie = 'weave_ingest_lang=; path=/; max-age=0';
 });
 
 describe('LanguageSwitch', () => {
@@ -90,13 +90,13 @@ describe('LanguageSwitch', () => {
       </I18nProvider>,
     );
     fireEvent.click(screen.getByRole('button', { name: 'Deutsch' }));
-    await waitFor(() => expect(document.cookie).toContain('weave_lang=de'));
+    await waitFor(() => expect(document.cookie).toContain('weave_ingest_lang=de'));
 
     fireEvent.click(screen.getByRole('button', { name: 'Auto' }));
 
     // navigator.languages is stubbed to ['en-US'] in beforeEach.
     await waitFor(() => expect(document.documentElement.lang).toBe('en'));
-    expect(document.cookie).not.toContain('weave_lang=de');
+    expect(document.cookie).not.toContain('weave_ingest_lang=de');
     expect(screen.getByRole('button', { name: 'Auto' }).getAttribute('aria-pressed')).toBe('true');
   });
 

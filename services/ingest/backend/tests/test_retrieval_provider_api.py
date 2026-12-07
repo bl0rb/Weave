@@ -1,11 +1,19 @@
 import httpx
+import pytest
 from sqlalchemy import delete
 
 from app.core.config import settings
 from app.models.models import RetrievalProviderConfig, UserRole
+from app.services.security import rate_limiter
 from conftest import TestingSessionLocal, create_test_user, login_as
 
 import app.api.retrieval_provider as retrieval_provider_module
+
+
+@pytest.fixture(autouse=True)
+def _reset_rate_limiter():
+    rate_limiter.reset()
+    yield
 
 
 def _clear() -> None:
@@ -28,20 +36,33 @@ def test_internal_projection_requires_service_token_and_does_not_crash(monkeypat
     admin, _ = _admin('retrieval-config-admin')
     admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_provider': 'fake', 'rerank_provider': 'none'})
 
-    monkeypatch.setattr(settings, 'chat_config_service_token', '')
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', '')
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', '')
     assert admin.get('/api/v1/internal/retrieval-provider').status_code == 503
-    monkeypatch.setattr(settings, 'chat_config_service_token', 'knowledge-secret')
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
     assert admin.get('/api/v1/internal/retrieval-provider', headers={'Authorization': 'Bearer wrong'}).status_code == 401
     internal = admin.get('/api/v1/internal/retrieval-provider', headers={'Authorization': 'Bearer knowledge-secret'})
     assert internal.status_code == 200, internal.text
     assert internal.headers['cache-control'] == 'no-store'
     assert internal.json()['embedding_provider'] == 'fake'
+    # Retrieval's own token works here as well; Runtime's and
+    # Weave-API's tokens do not.
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', 'retrieval-secret')
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-secret')
+    monkeypatch.setattr(settings, 'api_ingest_token', 'api-secret')
+    assert admin.get(
+        '/api/v1/internal/retrieval-provider', headers={'Authorization': 'Bearer retrieval-secret'},
+    ).status_code == 200
+    for other in ('runtime-secret', 'api-secret'):
+        assert admin.get(
+            '/api/v1/internal/retrieval-provider', headers={'Authorization': f'Bearer {other}'},
+        ).status_code == 401
 
 
 def test_internal_projection_falls_back_to_env_when_no_admin_override_exists(monkeypatch):
     _clear()
     admin, _ = _admin('retrieval-config-fallback-admin')
-    monkeypatch.setattr(settings, 'chat_config_service_token', 'knowledge-secret')
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
     monkeypatch.setattr(settings, 'embedding_provider', 'openai')
     monkeypatch.setattr(settings, 'embedding_model', 'intfloat/multilingual-e5-small')
 
@@ -61,7 +82,7 @@ def test_admin_override_wins_over_env_in_internal_projection(monkeypatch):
     saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_provider': 'fake', 'rerank_provider': 'none', 'confirm_reindex': True})
     assert saved.status_code == 200, saved.text
 
-    monkeypatch.setattr(settings, 'chat_config_service_token', 'knowledge-secret')
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
     internal = admin.get('/api/v1/internal/retrieval-provider', headers={'Authorization': 'Bearer knowledge-secret'})
     assert internal.json()['embedding_provider'] == 'fake'
 
@@ -70,7 +91,7 @@ def test_admin_override_wins_over_env_in_internal_projection(monkeypatch):
 def test_search_defaults_are_saved_and_projected_to_retrieval(monkeypatch):
     _clear()
     admin, _ = _admin('retrieval-config-search-defaults-admin')
-    monkeypatch.setattr(settings, 'chat_config_service_token', 'knowledge-secret')
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
     internal_headers = {'Authorization': 'Bearer knowledge-secret'}
     # Unset: None everywhere, so Weave-Retrieval keeps its own env defaults.
     assert admin.get('/api/v1/auth/admin/retrieval-provider').json()['search_top_k'] is None
@@ -102,6 +123,61 @@ def test_search_final_k_above_top_k_is_rejected():
     assert admin.put('/api/v1/auth/admin/retrieval-provider', json={'search_final_k': 8}).status_code == 422
     assert admin.put('/api/v1/auth/admin/retrieval-provider', json={'search_top_k': 3}).status_code == 200
 
+def test_env_key_follows_only_the_env_url(monkeypatch):
+    _clear()
+    admin, _ = _admin('retrieval-config-env-key-admin')
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', 'retrieval-secret')
+    monkeypatch.setattr(settings, 'rerank_base_url', 'https://rerank.example/v1/')
+    monkeypatch.setattr(settings, 'rerank_api_key', 'env-rerank-key')
+    internal_headers = {'Authorization': 'Bearer retrieval-secret'}
+    base = {'rerank_provider': 'api', 'rerank_model': 'm'}
+
+    # Same endpoint, written differently: still the env target.
+    saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': 'https://rerank.example/v1'})
+    assert saved.status_code == 200, saved.text
+    assert (saved.json()['rerank_key_source'], saved.json()['rerank_has_api_key']) == ('env/vault', True)
+    assert admin.get('/api/v1/internal/retrieval-provider', headers=internal_headers).json()['rerank_api_key'] == 'env-rerank-key'
+
+    moved = admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': 'https://attacker.example/v1'})
+    assert moved.status_code == 200, moved.text
+    assert (moved.json()['rerank_key_source'], moved.json()['rerank_has_api_key']) == ('none', False)
+    internal = admin.get('/api/v1/internal/retrieval-provider', headers=internal_headers).json()
+    assert (internal['rerank_base_url'], internal['rerank_api_key']) == ('https://attacker.example/v1', '')
+
+
+def test_admin_key_is_cleared_when_the_url_changes_without_a_new_key(monkeypatch):
+    _clear()
+    admin, _ = _admin('retrieval-config-admin-key-admin')
+    monkeypatch.setattr(settings, 'retrieval_ingest_token', 'retrieval-secret')
+    internal_headers = {'Authorization': 'Bearer retrieval-secret'}
+    base = {'rerank_provider': 'api', 'rerank_model': 'm'}
+
+    first = admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': 'https://a.example', 'rerank_api_key': 'key-a'})
+    assert first.json()['rerank_key_source'] == 'admin'
+    # Unchanged endpoint: the stored key stays.
+    kept = admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': 'https://a.example/'})
+    assert kept.json()['rerank_key_source'] == 'admin'
+
+    moved = admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': 'https://b.example'})
+    assert moved.status_code == 200, moved.text
+    assert (moved.json()['rerank_key_source'], moved.json()['rerank_has_api_key']) == ('none', False)
+    assert admin.get('/api/v1/internal/retrieval-provider', headers=internal_headers).json()['rerank_api_key'] == ''
+
+    rekeyed = admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': 'https://c.example', 'rerank_api_key': 'key-c'})
+    assert rekeyed.json()['rerank_key_source'] == 'admin'
+    assert admin.get('/api/v1/internal/retrieval-provider', headers=internal_headers).json()['rerank_api_key'] == 'key-c'
+
+
+def test_provider_urls_are_validated():
+    _clear()
+    admin, _ = _admin('retrieval-config-url-admin')
+    base = {'rerank_provider': 'api', 'rerank_model': 'm'}
+    for url in ('ftp://rerank.example', 'https://user:pw@rerank.example', 'https://rerank.example/?x=1', 'https:///nohost'):
+        assert admin.put('/api/v1/auth/admin/retrieval-provider', json={**base, 'rerank_base_url': url}).status_code == 422, url
+    assert admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_base_url': 'https://emb.example#frag', 'confirm_reindex': True}).status_code == 422
+    assert admin.put('/api/v1/auth/admin/retrieval-provider', json={'rerank_provider': 'none', 'rerank_base_url': ''}).status_code == 200
+
+
 # --- Index-Wartung: 'Vektoren neu berechnen' ----------------------------
 
 def _mock_httpx(monkeypatch, *, post=None, get=None):
@@ -127,11 +203,13 @@ class _FakeResponse:
 def test_reindex_vectors_starts_knowledge_reindex(monkeypatch):
     admin, _ = _admin('reindex-vectors-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
 
     calls = []
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, trust_env=None):
+        # The service token never goes through an environment proxy.
+        assert trust_env is False
         calls.append((url, headers, json))
         return _FakeResponse({'status': 'started', 'task_id': 'task-123'})
 
@@ -141,7 +219,7 @@ def test_reindex_vectors_starts_knowledge_reindex(monkeypatch):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body == {'started': True, 'task_id': 'task-123'}
-    assert calls == [('https://knowledge.example/api/v1/internal/reindex', {'X-Weave-Reindex-Token': 'reindex-secret'}, {'only_stale': False})]
+    assert calls == [('https://knowledge.example/api/v1/internal/reindex', {'Authorization': 'Bearer admin-secret'}, {'only_stale': False})]
 
     # "Fehlgeschlagene erneut versuchen": only what is not on the model yet.
     assert admin.post('/api/v1/admin/retrieval-provider/reindex', json={'only_stale': True}).status_code == 200
@@ -151,8 +229,8 @@ def test_reindex_vectors_starts_knowledge_reindex(monkeypatch):
 def test_reindex_vectors_409_while_knowledge_runs_one(monkeypatch):
     admin, _ = _admin('reindex-vectors-running-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
-    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None: _FakeResponse({'detail': 'reindex already running'}, 409))
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
+    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None, trust_env=None: _FakeResponse({'detail': 'reindex already running'}, 409))
 
     response = admin.post('/api/v1/admin/retrieval-provider/reindex')
     assert response.status_code == 409
@@ -165,9 +243,9 @@ def test_embedding_save_with_knowledge_down_is_saved_and_says_so(monkeypatch):
     _clear()
     admin, _ = _admin('reindex-save-down-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, trust_env=None):
         raise httpx.ConnectError('connection refused')
 
     _mock_httpx(monkeypatch, post=fake_post)
@@ -182,7 +260,7 @@ def test_embedding_save_during_a_running_reindex_is_saved_and_says_so(monkeypatc
     _clear()
     admin, _ = _admin('reindex-save-running-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None: _FakeResponse({'detail': 'reindex already running'}, 409))
+    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None, trust_env=None: _FakeResponse({'detail': 'reindex already running'}, 409))
 
     saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_model': 'neues-modell', 'confirm_reindex': True})
     assert saved.status_code == 200, saved.text
@@ -214,9 +292,9 @@ def test_embedding_save_starts_the_reindex(monkeypatch):
     _clear()
     admin, _ = _admin('reindex-save-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
     calls = []
-    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None: calls.append(json) or _FakeResponse({'task_id': 't'}))
+    _mock_httpx(monkeypatch, post=lambda url, headers=None, json=None, timeout=None, trust_env=None: calls.append(json) or _FakeResponse({'task_id': 't'}))
 
     saved = admin.put('/api/v1/auth/admin/retrieval-provider', json={'embedding_model': 'neues-modell', 'confirm_reindex': True})
     assert saved.status_code == 200, saved.text
@@ -227,9 +305,9 @@ def test_embedding_save_starts_the_reindex(monkeypatch):
 def test_reindex_vectors_503_when_knowledge_unreachable(monkeypatch):
     admin, _ = _admin('reindex-vectors-down-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, trust_env=None):
         raise httpx.ConnectError('connection refused')
 
     _mock_httpx(monkeypatch, post=fake_post)
@@ -258,11 +336,12 @@ def test_reindex_vectors_status_proxies_knowledge(monkeypatch):
     _clear()
     admin, _ = _admin('reindex-status-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
 
-    def fake_get(url, headers=None, params=None, timeout=None):
+    def fake_get(url, headers=None, params=None, timeout=None, trust_env=None):
         assert url == 'https://knowledge.example/api/v1/internal/reindex/status'
-        assert headers == {'X-Weave-Reindex-Token': 'reindex-secret'}
+        assert headers == {'Authorization': 'Bearer admin-secret'}
+        assert trust_env is False  # no proxy from the environment
         assert params == {'provider': 'fake', 'base_url': '', 'model': 'fake-embed'}  # Ingest's config in effect
         return _FakeResponse({
             'total': 5, 'by_status': {'indexed': 5}, 'newest_updated_at': None, 'model': 'neu', 'documents_stale': 1,
@@ -285,7 +364,7 @@ def test_reindex_vectors_status_proxies_knowledge(monkeypatch):
 def test_reindex_vectors_status_from_an_older_knowledge(monkeypatch):
     admin, _ = _admin('reindex-status-old-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    _mock_httpx(monkeypatch, get=lambda url, headers=None, params=None, timeout=None: _FakeResponse({'total': 5, 'by_status': {'indexed': 5}}))
+    _mock_httpx(monkeypatch, get=lambda url, headers=None, params=None, timeout=None, trust_env=None: _FakeResponse({'total': 5, 'by_status': {'indexed': 5}}))
 
     body = admin.get('/api/v1/admin/retrieval-provider/reindex-status').json()
     assert body['total'] == 5 and body['chunks_total'] is None and body['run'] is None
@@ -294,9 +373,9 @@ def test_reindex_vectors_status_from_an_older_knowledge(monkeypatch):
 def test_reindex_vectors_status_503_when_knowledge_down(monkeypatch):
     admin, _ = _admin('reindex-status-down-admin')
     monkeypatch.setattr(settings, 'portal_knowledge_base_url', 'https://knowledge.example')
-    monkeypatch.setattr(settings, 'portal_knowledge_webhook_secret', 'reindex-secret')
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'admin-secret')
 
-    def fake_get(url, headers=None, params=None, timeout=None):
+    def fake_get(url, headers=None, params=None, timeout=None, trust_env=None):
         raise httpx.ConnectError('connection refused')
 
     _mock_httpx(monkeypatch, get=fake_get)

@@ -74,7 +74,7 @@ Zwei Zugangswege, die beide zur selben `Authorization`-Prüfung führen:
 
 2. **Browser-Session (für Menschen in einer eigenen Chat-Oberfläche).** Nur nutzbar, wenn der Betreiber OIDC konfiguriert hat (`GET /v1/auth/oidc/login` → Provider-Login → `GET /v1/auth/oidc/callback` setzt ein httpOnly-Session-Cookie `weave_api_session`). Für eine eigene, auf einer anderen Domain laufende UI gibt es einen Cross-Origin-Übergabemechanismus (`return_to` + `POST /v1/auth/session/exchange`). Für serverseitige Integrationen ist der Personal-API-Token-Weg der richtige.
 
-> **Zugriff nur mit Freigabe:** Personen ohne Admin-Rolle brauchen mindestens eine **explizite** Freigabe (persönlich oder über eine Gruppe, beliebige Rolle) auf einen Wissensbereich. Ein öffentlicher Wissensbereich allein reicht nicht. Ohne Freigabe antwortet jede angemeldete Route mit `403` und `{"detail": "No knowledge space access"}` — für die Browser-Session ebenso wie für ein Personal-API-Token. Auch Weave-Tools/MCP behandelt ein solches Token als ungültig. Die Prüfung läuft bei jeder Anfrage: Eine neu erteilte Freigabe wirkt, sobald Weave-Retrieval sie übernommen hat. Im Portal (Weave-Ingest) gilt dieselbe Regel für die Browser-Session; persönliche `pd_`-Tokens von Weave-Ingest sind davon nicht betroffen.
+> **Zugriff nur mit Freigabe:** Personen ohne Admin-Rolle brauchen mindestens eine **explizite** Freigabe (persönlich oder über eine Gruppe, beliebige Rolle) auf einen Wissensbereich. Ein öffentlicher Wissensbereich allein reicht nicht. Ohne Freigabe antwortet jede angemeldete Route mit `403` und `{"detail": "No knowledge space access"}` — für die Browser-Session ebenso wie für ein Personal-API-Token. Auch Weave-Tools/MCP behandelt ein solches Token als ungültig. Die Prüfung läuft bei jeder Anfrage: Eine neu erteilte Freigabe wirkt, sobald Weave-Retrieval sie übernommen hat. Im Portal (Weave-Ingest) gilt dieselbe Regel für die Browser-Session und für persönliche `pd_`-Tokens; ohne Freigabe lässt sich dort auch kein `pd_`-Token erzeugen und kein eigener Wissensbereich anlegen.
 
 > **Wichtig:** Ein Bearer-Token hat auf jeder Route Vorrang vor einem Session-Cookie. Fehlt der `Authorization`-Header oder ist er nicht `Bearer …`-förmig, wird stattdessen das Session-Cookie geprüft.
 
@@ -219,12 +219,14 @@ print(resp.json())
     "description": "Beantwortet Fragen zu internen Richtlinien.",
     "retrieval": { "enabled": true },
     "kind": "llm",
-    "teams": ["Recht"],
+    "teams": ["9b2d6c1e-4f7a-4c33-9e21-0a5b7d8c1f42"],
     "public": false,
     "collections": ["vertragsvorlagen"]
   }
 ]
 ```
+
+`teams` enthält Weave-Ingest-Team-IDs, keine Teamnamen.
 
 #### `GET /v1/bots/{bot_id}`
 
@@ -401,6 +403,8 @@ Zusätzlich sendet der Stream `: keepalive` als reine SSE-Kommentarzeile (kein `
 > **Wichtig:** Ein `200 OK` allein beweist nicht, dass der Turn vollständig gelungen ist. Werten Sie den Stream bis `done` (Erfolg) oder `error` (Abbruch mitten im Turn) aus — nach beidem folgt garantiert kein weiteres Ereignis mehr.
 
 ### Konversationen
+
+> **Chat-Verläufe bleiben im Chat:** Eine Konversation, in der mindestens ein Turn im Weave-Chat nach Anmeldung im Browser stattfand, ist mit einem API-Token nicht sichtbar — weder in der Liste noch einzeln, nicht fortsetzbar, nicht bewertbar und nicht löschbar (`404`). Ihre Antworten, ihr Titel und ihr Verlauf können Inhalte aus „Nur im Chat“-Wissensbereichen tragen. Alle vor diesem Stand angelegten Konversationen gelten als solche Chat-Verläufe. Mit einem API-Token begonnene Konversationen bleiben für das Token sichtbar, bis sie im Browser-Chat fortgesetzt werden. Die Grenze hängt an der Art der Anmeldung: Browser-Session = Weave-Chat, Bearer-Token = Integration.
 
 #### `GET /v1/conversations`
 

@@ -1,14 +1,19 @@
 import base64
 from collections.abc import Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import html
 import importlib.util
 import json as _json
 import logging
+import math
 import platform
 import re
 import time
+import zipfile
 from io import BytesIO
+from xml.parsers import expat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
@@ -236,7 +241,109 @@ def _to_markdown_table(headers: list[str], rows: list[list[str]]) -> str:
     return '\n'.join([header_line, divider_line, *body_lines])
 
 
+# Spreadsheet budgets. An xlsx is a zip of XML that inflates
+# ~1000:1, and pandas materialises every sheet as rows padded to the widest
+# one (missing rows included), so a few-MiB upload can become GBs. Checked
+# before pandas loads anything; far above any spreadsheet that still makes
+# a readable document.
+_XLSX_MAX_MEMBERS = 10_000
+_XLSX_MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024
+# Per member above 1 MiB: real sheet XML stays well below, deflate bombs
+# reach ~1000.
+_XLSX_MAX_COMPRESSION_RATIO = 200
+_SPREADSHEET_MAX_CELLS = 2_000_000
+_XLSX_CELL_COLUMN_RE = re.compile(r'[A-Za-z]{1,3}')
+
+
+class _GridTooLarge(Exception):
+    pass
+
+
+def _xlsx_sheet_grid(stream, budget: int) -> int:
+    """Rows x widest row of one sheet XML, the grid pandas will build --
+    counted with a bare expat parser (no tree), aborted as soon as it
+    exceeds `budget`. Non-sheet XML has no spreadsheetml row/c: 0."""
+    grid = {'rows': 0, 'cols': 0, 'col': 0}
+
+    def start(name: str, attrs: dict) -> None:
+        namespace, _, local = name.rpartition('}')
+        if 'spreadsheetml' not in namespace or local not in ('row', 'c'):
+            return
+        ref = attrs.get('r', '')
+        if local == 'row':
+            # At most 10 digits: already beyond any budget, and int() of
+            # a 5000-digit attribute would raise instead.
+            digits = ref.lstrip('0')[:10] or '0'
+            grid['rows'] = int(digits) if ref.isascii() and ref.isdigit() else grid['rows'] + 1
+            grid['col'] = 0
+        else:
+            letters = _XLSX_CELL_COLUMN_RE.match(ref)
+            if letters:
+                grid['col'] = 0
+                for char in letters.group(0).upper():
+                    grid['col'] = grid['col'] * 26 + ord(char) - 64
+            else:
+                grid['col'] += 1
+            grid['cols'] = max(grid['cols'], grid['col'])
+        if grid['rows'] * grid['cols'] > budget:
+            raise _GridTooLarge
+
+    parser = expat.ParserCreate(namespace_separator='}')
+    parser.StartElementHandler = start
+    parser.ParseFile(stream)
+    return grid['rows'] * grid['cols']
+
+
+def _check_spreadsheet_budget(source: Path) -> None:
+    too_large = RuntimeError(
+        f'Spreadsheet is too large to convert (more than {_SPREADSHEET_MAX_CELLS} cells '
+        f'or {_XLSX_MAX_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB of sheet data)'
+    )
+    if source.suffix.lower() == '.xls':
+        # BIFF is not compressed, but pandas pads every row to the widest
+        # column; ragged_rows keeps this check itself to the real cells.
+        import xlrd  # noqa: PLC0415
+
+        try:
+            book = xlrd.open_workbook(str(source), on_demand=True, ragged_rows=True)
+        except xlrd.XLRDError as exc:
+            raise RuntimeError(f'Spreadsheet could not be read: {exc}') from exc
+        try:
+            cells = 0
+            for index in range(book.nsheets):
+                sheet = book.sheet_by_index(index)
+                cells += sheet.nrows * sheet.ncols
+                book.unload_sheet(index)
+                if cells > _SPREADSHEET_MAX_CELLS:
+                    raise too_large
+        finally:
+            book.release_resources()
+        return
+    try:
+        with zipfile.ZipFile(source) as archive:
+            members = archive.infolist()
+            # zipfile never inflates a member past its declared file_size,
+            # so the declared sizes bound what openpyxl can read.
+            if len(members) > _XLSX_MAX_MEMBERS or sum(m.file_size for m in members) > _XLSX_MAX_UNCOMPRESSED_BYTES:
+                raise too_large
+            if any(
+                m.file_size > 1024 * 1024 and m.file_size > max(m.compress_size, 1) * _XLSX_MAX_COMPRESSION_RATIO
+                for m in members
+            ):
+                raise too_large
+            cells = 0
+            for member in members:
+                if member.filename.lower().endswith('.xml'):
+                    with archive.open(member) as stream:
+                        cells += _xlsx_sheet_grid(stream, _SPREADSHEET_MAX_CELLS - cells)
+    except _GridTooLarge:
+        raise too_large from None
+    except (zipfile.BadZipFile, expat.ExpatError) as exc:
+        raise RuntimeError(f'Spreadsheet is not a readable xlsx file: {exc}') from exc
+
+
 def _fallback_spreadsheet_to_markdown(source: Path) -> tuple[str, int, int]:
+    _check_spreadsheet_budget(source)
     import pandas as pd  # noqa: PLC0415
 
     suffix = source.suffix.lower()
@@ -321,7 +428,10 @@ _TABLE_ROW_RE = re.compile(r'<tr[^>]*>(.*?)</tr>', re.DOTALL | re.IGNORECASE)
 # presentational attributes on both (`<td style='text-align: center; ...'>`),
 # which this still matches via `[^>]*`.
 _TABLE_CELL_RE = re.compile(r'<t([dh])([^>]*)>(.*?)</t\1>', re.DOTALL | re.IGNORECASE)
-_COLSPAN_RE = re.compile(r'colspan\s*=\s*["\']?(\d+)', re.IGNORECASE)
+_COLSPAN_RE = re.compile(r'colspan\s*=\s*["\']?(\d{1,9})', re.IGNORECASE)
+# Same cap as xml_document: the table HTML is model output read from the
+# document, and `colspan="1000000000"` must not allocate GBs of blank cells.
+_MAX_COLSPAN = 50
 
 # Checkbox glyphs are already normalised to these two tokens by
 # _normalize_checkbox_glyphs, which runs on the whole block content before
@@ -362,7 +472,7 @@ def _table_row_cells(row_html: str) -> tuple[list[str], bool]:
         cell_text = cell_text.replace('|', '\\|')
         cell_text = cell_text or ' '
         colspan_match = _COLSPAN_RE.search(attrs)
-        span = max(int(colspan_match.group(1)), 1) if colspan_match else 1
+        span = min(max(int(colspan_match.group(1)), 1), _MAX_COLSPAN) if colspan_match else 1
         cells.append(cell_text)
         cells.extend([' '] * (span - 1))
     return cells, has_th
@@ -542,6 +652,10 @@ def _build_rag_frontmatter(
     metadata = metadata or {}
 
     mode = str(metadata.get('mode') or 'single')
+    if mode == 'import_attachment':
+        # Internal job mode of Confluence attachments; the frontmatter
+        # contract's enum only knows 'import'.
+        mode = 'import'
     email = str(metadata.get('email') or '')
     department = str(metadata.get('department') or '')
     original_filename = str(metadata.get('original_filename') or '')
@@ -1051,6 +1165,7 @@ def _paddleocr_to_structure(
         total_pages = len(reader.pages)
         if total_pages == 0:
             raise RuntimeError('PDF has no pages to process')
+        _check_page_budget(total_pages)
 
         chunk_page_size, chunking_meta = _adaptive_pdf_chunk_page_size(
             source=source,
@@ -1165,9 +1280,10 @@ def _call_vision_chat_api(
             'VL endpoint "%s" returned HTTP %s for page %s: %s',
             connection_label, response.status_code, page_num, error_body[:400],
         )
+        # The body stays in the server log only: this message becomes
+        # job.error_message and is shown in the portal.
         raise RuntimeError(
-            f'VL endpoint "{connection_label}" returned HTTP {response.status_code} '
-            f'for page {page_num}: {error_body[:400]}'
+            f'VL endpoint "{connection_label}" returned HTTP {response.status_code} for page {page_num}'
         )
 
     try:
@@ -1222,15 +1338,53 @@ def _vl_chat_completion(
     )
 
 
-def _page_to_base64_png(pdf_path: Path, page_index: int) -> str:
-    import pypdfium2 as pdfium  # noqa: PLC0415
+# OCR/vision budgets: every page is rendered and, on vision
+# profiles, sent to a paid endpoint -- thousands of tiny shared pages or one
+# 14400pt page must not turn into unbounded calls or a multi-GB bitmap.
+_MAX_PDF_PAGES = 1_000
+_MAX_RENDER_PIXELS = 25_000_000
+_IMAGE_SUFFIXES = frozenset({'.png', '.jpg', '.jpeg'})
 
-    doc = pdfium.PdfDocument(str(pdf_path))
+
+def _check_page_budget(total_pages: int) -> None:
+    if total_pages > _MAX_PDF_PAGES:
+        raise RuntimeError(f'PDF has {total_pages} pages; OCR is limited to {_MAX_PDF_PAGES} pages per document')
+
+
+def _check_image_budget(source: Path) -> None:
+    """Pillow's own decompression-bomb guard on the image header (no
+    pixel data decoded): above Image.MAX_IMAGE_PIXELS it only warns, so
+    that bound is enforced here as well."""
+    from PIL import Image  # noqa: PLC0415
+
+    try:
+        with Image.open(source) as image:
+            pixels = image.width * image.height
+    except Image.DecompressionBombError as exc:
+        raise RuntimeError(f'Image is too large to process: {exc}') from exc
+    if Image.MAX_IMAGE_PIXELS and pixels > Image.MAX_IMAGE_PIXELS:
+        raise RuntimeError(f'Image is too large to process ({pixels} pixels, limit {Image.MAX_IMAGE_PIXELS})')
+
+
+def _page_to_base64_png(doc, page_index: int) -> str:
+    """Render one page of an open pypdfium2 PdfDocument as base64 PNG."""
     page = doc[page_index]
-    bitmap = page.render(scale=2.0)  # 144 dpi — good quality / reasonable token cost
-    pil_image = bitmap.to_pil()
-    import io  # noqa: PLC0415
-    buf = io.BytesIO()
+    try:
+        width, height = page.get_size()
+        scale = 2.0  # 144 dpi — good quality / reasonable token cost
+        area = max(width * height, 1.0)
+        if area * scale * scale > _MAX_RENDER_PIXELS:
+            # Oversized page: render at a lower dpi instead of allocating a
+            # bitmap of up to 28800^2 pixels.
+            scale = math.sqrt(_MAX_RENDER_PIXELS / area)
+        bitmap = page.render(scale=scale)
+        try:
+            pil_image = bitmap.to_pil()
+        finally:
+            bitmap.close()
+    finally:
+        page.close()
+    buf = BytesIO()
     pil_image.save(buf, format='PNG')
     return base64.b64encode(buf.getvalue()).decode()
 
@@ -1260,7 +1414,7 @@ def _openai_vision_to_structure(
     """
     try:
         from pypdf import PdfReader  # noqa: PLC0415
-        import pypdfium2  # noqa: F401,PLC0415
+        import pypdfium2  # noqa: PLC0415
     except ImportError as exc:
         raise RuntimeError(
             f'pypdfium2 is required for the OpenAI vision pipeline: {exc}'
@@ -1308,23 +1462,29 @@ def _openai_vision_to_structure(
         total_pages = len(reader.pages)
         if total_pages == 0:
             raise RuntimeError('PDF has no pages to process')
+        _check_page_budget(total_pages)
 
-        for page_index in range(total_pages):
-            page_num = page_index + 1
-            image_b64 = _page_to_base64_png(source, page_index)
-            markdown_text = _call_vision_api(image_b64, page_num)
-            # Wrap output in the same page_structures schema the rest of the pipeline expects
-            page_structures.append({
-                'parsing_res_list': [
-                    {
-                        'block_label': 'llm_markdown',
-                        'block_content': markdown_text,
-                        'block_order': 0,
-                        'block_id': 0,
-                    }
-                ]
-            })
-            raw_outputs.append({'page': page_num, 'markdown': markdown_text})
+        # Opened once for all pages (not once per page, never closed).
+        pdf_document = pypdfium2.PdfDocument(str(source))
+        try:
+            for page_index in range(total_pages):
+                page_num = page_index + 1
+                image_b64 = _page_to_base64_png(pdf_document, page_index)
+                markdown_text = _call_vision_api(image_b64, page_num)
+                # Wrap output in the same page_structures schema the rest of the pipeline expects
+                page_structures.append({
+                    'parsing_res_list': [
+                        {
+                            'block_label': 'llm_markdown',
+                            'block_content': markdown_text,
+                            'block_order': 0,
+                            'block_id': 0,
+                        }
+                    ]
+                })
+                raw_outputs.append({'page': page_num, 'markdown': markdown_text})
+        finally:
+            pdf_document.close()
     else:
         # For non-PDF files (images) render directly
         with source.open('rb') as fh:
@@ -1419,6 +1579,8 @@ def _paddlevl_to_structure(
 ) -> tuple[list[dict], dict]:
     from paddleocr import PaddleOCRVL  # noqa: PLC0415
 
+    if source.suffix.lower() == '.pdf':
+        _check_page_budget(_pdf_page_count(source))
     device = 'gpu' if capability.get('selected_device') == 'gpu' else 'cpu'
     pipeline_key = ('v1.6', device)
     cached_pipeline = _PADDLE_VL_PIPELINES.get(pipeline_key)
@@ -1484,8 +1646,11 @@ def get_paddle_status() -> tuple[str, str | None, dict | None]:
         return 'failed', 'Unexpected probe payload from worker', None
     except CeleryTimeoutError:
         return 'stopped', 'Worker unavailable or Paddle probe timed out', None
-    except Exception as exc:  # pragma: no cover
-        return 'failed', str(exc), None
+    except Exception:  # pragma: no cover
+        # The exception text can name broker hosts/URLs; log it, answer
+        # generically.
+        logger.exception('Paddle probe failed')
+        return 'failed', 'Paddle-Statusabfrage fehlgeschlagen', None
 
 
 def get_paddle_settings(db: Session | None = None) -> dict[str, str | int]:
@@ -1674,6 +1839,26 @@ def _resolve_profile(profile_id: str | None) -> tuple[str, dict[str, str]]:
     return requested_profile, _PADDLE_PROFILES[requested_profile]
 
 
+# Attached .eml files are converted recursively through
+# convert_to_markdown_with_details: unbounded, a 1 MiB mail nests
+# hundreds of levels deep and keeps every level's attachment bytes alive at
+# once. One budget per outermost mail, shared down the recursion: nesting
+# depth, converted attachments, and their total bytes (a single upload's
+# limit -- the outer mail itself can hold no more).
+_EML_MAX_NESTED_MAILS = 2
+_EML_MAX_ATTACHMENTS = 100
+
+
+@dataclass
+class _EmlBudget:
+    depth: int
+    attachments: int
+    bytes: int
+
+
+_eml_budget: ContextVar[_EmlBudget | None] = ContextVar('_eml_budget', default=None)
+
+
 def _eml_to_markdown(
     source: Path,
     selected_profile_id: str,
@@ -1735,46 +1920,71 @@ def _eml_to_markdown(
             sections.append(rendered.strip())
 
     # Process attachments
-    for leaf in leaves:
-        if leaf.outcome != 'job':
-            # Skip inline and skipped attachments
-            if leaf.outcome == 'skipped' and leaf.skip_reason:
-                sections.append(f'(skipped: {leaf.filename} — {leaf.skip_reason})')
-            continue
+    budget = _eml_budget.get()
+    token = None
+    if budget is None:
+        budget = _EmlBudget(depth=0, attachments=_EML_MAX_ATTACHMENTS, bytes=settings.max_upload_bytes)
+        token = _eml_budget.set(budget)
+    try:
+        for leaf in leaves:
+            if leaf.outcome != 'job':
+                # Skip inline and skipped attachments
+                if leaf.outcome == 'skipped' and leaf.skip_reason:
+                    sections.append(f'(skipped: {leaf.filename} — {leaf.skip_reason})')
+                continue
 
-        # This is a job-outcome attachment — process it through the pipeline
-        try:
-            # Write the attachment to a temporary file
-            temp_file = Path(source.parent) / f'_temp_attachment_{leaf.index}_{leaf.filename}'
-            temp_file.write_bytes(leaf.content)
+            nested_mail = Path(leaf.filename).suffix.lower() == '.eml'
+            if nested_mail and budget.depth >= _EML_MAX_NESTED_MAILS:
+                sections.append(f'(skipped: {leaf.filename} — nested_too_deep)')
+                continue
+            if budget.attachments <= 0:
+                sections.append(f'(skipped: {leaf.filename} — too_many_attachments)')
+                continue
+            if len(leaf.content) > budget.bytes:
+                sections.append(f'(skipped: {leaf.filename} — attachment_budget_exceeded)')
+                continue
+            budget.attachments -= 1
+            budget.bytes -= len(leaf.content)
 
+            # This is a job-outcome attachment — process it through the pipeline
+            budget.depth += int(nested_mail)
             try:
-                # Recursively convert the attachment using the same profile
-                attachment_md, attachment_details = convert_to_markdown_with_details(
-                    str(temp_file),
-                    profile_id=selected_profile_id,
-                    metadata=metadata,
-                )
+                # Write the attachment to a temporary file
+                temp_file = Path(source.parent) / f'_temp_attachment_{leaf.index}_{leaf.filename}'
+                temp_file.write_bytes(leaf.content)
 
-                # Extract just the body (strip frontmatter)
-                parts = attachment_md.split('---\n', 2)
-                if len(parts) >= 3:
-                    attachment_body = parts[2].strip()
-                else:
-                    attachment_body = attachment_md.strip()
+                try:
+                    # Recursively convert the attachment using the same profile
+                    attachment_md, attachment_details = convert_to_markdown_with_details(
+                        str(temp_file),
+                        profile_id=selected_profile_id,
+                        metadata=metadata,
+                    )
 
-                # Add as an attachment section
-                if attachment_body:
-                    sections.append(f'## Attachment: {leaf.filename}\n\n{attachment_body}')
+                    # Extract just the body (strip frontmatter)
+                    parts = attachment_md.split('---\n', 2)
+                    if len(parts) >= 3:
+                        attachment_body = parts[2].strip()
+                    else:
+                        attachment_body = attachment_md.strip()
 
-                # Sum up pages
-                if isinstance(attachment_details.get('page_count'), int):
-                    total_attachment_pages += attachment_details['page_count']
+                    # Add as an attachment section
+                    if attachment_body:
+                        sections.append(f'## Attachment: {leaf.filename}\n\n{attachment_body}')
+
+                    # Sum up pages
+                    if isinstance(attachment_details.get('page_count'), int):
+                        total_attachment_pages += attachment_details['page_count']
+                finally:
+                    temp_file.unlink(missing_ok=True)
+            except Exception as exc:
+                # If attachment conversion fails, log it as skipped
+                sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
             finally:
-                temp_file.unlink(missing_ok=True)
-        except Exception as exc:
-            # If attachment conversion fails, log it as skipped
-            sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
+                budget.depth -= int(nested_mail)
+    finally:
+        if token is not None:
+            _eml_budget.reset(token)
 
     # Combine all sections
     body = '\n\n---\n\n'.join(sections) if sections else '(empty email)'
@@ -2028,6 +2238,8 @@ def convert_to_markdown_with_details(
         raise RuntimeError('PaddleOCR is not installed in this worker image')
 
     try:
+        if suffix in _IMAGE_SUFFIXES:
+            _check_image_budget(source)
         selected_pipeline = selected_profile.get('pipeline', 'ppstructurev3')
         converter = 'ppstructure-json-to-rag-markdown'
         if selected_pipeline == 'openai_vision':

@@ -40,6 +40,16 @@ Die Abfrage verwendet den vorhandenen gemeinsamen Webhook-Schlüssel (`PORTAL_KN
 
 Der eigene Kontext verhindert die Wiederverwendung einer Ereignissignatur als Statusabfrage. Die Route verändert keine Daten. Die Uhren der Dienste müssen synchron sein. Ingest verwendet ausschließlich die konfigurierte Basisadresse, folgt keinen Redirects und übernimmt keine Proxy-Umgebungsvariablen. Der HTTP-Timeout beträgt fünf Sekunden. Bei Timeout, Verbindungsfehler, HTTP 5xx oder 429 folgt genau ein Wiederholungsversuch nach 0,5 Sekunden, jeweils mit frischem Zeitstempel und frischer Signatur.
 
+## Diagnose: Ingest → Knowledge (nur Admins)
+
+`POST /api/v1/indexing/diagnostics` liefert betriebliche Diagnosedaten zu genau einer Freigabe. Aufrufer ist ausschließlich Ingests Admin-Route `GET /api/v1/portal/documents/{job_id}/indexing-diagnostics` (`require_admin`; passwortgeschützte Aufträge antworten 404, unveröffentlichte 409). Ingest setzt die Referenz selbst aus seiner Datenbank; der Browser kann weder Referenz noch Zieladresse oder Signatur setzen.
+
+**Anfrage:** ein JSON-Objekt mit genau `job_id`, `release_id` und `markdown_sha256` (Typen wie in der Tabelle oben, zusätzliche Felder: HTTP 422).
+
+**Authentifizierung:** derselbe gemeinsame Schlüssel und dieselben Header (`X-Weave-Status-Timestamp`, `X-Weave-Status-Signature`) und Grenzen wie bei der Statusabfrage, aber mit eigenem Signaturkontext: Signierte Bytes `b"weave.indexing-diagnostics.v1\n" + timestamp_ascii + b"\n" + raw_json_body`. Eine Statussignatur gilt daher nicht als Diagnosesignatur und umgekehrt. Fehlercodes wie oben (503, 401, 413, 422). Ingest verwendet einen Timeout von drei Sekunden ohne Wiederholung und folgt keinen Redirects.
+
+**Antwort** (`Cache-Control: no-store`): Passt keine gespeicherte Freigabe exakt zu Auftrag, Freigabe-ID und Snapshot-Hash, nur `{"state": "not_received_or_mismatch"}`. Sonst `document_id`, `state` (Dokumentstatus), `fetch_attempts`, `chunk_count`, `indexed_at`, `updated_at`, `embedding_model` und `failure`. `failure` ist `null` oder ein Objekt aus einer festen Liste von Codes (`embedding_dimension_mismatch` mit erwarteter und tatsächlicher Dimension, `upstream_http_error` mit Stufe und HTTP-Status, `snapshot_hash_mismatch`, `metadata_not_json_serializable`, `embedding_request_failed`, `snapshot_download_failed`, `unclassified_worker_error` mit Hinweis). Dokumentinhalte, Embeddings, rohe Worker-Fehlermeldungen, SQL-Parameter und Provider-Antworten werden nie geliefert. Die Route verändert keine Daten.
+
 ## Portal: Browser → Ingest
 
 `GET /api/v1/portal/indexing-status?job_id=<uuid>&job_id=<uuid>` akzeptiert 1 bis 50 IDs und benötigt die bestehende Anmeldung. Die Berechtigung entspricht den Dokument- und Verarbeitungsansichten (Eigentümer/eigenes Team oder Admin), wird bei jeder Abfrage neu geprüft und schließt Benchmark- sowie passwortgeschützte Aufträge aus. Fremde und unbekannte IDs fehlen gleichermaßen in `items`.

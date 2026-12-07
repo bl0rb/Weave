@@ -110,6 +110,30 @@ und die öffentliche API-Adresse; siehe [[Betrieb]].
 - **Lizenz:** ab v0.7.9 MIT mit Commons Clause — nutzen, ändern und selbst
   betreiben bleibt frei, verkaufen oder als Dienstleistung anbieten nicht.
   Versionen bis v0.7.8 bleiben unter reiner MIT-Lizenz.
+- **Gruppen-IDs statt Gruppennamen zwischen den Diensten** (Dezember 2026,
+  harter Schnitt): Freigaben, Bot-Berechtigungen, Anmeldedaten und Dokumente
+  nennen eine Gruppe nur noch über ihre feste ID aus Weave-Ingest. Eine
+  Gruppe umzubenennen ändert damit keine Rechte mehr. Freigaben,
+  Anmeldungen und in Ingest verwaltete Bots stellen sich innerhalb weniger
+  Minuten von selbst um. **Von Hand** umzustellen sind: Bot-Dateien
+  (`bots/*.yaml`: `permissions.teams` und der Suchfilter `team`), ein in der
+  Bot-Verwaltung gespeicherter Suchfilter „Team“ und Dokumente **ohne**
+  Wissensbereich, die bis zur erneuten Freigabe oder Zuordnung zu einem
+  Bereich für Gruppenmitglieder ohne Administratorrechte unsichtbar sind.
+  Die IDs liefert `GET /api/v1/directory/teams`; Einzelheiten im
+  [Betriebshandbuch, Abschnitt 3.4](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#34-upgrade-hinweis-team-ids-statt-teamnamen-cl-b10-05-harter-schnitt).
+- **Eigener Hostname je öffentlichem Dienst** (Dezember 2026): Ingest-
+  Oberfläche, Ingest-API, Weave-API, Chat und MCP brauchen je einen eigenen
+  Hostnamen hinter TLS; Ports oder Pfade trennen Cookies nicht. Mit
+  `https://` heißen die Sitzungs-Cookies `__Host-…`, nach dem Update meldet
+  sich jeder einmal neu an
+  ([Betriebshandbuch, Abschnitt 6.4](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#64-öffentliche-hostnamen-cookies-und-interner-transport-cl-a07-05-cl-a08-05-cl-a01-02)).
+- **Identitätsbestätigung vor Sicherung und Wiederherstellung** (Dezember
+  2026): Konten mit lokalem Passwort geben es vor dem Start erneut ein;
+  Konten nur mit Anmeldung über einen Identitätsanbieter melden sich dort
+  über „Beim Identitätsanbieter erneut anmelden" neu an (gilt 5 Minuten, nur
+  in derselben Sitzung). Der Identitätsanbieter muss dafür `max_age`
+  unterstützen und `auth_time` liefern; siehe [[Betrieb]].
 - Neue Architekturentscheidungen: [ADR-0008](https://github.com/bl0rb/Weave/blob/main/docs/adr/0008-besitz-freigaben-metadaten.md)
   (Besitz und Freigaben für Wissensbereiche und Bots) und
   [ADR-0009](https://github.com/bl0rb/Weave/blob/main/docs/adr/0009-wissensgedaechtnis.md)

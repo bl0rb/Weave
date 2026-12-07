@@ -302,13 +302,22 @@ S3_FIELDS = (
 
 def s3_test_config(overrides: dict | None) -> dict:
     """The running S3 settings with the admin's form values on top. An empty
-    secret keeps the running one, so the form never has to show it."""
+    secret keeps the running one, so the form never has to show it -- but
+    only for the running endpoint and access key id: the running credentials
+    never go to another target. Otherwise the secret is None (required)."""
     config = {name: getattr(settings, name) for name in S3_FIELDS}
     for name, value in (overrides or {}).items():
         if name in S3_FIELDS and value is not None:
             if name == 's3_secret_access_key' and not value:
                 continue
             config[name] = value.strip() if isinstance(value, str) else value
+    secret_sent = bool(((overrides or {}).get('s3_secret_access_key') or '').strip())
+    same_target = (
+        config['s3_endpoint_url'].strip().rstrip('/') == settings.s3_endpoint_url.strip().rstrip('/')
+        and config['s3_access_key_id'].strip() == settings.s3_access_key_id.strip()
+    )
+    if not secret_sent and not same_target:
+        config['s3_secret_access_key'] = None
     return config
 
 
@@ -322,6 +331,8 @@ def check_s3(_: Session, overrides: dict | None = None) -> dict:
     def validate() -> str:
         if not config['s3_bucket']:
             raise ValueError('S3_BUCKET ist nicht gesetzt.')
+        if config['s3_secret_access_key'] is None:
+            raise ValueError('Bei geändertem Endpoint oder Access Key ID muss S3_SECRET_ACCESS_KEY neu eingegeben werden.')
         if config['s3_kms_key_id'] and config['s3_sse'] != 'aws:kms':
             raise ValueError('S3_KMS_KEY_ID benötigt S3_SSE=aws:kms.')
         holder['client'] = object_store.build_s3_client(

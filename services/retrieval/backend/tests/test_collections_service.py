@@ -167,3 +167,27 @@ def test_readable_collections_no_user_does_not_wildcard_match_read_users():
         db.query(Collection).delete()
         db.commit()
         db.close()
+
+
+def test_readable_collections_drop_a_stale_mirror_row():
+    """A mirror row not refreshed within MIRROR_MAX_AGE may carry
+    revoked grants -- readable by nobody, public or not."""
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.collections import MIRROR_MAX_AGE
+
+    stale = datetime.now(timezone.utc) - MIRROR_MAX_AGE - timedelta(minutes=1)
+    db = TestingSessionLocal()
+    try:
+        db.add(make_collection(slug='stale-public', synced_at=stale))
+        db.add(make_collection(slug='stale-team', visibility='restricted', read_teams=['Engineering'], synced_at=stale))
+        db.add(make_collection(slug='fresh-team', visibility='restricted', read_teams=['Engineering']))
+        db.commit()
+        slugs = _slugs(readable_collections(db, 'Engineering'))
+    finally:
+        db.query(Collection).delete()
+        db.commit()
+        db.close()
+    assert 'fresh-team' in slugs
+    assert 'stale-public' not in slugs
+    assert 'stale-team' not in slugs

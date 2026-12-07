@@ -8,10 +8,11 @@ cascade in both cases (see Conversation.messages relationship).
 
 import uuid
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
+from app.core.auth import authenticated_by_session
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, MessageFeedback, User
@@ -22,8 +23,19 @@ from app.services import quality_signals
 router = APIRouter(prefix='/v1', tags=['conversations'])
 
 
+def _visible_conversations(request: Request, user: User):
+    """The caller's own threads; with an API token only those without any
+    Weave chat turn ("Nur im Chat" boundary): a chat
+    thread's answers, title and history may carry chat-only content."""
+    conditions = [Conversation.user_id == user.id]
+    if not authenticated_by_session(request):
+        conditions.append(Conversation.chat_channel.is_(False))
+    return conditions
+
+
 @router.get('/conversations', response_model=ConversationListResponse)
 def list_conversations(
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> ConversationListResponse:
@@ -32,22 +44,25 @@ def list_conversations(
     # docstring): a caller wanting the transcript follows up with the
     # single-conversation route below.
     conversations = db.scalars(
-        select(Conversation).where(Conversation.user_id == user.id).order_by(Conversation.updated_at.desc())
+        select(Conversation).where(*_visible_conversations(request, user)).order_by(Conversation.updated_at.desc())
     ).all()
     return ConversationListResponse(items=list(conversations))
 
 
 @router.delete('/conversations', status_code=status.HTTP_204_NO_CONTENT)
 def delete_all_conversations(
+    request: Request,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> None:
     # Queued quality signals of these conversations become text-free
-    # retractions first (app/services/quality_signals.py).
-    conversation_ids = list(db.scalars(select(Conversation.id).where(Conversation.user_id == user.id)))
+    # retractions first (app/services/quality_signals.py). An API token
+    # deletes only the threads it can see.
+    conversation_ids = list(db.scalars(select(Conversation.id).where(*_visible_conversations(request, user))))
     retracted = quality_signals.retract_conversation_signals(db, conversation_ids)
-    db.execute(delete(Conversation).where(Conversation.user_id == user.id))
+    if conversation_ids:
+        db.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
     db.commit()
     if retracted:
         background_tasks.add_task(quality_signals.flush_outbox_in_background)
@@ -56,6 +71,7 @@ def delete_all_conversations(
 @router.get('/conversations/{conversation_id}', response_model=ConversationResponse)
 def get_conversation(
     conversation_id: str,
+    request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> ConversationResponse:
@@ -71,7 +87,7 @@ def get_conversation(
     # conversation_id must 404, never be readable by guessing/enumerating
     # ids (IDOR) -- same discipline as Weave-Ingest's job-authz surface.
     conversation = db.scalar(
-        select(Conversation).where(Conversation.id == parsed_id, Conversation.user_id == user.id)
+        select(Conversation).where(Conversation.id == parsed_id, *_visible_conversations(request, user))
     )
     if conversation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Conversation not found')
@@ -117,6 +133,7 @@ def get_conversation(
 @router.delete('/conversations/{conversation_id}', status_code=status.HTTP_204_NO_CONTENT)
 def delete_conversation(
     conversation_id: str,
+    request: Request,
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
@@ -130,7 +147,7 @@ def delete_conversation(
     # as GET above -- a caller can never tell "not found" apart from
     # "belongs to someone else" by the response they get.
     conversation = db.scalar(
-        select(Conversation).where(Conversation.id == parsed_id, Conversation.user_id == user.id)
+        select(Conversation).where(Conversation.id == parsed_id, *_visible_conversations(request, user))
     )
     if conversation is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Conversation not found')

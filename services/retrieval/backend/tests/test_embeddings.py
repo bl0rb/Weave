@@ -1,11 +1,13 @@
 """Tests for app.services.embeddings: FakeEmbeddingProvider,
-OpenAICompatibleProvider (with httpx.post mocked -- no real HTTP calls), and
+OpenAICompatibleProvider (with its post_json_within() call mocked; only the
+time-budget test talks to a local server), and
 get_provider(). Mirrors Weave-Knowledge's own backend/tests/test_embeddings.py
 (the sibling module this one was copied from), scaled down to the one-item
 `embed_query()` shape this service actually uses -- see
 app/services/embeddings.py's module docstring.
 """
 
+import time
 from unittest.mock import patch
 
 import httpx
@@ -74,7 +76,7 @@ def _provider(**overrides) -> OpenAICompatibleProvider:
 def test_openai_provider_sends_single_item_input_and_model():
     provider = _provider()
     with patch(
-        'app.services.embeddings.httpx.post', return_value=_FakeResponse(200, _embedding_payload([1.0, 2.0]))
+        'app.services.embeddings.post_json_within', return_value=_FakeResponse(200, _embedding_payload([1.0, 2.0]))
     ) as mock_post:
         vector = provider.embed_query('what is the return policy?')
 
@@ -92,7 +94,7 @@ def test_openai_provider_sends_query_input_type():
     second model name) is what carries the distinction."""
     provider = _provider()
     with patch(
-        'app.services.embeddings.httpx.post', return_value=_FakeResponse(200, _embedding_payload([1.0]))
+        'app.services.embeddings.post_json_within', return_value=_FakeResponse(200, _embedding_payload([1.0]))
     ) as mock_post:
         provider.embed_query('only')
     assert mock_post.call_args.kwargs['json']['input_type'] == 'query'
@@ -106,7 +108,7 @@ def test_openai_provider_model_name_identical_in_request_and_property():
     Chunk.embedding_model against (see this module's own docstring)."""
     provider = _provider(model='intfloat/multilingual-e5-small')
     with patch(
-        'app.services.embeddings.httpx.post', return_value=_FakeResponse(200, _embedding_payload([1.0]))
+        'app.services.embeddings.post_json_within', return_value=_FakeResponse(200, _embedding_payload([1.0]))
     ) as mock_post:
         provider.embed_query('only')
     sent_model = mock_post.call_args.kwargs['json']['model']
@@ -121,7 +123,7 @@ def test_openai_provider_retries_429_then_succeeds(monkeypatch):
     provider = _provider()
     responses = [_FakeResponse(429, text='rate limited'), _FakeResponse(200, _embedding_payload([9.0]))]
 
-    with patch('app.services.embeddings.httpx.post', side_effect=responses) as mock_post:
+    with patch('app.services.embeddings.post_json_within', side_effect=responses) as mock_post:
         vector = provider.embed_query('only')
 
     assert vector == [9.0]
@@ -134,7 +136,7 @@ def test_openai_provider_retries_5xx_then_succeeds(monkeypatch):
     provider = _provider()
     responses = [_FakeResponse(503, text='unavailable'), _FakeResponse(200, _embedding_payload([1.0]))]
 
-    with patch('app.services.embeddings.httpx.post', side_effect=responses) as mock_post:
+    with patch('app.services.embeddings.post_json_within', side_effect=responses) as mock_post:
         vector = provider.embed_query('only')
 
     assert vector == [1.0]
@@ -152,7 +154,7 @@ def test_openai_provider_retries_transport_error_then_succeeds(monkeypatch):
             raise item
         return item
 
-    with patch('app.services.embeddings.httpx.post', side_effect=_side_effect) as mock_post:
+    with patch('app.services.embeddings.post_json_within', side_effect=_side_effect) as mock_post:
         vector = provider.embed_query('only')
 
     assert vector == [5.0]
@@ -161,19 +163,45 @@ def test_openai_provider_retries_transport_error_then_succeeds(monkeypatch):
 
 def test_openai_provider_400_raises_without_retry():
     provider = _provider()
-    with patch('app.services.embeddings.httpx.post', return_value=_FakeResponse(400, text='bad request')) as mock_post:
+    with patch('app.services.embeddings.post_json_within', return_value=_FakeResponse(400, text='bad request')) as mock_post:
         with pytest.raises(EmbeddingProviderError):
             provider.embed_query('only')
     assert mock_post.call_count == 1
 
 
 def test_openai_provider_exhausts_retries_and_raises(monkeypatch):
+    """At most one retry: the call sits inside the search request."""
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: None)
-    provider = _provider(max_attempts=3)
-    with patch('app.services.embeddings.httpx.post', return_value=_FakeResponse(429, text='still limited')) as mock_post:
+    provider = _provider()
+    with patch('app.services.embeddings.post_json_within', return_value=_FakeResponse(429, text='still limited')) as mock_post:
         with pytest.raises(EmbeddingProviderError):
             provider.embed_query('only')
-    assert mock_post.call_count == 3
+    assert mock_post.call_count == 2
+
+
+@pytest.mark.parametrize('mode', ['drip', 'stall'])
+def test_openai_provider_gives_up_within_its_time_budget(slow_provider, mode):
+    """A provider that stalls, or answers at once but drips its body (no
+    per-phase httpx timeout ever trips), must not hold the search request
+    beyond the budget -- and a retry the budget cannot fit is not tried."""
+    server, base_url, requests = slow_provider
+    server.mode = mode
+    provider = _provider(base_url=base_url, budget_seconds=0.5)
+    start = time.monotonic()
+    with pytest.raises(EmbeddingProviderError):
+        provider.embed_query('only')
+    assert time.monotonic() - start < 1.5
+    assert len(requests) == 1
+
+
+def test_default_budgets_fit_the_callers_search_timeout():
+    """Embedding + S3 Vectors (<= 3s) + reranking leave Weave-Runtime's 10s
+    search timeout at least a second for the database work."""
+    from app.services import reranker, vector_index
+
+    s3_vectors = vector_index._CONNECT_TIMEOUT_SECONDS + vector_index._READ_TIMEOUT_SECONDS
+    assert embeddings_module._BUDGET_SECONDS + s3_vectors + reranker._BUDGET_SECONDS <= 9
+    assert embeddings_module._DEFAULT_MAX_ATTEMPTS == reranker._DEFAULT_MAX_ATTEMPTS == 2
 
 
 def test_openai_provider_dimension_reads_settings(monkeypatch):
@@ -277,6 +305,31 @@ def test_embed_query_failures_are_not_cached(monkeypatch):
     monkeypatch.setattr(embeddings_module, 'get_provider', lambda: provider)
     with pytest.raises(EmbeddingProviderError):
         embed_query('q')
+    embeddings_module.reset_failure_cooldown()  # the cooldown has its own test
     assert embed_query('q') == [2.0, 0.5]
     assert embed_query('q') == [2.0, 0.5]
     assert len(provider.calls) == 2
+
+
+def test_embed_query_fails_fast_during_the_cooldown_after_a_provider_failure(monkeypatch):
+    """One outage costs the time budget once per cooldown window, not on
+    every search (or every search of one /memory call); another provider
+    identity is not affected."""
+    clock = [1000.0]
+    monkeypatch.setattr(embeddings_module, '_now', lambda: clock[0])
+    provider = _CountingProvider(fail_first=True)
+    monkeypatch.setattr(embeddings_module, 'get_provider', lambda: provider)
+    with pytest.raises(EmbeddingProviderError):
+        embed_query('q')
+    with pytest.raises(EmbeddingProviderError):
+        embed_query('other query')
+    assert len(provider.calls) == 1
+
+    original_model = settings.embedding_model
+    monkeypatch.setattr(settings, 'embedding_model', 'other-model')
+    assert embed_query('q') == [2.0, 0.5]
+    monkeypatch.setattr(settings, 'embedding_model', original_model)
+
+    clock[0] += embeddings_module._FAILURE_COOLDOWN_SECONDS
+    assert embed_query('q') == [3.0, 0.5]
+    assert len(provider.calls) == 3

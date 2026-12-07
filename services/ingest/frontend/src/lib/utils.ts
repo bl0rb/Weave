@@ -14,3 +14,16 @@ export function firstName(username: string): string {
   if (first.length === 1 && local.length > 1) return local;
   return first.charAt(0).toLocaleUpperCase() + first.slice(1);
 }
+
+/** `value` if it is an absolute http(s) URL, else null: an origin or catalog
+ * link from the server is only rendered as `<a href>` when it cannot run
+ * script (javascript:, data:, vbscript:) or point somewhere relative. */
+export function safeExternalUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'http:' || protocol === 'https:' ? value : null;
+  } catch {
+    return null;
+  }
+}

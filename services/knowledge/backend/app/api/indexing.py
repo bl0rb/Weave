@@ -21,6 +21,9 @@ from app.models.models import Chunk, Document, DocumentStatus
 from app.schemas.indexing import ReleaseReference, IndexingStatusItem, IndexingStatusRequest, IndexingStatusResponse
 
 _SIGNING_CONTEXT = b'weave.indexing-status.v1\n'
+# Also enforced for /api/v1/indexing/* by app/main.py's body-limit
+# middleware, before this dependency ever reads the body.
+STATUS_BODY_LIMIT = 32_768
 
 
 async def _require_signature(request: Request, context: bytes) -> None:
@@ -34,8 +37,8 @@ async def _require_signature(request: Request, context: bytes) -> None:
     if abs(time.time() - int(timestamp)) > 60:
         raise HTTPException(401, 'invalid signature')
     body = await request.body()
-    if len(body) > 32_768:
-        raise HTTPException(413, 'request too large')
+    if len(body) > STATUS_BODY_LIMIT:
+        raise HTTPException(413, 'Request body too large')
     signed = context + timestamp.encode('ascii') + b'\n' + body
     expected = 'sha256=' + hmac.new(secret.encode('utf-8'), signed, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature.encode('utf-8'), expected.encode('ascii')):

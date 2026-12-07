@@ -101,6 +101,11 @@ services:
       # refuses to start without one against this postgres-backed compose
       # setup -- override in a .env file for anything beyond local/NAS dev.
       SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required (run scripts/init-env.sh or set it in .env) — it encrypts every stored OIDC/import/VL credential}
+      # First administrator (there is no setup page): set all three on the
+      # first start; existing users are never changed.
+      BOOTSTRAP_ADMIN_USERNAME: ${BOOTSTRAP_ADMIN_USERNAME:-}
+      BOOTSTRAP_ADMIN_EMAIL: ${BOOTSTRAP_ADMIN_EMAIL:-}
+      BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_ADMIN_PASSWORD:-}
       # Base URL the backend is reachable at; used to build the OIDC
       # redirect_uri (`{PUBLIC_API_URL}/api/v1/auth/oidc/{slug}/callback`).
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:8000}
@@ -108,12 +113,12 @@ services:
       OPENAI_API_BEARER_TOKEN: ${OPENAI_API_BEARER_TOKEN:-}
       # Self-hosted VL endpoints (vLLM/Ollama/LiteLLM) sit on private
       # addresses, which the SSRF-safe fetcher blocks by default -- a working
-      # network route is not enough. List the host (host or host:port), e.g.
+      # network route is not enough. List the host (host:port only), e.g.
       # '["vl.internal:8000"]' -- JSON list string, same convention as
       # IMPORT_PRIVATE_HOST_ALLOWLIST.
       VL_PRIVATE_HOST_ALLOWLIST: ${VL_PRIVATE_HOST_ALLOWLIST:-[]}
       # Confluence import. A NAS-hosted internal Confluence is the textbook
-      # allowlist use case: put its hostname (host or host:port) in
+      # allowlist use case: put its hostname (host:port only) in
       # IMPORT_PRIVATE_HOST_ALLOWLIST, e.g. '["wiki.local:8090"]' -- JSON
       # list string, same convention as CORS_ORIGINS. Cloud
       # (*.atlassian.net) needs no allowlist entry.
@@ -121,7 +126,7 @@ services:
       IMPORT_PRIVATE_HOST_ALLOWLIST: ${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}
       IMPORT_MAX_PAGES: ${IMPORT_MAX_PAGES:-200}
       IMPORT_ATTACHMENT_MAX_BYTES: ${IMPORT_ATTACHMENT_MAX_BYTES:-20971520}
-      # Generic export webhooks. Put private receivers (host or host:port) in
+      # Generic export webhooks. Put private receivers (host:port only) in
       # WEBHOOK_PRIVATE_HOST_ALLOWLIST, e.g. '["192.168.1.10:5678"]' --
       # JSON list string, same convention as IMPORT_PRIVATE_HOST_ALLOWLIST.
       WEBHOOKS_ENABLED: ${WEBHOOKS_ENABLED:-true}
@@ -189,7 +194,7 @@ services:
       OPENAI_API_BEARER_TOKEN: ${OPENAI_API_BEARER_TOKEN:-}
       # Self-hosted VL endpoints (vLLM/Ollama/LiteLLM) sit on private
       # addresses, which the SSRF-safe fetcher blocks by default -- a working
-      # network route is not enough. List the host (host or host:port), e.g.
+      # network route is not enough. List the host (host:port only), e.g.
       # '["vl.internal:8000"]' -- JSON list string, same convention as
       # IMPORT_PRIVATE_HOST_ALLOWLIST.
       VL_PRIVATE_HOST_ALLOWLIST: ${VL_PRIVATE_HOST_ALLOWLIST:-[]}

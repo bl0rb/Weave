@@ -31,13 +31,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.api.deps import (
-    SESSION_COOKIE_NAME,
-    SESSION_SLIDING_WINDOW,
+    NO_KNOWLEDGE_ACCESS_DETAIL,
+    SESSION_LIFETIME,
     aware_utc,
     get_current_user,
+    https_deployment,
+    identity_is_current,
     origin_guard,
     require_admin,
     require_bot_admin,
+    require_session_admin,
+    session_cookie_name,
 )
 from app.core.config import settings
 from app.database.session import get_db
@@ -82,7 +86,6 @@ from app.schemas.auth import (
     ProviderUpdateRequest,
     ProvidersPublicResponse,
     SetupRequest,
-    SetupStatusResponse,
     OwnedItem,
     TeamCreateRequest,
     TeamListResponse,
@@ -135,8 +138,9 @@ router_public = APIRouter(prefix='/api/v1/auth', tags=['auth'], dependencies=[De
 router_authenticated = APIRouter(
     prefix='/api/v1/auth', tags=['auth'], dependencies=[Depends(get_current_user), Depends(origin_guard)]
 )
+# Identity administration: browser session of an admin only.
 router_admin = APIRouter(
-    prefix='/api/v1/auth/admin', tags=['auth-admin'], dependencies=[Depends(require_admin), Depends(origin_guard)]
+    prefix='/api/v1/auth/admin', tags=['auth-admin'], dependencies=[Depends(require_session_admin), Depends(origin_guard)]
 )
 # Read-only lists the bot editor needs (team grants); bot admins may see them too.
 router_bot_admin = APIRouter(
@@ -170,9 +174,16 @@ _LOGIN_MAX_FAILED_ATTEMPTS = 10
 _LOGIN_FAILURE_WINDOW = timedelta(minutes=15)
 _LOGIN_LOCKOUT_DURATION = timedelta(minutes=15)
 
-_OIDC_STATE_COOKIE = 'weave_ingest_oidc_state'
 _OIDC_STATE_TTL = timedelta(minutes=10)
 _OIDC_STATE_COOKIE_PATH = '/api/v1/auth/oidc'
+
+
+def _oidc_state_cookie_name() -> str:
+    # Path-scoped, so `__Host-` is not possible; `__Secure-` still makes the
+    # browser refuse it from a plain-http response. Decided by
+    # configuration only, like the session cookie's name.
+    return '__Secure-weave_ingest_oidc_state' if https_deployment() else 'weave_ingest_oidc_state'
+
 _RETURN_TO_MAX_LENGTH = 2048
 # Placeholder origin used only to resolve a relative path; never navigated to.
 _RETURN_TO_BASE = 'http://return-to.invalid'
@@ -207,6 +218,11 @@ def _is_https_request(request: Request) -> bool:
     # configured trusted proxy -- otherwise a client on a plain-HTTP
     # connection could set the header itself and make us mark the session
     # cookie Secure (same header-trust class as _client_id_from_request).
+    # A deployment whose PUBLIC_API_URL is https always sets Secure
+    #Behind a TLS proxy that is not (yet) in
+    # TRUSTED_PROXY_IPS the request itself only looks like plain http.
+    if https_deployment():
+        return True
     peer_ip = request.client.host if request.client and request.client.host else None
     if is_trusted_proxy_peer(peer_ip) and request.headers.get('x-forwarded-proto', '').lower() == 'https':
         return True
@@ -215,18 +231,20 @@ def _is_https_request(request: Request) -> bool:
 
 def _set_session_cookie(response: Response, token: str, request: Request) -> None:
     response.set_cookie(
-        key=SESSION_COOKIE_NAME,
+        key=session_cookie_name(),
         value=token,
         httponly=True,
         samesite='lax',
         secure=_is_https_request(request),
         path='/',
-        max_age=int(SESSION_SLIDING_WINDOW.total_seconds()),
+        max_age=int(SESSION_LIFETIME.total_seconds()),
     )
 
 
 def _clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(key=SESSION_COOKIE_NAME, path='/')
+    # Same attributes as the setter: browsers refuse a `__Host-` deletion
+    # that is not Secure.
+    response.delete_cookie(key=session_cookie_name(), path='/', secure=https_deployment(), httponly=True, samesite='lax')
 
 
 def _create_session(db: Session, request: Request, response: Response, user: User) -> None:
@@ -237,7 +255,7 @@ def _create_session(db: Session, request: Request, response: Response, user: Use
         user_id=user.id,
         created_at=now,
         last_seen_at=now,
-        expires_at=now + SESSION_SLIDING_WINDOW,
+        expires_at=now + SESSION_LIFETIME,
         ip=request.client.host if request.client else None,
         user_agent=request.headers.get('user-agent'),
     )
@@ -353,13 +371,9 @@ def _generate_unique_username(db: Session, base: str) -> str:
     return candidate
 
 
-# --- public: setup ------------------------------------------------------------
-
-@router_public.get('/setup-status', response_model=SetupStatusResponse)
-def setup_status(db: Session = Depends(get_db)) -> SetupStatusResponse:
-    count = db.scalar(select(func.count()).select_from(User)) or 0
-    return SetupStatusResponse(needs_setup=count == 0)
-
+# --- first administrator: deployment bootstrap only ----------------
+# There is no anonymous setup route: the first admin comes from
+# BOOTSTRAP_ADMIN_* at startup (main.py lifespan).
 
 def bootstrap_admin(db: Session) -> None:
     values = (settings.bootstrap_admin_username, settings.bootstrap_admin_email, settings.bootstrap_admin_password)
@@ -388,46 +402,6 @@ def bootstrap_admin(db: Session) -> None:
     db.commit()
 
 
-@router_public.post('/setup', response_model=UserResponse)
-def setup(payload: SetupRequest, request: Request, response: Response, db: Session = Depends(get_db)) -> UserResponse:
-    enforce_rate_limit(request)
-
-    # Race guard for concurrent first-run setups: a fixed advisory-lock key
-    # (postgres only -- sqlite serializes writes anyway, and a single-writer
-    # engine has no concept of this lock, so it's a no-op there) plus an
-    # in-transaction recount as the real guard on every dialect.
-    if db.bind.dialect.name == 'postgresql':
-        db.execute(text('SELECT pg_advisory_xact_lock(:key)'), {'key': _SETUP_ADVISORY_LOCK_KEY})
-
-    existing = db.scalar(select(func.count()).select_from(User)) or 0
-    if existing > 0:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Setup already completed')
-
-    username = payload.username.strip().lower()
-    email = payload.email.strip()
-    if db.scalar(select(User.id).where(User.username == username)) is not None:
-        # Setup is meant to be one-shot; a username collision here can only
-        # happen if setup already ran, so report it the same way.
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Setup already completed')
-
-    user = User(
-        username=username,
-        email=email,
-        password_hash=hash_password(payload.password),
-        role=UserRole.ADMIN,
-        is_active=True,
-    )
-    db.add(user)
-    # Creating the very first administrator is the one account event with no
-    # sign-in behind it, so without this line a freshly installed instance
-    # shows an empty Logs tab even though an admin account now exists.
-    _log_auth_event(db, 'INFO', f'setup completed: first admin {username} created')
-    db.commit()
-
-    _create_session(db, request, response, user)
-    return _user_response(user, db)
-
-
 def _login_locked(user: User | None, now: datetime) -> bool:
     """Is this account currently in a lockout window?"""
     if user is None or user.locked_until is None:
@@ -440,7 +414,17 @@ def _register_failed_login(db: Session, user: User, now: datetime) -> None:
 
     The streak restarts when the previous failure is older than the window, so
     occasional typos spread over a day never accumulate into a lockout.
+
+    The row is re-read under a row lock first: parallel wrong
+    passwords would otherwise all count from the same stale value and the
+    lockout threshold would never be reached.
     """
+    db.execute(
+        select(User).where(User.id == user.id).with_for_update().execution_options(populate_existing=True)
+    ).scalar_one()
+    if _login_locked(user, now):  # a parallel attempt just locked it
+        db.commit()
+        return
     last_failure = aware_utc(user.last_failed_login_at) if user.last_failed_login_at else None
     if last_failure is None or now - last_failure > _LOGIN_FAILURE_WINDOW:
         user.failed_login_count = 0
@@ -516,7 +500,7 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
 
 @router_authenticated.post('/logout')
 def logout(request: Request, response: Response, db: Session = Depends(get_db)) -> dict[str, str]:
-    token = request.cookies.get(SESSION_COOKIE_NAME)
+    token = request.cookies.get(session_cookie_name())
     if token:
         token_hash = hash_session_token(token)
         session = db.scalar(select(SessionModel).where(SessionModel.token_hash == token_hash))
@@ -537,6 +521,7 @@ def _me_response(user: User, db: Session) -> UserResponse:
     # its "no access" screen on false (deps.require_knowledge_access).
     response = _user_response(user, db)
     response.knowledge_access = has_explicit_grant(db, user)
+    response.has_password = user.password_hash is not None
     return response
 
 
@@ -598,6 +583,10 @@ def create_api_token(
 ) -> ApiTokenCreateResponse:
     enforce_rate_limit(request)
     _reject_bearer_token_management(request)
+    # Deny by default: an account without any knowledge-space grant
+    # has nothing a token could be used for, so it gets none.
+    if not has_explicit_grant(db, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=NO_KNOWLEDGE_ACCESS_DETAIL)
 
     existing_count = db.scalar(select(func.count()).select_from(ApiToken).where(ApiToken.user_id == user.id)) or 0
     if existing_count >= _API_TOKEN_MAX_PER_USER:
@@ -698,10 +687,69 @@ def oidc_authorize(
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Provider not found')
 
+    is_handoff = bool(handoff) and _handoff_enabled()
+    return _oidc_authorize_redirect(
+        request, db, provider,
+        state_extra={
+            'handoff': is_handoff,
+            'handoff_state': handoff_state,
+            'return_to': None if is_handoff else _safe_return_to(return_to),
+        },
+    )
+
+
+# Re-authentication at the identity provider: an admin without a local password proves a NEW sign-in there
+# before a backup export or restore. `prompt=login` + `max_age=0` ask the IdP
+# for it; the proof is the signed ID token's `auth_time`, which must lie
+# after the moment this flow started -- an IdP that ignores the request and
+# reuses its single-sign-on session reports an older `auth_time`, one that
+# sends none is refused. There is no fallback. Tolerance for the clock
+# difference between IdP and this service:
+_REAUTH_CLOCK_SKEW = 30  # seconds
+_REAUTH_FAILED_DETAIL = 'OIDC re-authentication failed'
+
+
+@router_public.get('/oidc/reauth')
+def oidc_reauth(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_session_admin),
+    return_to: str | None = None,
+) -> RedirectResponse:
+    """Starts the backup re-authentication for the signed-in admin's own
+    identity provider. Browser session only (`require_session_admin` refuses
+    API tokens); the flow is bound to this session and this account, and the
+    callback marks only this session (`sessions.reauthenticated_at`)."""
+    enforce_rate_limit(request)
+    provider = db.get(AuthProvider, user.oidc_provider_id) if user.oidc_provider_id else None
+    if provider is None or not provider.enabled or not user.oidc_subject:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_REAUTH_FAILED_DETAIL)
+    reauth = {
+        'user_id': user.id,
+        'session': hash_session_token(request.cookies.get(session_cookie_name()) or ''),
+        'requested_at': int(datetime.now(timezone.utc).timestamp()),
+    }
+    return _oidc_authorize_redirect(
+        request, db, provider,
+        extra_params={'prompt': 'login', 'max_age': '0'},
+        state_extra={'handoff': False, 'handoff_state': None, 'return_to': _safe_return_to(return_to), 'reauth': reauth},
+    )
+
+
+def _oidc_authorize_redirect(
+    request: Request, db: Session, provider: AuthProvider, *, state_extra: dict, extra_params: dict | None = None,
+) -> RedirectResponse:
+    """The redirect to the provider's authorization endpoint, with the
+    signed state cookie the callback checks."""
+    slug = provider.slug
     try:
         discovery = get_discovery_document(provider.issuer_url)
     except OIDCError as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        # The browser gets a fixed text: the exception names the issuer URL
+        # and upstream details. Operators find it in Logs.
+        _log_auth_event(db, 'WARNING', f'oidc discovery failed for provider {slug}: {exc}')
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='OIDC login failed') from exc
 
     authorization_endpoint = discovery.get('authorization_endpoint')
     if not authorization_endpoint:
@@ -725,24 +773,16 @@ def oidc_authorize(
             'nonce': nonce,
             'code_challenge': code_challenge,
             'code_challenge_method': 'S256',
+            **(extra_params or {}),
         }
     )
 
     redirect_response = RedirectResponse(url=f'{authorization_endpoint}?{query}', status_code=status.HTTP_302_FOUND)
-    is_handoff = bool(handoff) and _handoff_enabled()
     state_payload = json.dumps(
-        {
-            'slug': slug,
-            'state': state,
-            'nonce': nonce,
-            'code_verifier': code_verifier,
-            'handoff': is_handoff,
-            'handoff_state': handoff_state,
-            'return_to': None if is_handoff else _safe_return_to(return_to),
-        }
+        {'slug': slug, 'state': state, 'nonce': nonce, 'code_verifier': code_verifier, **state_extra}
     )
     redirect_response.set_cookie(
-        key=_OIDC_STATE_COOKIE,
+        key=_oidc_state_cookie_name(),
         value=sign_value(state_payload),
         httponly=True,
         samesite='lax',
@@ -844,8 +884,10 @@ def _sync_oidc_groups(db: Session, provider: AuthProvider, user: User, claims: d
     """Map the provider's groups claim to teams and keep the user's synced
     memberships in line with it (AuthProvider.sync_groups).
 
-    A group's team is found by its link (provider, group), else a not yet
-    linked team of the same name is adopted, else one is created. Only
+    A group's team is found by its link (provider, group), else a new team
+    is created for it -- never adopted from an existing team by a matching
+    name: a group of the same name at the IdP must not inherit
+    that team's grants. A team is linked to a group only by this sync. Only
     memberships this provider synced are ever removed; hand-assigned ones
     stay. A missing claim (e.g. Entra's groups overage) leaves everything
     as it is instead of emptying the user's teams."""
@@ -869,11 +911,9 @@ def _sync_oidc_groups(db: Session, provider: AuthProvider, user: User, claims: d
             continue
         # Keycloak sends full group paths ("/sales"); the team name drops the slash.
         name = group.lstrip('/') or group
-        team = db.scalar(select(Team).where(Team.name == name, Team.oidc_provider_id.is_(None)))
-        if team is None:
-            team = Team(name=_unique_team_name(db, name, provider))
-            db.add(team)
-            _log_auth_event(db, 'INFO', f'oidc group sync created team {team.name} (provider {provider.slug})')
+        team = Team(name=_unique_team_name(db, name, provider))
+        db.add(team)
+        _log_auth_event(db, 'INFO', f'oidc group sync created team {team.name} (provider {provider.slug})')
         team.oidc_provider_id = provider.id
         team.oidc_group = group
         teams[group] = team
@@ -992,8 +1032,49 @@ def _deny_oidc_access(
             params['handoff_state'] = handoff_state
     base = (settings.cors_origins[0] if settings.cors_origins else '').rstrip('/')
     response = RedirectResponse(url=f'{base}/login?{urlencode(params)}', status_code=status.HTTP_302_FOUND)
-    response.delete_cookie(key=_OIDC_STATE_COOKIE, path=_OIDC_STATE_COOKIE_PATH)
+    response.delete_cookie(
+        key=_oidc_state_cookie_name(), path=_OIDC_STATE_COOKIE_PATH, secure=https_deployment(), httponly=True, samesite='lax'
+    )
     return response
+
+
+def _verified_reauth(
+    db: Session, request: Request, provider: AuthProvider, subject: str, claims: dict, reauth: object,
+) -> datetime:
+    """The IdP's `auth_time` of a backup re-authentication, or a 403.
+
+    Bound to the session and account that started the flow (both in the
+    signed state cookie): the callback must arrive with that same, still
+    valid session cookie, and the ID token must name that account's own
+    (provider, sub). `auth_time` must lie after the flow started."""
+    def refuse(reason: str):
+        _log_auth_event(db, 'WARNING', f'oidc re-authentication refused: provider={provider.slug} sub={subject} {reason}')
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_REAUTH_FAILED_DETAIL)
+
+    now = datetime.now(timezone.utc)
+    if not isinstance(reauth, dict):
+        refuse('malformed state')
+    token = request.cookies.get(session_cookie_name()) or ''
+    session = db.scalar(select(SessionModel).where(SessionModel.token_hash == hash_session_token(token))) if token else None
+    if (
+        session is None
+        or session.token_hash != reauth.get('session')
+        or session.user_id != reauth.get('user_id')
+        or aware_utc(session.expires_at) <= now
+        or aware_utc(session.created_at) + SESSION_LIFETIME <= now
+    ):
+        refuse('session missing or not the one that started the flow')
+    user = db.get(User, session.user_id)
+    if user is None or not user.is_active or user.oidc_provider_id != provider.id or user.oidc_subject != subject:
+        refuse('identity is not the account that started the flow')
+    auth_time = claims.get('auth_time')
+    requested_at = reauth.get('requested_at')
+    if isinstance(auth_time, bool) or not isinstance(auth_time, (int, float)) or not isinstance(requested_at, int):
+        refuse('auth_time missing')
+    if not requested_at - _REAUTH_CLOCK_SKEW <= auth_time <= now.timestamp() + _REAUTH_CLOCK_SKEW:
+        refuse('authentication not fresh')
+    return datetime.fromtimestamp(min(auth_time, now.timestamp()), timezone.utc)
 
 
 @router_public.get('/oidc/{slug}/callback')
@@ -1007,7 +1088,7 @@ def oidc_callback(
 ) -> RedirectResponse:
     enforce_rate_limit(request)
 
-    raw_state_cookie = request.cookies.get(_OIDC_STATE_COOKIE)
+    raw_state_cookie = request.cookies.get(_oidc_state_cookie_name())
     if not raw_state_cookie:
         # No state cookie means this request didn't originate from our own
         # /authorize redirect -- the classic IdP-initiated login pattern.
@@ -1031,7 +1112,8 @@ def oidc_callback(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='OIDC state mismatch')
 
     if error:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f'OIDC provider returned an error: {error}')
+        # Never echo the query parameter: anyone can put text there.
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='OIDC provider returned an error')
     if not code:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Missing authorization code')
 
@@ -1041,6 +1123,10 @@ def oidc_callback(
 
     try:
         discovery = get_discovery_document(provider.issuer_url)
+        # The configured issuer is the trust anchor, not whatever the
+        # discovery document claims (same rule as the MCP path).
+        if discovery.get('issuer') != provider.issuer_url:
+            raise OIDCError('discovery issuer does not match the configured issuer')
         redirect_uri = f'{settings.public_api_url}/api/v1/auth/oidc/{slug}/callback'
         tokens = exchange_code_for_tokens(
             discovery['token_endpoint'],
@@ -1058,17 +1144,25 @@ def oidc_callback(
         claims = validate_id_token(
             id_token,
             key_set=key_set,
-            issuer=discovery.get('issuer', provider.issuer_url),
+            issuer=provider.issuer_url,
             audience=provider.client_id,
             nonce=state_payload['nonce'],
         )
     except (OIDCError, KeyError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=f'OIDC login failed: {exc}') from exc
+        # Token-endpoint bodies, fetch errors and JWT details stay
+        # server-side; the browser gets a fixed text.
+        _log_auth_event(db, 'WARNING', f'oidc login failed for provider {slug}: {type(exc).__name__}: {exc}')
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='OIDC login failed') from exc
 
     verified_object_id = claims.get('oid')
     subject = claims.get('sub')
     if not subject:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail='ID token is missing sub claim')
+
+    # Checked on the signed ID token alone, before userinfo is merged in.
+    reauth = state_payload.get('reauth')
+    reauthenticated_at = _verified_reauth(db, request, provider, subject, claims, reauth) if reauth is not None else None
 
     # Which of the diagnostic claims the ID token itself carried, captured
     # *before* any userinfo merge below -- this is the exact information
@@ -1098,7 +1192,14 @@ def oidc_callback(
             )
             db.commit()
         else:
-            userinfo_fetched = True
+            # UserInfo of another subject is never merged (OIDC
+            # Core 5.3.2): it must carry the ID token's own `sub`.
+            if not isinstance(userinfo_claims, dict) or userinfo_claims.get('sub') != subject:
+                _log_auth_event(db, 'WARNING', f'oidc userinfo for provider {slug} discarded: sub missing or different')
+                db.commit()
+                userinfo_claims = {}
+            else:
+                userinfo_fetched = True
             # ID token claims win on overlap -- userinfo only fills gaps the
             # ID token left empty. Filtering out None values before the
             # overlay (rather than a plain dict-merge) matters because a
@@ -1248,8 +1349,34 @@ def oidc_callback(
         _sync_oidc_groups(db, provider, user, claims)
     if provider.admin_group or provider.bot_admin_group:
         _sync_oidc_role(db, provider, user, claims)
+    # The identity provider confirmed this person just now: their
+    # credentials are honoured for the next revalidation window.
+    user.oidc_validated_at = datetime.now(timezone.utc)
+    db.commit()
 
     _log_auth_event(db, 'INFO', f'oidc login succeeded: provider={slug} user={user.username} {login_diagnostic}')
+
+    if reauthenticated_at is not None:
+        # No new session -- the proof goes onto the session the flow
+        # was started from (verified in _verified_reauth).
+        db.execute(
+            update(SessionModel)
+            .where(SessionModel.token_hash == reauth['session'], SessionModel.user_id == user.id)
+            .values(reauthenticated_at=reauthenticated_at)
+        )
+        _log_auth_event(db, 'INFO', f'oidc re-authentication succeeded: provider={slug} user={user.username}')
+        db.commit()
+        redirect_target = settings.cors_origins[0] if settings.cors_origins else '/'
+        return_to = state_payload.get('return_to')
+        return_to = _safe_return_to(return_to) if isinstance(return_to, str) else None
+        if return_to:
+            redirect_target = f'{redirect_target.rstrip("/")}{return_to}'
+        redirect_response = RedirectResponse(url=redirect_target, status_code=status.HTTP_302_FOUND)
+        redirect_response.delete_cookie(
+            key=_oidc_state_cookie_name(), path=_OIDC_STATE_COOKIE_PATH, secure=https_deployment(), httponly=True,
+            samesite='lax',
+        )
+        return redirect_response
 
     # `handoff` was decided by oidc_authorize and has been inside a signed
     # cookie ever since, so it is exactly what THIS service put there.
@@ -1268,7 +1395,9 @@ def oidc_callback(
             origin = settings.cors_origins[0].rstrip('/') if settings.cors_origins else ''
             redirect_target = f'{origin}{return_to}'
         redirect_response = RedirectResponse(url=redirect_target, status_code=status.HTTP_302_FOUND)
-    redirect_response.delete_cookie(key=_OIDC_STATE_COOKIE, path=_OIDC_STATE_COOKIE_PATH)
+    redirect_response.delete_cookie(
+        key=_oidc_state_cookie_name(), path=_OIDC_STATE_COOKIE_PATH, secure=https_deployment(), httponly=True, samesite='lax'
+    )
     # Set in both cases: after a handoff the user is signed in HERE too, so
     # following a link into this app afterwards does not ask again.
     _create_session(db, request, redirect_response, user)
@@ -1299,7 +1428,7 @@ def _handoff_enabled() -> bool:
     return bool(settings.handoff_callback_url)
 
 
-def _issue_handoff_redirect(db: Session, user: User, state: str | None = None) -> RedirectResponse:
+def _issue_handoff_redirect(db: Session, user: User, state: str | None) -> RedirectResponse:
     """Mint a one-time code for `user` and send the browser to the
     configured callback with it.
 
@@ -1315,26 +1444,37 @@ def _issue_handoff_redirect(db: Session, user: User, state: str | None = None) -
     compares it against its own signed cookie to know that this callback
     answers a login IT started -- without which a forged callback URL could
     sign a victim's browser into the attacker's account. Echoing it is safe
-    precisely because the destination is fixed."""
+    precisely because the destination is fixed.
+
+    The code is also bound to that state (ADR 0006): only
+    sha256(`code.state`) is stored, so the exchange succeeds only for the
+    caller that presents the state its own login started with. A handoff
+    without state is refused."""
+    if not state:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail='Missing handoff state')
     raw_code = generate_token(32)
     now = datetime.now(timezone.utc)
     db.add(
         LoginHandoffCode(
-            code_hash=hash_session_token(raw_code),
+            code_hash=_handoff_code_hash(raw_code, state),
             user_id=user.id,
             created_at=now,
             expires_at=now + timedelta(seconds=settings.handoff_code_ttl_seconds),
         )
     )
     db.commit()
-    params = {'code': raw_code}
-    if state:
-        params['state'] = state
+    params = {'code': raw_code, 'state': state}
     separator = '&' if urlsplit(settings.handoff_callback_url).query else '?'
     return RedirectResponse(
         url=f'{settings.handoff_callback_url}{separator}{urlencode(params)}',
         status_code=status.HTTP_302_FOUND,
     )
+
+
+def _handoff_code_hash(code: str, state: str) -> str:
+    # `generate_token` codes are alphanumeric, so the first '.' separates
+    # code and state unambiguously.
+    return hash_session_token(f'{code}.{state}')
 
 
 @router_authenticated.get('/handoff/start')
@@ -1362,8 +1502,13 @@ def handoff_exchange(
 ) -> HandoffExchangeResponse:
     """Step 2, service to service. Never reachable from a browser in any
     useful way: it needs the shared secret in a header, which a
-    cross-origin page cannot obtain."""
-    enforce_rate_limit(request)
+    cross-origin page cannot obtain.
+
+    Only a caller WITHOUT the secret is charged to the per-IP rate limit:
+    every legitimate exchange comes from Weave-API's one peer
+    address, so charging those would let anyone flooding Weave-API's
+    anonymous callback with junk codes exhaust that shared bucket and
+    block every real login."""
     if not _handoff_enabled():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Login handoff is not configured')
 
@@ -1381,11 +1526,14 @@ def handoff_exchange(
     # two str raises TypeError for any non-ASCII character, which would turn
     # a garbage header into a 500 instead of the 401 it deserves.
     if not hmac.compare_digest(request.headers.get(_HANDOFF_SECRET_HEADER, '').encode(), secret.encode()):
+        enforce_rate_limit(request)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid handoff credentials')
 
     now = datetime.now(timezone.utc)
     entry = db.scalar(
-        select(LoginHandoffCode).where(LoginHandoffCode.code_hash == hash_session_token(payload.code))
+        select(LoginHandoffCode).where(
+            LoginHandoffCode.code_hash == _handoff_code_hash(payload.code, payload.state)
+        )
     )
     # One generic 401 for every failure below (unknown code, already
     # redeemed, expired, user since deactivated): a caller that got this
@@ -1407,22 +1555,21 @@ def handoff_exchange(
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid or expired handoff code')
 
     user = db.get(User, entry.user_id)
-    if user is None or not user.is_active:
+    if user is None or not identity_is_current(user):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid or expired handoff code')
 
     _log_auth_event(db, 'INFO', f'login handoff redeemed for user {user.username}')
     db.commit()
-    return _handoff_identity(db, user)
+    return _handoff_identity(user)
 
 
-def _handoff_identity(db: Session, user: User) -> HandoffExchangeResponse:
-    team = db.get(Team, user.team_id) if user.team_id else None
+def _handoff_identity(user: User) -> HandoffExchangeResponse:
     return HandoffExchangeResponse(
         subject=user.id,
         username=user.username,
         email=user.email,
-        team=team.name if team else None,
-        teams=list(db.scalars(select(Team.name).where(Team.id.in_(user.team_ids))).all()),
+        team=user.team_id,
+        teams=user.team_ids,
         is_admin=user.role == UserRole.ADMIN,
         locale=user.locale,
     )
@@ -1436,9 +1583,11 @@ def current_handoff_identity(user_id: str, request: Request, db: Session = Depen
     if not hmac.compare_digest(request.headers.get(_HANDOFF_SECRET_HEADER, '').encode(), secret.encode()):
         raise HTTPException(status_code=401, detail='Invalid handoff credentials')
     user = db.get(User, user_id)
-    if user is None or not user.is_active:
+    # Weave-API asks on every chat request: an OIDC account whose last IdP
+    # login is older than the revalidation window is unavailable.
+    if user is None or not identity_is_current(user):
         raise HTTPException(status_code=404, detail='Identity unavailable')
-    return _handoff_identity(db, user)
+    return _handoff_identity(user)
 
 
 @router_public.put('/handoff/identity/{user_id}/locale', status_code=status.HTTP_204_NO_CONTENT)
@@ -1532,7 +1681,7 @@ def admin_update_user(
         # personal API tokens (same transaction). An admin resetting their
         # own password keeps the session this request came in on.
         sessions = delete(SessionModel).where(SessionModel.user_id == user.id)
-        current_token = request.cookies.get(SESSION_COOKIE_NAME)
+        current_token = request.cookies.get(session_cookie_name())
         if user.id == admin.id and current_token:
             sessions = sessions.where(SessionModel.token_hash != hash_session_token(current_token))
         db.execute(sessions)
@@ -1692,18 +1841,9 @@ def admin_update_team(team_id: str, payload: TeamUpdateRequest, db: Session = De
     if conflict is not None:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Team already exists')
     team.name = name
-
-    # The collection registry and Runtime's bot permissions use the team
-    # name as their cross-service identifier. Both are computed from grants
-    # (by id), but Knowledge must re-pull the registry.
-    changed_collection_slugs = team_grant_collection_slugs(db, team.id)
+    # Other services know teams only by id, so a rename changes
+    # neither the collection registry nor Runtime's bot permissions.
     db.commit()
-    try:
-        if publication_tasks.publication_configured():
-            for slug in changed_collection_slugs:
-                publication_tasks.notify_collection_registry_changed.delay(slug)
-    except Exception:  # pragma: no cover - notification must never break a rename
-        logger.exception('Knowledge registry notification failed after team rename %s', team.id)
     return _team_response(team)
 
 
@@ -1861,7 +2001,12 @@ def _normalize_vl_base_url(raw: str) -> str:
     SSRF host-blocking: admin-entered VL endpoints are expected to be
     internal/private (self-hosted vLLM/Ollama/etc.)."""
     value = raw.strip()
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+        if parts.port == 0 or parts.netloc.endswith(':'):
+            raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='base_url has an invalid port') from None
     if parts.scheme not in ('http', 'https'):
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='base_url must use http or https')
     if not parts.hostname:

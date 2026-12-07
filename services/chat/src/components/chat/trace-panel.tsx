@@ -36,9 +36,10 @@ function formatScores(hit: RetrievalHit, t: Translate): string {
  * version, scores — never chunk text). Every field is optional: traces
  * persisted before these existed simply render nothing extra.
  */
-function RetrievalDetails({ retrieval, t }: { retrieval: RetrievalTrace; t: Translate }) {
+function RetrievalDetails({ retrieval, showSources, t }: { retrieval: RetrievalTrace; showSources: boolean; t: Translate }) {
   const search = retrieval.search;
-  const hits = retrieval.hits ?? [];
+  // A bot that hides its sources (`show_sources: false`) hides them here too.
+  const hits = showSources ? retrieval.hits ?? [] : [];
   const hasParams = retrieval.top_k != null || retrieval.final_k != null || retrieval.rerank != null;
   return (
     <>
@@ -127,7 +128,7 @@ function RetrievalDetails({ retrieval, t }: { retrieval: RetrievalTrace; t: Tran
  * `n8n.dropped_sources` — see that field's own render below for why it
  * gets a warning treatment instead of just another tag.
  */
-export function TracePanel({ trace }: { trace: ChatTrace }) {
+export function TracePanel({ trace, showSources = true }: { trace: ChatTrace; showSources?: boolean }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
 
@@ -180,7 +181,7 @@ export function TracePanel({ trace }: { trace: ChatTrace }) {
             <div>{t('chat.trace.retrieval.none')}</div>
           )}
 
-          {trace.retrieval ? <RetrievalDetails retrieval={trace.retrieval} t={t} /> : null}
+          {trace.retrieval ? <RetrievalDetails retrieval={trace.retrieval} showSources={showSources} t={t} /> : null}
 
           {trace.guard?.triggered ? (
             <div>

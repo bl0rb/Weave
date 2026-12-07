@@ -10,7 +10,7 @@ import { Topbar } from '@/components/topbar';
 import { useNavigationRecorder } from '@/lib/navigation-history';
 import { useI18n } from '@/i18n/provider';
 
-const AUTH_PAGES = ['/login', '/setup'];
+const AUTH_PAGES = ['/login'];
 
 function isAuthPage(pathname: string): boolean {
   return AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
@@ -73,7 +73,7 @@ function ProtectedShell({ children }: { children: React.ReactNode }) {
 }
 
 /**
- * Client-side app shell. Auth pages (/login, /setup) render bare —
+ * Client-side app shell. The auth page (/login) renders bare —
  * no sidebar, no loading gate; everything else gets the sidebar and
  * waits for the initial session check before showing content.
  * AuthProvider wraps both branches (it skips redirects on auth pages
