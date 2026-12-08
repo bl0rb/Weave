@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.38] - 2026-12-08
+
 ### Added
 - **Enable advanced options:** every user can switch it on in their own settings (profile menu →
   Settings, formerly "API tokens"). It is stored on the account (`users.advanced_options_enabled`,
