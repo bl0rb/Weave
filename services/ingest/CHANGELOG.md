@@ -11,6 +11,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.37] - 2026-12-08
+
+### Security
+- **Separate signing keys for delegation and n8n:** `WEAVE_DELEGATION_SECRET` signs delegation
+  tokens only (Runtime, Tools REST, Tools MCP); the requests to n8n are signed with the new
+  `WEAVE_N8N_WEBHOOK_SECRET`, which n8n and its task runners receive instead. Webhook calls carry
+  replay protection, and delegation tokens are checked strictly (type, issuer, audience).
+- Configuration, outbound connections and authentication hardened, including SSRF protection for
+  outbound requests and a strict check of the required keys before start.
+- Resource budgets and agent boundaries enforced; outbound calls have deadlines and concurrency is
+  bounded.
+- Access boundaries and the identity lifecycle enforced across the services: identities are
+  revalidated, an admin signs in again at the identity provider before a backup export or restore,
+  and every service uses its own database role.
+- Document lineage: each document line has exactly one searchable version per knowledge space.
+- Deployments isolated: each public service needs its own hostname behind TLS; the Helm chart
+  refuses to render two enabled ingresses with the same host and no longer offers plaintext
+  connections to external databases.
+- Backups use archive format 2 (encrypted and authenticated, AES-256-GCM); a restore verifies the
+  whole archive before it touches the database.
+- The chat loads only its own images: any other image in answers, passages and sources is shown as
+  a link without referrer, and chat pages send `img-src 'self' data:`.
+
+### Changed
+- Teams are referenced by their stable Weave-Ingest team ID everywhere between the services instead
+  of by name; renaming a team no longer changes any permission.
+
+### Upgrade notes
+This release contains several **hard cuts without a transition mode**. Read the operations guide
+(`docs/betrieb.md`) and `deploy/README.md` before upgrading, and take a backup first.
+- **Signing keys:** generate `WEAVE_N8N_WEBHOOK_SECRET`, distribute both keys as listed in
+  `docs/betrieb.md` 9.0, and switch n8n and the Runtime over in one step.
+- **Team IDs instead of team names:** `docs/betrieb.md` 3.4 lists what updates itself and what has
+  to be changed by hand (e.g. bot permissions, document frontmatter).
+- **Per-service database roles:** existing installations are not converted automatically; follow
+  `deploy/README.md` "Upgrading an installation from before the per-service database roles".
+- **New database migrations:** Weave-Ingest `0067_integrity_constraints` to
+  `0071_session_reauthentication`, Weave-Knowledge `0011_document_status_check` to
+  `0014_retrieval_read_grants`, Weave-API `0010_chat_channel_identity`. `0067` and `0011` check the
+  existing data first and stop with a precise message (the database stays unchanged) if rows
+  violate the new constraints; `0012_document_lineage` needs one maintenance window
+  (`docs/betrieb.md` 6.2 and 6.3).
+- **Hostnames:** each public service (Ingest UI, Ingest API, Weave API, Chat, MCP) needs its own
+  hostname behind TLS (`docs/betrieb.md` 6.4).
+
 ## [0.7.36] - 2026-12-02
 
 ### Added
