@@ -8,7 +8,7 @@ import threading
 from dataclasses import replace
 
 from app.schemas.bot import BotConfig
-from app.schemas.chat import ChatUser
+from app.schemas.chat import ChatUser, Source
 from app.services import bot_graph
 from app.services import router as router_service
 from app.services.llm import FakeLLM
@@ -34,18 +34,18 @@ def test_graph_topology_matches_the_documented_pipeline():
     nodes = set(graph.nodes) - {'__start__', '__end__'}
     assert nodes == {
         'route', 'n8n_smalltalk', 'n8n_scope', 'agent_prepare', 'unsupported', 'blocked', 'intake', 'overview', 'knowledge',
-        'conversational', 'trace', 'n8n_call', 'agent_single', 'agent_multi', 'generate', 'finish',
+        'conversational', 'trace', 'n8n_call', 'agent_single', 'agent_multi', 'generate', 'suggest', 'finish',
     }
     edges = {(edge.source, edge.target) for edge in graph.edges}
     # Every pre-trace branch feeds the single `trace` node; every post-trace
-    # worker ends in `generate` -> `finish` -> END.
+    # worker ends in `generate` -> `suggest` -> `finish` -> END.
     for node in bot_graph._PRE_TRACE_NODES:
         assert ('route', node) in edges and (node, 'trace') in edges
     for node in bot_graph._POST_TRACE_NODES:
         assert ('trace', node) in edges
     for node in ('n8n_call', 'agent_single', 'agent_multi'):
         assert (node, 'generate') in edges
-    assert ('generate', 'finish') in edges and ('finish', '__end__') in edges
+    assert ('generate', 'suggest') in edges and ('suggest', 'finish') in edges and ('finish', '__end__') in edges
     assert graph.draw_mermaid()
 
 
@@ -166,3 +166,52 @@ def test_agent_single_stops_without_llm_calls_when_the_client_disconnected():
 
     assert calls == []
     assert update['agent_trace'].subagents[0].status == 'failed'
+
+
+def test_continue_search_routes_an_open_question_like_a_knowledge_question(monkeypatch):
+    # The router calls the open question small talk; "Weitersuchen" still searches.
+    monkeypatch.setattr(router_service, 'route', lambda *a, **k: _decision('conversational', needs_retrieval=False))
+    subagent = {'id': 'hr', 'name': 'HR', 'mission': 'HR-Fragen', 'collections': ['hr']}
+
+    def _branch(bot, *, continue_search=True):
+        runtime = _runtime([])
+        runtime.context = replace(runtime.context, bot=bot, continue_search=continue_search)
+        return bot_graph._route({'message': 'q', 'timings_ms': {}}, runtime)
+
+    assert _branch(_bot(), continue_search=False)['branch'] == 'conversational'
+    routed = _branch(_bot())
+    assert routed['branch'] == 'knowledge' and routed['decision'].needs_retrieval is True
+    # An agent bot keeps its agent, with or without its own retrieval.
+    assert _branch(_bot(agent={'enabled': True, 'subagents': [subagent]}))['branch'] == 'agent'
+    no_rag = _bot(retrieval={'enabled': False}, agent={'enabled': True, 'subagents': [subagent]})
+    assert _branch(no_rag)['branch'] == 'agent'
+    # A bot that can neither search nor run an agent keeps the router's branch.
+    plain = _branch(_bot(retrieval={'enabled': False}))
+    assert plain['branch'] == 'conversational' and plain['decision'].intent == 'conversational'
+
+
+def _suggest_state():
+    source = Source(document_id='d1', chunk_id=1, source='a.pdf')
+    return {
+        'message': 'q', 'answer': 'a [1]', 'sources': [source], 'branch': 'knowledge', 'timings_ms': {},
+    }
+
+
+def test_suggest_gives_up_at_its_deadline_or_a_cancelled_turn(monkeypatch):
+    # A hanging provider costs the suggestions, never the closing events.
+    release = threading.Event()
+    monkeypatch.setattr(
+        bot_graph.chat_service, '_suggestions', lambda *a, **k: release.wait(5) and None,
+    )
+    monkeypatch.setattr(bot_graph.settings, 'chat_suggestions_timeout_seconds', 0.2)
+    runtime = _runtime([])
+    try:
+        update = bot_graph._suggest(_suggest_state(), runtime)
+        assert update['suggestions'] is None and update['timings_ms']['suggest_ms'] < 2_000
+
+        monkeypatch.setattr(bot_graph.settings, 'chat_suggestions_timeout_seconds', 30.0)
+        threading.Timer(0.1, runtime.context.cancel.set).start()
+        update = bot_graph._suggest(_suggest_state(), runtime)
+        assert update['suggestions'] is None and update['timings_ms']['suggest_ms'] < 2_000
+    finally:
+        release.set()

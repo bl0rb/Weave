@@ -10,6 +10,7 @@ import { AccessDialog } from './access-dialog';
 import { AccessLine } from './access-line';
 import { ownerSummary } from '@/lib/access-summary';
 import { spaceColorVar, spaceMark } from '@/lib/space-color';
+import { formatSpaceSize } from '@/lib/space-size';
 import { useIndexingStatus } from '@/lib/use-indexing-status';
 import { collectionDownloadName, downloadPortalFile, jsonBody, loadDirectoryTeams, loadDocuments, loadImportScopes, pipelineStage, portalDownloadError, portalError, reindexKnowledgeSpace, type DirectoryTeam, type ImportScope, type ImportScopesResponse, type KnowledgeSpace, type PortalDocument } from '@/lib/portal';
 import { apiEndpointLabel, type ImportRun, type ImportSyncListResponse, type ImportSync } from '@/lib/imports';
@@ -17,6 +18,7 @@ import { useI18n } from '@/i18n/provider';
 import { EmptyState, Notice, PortalPage, RequiredMark } from './shared';
 import { ImportSyncSummary } from './import-sync';
 import { KnowledgeTabs } from './page-tabs';
+import { SpaceGlossary } from './glossary';
 
 /** Bounds the "Im Chat verfügbar" counts and state chips below to the most recent N documents visible to the user. */
 const SPACE_STATS_SCAN_LIMIT = 200;
@@ -26,7 +28,7 @@ function cssVar(color: string): CSSProperties {
 }
 
 export function KnowledgeSpaces() {
-  const { t, locale } = useI18n();
+  const { t, locale, formatNumber } = useI18n();
   const [spaces, setSpaces] = useState<KnowledgeSpace[] | null>(null);
   const [documents, setDocuments] = useState<PortalDocument[]>([]);
   const [error, setError] = useState('');
@@ -86,6 +88,8 @@ export function KnowledgeSpaces() {
             <div><h2><Link href={`/knowledge/${space.collection_id}`}>{space.name}</Link></h2><p>{space.description || t('portal.spaces.defaultDescription')}</p></div>
           </div>
           {readOnly ? <p className="text-sm text-[var(--ink-2)]">{t('portal.spaces.readerHint')}</p> : <p className="text-sm font-semibold text-[var(--ink-2)]">{t('portal.spaces.readyCount', { count: stats.ready })}</p>}
+          {/* Readers see the totals too: an aggregate names no document. Missing only from an older backend. */}
+          {space.document_count != null && <p className="text-xs text-[var(--muted)]">{t('portal.spaces.sizeLine', { size: formatSpaceSize(space.total_upload_bytes ?? 0, formatNumber), count: space.document_count })}</p>}
           <p className="text-xs text-[var(--muted)]">{t('portal.spaces.ownersLine', { owners: ownerSummary(space.grants, locale) })}{space.responsible_team && ` · ${t('portal.spaces.responsibleLine', { team: space.responsible_team.name })}`}</p>
           <AccessLine collection={space} name={space.name} canManage={space.can_manage} onChangeAccess={() => setAccessEditing(space)} />
           {/* Always rendered so every card has the same rows and its texts line up with the neighbouring cards. */}
@@ -104,7 +108,8 @@ export function KnowledgeSpaces() {
     {editing && <KnowledgeSpaceEditor space={editing} onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); setNotice(t('portal.spaces.savedNotice')); await load(); }} />}
     {deleting && <DeleteSpaceDialog space={deleting} onClose={() => setDeleting(null)} onDeleted={async () => { setDeleting(null); setNotice(t('portal.spaces.deletedNotice')); await load(); }} />}
     {accessEditing && <AccessDialog collection={accessEditing} onClose={() => setAccessEditing(null)} onSaved={updated => {
-      setSpaces(current => current?.map(space => space.collection_id === updated.collection_id ? { ...space, ...updated } : space) ?? current);
+      // The PATCH response carries no size (list-only fields), so the card keeps the listed one.
+      setSpaces(current => current?.map(space => space.collection_id === updated.collection_id ? { ...space, ...updated, document_count: space.document_count, total_upload_bytes: space.total_upload_bytes } : space) ?? current);
       setAccessEditing(null);
       setNotice(t('portal.spaces.accessSavedNotice'));
     }} />}
@@ -308,6 +313,7 @@ export function KnowledgeDetail({ id }: { id: string }) {
         </div>
       </section>
     </div>}
+    {space && <div className={canUpload ? 'mt-5' : undefined}><SpaceGlossary collectionId={id} /></div>}
     {accessEditing && space && <AccessDialog collection={space} onClose={() => setAccessEditing(false)} onSaved={updated => {
       setSpace(current => current ? { ...current, ...updated } : current);
       setAccessEditing(false);

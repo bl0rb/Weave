@@ -92,6 +92,14 @@ class ChatRequest(BaseModel):
     # endpoint or one of its `model.endpoints` (app/services/chat.py's
     # `_resolve_llm_endpoint`). None = the bot's own endpoint.
     llm_endpoint: str | None = None
+    # "Weitersuchen": the client re-asks one open question
+    # (`ChatTrace.suggestions.open_questions`) across every source this bot
+    # and caller may read -- it sends no `collections` filter for it. True
+    # additionally keeps this turn from being narrowed again: no knowledge-
+    # memory focus on a few documents, no clarifying question instead of an
+    # answer, and a retrieval-enabled bot searches even when the router
+    # would have answered without a search. Never widens the rights scope.
+    continue_search: bool = False
 
 
 class Source(BaseModel):
@@ -345,6 +353,19 @@ class Clarification(BaseModel):
     options: list[ClarificationOption]
 
 
+class Suggestions(BaseModel):
+    """What the chat offers under a sourced answer (one extra LLM call,
+    app/services/chat.py's `_suggestions`; `bot.suggestions`). Each entry is
+    a standalone question a client sends verbatim as the next user message.
+    `follow_ups`: up to three questions that dig into a concrete statement
+    of the answer. `open_questions`: the parts of the user's question the
+    answer and its sources did NOT answer -- the client offers to search
+    for each again across all sources (`ChatRequest.continue_search`)."""
+
+    follow_ups: list[str] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+
+
 class GuardTrace(BaseModel):
     """Whether BotConfig.guard (app/schemas/bot.py) forced a fixed reply
     instead of the LLM's own answer for this turn. Four possible `reason`s:
@@ -515,6 +536,12 @@ class ChatTrace(BaseModel):
     # Set exactly when `guard.reason` is 'clarify' or 'intake' -- see
     # Clarification.
     clarification: Clarification | None = None
+    # Only on the complete trace (the blocking response, the stream's
+    # closing `trace` event) of a sourced, unguarded answer -- see
+    # Suggestions. None whenever the feature is off for the bot, for n8n
+    # bots, guard outcomes, failed turns, or when the extra call produced
+    # nothing usable.
+    suggestions: Suggestions | None = None
 
 
 class ChatResponse(BaseModel):

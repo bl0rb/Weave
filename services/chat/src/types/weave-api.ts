@@ -307,6 +307,20 @@ export interface ChatTrace {
    * documents to offer as one-click follow-ups (see `Clarification`).
    * Optional: traces persisted before this field existed lack it. */
   clarification?: Clarification | null;
+  /** Follow-up questions and unanswered parts of a sourced answer — only on
+   * the complete trace (the stream's closing `trace` event, a stored
+   * message), see `Suggestions`. Optional: older traces lack it. */
+  suggestions?: Suggestions | null;
+}
+
+/** Weave-Runtime's `ChatTrace.suggestions`. Every entry is a standalone
+ * question the UI sends verbatim as the next user message: `follow_ups`
+ * dig into a concrete statement of the answer, `open_questions` are the
+ * parts of the question the answer could not answer — offered for
+ * "Weitersuchen" across all of the bot's sources (`continue_search`). */
+export interface Suggestions {
+  follow_ups: string[];
+  open_questions: string[];
 }
 
 /** One candidate document behind a clarifying question, or one answer to
@@ -398,6 +412,10 @@ export interface ChatRequestBody {
   collections?: string[];
   /** The user's LLM endpoint choice; omitted = the bot's own endpoint. */
   llm_endpoint?: string;
+  /** "Weitersuchen": this turn re-asks an open question of the previous
+   * answer across all of the bot's sources (sent without `collections`) and
+   * must not be narrowed again. Omitted unless true. */
+  continue_search?: boolean;
 }
 
 /** One row of Weave-API's GET /v1/conversations (`ConversationSummary`,

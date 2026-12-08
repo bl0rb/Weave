@@ -687,6 +687,45 @@ def test_unknown_column_tolerated_missing_column_defaulted(monkeypatch, tmp_path
         target_db.close()
 
 
+def test_client_certificates_restore_and_pre_mtls_identities_stay_bearer(monkeypatch, tmp_path):
+    """Migration 0075: a certificate and an mTLS connection restore with
+    their selection; an identity from an older archive (no auth_mode
+    column) restores as 'bearer' and keeps working as before."""
+    from app.models.models import ClientCertificate, TechnicalIdentity
+
+    archive_path = tmp_path / 'mtls.weave-backup'
+    _write_minimal_archive(archive_path, 'pw', {
+        'client_certificates': [{
+            'id': 'cert-1', 'name': 'Agent', 'certificate_pem': 'pem', 'fingerprint_sha256': 'a' * 64,
+            'subject': 'CN=agent', 'issuer': 'CN=agent', 'serial_number': '01',
+            'not_before': '2026-01-01T00:00:00+00:00', 'not_after': '2027-01-01T00:00:00+00:00',
+        }],
+        'technical_identities': [
+            {'id': 'ti-legacy', 'name': 'Legacy', 'token_hash': 'h' * 64, 'token_prefix': 'wti_legac'},
+            {
+                'id': 'ti-mtls', 'name': 'mTLS', 'token_hash': 'm' * 64, 'token_prefix': 'wti_mtlsx',
+                'auth_mode': 'bearer_mtls', 'client_certificate_id': 'cert-1',
+            },
+        ],
+    })
+    target_engine, TargetSession = _new_engine(tmp_path, 'target_mtls.db')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_mtls')
+    target_db = TargetSession()
+    try:
+        admin = User(username='bootstrap', email='bootstrap@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
+        target_db.add(admin)
+        target_db.commit()
+        _import(target_db, archive_path, 'pw', admin.id)
+        target_db.commit()
+        legacy = target_db.get(TechnicalIdentity, 'ti-legacy')
+        assert (legacy.auth_mode, legacy.client_certificate_id) == ('bearer', None)
+        mtls = target_db.get(TechnicalIdentity, 'ti-mtls')
+        assert (mtls.auth_mode, mtls.client_certificate_id) == ('bearer_mtls', 'cert-1')
+        assert target_db.get(ClientCertificate, 'cert-1').fingerprint_sha256 == 'a' * 64
+    finally:
+        target_db.close()
+
+
 def test_pre_visibility_archive_keeps_team_restricted_collections_restricted(monkeypatch, tmp_path):
     """An archive from before 0032_collection_visibility has no `visibility`
     column: restore must derive it exactly like that migration's backfill,

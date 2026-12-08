@@ -429,6 +429,62 @@ describe('ChatApp collection filter', () => {
     expect(streamBodies()[2].message).toBe('Erste Frage');
     expect(streamBodies()[2]).not.toHaveProperty('collections');
   });
+
+  // Acceptance: the answer covered 2 of 3 parts; "Weitersuchen" re-asks
+  // exactly the third across all sources, without the composer's filter.
+  it('sends Weitersuchen for the open question without collections and keeps the selection; follow-ups keep it', async () => {
+    const openQuestion = 'Wer muss die Kündigung unterschreiben?';
+    const followUp = 'Ab wann läuft die Probezeit?';
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>((input) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(jsonResponse(BOTS));
+      if (url.endsWith('/api/collections')) return Promise.resolve(jsonResponse(COLLECTIONS));
+      if (url.endsWith('/api/chat/stream')) {
+        const encoder = new TextEncoder();
+        const trace = {
+          intent: 'knowledge', confidence: 1, needs_retrieval: true, needs_tool: false,
+          retrieval: null, model: 'fake-chat', router_mode: 'rules', timings_ms: {}, guard: null, n8n: null, agent: null,
+        };
+        const closing = { ...trace, suggestions: { follow_ups: [followUp], open_questions: [openQuestion] } };
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'trace', trace })}\n\n`));
+            controller.enqueue(encoder.encode('data: {"type":"delta","text":"Drei Monate, in der Probezeit zwei Wochen."}\n\n'));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: 'trace', trace: closing })}\n\n`));
+            controller.enqueue(encoder.encode('data: {"type":"sources","sources":[]}\n\n'));
+            controller.enqueue(encoder.encode('data: {"type":"done"}\n\n'));
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      }
+      throw new Error(`unexpected fetch to ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const streamBodies = () =>
+      fetchMock.mock.calls
+        .filter(([req]) => String(req).endsWith('/api/chat/stream'))
+        .map(([, init]) => JSON.parse(init!.body as string));
+
+    render(<ChatApp />);
+    await screen.findByRole('option', { name: 'Bot A' });
+    fireEvent.click(screen.getByRole('button', { name: /Alle Bereiche/ }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Legal 2026/ }));
+    await sendMessage(fetchMock, 'Wie lang ist die Frist, gilt sie in der Probezeit und wer unterschreibt?');
+
+    expect(await screen.findByText(`Offen: ${openQuestion}`)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Weitersuchen' }));
+    await waitFor(() => expect(streamBodies()).toHaveLength(2));
+    expect(streamBodies()[1]).toMatchObject({ message: openQuestion, continue_search: true });
+    expect(streamBodies()[1]).not.toHaveProperty('collections');
+    // The composer's selection is untouched: still one chosen space.
+    expect(screen.queryByRole('button', { name: /Alle Bereiche/ })).toBeNull();
+
+    fireEvent.click(await screen.findByRole('button', { name: followUp }));
+    await waitFor(() => expect(streamBodies()).toHaveLength(3));
+    expect(streamBodies()[2]).toMatchObject({ message: followUp, collections: ['legal-2026'] });
+    expect(streamBodies()[2]).not.toHaveProperty('continue_search');
+  });
 });
 
 describe('ChatApp account locale sync', () => {

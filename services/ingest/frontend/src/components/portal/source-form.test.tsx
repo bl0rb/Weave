@@ -6,10 +6,12 @@ import { SourceForm } from './source-form';
 
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
 // The website / API setup dialogs gate the private-target release on the role.
-vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ user: { role: 'user' } }) }));
+const auth = vi.hoisted(() => ({ user: { role: 'user', advanced_options_enabled: false } }));
+vi.mock('@/lib/auth-context', () => ({ useAuth: () => auth }));
 const api = vi.mocked(apiJson);
 const space = { collection_id: 'area', name: 'Service', visibility: 'restricted', grants: [], can_manage: true };
 beforeEach(() => {
+  auth.user = { role: 'user', advanced_options_enabled: false };
   api.mockReset();
   api.mockImplementation(async path => path === '/api/v1/collections' ? { items: [space] }
     : path === '/api/v1/paddle/settings' ? { default_profile: 'ppocrv6_tiny' }
@@ -26,7 +28,7 @@ afterEach(cleanup);
 async function upload() {
   const { container } = render(<SourceForm initialCollection="area" />);
   await screen.findByRole('button', { name: 'Hochladen und verarbeiten' });
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   const file = new File(['From: a@example.com\n\nTest'], 'nachricht.eml', { type: 'message/rfc822' });
   const picker = container.querySelector('input[type="file"]') as HTMLInputElement;
   expect(picker.accept).toContain('.eml');
@@ -53,6 +55,28 @@ it('replaces the upload form with next steps and keeps the selected area for mor
   expect(screen.queryByRole('heading', { name: 'Upload abgeschlossen' })).toBeNull();
 });
 
+it('adds files and whole folders, skips unsupported formats and uploads each with its folder path', async () => {
+  const { container } = render(<SourceForm initialCollection="area" />);
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
+  const [filePicker, folderPicker] = Array.from(container.querySelectorAll('input[type="file"]')) as HTMLInputElement[];
+  expect(folderPicker.webkitdirectory).toBe(true);
+  const inFolder = (name: string, path: string) => Object.defineProperty(new File(['x'], name), 'webkitRelativePath', { value: path });
+  fireEvent.change(filePicker, { target: { files: [new File(['pdf'], 'Einzeln.pdf')] } });
+  fireEvent.change(folderPicker, { target: { files: [
+    inFolder('a.pdf', 'Handbuch/a.pdf'), inFolder('b.docx', 'Handbuch/Kapitel 2/b.docx'),
+    inFolder('notizen.txt', 'Handbuch/notizen.txt'), inFolder('.DS_Store', 'Handbuch/.DS_Store'),
+  ] } });
+  expect(screen.getByText('3 Datei(en) ausgewählt')).toBeTruthy();
+  expect(screen.getByText('1 Datei(en) in nicht unterstütztem Format übersprungen.')).toBeTruthy();
+  expect(screen.getByText('Handbuch/Kapitel 2/b.docx')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Einzeln.pdf entfernen' }));
+  expect(screen.getByText('2 Datei(en) ausgewählt')).toBeTruthy();
+  fireEvent.submit(screen.getByRole('button', { name: 'Hochladen und verarbeiten' }).closest('form')!);
+  await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
+  const uploads = api.mock.calls.filter(([path]) => path === '/api/v1/collections/area/upload').map(([, options]) => ((options?.body as FormData).get('file') as File).name);
+  expect(uploads).toEqual(['a.pdf', 'b.docx']);
+});
+
 it('keeps a failed start actionable instead of reporting upload success', async () => {
   const normal = api.getMockImplementation()!;
   api.mockImplementation(async (path, options) => {
@@ -68,16 +92,34 @@ it('keeps a failed start actionable instead of reporting upload success', async 
 
 it('offers the two structure presets and configured vision models, forwarding the selected model', async () => {
   const { container } = render(<SourceForm initialCollection="area" />);
-  await screen.findByRole('option', { name: 'Vision Team' });
-  expect(screen.getByRole('option', { name: 'Standard – schnell' })).toBeTruthy();
-  expect(screen.getByRole('option', { name: 'Gründlich – komplexe Dokumente' })).toBeTruthy();
-  expect(screen.queryByRole('option', { name: 'Small' })).toBeNull();
-  fireEvent.change(screen.getByRole('combobox', { name: 'Wie sollen die Dokumente aufbereitet werden?' }), { target: { value: 'vl:vision' } });
+  const vision = await screen.findByRole('radio', { name: /Vision Team/ });
+  expect(screen.getByRole('radiogroup', { name: 'Wie sollen die Dokumente aufbereitet werden?' })).toBeTruthy();
+  expect((screen.getByRole('radio', { name: /Standard – schnell/ }) as HTMLInputElement).checked).toBe(true);
+  expect(screen.getByRole('radio', { name: /Gründlich – komplexe Dokumente/ })).toBeTruthy();
+  expect(screen.queryByRole('radio', { name: /Small/ })).toBeNull();
+  fireEvent.click(vision);
+  expect(vision.closest('label')?.className).toBe('selected');
   fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(['pdf'], 'Datei.pdf', { type: 'application/pdf' })] } });
   fireEvent.submit(screen.getByRole('button', { name: 'Hochladen und verarbeiten' }).closest('form')!);
   await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
   const uploadCall = api.mock.calls.find(([path]) => path === '/api/v1/collections/area/upload');
   expect((uploadCall?.[1]?.body as FormData).get('profile_id')).toBe('vl:vision');
+});
+
+it('offers every server profile under Advanced with the personal advanced options setting', async () => {
+  auth.user = { role: 'user', advanced_options_enabled: true };
+  const { container } = render(<SourceForm initialCollection="area" />);
+  const small = await screen.findByRole('radio', { name: /Small/ });
+  expect(screen.getByRole('radio', { name: /Standard – schnell/ })).toBeTruthy();
+  expect(screen.getByRole('radio', { name: /Vision Team/ })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: 'Erweitert' })).toBeTruthy();
+  expect(screen.getByText('Hidden here')).toBeTruthy();
+  fireEvent.click(small);
+  fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(['pdf'], 'Datei.pdf', { type: 'application/pdf' })] } });
+  fireEvent.submit(screen.getByRole('button', { name: 'Hochladen und verarbeiten' }).closest('form')!);
+  await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
+  const uploadCall = api.mock.calls.find(([path]) => path === '/api/v1/collections/area/upload');
+  expect((uploadCall?.[1]?.body as FormData).get('profile_id')).toBe('ppocrv6_small');
 });
 
 it('applies the selected profile to Confluence attachments, not to the page text', async () => {
@@ -88,8 +130,7 @@ it('applies the selected profile to Confluence attachments, not to the page text
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" />);
-  await screen.findByRole('option', { name: 'Gründlich – komplexe Dokumente' });
-  fireEvent.change(screen.getByRole('combobox', { name: 'Wie sollen die Dokumente aufbereitet werden?' }), { target: { value: 'ppocrv6_medium_structurev3' } });
+  fireEvent.click(await screen.findByRole('radio', { name: /Gründlich – komplexe Dokumente/ }));
   fireEvent.click(screen.getByRole('radio', { name: /Confluence verbinden/ }));
   await screen.findByRole('option', { name: 'Firmenwiki' });
   fireEvent.change(screen.getByRole('combobox', { name: 'Deine Confluence-Verbindung' }), { target: { value: 'wiki' } });
@@ -177,7 +218,7 @@ it('imports a catalog entry: creates and tests a credential-less website connect
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="catalog" initialCatalogEntryId="cat-1" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   await screen.findByText(/wird beim Start automatisch eine Website-Verbindung/);
   // The entry's recommended scope and options are prefilled -- by an effect after the catalog
   // loads, so wait for it rather than racing it (it lost on a slow CI runner).
@@ -207,7 +248,7 @@ it('imports a website through an existing tested connection with the chosen scop
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="website" initialSourceId="intra" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   const connection = await screen.findByRole('combobox', { name: 'Deine Website-Verbindung' }) as HTMLSelectElement;
   expect(connection.value).toBe('intra');
   expect(screen.queryByRole('option', { name: 'Firmenwiki' })).toBeNull();
@@ -255,7 +296,7 @@ it('does not send a catalog entry\'s page limit with a plain website import', as
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="catalog" initialCatalogEntryId="cat-1" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   await screen.findByText(/Verbindung: Intranet|wird beim Start automatisch/);
   fireEvent.click(screen.getByRole('radio', { name: /Website/ }));
   fireEvent.change(await screen.findByRole('combobox', { name: 'Deine Website-Verbindung' }), { target: { value: 'intra' } });
@@ -279,7 +320,7 @@ it('keeps adjusted catalog options when switching away and back, and imports the
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="catalog" initialCatalogEntryId="cat-1" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   await screen.findByText('Verbindung: GII');
   fireEvent.click(screen.getByRole('button', { name: 'Nur diese Seite' }));
   fireEvent.click(screen.getByRole('radio', { name: /Website/ }));
@@ -332,7 +373,7 @@ it('imports API records with the preset endpoint, previews them and sends the ex
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="kb" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   const connection = await screen.findByRole('combobox', { name: 'Deine API-Verbindung' }) as HTMLSelectElement;
   expect(connection.value).toBe('kb');
   // Only API connections are offered.
@@ -380,7 +421,7 @@ it('validates the endpoint JSON on blur, keeps the import blocked while it is wr
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="crm" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   // No preset: the generic default (with its required detail call) applies.
   expect((await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ }) as HTMLInputElement).value).toBe('/items');
   expect((screen.getByRole('textbox', { name: /Pfad der Detailabfrage/ }) as HTMLInputElement).value).toBe('/items/{id}');
@@ -428,7 +469,7 @@ it('blocks preview and import while enabled attachments have no source or downlo
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="crm" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ });
   fireEvent.click(screen.getByRole('checkbox', { name: /Ich prüfe die Berechtigten/ }));
   const submit = screen.getByRole('button', { name: 'Import starten' }) as HTMLButtonElement;
@@ -468,7 +509,7 @@ it('drops the preview of the previous connection when another API connection is 
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" initialKind="api" initialSourceId="kb" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   await screen.findByRole('textbox', { name: /Pfad der Listenabfrage/ });
   fireEvent.click(screen.getByRole('button', { name: 'Vorschau' }));
   await screen.findByRole('region', { name: 'Vorschau der Datensätze' });
@@ -488,7 +529,7 @@ it('starts the API setup right away when API is chosen without an API connection
     return normal(path, options);
   });
   render(<SourceForm initialCollection="area" />);
-  await screen.findByRole('option', { name: 'Standard – schnell' });
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
   fireEvent.click(screen.getByRole('radio', { name: /API \/ Schnittstelle/ }));
   await screen.findByRole('heading', { name: 'API-Verbindung hinzufügen' });
   expect(screen.getByText(/noch keine API-Verbindung/)).toBeTruthy();

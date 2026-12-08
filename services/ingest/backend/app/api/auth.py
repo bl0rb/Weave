@@ -78,6 +78,7 @@ from app.schemas.auth import (
     ClaimOwnerlessResponse,
     LocaleUpdateRequest,
     LoginRequest,
+    MeUpdateRequest,
     ProviderAdminResponse,
     ProviderCreateRequest,
     ProviderListResponse,
@@ -283,6 +284,7 @@ def _user_response(user: User, db: Session) -> UserResponse:
         role_from_oidc=user.role_from_oidc,
         created_at=user.created_at,
         locale=user.locale,
+        advanced_options_enabled=user.advanced_options_enabled,
     )
 
 
@@ -527,12 +529,28 @@ def _me_response(user: User, db: Session) -> UserResponse:
 
 @router_authenticated.patch('/me', response_model=UserResponse)
 def update_me(
-    payload: LocaleUpdateRequest, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    payload: MeUpdateRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> UserResponse:
-    """Self-service preference update. `locale` is the only field this
-    endpoint lets a user change about their own account -- everything else
-    (email, role, team, ...) stays admin-only via /auth/admin/users."""
-    user.locale = payload.locale
+    """Self-service preference update: `locale` and `advanced_options_enabled`
+    are the only fields this endpoint lets a user change about their own
+    account -- everything else (email, role, team, ...) stays admin-only via
+    /auth/admin/users. Fields left out of the body stay unchanged."""
+    fields = payload.model_fields_set
+    if 'advanced_options_enabled' in fields:
+        # A portal preference: set from a browser session, not by a script
+        # holding a personal API token.
+        auth_header = request.headers.get('authorization') or ''
+        if auth_header.lower().startswith('bearer '):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail='API tokens cannot change advanced options; use a browser session',
+            )
+        user.advanced_options_enabled = bool(payload.advanced_options_enabled)
+    if 'locale' in fields:
+        user.locale = payload.locale
     db.commit()
     return _me_response(user, db)
 

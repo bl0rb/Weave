@@ -38,6 +38,11 @@ class ChatRequest(BaseModel):
     # `ChatRequest.llm_endpoint`), forwarded only when set; Runtime checks
     # it against the bot's offered endpoints.
     llm_endpoint: str | None = Field(default=None, max_length=36)
+    # "Weitersuchen" (Weave-Runtime's `ChatRequest.continue_search`): this
+    # turn re-asks one open question of the previous answer and must not be
+    # narrowed again (no memory focus, no clarifying question). Forwarded
+    # only when true; it can never widen the caller's read-authority.
+    continue_search: bool = False
 
 
 class ChatResponse(BaseModel):

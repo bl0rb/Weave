@@ -649,6 +649,7 @@ def target_state(db: Session) -> dict:
         'import_sources': 'Es sind bereits Confluence-Quellen vorhanden.',
         'managed_bots': 'Es sind bereits verwaltete Bots vorhanden.',
         'technical_identities': 'Es sind bereits technische Identitäten vorhanden.',
+        'client_certificates': 'Es sind bereits Client-Zertifikate vorhanden.',
     }
     reasons: list[str] = []
     for table in _exported_tables():

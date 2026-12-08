@@ -3,7 +3,7 @@ import re
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 from app.models.models import UserRole
 from app.schemas.jobs import MAX_LIST_ITEMS
@@ -36,6 +36,9 @@ class UserResponse(BaseModel):
     role_from_oidc: bool = False
     created_at: datetime
     locale: Literal['de', 'en'] | None = None
+    # Personal "Enable Advanced Options": the portal shows every processing
+    # profile the server offers. A UI preference, it grants nothing.
+    advanced_options_enabled: bool = False
     # Set only on GET/PATCH /auth/me: false for a non-admin without any
     # explicit knowledge-space grant, who is turned away from the portal.
     knowledge_access: bool | None = None
@@ -47,12 +50,29 @@ class UserResponse(BaseModel):
 
 
 class LocaleUpdateRequest(BaseModel):
-    """Body of PATCH /auth/me and PUT /auth/handoff/identity/{id}/locale --
-    the only field either endpoint may change. `locale` is required (not
-    defaulted) so omitting it is a 422 like any other invalid value, and
-    `None` explicitly clears a previously-set preference."""
+    """Body of PUT /auth/handoff/identity/{id}/locale -- the only field the
+    handoff secret may change. `locale` is required (not defaulted) so
+    omitting it is a 422 like any other invalid value, and `None` explicitly
+    clears a previously-set preference."""
 
     locale: Literal['de', 'en'] | None
+
+
+class MeUpdateRequest(BaseModel):
+    """Body of PATCH /auth/me: the caller's own preferences. A field left out
+    stays unchanged; at least one must be sent. `locale: null` clears the
+    language preference, `advanced_options_enabled` takes true or false only."""
+
+    locale: Literal['de', 'en'] | None = None
+    advanced_options_enabled: bool | None = None
+
+    @model_validator(mode='after')
+    def _something_to_change(self) -> 'MeUpdateRequest':
+        if not self.model_fields_set:
+            raise ValueError('send locale and/or advanced_options_enabled')
+        if 'advanced_options_enabled' in self.model_fields_set and self.advanced_options_enabled is None:
+            raise ValueError('advanced_options_enabled must be true or false')
+        return self
 
 
 class ProviderPublic(BaseModel):

@@ -9,6 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from app.core.config import settings
+from app.mcp_client_cert import STATE_KEY as CLIENT_CERT_STATE_KEY
 from app.services.scope import ScopeConfigurationError, ScopeError, ScopeInsufficientScopeError, resolve_scope
 
 
@@ -59,8 +60,10 @@ class MCPOAuthMiddleware:
 
         request = Request(scope)
         authorization = request.headers.get('authorization')
+        # Set by MCPClientCertMiddleware (outermost) from a trusted proxy only.
+        fingerprint = (scope.get('state') or {}).get(CLIENT_CERT_STATE_KEY)
         try:
-            resolved = await run_in_threadpool(resolve_scope, authorization)
+            resolved = await run_in_threadpool(resolve_scope, authorization, fingerprint)
         except ScopeConfigurationError:
             await JSONResponse({'error': 'service misconfigured'}, status_code=503)(scope, receive, send)
             return

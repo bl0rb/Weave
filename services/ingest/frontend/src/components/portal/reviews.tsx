@@ -12,6 +12,7 @@ import { MarkdownView, type JobArtifact } from '@/components/markdown/markdown-v
 import { dateLabel, documentState, downloadPortalFile, jsonBody, loadDocuments, markdownDownloadName, parkPortalDocument, portalError, reindexPortalDocument, skipPortalDocument, unskipPortalDocument, type DocumentPage, type DocumentPreview, type PortalConfig, type PortalDocument, type QualityGradeFilter, type Publication, type ReviewStateFilter } from '@/lib/portal';
 import { BulkActionBar, DocumentTable, EmptyState, Notice, Pagination, PortalPage, QualityGradeFilterRow, QualityGradeLegend, useBulkSelection } from './shared';
 import { ReprocessForm } from './reprocess-form';
+import { BenchmarkTrigger } from './document-benchmark';
 import { MarkdownEditor } from './markdown-editor';
 import { IndexingProgress } from './indexing-progress';
 import { BackLink } from '@/components/back-link';
@@ -294,8 +295,9 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
             : <Button className="w-full" variant="outline" disabled={saving || Boolean(deciding)} onClick={() => void decide('park')}><PauseCircle size={16} />{deciding === 'park' ? t('portal.reviews.parking') : t('portal.reviews.parkAction')}</Button>)}
           {preview.can_release && <Button className="w-full" variant="outline" disabled={saving || Boolean(deciding)} onClick={() => void decide('skip')}><Ban size={16} />{deciding === 'skip' ? t('portal.reviews.skipping') : t('portal.reviews.skipAction')}</Button>}
           {/* Tools, visually apart from the three decisions above. */}
-          {(preview.can_reprocess || !deleting) && <div className="mt-4 grid gap-2 border-t border-[var(--line)] pt-4">
+          {(preview.can_reprocess || preview.can_benchmark || !deleting) && <div className="mt-4 grid gap-2 border-t border-[var(--line)] pt-4">
             {preview.can_reprocess && <Button className="w-full" variant="outline" disabled={saving} onClick={() => { setReprocessOpen(true); setConfirmed(false); setError(''); }}><RefreshCw size={16} />{t('portal.reviews.reprocessTrigger')}</Button>}
+            {preview.can_benchmark && <BenchmarkTrigger id={id} className="w-full" />}
             {!deleting && <Button className="w-full" variant="ghost" disabled={saving} onClick={() => setDeleting(true)}><Trash2 size={16} />{t('portal.reviews.deleteDocument')}</Button>}
           </div>}
         </>}

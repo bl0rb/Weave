@@ -8,6 +8,7 @@ import { ApiError, type JobVersionEntry } from '@/lib/api';
 import { compareLink, confirmDocumentReview, dateInputValue, hasNewerRelease, loadDocumentVersions, setDocumentReviewDue, type DocumentReview } from '@/lib/document-freshness';
 import { portalError } from '@/lib/portal';
 import { useI18n } from '@/i18n/provider';
+import { DateField } from './date-field';
 import { Notice } from './shared';
 
 /** Review dates are UTC midnights (app/services/document_freshness.py): format them in UTC so every time zone shows the chosen day. */
@@ -42,6 +43,8 @@ export function DocumentReviewPanel({ jobId, review: initialReview, released, ca
   const [versions, setVersions] = useState<JobVersionEntry[]>([]);
   const [superseded, setSuperseded] = useState(false);
   const [busy, setBusy] = useState<'save' | 'clear' | 'confirm' | null>(null);
+  // Remounts the date field after a successful action, dropping text that was typed but not saved.
+  const [fieldRevision, setFieldRevision] = useState(0);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
@@ -64,6 +67,7 @@ export function DocumentReviewPanel({ jobId, review: initialReview, released, ca
         : await setDocumentReviewDue(jobId, action === 'clear' ? null : dueDate);
       setReview(updated);
       setDueDate(dateInputValue(updated.review_due_at));
+      setFieldRevision(revision => revision + 1);
       setNotice(action === 'confirm' ? t('portal.freshness.confirmedNotice') : action === 'clear' ? t('portal.freshness.clearedNotice') : t('portal.freshness.savedNotice'));
     } catch (err) {
       // The only 409 of these writers: a newer version has been released meanwhile.
@@ -101,9 +105,7 @@ export function DocumentReviewPanel({ jobId, review: initialReview, released, ca
       {notice && <Notice>{notice}</Notice>}
       {superseded && <Notice>{t('portal.freshness.superseded')}{current && <> <Link href={`/reviews/${encodeURIComponent(current.job_id)}`}>{t('portal.freshness.openCurrent')}</Link></>}</Notice>}
       {canManage && released && !superseded && <div className="portal-freshness-actions">
-        <label>{t('portal.freshness.dateLabel')}
-          <input type="date" value={dueDate} disabled={Boolean(busy)} onChange={event => setDueDate(event.target.value)} />
-        </label>
+        <DateField key={fieldRevision} label={t('portal.freshness.dateLabel')} value={dueDate} disabled={Boolean(busy)} onChange={setDueDate} />
         <div className="flex flex-wrap gap-2">
           <Button variant="outline" size="sm" disabled={Boolean(busy) || !dueDate || dueDate === savedDate} onClick={() => void run('save')}>{busy === 'save' ? t('portal.freshness.saving') : t('portal.freshness.saveDate')}</Button>
           {savedDate && <Button variant="ghost" size="sm" disabled={Boolean(busy)} onClick={() => void run('clear')}>{t('portal.freshness.clearDate')}</Button>}

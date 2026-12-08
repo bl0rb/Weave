@@ -43,7 +43,7 @@ it('renders English labels when the locale is English', async () => {
 
   fireEvent.click(screen.getByRole('button', { name: /ada/i }));
   expect(screen.getByRole('button', { name: 'English' })).toBeTruthy();
-  expect(screen.getByText('API tokens')).toBeTruthy();
+  expect(screen.getByText('Settings')).toBeTruthy();
   expect(screen.getByText('Sign out')).toBeTruthy();
   expect(screen.getAllByText('Connections')).toHaveLength(1);
 });

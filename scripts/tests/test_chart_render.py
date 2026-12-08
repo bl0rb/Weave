@@ -141,6 +141,83 @@ def test_tools_mcp_ingress_is_off_by_default_and_targets_the_mcp_service() -> No
     ).returncode != 0
 
 
+_MCP_MTLS = (
+    "ingress.toolsMcp.enabled=true", "ingress.toolsMcp.hosts[0].host=mcp.example.org",
+    "ingress.toolsMcp.tls[0].hosts[0]=mcp.example.org", "ingress.toolsMcp.tls[0].secretName=mcp-tls",
+    "ingress.toolsMcp.clientCertificates.enabled=true", "ingress.toolsMcp.clientCertificates.caSecret=weave/mcp-ca",
+    "config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES=[\"10.42.0.0/16\"]",
+)
+
+
+def test_tools_mcp_client_certificates_render_auth_tls_and_a_network_policy() -> None:
+    docs = _docs(*_MCP_MTLS)
+    ingress = next(doc for doc in docs if doc["kind"] == "Ingress" and doc["metadata"]["name"] == "t-weave-tools-mcp")
+    annotations = ingress["metadata"]["annotations"]
+    assert annotations["nginx.ingress.kubernetes.io/auth-tls-secret"] == "weave/mcp-ca"
+    assert annotations["nginx.ingress.kubernetes.io/auth-tls-verify-client"] == "optional_no_ca"
+    assert annotations["nginx.ingress.kubernetes.io/auth-tls-verify-depth"] == "1"
+    assert annotations["nginx.ingress.kubernetes.io/auth-tls-pass-certificate-to-upstream"] == "true"
+    policy = next(doc for doc in docs if doc["kind"] == "NetworkPolicy" and doc["metadata"]["name"] == "t-weave-tools-mcp")
+    (rule,) = policy["spec"]["ingress"]
+    assert rule["from"][0] == {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "ingress-nginx"}}}
+    assert rule["from"][1]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "ingest-backend"
+    mcp = next(doc for doc in docs if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "t-weave-tools-mcp")
+    container = mcp["spec"]["template"]["spec"]["containers"][0]
+    assert "--no-proxy-headers" in container["command"]
+    assert _env(mcp)["MCP_CLIENT_CERT_TRUSTED_PROXIES"] == '["10.42.0.0/16"]'
+    # Without mTLS: no auth-tls annotations and no tools-mcp policy.
+    plain = _docs("ingress.toolsMcp.enabled=true", "ingress.toolsMcp.hosts[0].host=mcp.example.org")
+    plain_ingress = next(doc for doc in plain if doc["kind"] == "Ingress" and doc["metadata"]["name"] == "t-weave-tools-mcp")
+    assert not [key for key in plain_ingress["metadata"].get("annotations", {}) if "auth-tls" in key]
+    assert "t-weave-tools-mcp" not in _kinds(plain, "NetworkPolicy")
+
+
+@pytest.mark.parametrize("override", [
+    "ingress.toolsMcp.tls=null",
+    "ingress.toolsMcp.clientCertificates.caSecret=",
+    "ingress.toolsMcp.clientCertificates.verifyClient=on",
+    "config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES=[]",
+])
+def test_half_configured_tools_mcp_client_certificates_fail(override: str) -> None:
+    assert _render(*_MCP_MTLS, override).returncode != 0
+
+
+def test_trusted_proxies_without_client_certificates_fail() -> None:
+    # Without auth-tls annotations ingress-nginx would pass a client-supplied
+    # ssl-client-cert header through to tools-mcp.
+    proxies = "config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES=[\"10.0.0.0/8\"]"
+    for sets in [(proxies,), ("ingress.toolsMcp.enabled=true", "ingress.toolsMcp.hosts[0].host=mcp.example.org", proxies)]:
+        proc = _render(*sets)
+        assert proc.returncode != 0
+        assert "MCP_CLIENT_CERT_TRUSTED_PROXIES ist gesetzt" in proc.stderr
+
+
+def test_client_certificates_require_network_policy_or_acknowledgement() -> None:
+    proc = _render(*_MCP_MTLS, "networkPolicy.enabled=false")
+    assert proc.returncode != 0
+    assert "externalNetworkPolicy" in proc.stderr
+    docs = _docs(*_MCP_MTLS, "networkPolicy.enabled=false", "ingress.toolsMcp.clientCertificates.externalNetworkPolicy=true")
+    assert "t-weave-tools-mcp" not in _kinds(docs, "NetworkPolicy")
+
+
+def test_client_certificates_without_chart_ingress_need_acknowledgement() -> None:
+    # Without this chart's Ingress nobody renders the auth-tls annotations; a
+    # foreign proxy would pass a client-supplied ssl-client-cert through.
+    sets = ("ingress.toolsMcp.clientCertificates.enabled=true", "config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES=[\"10.42.0.0/16\"]")
+    proc = _render(*sets)
+    assert proc.returncode != 0
+    assert "externalIngress" in proc.stderr
+    assert _render(*sets, "ingress.toolsMcp.clientCertificates.externalIngress=true").returncode == 0
+
+
+def test_client_certificates_on_a_non_nginx_class_need_acknowledgement() -> None:
+    proc = _render(*_MCP_MTLS, "ingress.toolsMcp.className=traefik")
+    assert proc.returncode != 0
+    assert "nonNginxController" in proc.stderr
+    assert _render(*_MCP_MTLS, "ingress.toolsMcp.className=traefik", "ingress.toolsMcp.clientCertificates.nonNginxController=true").returncode == 0
+    assert _render(*_MCP_MTLS, "ingress.toolsMcp.className=nginx").returncode == 0
+
+
 def test_max_connections_is_set_on_bundled_and_cnpg_postgres() -> None:
     bundled = next(
         doc for doc in _docs() if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "t-weave-postgres"
@@ -395,3 +472,55 @@ def test_chat_runs_the_image_start_command_and_its_ingress_sets_no_headers() -> 
     compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text())
     chat = compose["services"]["weave-tools-frontend"]
     assert "command" not in chat and "entrypoint" not in chat
+
+
+# ---------------------------------------------------------------------------
+# Geteilte Werte (sharedConfig, weave.requireSharedConfig)
+# ---------------------------------------------------------------------------
+
+PUBLIC_API = "https://weave-api.example.test"
+
+
+def test_shared_value_set_for_one_service_only_fails_without_printing_it() -> None:
+    # 0.7.37: WEAVE_API_PUBLIC_BASE_URL only for chat -> chat sends
+    # __Host-weave_api_session, the API looks for weave_api_session: 401.
+    proc = _render(f"config.chat.WEAVE_API_PUBLIC_BASE_URL={PUBLIC_API}")
+    assert proc.returncode != 0
+    assert "Geteilte Werte" in proc.stderr
+    assert "config.api.WEAVE_API_PUBLIC_BASE_URL (leer)" in proc.stderr
+    assert "config.chat.WEAVE_API_PUBLIC_BASE_URL (gesetzt)" in proc.stderr
+    assert PUBLIC_API not in proc.stderr
+
+
+def test_shared_value_set_alike_reaches_both_containers() -> None:
+    docs = _docs(
+        f"config.chat.WEAVE_API_PUBLIC_BASE_URL={PUBLIC_API}",
+        f"config.api.WEAVE_API_PUBLIC_BASE_URL={PUBLIC_API}",
+    )
+    deployments = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "Deployment"}
+    assert _env(deployments["t-weave-api"])["WEAVE_API_PUBLIC_BASE_URL"] == PUBLIC_API
+    assert _env(deployments["t-weave-chat"])["WEAVE_API_PUBLIC_BASE_URL"] == PUBLIC_API
+
+
+def test_shared_value_names_every_diverging_service() -> None:
+    proc = _render("config.knowledge.EMBEDDING_MODEL=model-b")
+    assert proc.returncode != 0
+    message = proc.stderr
+    for target in ("ingest", "knowledge", "retrieval"):
+        assert f"config.{target}.EMBEDDING_MODEL (gesetzt)" in message
+    assert "model-b" not in message
+
+
+@pytest.mark.parametrize("sets", [
+    # A service this release does not roll out does not take part.
+    ("chat.enabled=false", f"config.api.WEAVE_API_PUBLIC_BASE_URL={PUBLIC_API}"),
+    # env.exclude takes the variable out of every container.
+    ("env.exclude={WEAVE_API_PUBLIC_BASE_URL}", f"config.chat.WEAVE_API_PUBLIC_BASE_URL={PUBLIC_API}"),
+    # The chart never reads POSTGRES_PORT from config (weave.postgresPort).
+    ("config.api.POSTGRES_PORT=6543",),
+    # A number (--set) and the generated string "1" are the same value.
+    ("config.api.TRUSTED_PROXY_HOPS=1",),
+])
+def test_shared_value_check_ignores_what_does_not_reach_a_container(sets: tuple[str, ...]) -> None:
+    proc = _render(*sets)
+    assert proc.returncode == 0, proc.stderr

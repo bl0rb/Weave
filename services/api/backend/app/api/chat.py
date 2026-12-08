@@ -124,6 +124,7 @@ def chat(
             user=runtime_user,
             collections=body.collections,
             llm_endpoint=body.llm_endpoint,
+            continue_search=body.continue_search,
         )
     except runtime_client.RuntimeUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
@@ -365,6 +366,7 @@ def chat_stream(
             user=runtime_user,
             collections=body.collections,
             llm_endpoint=body.llm_endpoint,
+            continue_search=body.continue_search,
         )
     except runtime_client.RuntimeUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc

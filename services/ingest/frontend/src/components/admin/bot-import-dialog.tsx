@@ -4,6 +4,7 @@ import { useState, type FormEvent } from 'react';
 import { Upload } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { FileDrop } from '@/components/ui/file-drop';
 import { ApiError, apiFetch } from '@/lib/api';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
@@ -88,9 +89,8 @@ export function BotImportDialog({ onClose, onImported }: { onClose: () => void; 
   </>}>
     <ErrorNotice message={error} />
     <form id="bot-import-form" onSubmit={onCheck} className="space-y-4">
-      <Field label={t('admin.bots.import.file')} hint={t('admin.bots.import.fileHint')}>
-        <input className={inputClass} type="file" accept=".yaml,.yml,.json,application/yaml,application/json" onChange={event => { setFile(event.target.files?.[0] ?? null); setReport(null); }} />
-      </Field>
+      <FileDrop className="text-[13px] text-[var(--ink-2)]" accept=".yaml,.yml,.json,application/yaml,application/json" label={t('admin.bots.import.file')} hint={t('admin.bots.import.fileHint')}
+        file={file} onClear={() => { setFile(null); setReport(null); }} onFiles={([picked]) => { setFile(picked.file); setReport(null); }} />
       <Field label={t('admin.bots.import.botId')} hint={t('admin.bots.import.botIdHint')}>
         <input className={inputClass} pattern="[a-z0-9]+(?:-[a-z0-9]+)*" value={botId} onChange={event => { setBotId(event.target.value.toLowerCase()); setReport(null); }} placeholder={t('admin.bots.field.id.placeholder')} />
       </Field>

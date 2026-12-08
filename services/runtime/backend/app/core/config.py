@@ -48,10 +48,23 @@ class Settings(BaseSettings):
     # Runtime-wide default for `bot.retrieval.query_rewrite` (app/schemas/
     # bot.py): condense the latest message plus history into a standalone
     # search query before retrieval. Costs one small LLM call per turn
-    # that HAS history. `retrieval_query_rewrite_history_turns` caps how
-    # many of the most recent turns the rewrite prompt sees.
-    retrieval_query_rewrite_default: bool = False
+    # that HAS history. On by default so a follow-up ("Und welche
+    # Ausnahmen gelten dafür?") searches for what it refers to; a bot opts
+    # out with `retrieval.query_rewrite: false`.
+    # `retrieval_query_rewrite_history_turns` caps how many of the most
+    # recent turns the rewrite prompt sees.
+    retrieval_query_rewrite_default: bool = True
     retrieval_query_rewrite_history_turns: int = 6
+    # Runtime-wide default for `bot.suggestions` (app/schemas/bot.py): after
+    # a sourced answer, one extra LLM call proposes follow-up questions and
+    # names the parts of the question the answer left open
+    # (ChatTrace.suggestions, app/services/chat.py's `_suggestions`).
+    chat_suggestions_default: bool = True
+    # How long a turn waits for that call. The closing `trace`/`sources`/
+    # `done` events wait for it, and Weave-API saves the answer only on
+    # `done` -- so it stays far below `llm_timeout_seconds` and its retries.
+    # A call still running at the deadline only drops the suggestions.
+    chat_suggestions_timeout_seconds: float = 8.0
 
     # --- LLM provider abstraction (see app/services -- filled in a later
     # stage). 'fake' is a deterministic, dependency-free provider so local

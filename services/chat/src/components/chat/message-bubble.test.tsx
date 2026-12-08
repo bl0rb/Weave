@@ -199,10 +199,62 @@ describe('MessageBubble knowledge spaces and citations', () => {
     expect(screen.getByTestId('answer-spaces').textContent).toContain('it');
   });
 
-  it('does not colour an answer from a single knowledge space', () => {
+  it('does not colour an answer from a single knowledge space, but names it', () => {
     const { container } = render(<MessageBubble message={answer('Nur A [1].', [cited('a', 'hr', 1)])} />);
     expect(container.querySelector('.cite-passage')?.getAttribute('data-mixed')).toBe('false');
+    const chip = container.querySelector('.space-chip') as HTMLElement;
+    expect(chip.textContent).toBe('hr');
+    expect(chip.style.getPropertyValue('--space')).toBe('');
+    expect(screen.getByTestId('answer-spaces').textContent).toContain('Wissensbereich');
+  });
+
+  it('does not list the legacy "no collection" bucket on its own', () => {
+    render(<MessageBubble message={answer('Nur A [1].', [cited('a', null as unknown as string, 1)])} />);
     expect(screen.queryByTestId('answer-spaces')).toBeNull();
+  });
+
+  const chipStates = (container: HTMLElement) =>
+    [...container.querySelectorAll('.space-chip')].map((chip) => [chip.textContent, chip.getAttribute('data-active')]);
+
+  it('lights up the knowledge space of the passage the reader points at', () => {
+    const { container } = render(
+      <MessageBubble message={answer('Erstens gilt A [1]. Zweitens gilt B [2].', [cited('a', 'hr', 1), cited('b', 'it', 2)])} />
+    );
+    const passages = container.querySelectorAll('.cite-passage');
+    fireEvent.mouseEnter(passages[1]);
+    expect(chipStates(container)).toEqual([['hr', 'false'], ['it', 'true']]);
+    expect([...passages].map((passage) => passage.getAttribute('data-active'))).toEqual(['false', 'true']);
+    expect([...container.querySelectorAll('.cite-marker')].map((marker) => marker.getAttribute('data-active'))).toEqual(['false', 'true']);
+    fireEvent.mouseLeave(passages[1]);
+    expect(chipStates(container)).toEqual([['hr', 'false'], ['it', 'false']]);
+  });
+
+  it('lights up every knowledge space a passage draws on', () => {
+    const { container } = render(
+      <MessageBubble
+        message={answer('A und B gelten beide [1][2]. C gilt [3].', [cited('a', 'hr', 1), cited('b', 'it', 2), cited('c', 'recht', 3)])}
+      />
+    );
+    fireEvent.mouseEnter(container.querySelectorAll('.cite-passage')[0]);
+    expect(chipStates(container)).toEqual([['hr', 'true'], ['it', 'true'], ['recht', 'false']]);
+  });
+
+  it('lights up the single knowledge space while the reader points at the text', () => {
+    const { container } = render(<MessageBubble message={answer('Nur A [1].', [cited('a', 'hr', 1)])} />);
+    fireEvent.mouseEnter(container.querySelector('.cite-passage')!);
+    expect(chipStates(container)).toEqual([['hr', 'true']]);
+  });
+
+  it('marks the passages of the knowledge space the reader points at', () => {
+    const { container } = render(
+      <MessageBubble message={answer('A [1]. B [2]. C [3].', [cited('a', 'hr', 1), cited('b', 'it', 2), cited('c', 'hr', 3)])} />
+    );
+    fireEvent.mouseEnter(container.querySelectorAll('.space-chip')[0]);
+    expect([...container.querySelectorAll('.cite-passage')].map((passage) => passage.getAttribute('data-active'))).toEqual([
+      'true',
+      'false',
+      'true',
+    ]);
   });
 
   it('leaves markers without a cited source as plain text', () => {
@@ -391,5 +443,82 @@ describe('MessageBubble script injection in answers', () => {
     const hrefs = [...container.querySelectorAll('a')].map((a) => (a.getAttribute('href') ?? '').trim().toLowerCase());
     expect(hrefs.filter((href) => href.startsWith('javascript:'))).toEqual([]);
     expect(container.querySelector('a[href^="javascript:" i]')).toBeNull();
+  });
+});
+
+describe('MessageBubble follow-ups and Weitersuchen', () => {
+  afterEach(cleanup);
+
+  const OPEN_QUESTION = 'Wer muss die Kündigung unterschreiben?';
+  const FOLLOW_UPS = ['Gilt die Frist auch für Teilzeitkräfte?', 'Ab wann läuft die Probezeit?'];
+
+  // Acceptance case: the answer covers two of three parts of the question,
+  // the third comes back as the one open question.
+  function answeredTwoOfThree(overrides: Partial<UiMessage> = {}): UiMessage {
+    return {
+      ...makeMessage([]),
+      streaming: false,
+      content: 'Die Kündigungsfrist beträgt drei Monate [1]. In der Probezeit gilt eine Frist von zwei Wochen [1].',
+      trace: {
+        intent: 'knowledge',
+        confidence: 0.9,
+        needs_retrieval: true,
+        needs_tool: false,
+        retrieval: null,
+        guard: null,
+        model: 'fake-chat',
+        router_mode: 'rules',
+        timings_ms: {},
+        n8n: null,
+        agent: null,
+        suggestions: { follow_ups: FOLLOW_UPS, open_questions: [OPEN_QUESTION] },
+      },
+      ...overrides,
+    };
+  }
+
+  it('names the open question with a Weitersuchen button that re-asks exactly that question', () => {
+    const searched: string[] = [];
+    render(
+      <MessageBubble message={answeredTwoOfThree()} isLatestAnswer onContinueSearch={(text) => searched.push(text)} />
+    );
+    const group = screen.getByTestId('open-questions');
+    expect(group.getAttribute('aria-label')).toBe('Nicht beantwortete Teilfragen');
+    expect(screen.getByText(`Offen: ${OPEN_QUESTION}`)).toBeTruthy();
+    const button = screen.getByRole('button', { name: 'Weitersuchen' });
+    expect(button.getAttribute('title')).toContain(OPEN_QUESTION);
+    fireEvent.click(button);
+    expect(searched).toEqual([OPEN_QUESTION]);
+  });
+
+  it('renders the follow-up questions as chips that send the question', () => {
+    const sent: string[] = [];
+    render(<MessageBubble message={answeredTwoOfThree()} isLatestAnswer onFollowUp={(text) => sent.push(text)} />);
+    const group = screen.getByTestId('follow-up-suggestions');
+    expect(group.querySelectorAll('button')).toHaveLength(2);
+    fireEvent.click(screen.getByRole('button', { name: FOLLOW_UPS[1] }));
+    expect(sent).toEqual([FOLLOW_UPS[1]]);
+  });
+
+  it('shows nothing on an older answer, while streaming, without handlers or without suggestions', () => {
+    const handlers = { onFollowUp: vi.fn(), onContinueSearch: vi.fn() };
+    const { rerender } = render(<MessageBubble message={answeredTwoOfThree()} {...handlers} />);
+    expect(screen.queryByTestId('open-questions')).toBeNull();
+    expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
+
+    rerender(<MessageBubble message={answeredTwoOfThree({ streaming: true })} isLatestAnswer {...handlers} />);
+    expect(screen.queryByTestId('open-questions')).toBeNull();
+
+    rerender(<MessageBubble message={answeredTwoOfThree()} isLatestAnswer />);
+    expect(screen.queryByTestId('open-questions')).toBeNull();
+    expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
+
+    // A trace stored before this field existed.
+    const old = answeredTwoOfThree();
+    const legacyTrace = { ...old.trace! };
+    delete legacyTrace.suggestions;
+    rerender(<MessageBubble message={{ ...old, trace: legacyTrace }} isLatestAnswer {...handlers} />);
+    expect(screen.queryByTestId('open-questions')).toBeNull();
+    expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
   });
 });

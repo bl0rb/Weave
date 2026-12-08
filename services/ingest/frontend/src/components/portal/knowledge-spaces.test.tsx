@@ -2,6 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
+import { I18nProvider } from '@/i18n/provider';
 import { apiFetch, apiJson } from '@/lib/api';
 import { KnowledgeDetail, KnowledgeSpaces } from './knowledge';
 
@@ -10,6 +11,13 @@ vi.mock('@/lib/api', async importOriginal => ({
   apiFetch: vi.fn(),
   apiJson: vi.fn(),
 }));
+// I18nProvider needs a router; everything else keeps the real module.
+vi.mock('next/navigation', async importOriginal => ({
+  ...await importOriginal<typeof import('next/navigation')>(),
+  useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }),
+}));
+// The space glossary section has its own requests and tests (glossary.test.tsx).
+vi.mock('./glossary', () => ({ SpaceGlossary: () => null }));
 
 const json = vi.mocked(apiJson);
 const fetcher = vi.mocked(apiFetch);
@@ -72,6 +80,36 @@ it('tells a reader that the space is for chat only instead of showing empty coun
   expect(screen.getByText(/Nur Lesezugriff/)).toBeTruthy();
   expect(screen.queryByText(/Im Chat verfügbar/)).toBeNull();
   expect(screen.queryByRole('link', { name: 'Dokumente ansehen' })).toBeNull();
+});
+
+it('shows each space\'s size and document count on its card, also to readers', async () => {
+  const MB = 1024 * 1024;
+  json.mockImplementation(async () => ({ items: [
+    { ...area, document_count: 38, total_upload_bytes: 240 * MB },
+    { ...area, collection_id: 'area-2', slug: 'leer', name: 'Leer', document_count: 0, total_upload_bytes: 0 },
+    { ...area, collection_id: 'area-3', slug: 'einzeln', name: 'Einzeln', document_count: 1, total_upload_bytes: 0.4 * MB },
+    { ...area, collection_id: 'area-4', slug: 'lesen', name: 'Lesen', role: 'reader', can_manage: false, can_upload: false, document_count: 2, total_upload_bytes: 1536 * MB },
+  ] }));
+  render(<KnowledgeSpaces />);
+  await screen.findByRole('heading', { name: 'Servicewissen' });
+  expect(screen.getByText('240 MB · 38 Dokumente')).toBeTruthy();
+  expect(screen.getByText('0 MB · 0 Dokumente')).toBeTruthy();
+  expect(screen.getByText('0,4 MB · 1 Dokument')).toBeTruthy();
+  // A reader sees the aggregate, still no documents.
+  expect(screen.getByText('1,5 GB · 2 Dokumente')).toBeTruthy();
+  expect(screen.getAllByRole('link', { name: 'Dokumente ansehen' })).toHaveLength(3);
+});
+
+it('shows the space size in English', async () => {
+  json.mockImplementation(async () => ({ items: [{ ...area, document_count: 38, total_upload_bytes: 240 * 1024 * 1024 }] }));
+  render(<I18nProvider initialLocale="en"><KnowledgeSpaces /></I18nProvider>);
+  expect(await screen.findByText('240 MB · 38 documents')).toBeTruthy();
+});
+
+it('shows no size line when an older backend sends no size', async () => {
+  render(<KnowledgeSpaces />);
+  await screen.findByRole('heading', { name: 'Servicewissen' });
+  expect(screen.queryByText(/ MB · /)).toBeNull();
 });
 
 it('removes the eyebrow and offers rename and delete only to managers', async () => {

@@ -1,3 +1,5 @@
+import ipaddress
+import re
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator
@@ -111,6 +113,19 @@ class Settings(BaseSettings):
     # port. DNS-rebinding protection stays on; this only widens its list.
     mcp_allowed_hosts: list[str] = []
 
+    # mTLS for external MCP connections (technical identities with
+    # auth_mode 'mtls'/'bearer_mtls', see app/mcp_client_cert.py). TLS ends
+    # at an edge proxy, which verifies the client certificate and forwards
+    # it in `mcp_client_cert_header` (URL-escaped PEM or base64 DER). The
+    # header is honoured ONLY when the immediate TCP peer is one of
+    # `mcp_client_cert_trusted_proxies` (IPs or CIDRs; empty = never) and,
+    # if `mcp_client_cert_proxy_secret` is set, X-Weave-Proxy-Secret
+    # matches it. Otherwise it is dropped, so mTLS connections fail closed
+    # and bearer connections are unaffected.
+    mcp_client_cert_header: str = 'ssl-client-cert'
+    mcp_client_cert_trusted_proxies: list[str] = []
+    mcp_client_cert_proxy_secret: str = ''
+
     @field_validator('mcp_oauth_issuer', 'mcp_oauth_resource_url')
     @classmethod
     def validate_oauth_url(cls, value: str, info) -> str:
@@ -125,7 +140,28 @@ class Settings(BaseSettings):
             raise ValueError('MCP resource URL must end in /mcp')
         return value
 
-    @field_validator('tools_api_token', 'weave_delegation_secret')
+    @field_validator('mcp_client_cert_header')
+    @classmethod
+    def validate_client_cert_header(cls, value: str) -> str:
+        # The middleware strips this header from every request, so it must
+        # never name one the MCP transport itself needs.
+        if not re.fullmatch(r'[A-Za-z0-9-]{1,64}', value) or value.lower() in (
+            'authorization', 'host', 'origin', 'content-type', 'content-length', 'x-weave-proxy-secret',
+        ):
+            raise ValueError('MCP client certificate header must be a plain, unreserved HTTP header name')
+        return value.lower()
+
+    @field_validator('mcp_client_cert_trusted_proxies')
+    @classmethod
+    def validate_trusted_proxies(cls, entries: list[str]) -> list[str]:
+        for entry in entries:
+            try:
+                ipaddress.ip_network(entry, strict=False)
+            except ValueError:
+                raise ValueError(f'MCP client certificate trusted proxy is not an IP or CIDR: {entry!r}') from None
+        return entries
+
+    @field_validator('tools_api_token', 'weave_delegation_secret', 'mcp_client_cert_proxy_secret')
     @classmethod
     def validate_secret_strength(cls, value: str, info) -> str:
         # Empty stays fail-closed at request time; a set value must be a

@@ -412,6 +412,49 @@ def test_chat_stream_persists_the_closing_trace_event(db_session, runtime):
     assert assistant.trace == closing['trace']
 
 
+def test_chat_stream_continue_search_turn_keeps_the_suggestions_for_a_reload(db_session, runtime):
+    # "Weitersuchen": no collections filter, continue_search forwarded; the
+    # closing trace's suggestions are stored with the message and replayed.
+    _user, raw_token = make_user_with_token(db_session, username='continue-search', team='legal')
+    db_session.commit()
+    suggestions = {'follow_ups': ['Ab wann gilt die Frist?'], 'open_questions': ['Wer unterschreibt die Kündigung?']}
+    closing = {'type': 'trace', 'trace': {**TRACE_EVENT['trace'], 'suggestions': suggestions}}
+    sent_events = [TRACE_EVENT, {'type': 'delta', 'text': 'Antwort'}, closing, SOURCES_EVENT, DONE_EVENT]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/internal/conversation-title':
+            return httpx.Response(200, json={'title': 'Titel'})
+        return httpx.Response(200, content=_sse_body(sent_events), headers={'content-type': 'text/event-stream'})
+
+    runtime.handle(handler)
+
+    response = client.post(
+        '/v1/chat/stream',
+        json={'bot_id': 'legal-support', 'message': 'Wer unterschreibt die Kündigung?', 'continue_search': True},
+        headers=auth_headers(raw_token),
+    )
+    assert response.status_code == 200
+    stream_request = next(r for r in runtime.requests if r.url.path == '/internal/chat/stream')
+    payload = json.loads(stream_request.content)
+    assert payload['continue_search'] is True and 'collections' not in payload
+
+    conversation_id = response.headers['x-conversation-id']
+    stored = client.get(f'/v1/conversations/{conversation_id}', headers=auth_headers(raw_token)).json()
+    assert stored['messages'][-1]['trace']['suggestions'] == suggestions
+
+
+def test_chat_stream_omits_continue_search_unless_requested(db_session, runtime):
+    _user, raw_token = make_user_with_token(db_session, username='no-continue-search', team='legal')
+    db_session.commit()
+    runtime.handle(lambda request: httpx.Response(
+        200, content=_sse_body([TRACE_EVENT, DONE_EVENT]), headers={'content-type': 'text/event-stream'},
+    ))
+
+    client.post('/v1/chat/stream', json={'bot_id': 'legal-support', 'message': 'Hi'}, headers=auth_headers(raw_token))
+    stream_request = next(r for r in runtime.requests if r.url.path == '/internal/chat/stream')
+    assert 'continue_search' not in json.loads(stream_request.content)
+
+
 def test_chat_stream_sends_no_title_event_when_title_generation_fails(db_session, runtime):
     _, raw_token = make_user_with_token(db_session, username='own-stream-notitle')
     db_session.commit()

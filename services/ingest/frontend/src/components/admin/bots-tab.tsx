@@ -117,8 +117,8 @@ export type ManagedBot = {
   query_rewrite?: boolean | null;
   uncertainty_hint?: boolean;
   agent?: AgentConfig | null;
-  // Guard fields without a column of their own (clarify_*), only the set ones.
-  config_extras?: Record<string, number | string> | null;
+  // Settings without a column of their own (clarify_*, suggestions), only the set ones.
+  config_extras?: Record<string, number | string | boolean> | null;
   // Chat presentation: hide the sources panel; a note next to the composer.
   show_sources?: boolean;
   disclaimer?: string | null;
@@ -590,7 +590,8 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
           <Field label={t('admin.bots.field.clarifyBelow.label')} hint={t('admin.bots.field.clarifyBelow.hint')}><input className={inputClass} type="number" min={0} max={1} step={0.05} value={draft.clarify_below ?? ''} onChange={event => set('clarify_below', scoreOrNull(event.target.value))} /></Field>
           <Field label={t('admin.bots.field.weakContextBelow.label')} hint={t('admin.bots.field.weakContextBelow.hint')}><input className={inputClass} type="number" min={0} max={1} step={0.05} value={draft.weak_context_below ?? ''} onChange={event => set('weak_context_below', scoreOrNull(event.target.value))} /></Field>
         </div>}
-        {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.query_rewrite === true} onChange={value => set('query_rewrite', value ? true : null)} label={t('admin.bots.toggle.queryRewrite')} />}
+        {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.query_rewrite !== false} onChange={value => set('query_rewrite', value)} label={t('admin.bots.toggle.queryRewrite')} />}
+        {draft.kind === 'llm' && <Toggle checked={draft.config_extras?.suggestions !== false} onChange={value => set('config_extras', { ...draft.config_extras, suggestions: value })} label={t('admin.bots.toggle.suggestions')} />}
         {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.memory !== false} onChange={value => set('memory', value)} label={t('admin.bots.toggle.memory')} />}
         <Toggle checked={draft.require_sources} onChange={value => set('require_sources', value)} label={t('admin.bots.toggle.requireSources')} />
         {draft.require_sources && <Toggle checked={draft.uncertainty_hint !== false} onChange={value => set('uncertainty_hint', value)} label={t('admin.bots.toggle.uncertaintyHint')} />}

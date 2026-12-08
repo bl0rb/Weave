@@ -54,12 +54,13 @@ def test_correct_ascii_secret_still_passes_the_secret_check() -> None:
 
 
 # deps.require_service_caller, the guard of the internal
-# chat-provider, managed-bots and retrieval-provider routes, compares bytes
+# chat-provider, managed-bots, retrieval-provider and glossary routes, compares bytes
 # as well; a non-ASCII bearer is a 401 there too, never a 500.
 @pytest.mark.parametrize('url', [
     '/api/v1/internal/chat-provider/endpoints',
     '/api/v1/internal/bots',
     '/api/v1/internal/retrieval-provider',
+    '/api/v1/internal/glossary',
 ])
 @pytest.mark.parametrize('token', ['geheim-ä'.encode('utf-8'), b'\xff\xfe', 'säcret'.encode('latin-1')])
 def test_non_ascii_service_bearer_is_a_401_not_a_500(monkeypatch, url: str, token: bytes) -> None:

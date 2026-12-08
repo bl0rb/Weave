@@ -422,7 +422,7 @@ export function ChatApp() {
     : (botEndpoints[0]?.id ?? null);
 
   const sendTurn = useCallback(
-    async (text: string, collectionsForRequest: string[]) => {
+    async (text: string, collectionsForRequest: string[], options: { continueSearch?: boolean } = {}) => {
       const trimmed = text.trim();
       if (!trimmed || !selectedBotId || sending) return;
 
@@ -444,6 +444,7 @@ export function ChatApp() {
         conversationId,
         selectedCollections: collectionsForRequest,
         llmEndpoint: effectiveEndpointId,
+        continueSearch: options.continueSearch,
       });
 
       try {
@@ -694,6 +695,15 @@ export function ChatApp() {
             onResetScopeAndRetry={handleResetScopeAndRetry}
             onClarifyOption={(text) => {
               void sendTurn(text, selectedCollections);
+            }}
+            onFollowUp={(text) => {
+              void sendTurn(text, selectedCollections);
+            }}
+            // "Weitersuchen" searches all of the bot's sources for this one
+            // question: no collections filter for this turn only -- the
+            // composer's selection stays as it is for the next question.
+            onContinueSearch={(text) => {
+              void sendTurn(text, [], { continueSearch: true });
             }}
             selectedSourceMessageId={sourcesPanelShown ? (activeSourceMessage?.id ?? null) : null}
             onSelectForSourcesPanel={(id) => {

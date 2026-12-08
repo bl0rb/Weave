@@ -400,6 +400,8 @@ def _managed_bot(raw: dict) -> BotConfig:
             'router_mode': raw.get('router_mode') or None,
             'collection_notices': raw.get('collection_notices') or [],
             'intake': raw.get('intake') or None if is_llm else None,
+            # Ingest projects it only when set (ManagedBot.config_extras); absent = runtime default.
+            'suggestions': raw.get('suggestions'),
         })
     except (ValidationError, KeyError, TypeError) as exc:
         raise BotConfigError(f'managed bot {bot_id!r}: invalid control-plane data') from exc

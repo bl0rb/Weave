@@ -315,6 +315,18 @@ def test_centrally_managed_bot_projects_intake_and_topic_block(bots_dir, monkeyp
     assert bots['minimal'].intake is None and bots['minimal'].guard.blocked_topics == []
 
 
+def test_centrally_managed_bot_projects_the_suggestions_switch(monkeypatch):
+    from app.services.botconfig import _managed_bot
+
+    raw = {
+        'id': 'test-bot', 'name': 'Test Bot', 'kind': 'llm', 'system_prompt': 'Answer.',
+        'teams': [], 'collections': [], 'require_sources': True, 'no_context_reply': 'Nichts.',
+    }
+    assert _managed_bot({**raw, 'suggestions': False}).suggestions is False
+    # Absent (Ingest projects it only when set) = the runtime default.
+    assert _managed_bot(raw).suggestions is None
+
+
 def test_centrally_managed_n8n_bot_ignores_agent_config(monkeypatch):
     # `is_llm` gates the `agent` passthrough -- an n8n-kind managed bot's
     # `agent` (however it got there) must never reach BotConfig at

@@ -1,7 +1,7 @@
 'use client';
 
 import { Suspense } from 'react';
-import { DatabaseBackup, Palette, RefreshCcw, ShieldCheck, SlidersHorizontal, Wrench } from 'lucide-react';
+import { DatabaseBackup, FileKey, Palette, RefreshCcw, ShieldCheck, SlidersHorizontal, Wrench } from 'lucide-react';
 
 import {
   AdminPageShell,
@@ -12,13 +12,14 @@ import {
 } from '@/components/admin/admin-page-shared';
 import { BackupTab } from '@/components/admin/backup-tab';
 import { BrandingTab } from '@/components/admin/branding-tab';
+import { ClientCertificatesTab } from '@/components/admin/client-certificates-tab';
 import { ConfigTab } from '@/components/admin/config-tab';
 import { ReingestTab } from '@/components/admin/reingest-tab';
 import { TechnicalIdentitiesTab } from '@/components/admin/technical-identities-tab';
 import { IndexMaintenanceSection } from '@/components/admin/retrieval-provider-tab';
 import { useI18n } from '@/i18n/provider';
 
-type Bereich = 'sicherung' | 'konfiguration' | 'identitaeten' | 'werkzeuge' | 'neu-einlesen' | 'erscheinungsbild';
+type Bereich = 'sicherung' | 'konfiguration' | 'identitaeten' | 'zertifikate' | 'werkzeuge' | 'neu-einlesen' | 'erscheinungsbild';
 
 export default function AdminBetriebPage() {
   return (
@@ -34,6 +35,7 @@ function AdminBetriebPageInner() {
     { id: 'sicherung', label: t('admin.operations.tab.backup'), icon: DatabaseBackup },
     { id: 'konfiguration', label: t('admin.operations.tab.config'), icon: SlidersHorizontal },
     { id: 'identitaeten', label: t('admin.operations.tab.identities'), icon: ShieldCheck },
+    { id: 'zertifikate', label: t('admin.operations.tab.certificates'), icon: FileKey },
     { id: 'werkzeuge', label: t('admin.operations.tab.tools'), icon: Wrench },
     { id: 'neu-einlesen', label: t('admin.operations.tab.reingest'), icon: RefreshCcw },
     { id: 'erscheinungsbild', label: t('admin.operations.tab.branding'), icon: Palette },
@@ -60,6 +62,11 @@ function AdminBetriebPageInner() {
       {bereich === 'identitaeten' && (
         <SectionPanel idPrefix="betrieb" id="identitaeten">
           <TechnicalIdentitiesTab />
+        </SectionPanel>
+      )}
+      {bereich === 'zertifikate' && (
+        <SectionPanel idPrefix="betrieb" id="zertifikate">
+          <ClientCertificatesTab />
         </SectionPanel>
       )}
       {bereich === 'werkzeuge' && (

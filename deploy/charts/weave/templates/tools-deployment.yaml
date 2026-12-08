@@ -120,7 +120,10 @@ spec:
           env:
             # Das eigene Retrieval-Token von Tools liest der Dienst als
             # RETRIEVAL_API_TOKEN (wie in der Compose-Datei).
+            # MCP_CLIENT_CERT_PROXY_SECRET gehoert nur zu Compose (siehe beim
+            # MCP-Deployment unten).
             {{- include "weave.secretEnv" (dict "ctx" $ "service" "tools"
+                  "except" (list "MCP_CLIENT_CERT_PROXY_SECRET")
                   "rename" (dict "WEAVE_TOOLS_RETRIEVAL_TOKEN" "RETRIEVAL_API_TOKEN")) | nindent 12 }}
             # Nur der Delegationsschluessel, fest und nie optional.
             {{- include "weave.signingKeyEnv" (dict "ctx" $ "service" "tools") | nindent 12 }}
@@ -150,6 +153,35 @@ spec:
             failureThreshold: {{ $c.probes.readiness.failureThreshold }}
           {{- end }}
 {{- if $c.mcp.enabled }}
+{{/* tools-mcp nimmt den Client-Zertifikat-Header von jeder Adresse aus
+     MCP_CLIENT_CERT_TRUSTED_PROXIES an; ein Geheimnis gibt es unter Helm
+     nicht. Zwei Faelle, in denen das ein Zertifikat ohne privaten
+     Schluessel zur Anmeldung reichen liesse, brechen das Rendern ab:
+     - Proxies gesetzt, clientCertificates aus: der Ingress hat dann keine
+       auth-tls-Annotationen und reicht einen selbst gesetzten Header durch,
+       eine NetworkPolicy fuer tools-mcp gibt es auch nicht.
+     - clientCertificates an, networkPolicy aus: jeder Pod aus der Pod-CIDR
+       koennte den Header setzen. Wer die Policy selbst mitbringt, bestaetigt
+       das mit clientCertificates.externalNetworkPolicy=true.
+     - clientCertificates an, aber kein Ingress dieses Charts (externalIngress)
+       oder ein Controller, der kein ingress-nginx ist (nonNginxController):
+       dann rendert niemand wirksame auth-tls-Annotationen. */}}
+{{- $mtls := $.Values.ingress.toolsMcp.clientCertificates | default dict }}
+{{- $toolsCfg := get (include "weave.mergedConfig" $ | fromYaml) "tools" | default dict }}
+{{- $trustedProxies := toString (get $toolsCfg "MCP_CLIENT_CERT_TRUSTED_PROXIES" | default "[]") | replace " " "" }}
+{{- if and (ne $trustedProxies "[]") (not $mtls.enabled) }}
+{{- fail "config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES ist gesetzt, ingress.toolsMcp.clientCertificates.enabled aber nicht: ohne auth-tls-Annotationen und NetworkPolicy koennte jeder Client den Header ssl-client-cert selbst setzen. clientCertificates einschalten oder MCP_CLIENT_CERT_TRUSTED_PROXIES leeren." }}
+{{- end }}
+{{- if and $mtls.enabled (not $.Values.ingress.toolsMcp.enabled) (not $mtls.externalIngress) }}
+{{- fail "ingress.toolsMcp.clientCertificates.enabled=true braucht ingress.toolsMcp.enabled=true: ohne den Ingress dieses Charts setzt niemand die auth-tls-Annotationen, und ein fremder Proxy reichte einen selbst gesetzten Header ssl-client-cert durch. Bringt ein Wrapper-Chart einen eigenen Ingress mit, der den Header immer ueberschreibt, ingress.toolsMcp.clientCertificates.externalIngress=true setzen." }}
+{{- end }}
+{{- $mcpClass := toString ($.Values.ingress.toolsMcp.className | default "") }}
+{{- if and $mtls.enabled $.Values.ingress.toolsMcp.enabled (ne $mcpClass "") (not (contains "nginx" $mcpClass)) (not $mtls.nonNginxController) }}
+{{- fail (printf "ingress.toolsMcp.className=%q ist kein ingress-nginx: die auth-tls-Annotationen wirken dann nicht, und der Controller reichte einen selbst gesetzten Header ssl-client-cert durch. Ueberschreibt der Controller den Header nachweislich selbst, ingress.toolsMcp.clientCertificates.nonNginxController=true setzen." $mcpClass) }}
+{{- end }}
+{{- if and $mtls.enabled (not $.Values.networkPolicy.enabled) (not $mtls.externalNetworkPolicy) }}
+{{- fail "ingress.toolsMcp.clientCertificates.enabled=true braucht networkPolicy.enabled=true: ohne die NetworkPolicy fuer tools-mcp koennte jeder Pod aus MCP_CLIENT_CERT_TRUSTED_PROXIES den Header ssl-client-cert setzen. Bringt ein Wrapper-Chart eine gleichwertige Policy mit, ingress.toolsMcp.clientCertificates.externalNetworkPolicy=true setzen." }}
+{{- end }}
 ---
 {{/*
 Der MCP-Server: dasselbe Image, ueberschriebenes command. Er teilt sich mit
@@ -220,6 +252,10 @@ spec:
           # Das Image hat kein ENTRYPOINT, nur ein CMD -- command ersetzt es
           # also vollstaendig. Genau der Aufruf, den services/tools/Dockerfile
           # und die Compose-Datei als den zweiten Prozess nennen.
+          # --no-proxy-headers: scope['client'] bleibt der echte TCP-Peer,
+          # auch wenn jemand FORWARDED_ALLOW_IPS setzt. Nur ueber diesen Peer
+          # entscheidet app/mcp_client_cert.py, ob der Client-Zertifikat-
+          # Header vom Ingress stammt (MCP_CLIENT_CERT_TRUSTED_PROXIES).
           command:
             - uvicorn
             - app.mcp_server:mcp_app
@@ -227,6 +263,7 @@ spec:
             - 0.0.0.0
             - --port
             - "8000"
+            - --no-proxy-headers
           ports:
             - name: http
               containerPort: 8000
@@ -239,8 +276,13 @@ spec:
             # Authorization-Header auf, den der Aufrufer mitbringt. Ein
             # Geheimnis, das eine Anwendung nicht liest, gehoert auch nicht
             # in ihre Umgebung.
+            # Ebenso OHNE MCP_CLIENT_CERT_PROXY_SECRET: im Cluster begrenzt
+            # die NetworkPolicy tools-mcp (ingress.toolsMcp.clientCertificates)
+            # den Zugang auf den Ingress-Controller. Ein neuer Pflicht-
+            # Schluessel wuerde ausserdem jedes bestehende existingSecret
+            # brechen.
             {{- include "weave.secretEnv" (dict "ctx" $ "service" "tools"
-                  "except" (list "TOOLS_API_TOKEN")
+                  "except" (list "TOOLS_API_TOKEN" "MCP_CLIENT_CERT_PROXY_SECRET")
                   "rename" (dict "WEAVE_TOOLS_RETRIEVAL_TOKEN" "RETRIEVAL_API_TOKEN")) | nindent 12 }}
             {{- include "weave.signingKeyEnv" (dict "ctx" $ "service" "tools") | nindent 12 }}
             {{- $cfgEnv | nindent 12 }}

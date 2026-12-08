@@ -943,6 +943,26 @@ def test_helm_values_serializes_like_the_env_render(tmp_path, config_path):
     assert doc["config"]["alpha"]["EMBEDDING_DIMENSION"] == rendered["EMBEDDING_DIMENSION"]
 
 
+def test_helm_values_lists_shared_non_secrets_for_the_chart_check(tmp_path, config_path):
+    # The chart's weave.requireSharedConfig compares these per-service keys;
+    # a shared secret never appears (its value is not in the chart values).
+    doc = _helm_doc(tmp_path, config_path)
+    # Keyed by the weave.yaml entry, listing every <service>.<VAR> it feeds.
+    assert doc["sharedConfig"]["SHARED_MODEL"] == ["alpha.EMBEDDING_MODEL", "beta.EMBEDDING_MODEL"]
+    assert doc["sharedConfig"]["SHARED_DIMENSION"] == ["alpha.EMBEDDING_DIMENSION", "beta.EMBEDDING_DIMENSION"]
+    targets = [target for entry in doc["sharedConfig"].values() for target in entry]
+    assert not any(target.endswith(".SHARED_SECRET") for target in targets)
+    assert all(len(entry) > 1 for entry in doc["sharedConfig"].values())
+
+
+def test_real_weave_yaml_shares_the_public_api_url_between_api_and_chat(tmp_path):
+    # 0.7.37: set only for chat, the two derived different session cookie names.
+    doc = _helm_doc(tmp_path, REPO_ROOT / "weave.yaml")
+    assert doc["sharedConfig"]["WEAVE_API_PUBLIC_BASE_URL"] == [
+        "api.WEAVE_API_PUBLIC_BASE_URL", "chat.WEAVE_API_PUBLIC_BASE_URL",
+    ]
+
+
 def test_helm_values_gives_a_secret_only_service_an_empty_config_block(tmp_path, config_path):
     # gamma has no settings of its own, only a shared secret target. The block
     # still exists so a template can index config.<service> without a nil check.

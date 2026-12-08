@@ -38,6 +38,8 @@ MANAGED_N8N_MODEL = {'provider': 'n8n', 'model': 'n8n-agent-flow'}
 N8N_SYSTEM_PROMPT = 'Du führst Anfragen über den konfigurierten n8n-Workflow aus.'
 
 EXTRA_GUARD_KEYS = ('clarify_max_options', 'clarify_question', 'clarify_ambiguous_margin', 'clarify_ambiguous_question')
+# `config_extras` keys that are top-level BotConfig fields, not guard fields.
+EXTRA_TOP_LEVEL_KEYS = ('suggestions',)
 
 WarningCode = Literal['missing_secret', 'dropped_field', 'permissions_reset']
 
@@ -73,6 +75,7 @@ def row_to_document(row: ManagedBot) -> BotDocument:
     replaced by the placeholder, grants are left out."""
     is_llm = row.kind == 'llm'
     extras = {key: value for key, value in (row.config_extras or {}).items() if value is not None}
+    top_level_extras = {key: extras.pop(key) for key in EXTRA_TOP_LEVEL_KEYS if key in extras}
     raw = {
         'schema_version': SCHEMA_VERSION,
         'id': row.id,
@@ -118,6 +121,7 @@ def row_to_document(row: ManagedBot) -> BotDocument:
         'router_mode': row.router_mode,
         'collection_notices': list(row.collection_notices or []),
         'intake': dict(row.intake_config) if is_llm and row.intake_config else None,
+        **top_level_extras,
     }
     return BotDocument.model_validate(raw)
 
@@ -179,13 +183,17 @@ def parse_document(raw: bytes, filename: str) -> BotDocument:
         raise BotDocumentError(_validation_errors(exc)) from exc
 
 
-def _extras_from_guard(guard: GuardConfig) -> BotConfigExtras | None:
-    """Only the clarify fields that differ from Runtime's defaults."""
+def _extras_from_document(doc: BotDocument) -> BotConfigExtras | None:
+    """Only the clarify fields that differ from Runtime's defaults, plus
+    `suggestions` when the document sets it."""
+    guard = doc.guard
     values = {
         key: getattr(guard, key)
         for key in EXTRA_GUARD_KEYS
         if getattr(guard, key) != GuardConfig.model_fields[key].default
     }
+    if doc.suggestions is not None:
+        values['suggestions'] = doc.suggestions
     return BotConfigExtras(**values) if values else None
 
 
@@ -271,7 +279,7 @@ def document_to_payload(
         'query_rewrite': doc.retrieval.query_rewrite,
         'uncertainty_hint': doc.guard.uncertainty_hint,
         'agent': None if is_n8n else doc.agent,
-        'config_extras': _extras_from_guard(doc.guard),
+        'config_extras': _extras_from_document(doc),
         'show_sources': doc.show_sources,
         'disclaimer': doc.disclaimer,
         'router_mode': doc.router_mode,

@@ -67,6 +67,16 @@ Liste; jeder Eintrag ist zugleich als `http(s)`-`Origin` erlaubt. Compose-Defaul
 einem Reverse-Proxy, der den öffentlichen `Host` durchreicht, diesen ergänzen,
 unter Helm den Service-Namen `<fullname>-tools-mcp`.
 
+mTLS für externe MCP-Anbindungen (technische Identitäten mit Authentifizierung
+mTLS oder Bearer + mTLS): TLS endet am Rand-Proxy, der das geprüfte
+Client-Zertifikat im Header `MCP_CLIENT_CERT_HEADER` weiterreicht.
+`app/mcp_client_cert.py` übernimmt ihn nur von `MCP_CLIENT_CERT_TRUSTED_PROXIES`
+(optional mit `X-Weave-Proxy-Secret` = `MCP_CLIENT_CERT_PROXY_SECRET`), berechnet
+den SHA-256-Fingerabdruck und gibt ihn an die Introspektion bei Ingest weiter.
+Den MCP-Prozess mit `--no-proxy-headers` starten. Die REST-Spiegelung bleibt
+reines Bearer. Details: `docs/betrieb.md` 9.2,
+`contracts/technical-identities.md`.
+
 **Input:**
 
 | Surface | Endpunkt | Auth |

@@ -517,6 +517,24 @@ button.cite-marker:focus-visible {
   border-radius: var(--radius-pill);
   background: var(--space, var(--accent));
 }
+/* A knowledge space below the answer (AnswerSpacesFooter): lights up while
+   the reader points at a passage, marker or source card it backs. */
+.space-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  padding: 0.125rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  cursor: default;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+.space-chip[data-active='true'] {
+  border-color: var(--space, var(--accent));
+  background: color-mix(in srgb, var(--space, var(--accent)) 16%, transparent);
+  color: var(--ink);
+  font-weight: 600;
+}
 .source-card[data-mixed='true'] {
   border-left: 3px solid var(--space);
 }
@@ -529,7 +547,8 @@ button.cite-marker:focus-visible {
   font-weight: 700;
 }
 @media (prefers-reduced-motion: reduce) {
-  .cite-passage {
+  .cite-passage,
+  .space-chip {
     transition: none;
   }
 }

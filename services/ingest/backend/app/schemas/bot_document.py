@@ -282,6 +282,7 @@ class BotConfig(BaseModel):
     router_mode: Literal['rules', 'llm'] | None = None
     collection_notices: list[CollectionNotice] = Field(default_factory=list, max_length=50)
     intake: IntakeConfig | None = None
+    suggestions: bool | None = None
 
     @field_validator('id')
     @classmethod

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { AlertTriangle, Archive, CloudUpload, HardDriveDownload, RotateCcw, Trash2, Upload } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { FileDrop } from '@/components/ui/file-drop';
 import { ApiError, apiFetch, apiJson, loginUrl } from '@/lib/api';
 import { resolveApiBaseUrl } from '@/lib/api-base';
 import { useVisiblePolling } from '@/lib/data-cache';
@@ -619,15 +620,8 @@ function ImportForm({
   return (
     <form className="space-y-4 border-t border-slate-100 pt-4" onSubmit={start}>
       <ErrorNotice message={error} />
-      <Field label={t('admin.backup.archiveFieldLabel')} hint={t('admin.backup.archiveFieldHint')}>
-        <input
-          className={inputClass}
-          type="file"
-          accept=".weave-backup"
-          required
-          onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-        />
-      </Field>
+      <FileDrop className="text-[13px] text-[var(--ink-2)]" required accept=".weave-backup" disabled={starting} label={t('admin.backup.archiveFieldLabel')}
+        hint={t('admin.backup.archiveFieldHint')} file={file} onClear={() => setFile(null)} onFiles={([picked]) => setFile(picked.file)} />
       <Field label={t('admin.backup.archivePassphraseLabel')} hint={t('admin.backup.archivePassphraseHint')}>
         <input
           className={inputClass}

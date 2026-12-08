@@ -156,3 +156,54 @@ def test_contradiction_tasks_visible_to_members_only_and_not_in_feedback_summary
     summary = member.get('/api/v1/portal/quality/summary', params={'collection_id': space.id}).json()
     assert summary['feedback'] == {'helpful': 0, 'wrong': 0, 'outdated': 0} and summary['unanswered'] == 0
     assert summary['tasks']['open'] == 1
+
+
+def test_conflicts_are_sanitized_and_oriented_to_the_task():
+    space = _space()
+    a, b = _job(space, 'a.pdf'), _job(space, 'b.pdf')
+    low, _high = sorted((a, b))
+    conflicts = [
+        {'label': 'Tagegeld', 'value': '24 Euro', 'other_value': '28 Euro'},
+        {'label': None, 'value': '  30 Tage ', 'other_value': '60 Tage'},
+        {'label': 'Tagegeld', 'value': '24 Euro', 'other_value': '28 Euro'},  # duplicate: dropped
+        {'label': 'x' * 300, 'value': 'y' * 300, 'other_value': 'z'},
+    ]
+    # Reported once from a's side and once (other excerpts) from b's side.
+    assert _post(
+        _report(space, a, b, conflicts=conflicts),
+        _report(space, b, a, excerpt='Frist: 60 Tage.', other_excerpt='Frist: 30 Tage.', conflicts=[
+            {'label': 'Frist', 'value': '60 Tage', 'other_value': '30 Tage'},
+        ]),
+    ).json() == {'accepted': 2}
+    pairs = _contradiction_tasks(space.id)[0].details['pairs']
+    by_excerpt = {(pair['excerpt'], pair['other_excerpt']): pair for pair in pairs}
+    first = by_excerpt[('Tagegeld: 24 Euro.', 'Tagegeld: 28 Euro.') if low == a else ('Tagegeld: 28 Euro.', 'Tagegeld: 24 Euro.')]
+    expected = [
+        {'label': 'Tagegeld', 'value': '24 Euro', 'other_value': '28 Euro'},
+        {'label': None, 'value': '30 Tage', 'other_value': '60 Tage'},
+        {'label': 'x' * 100, 'value': 'y' * 100, 'other_value': 'z'},
+    ]
+    if low != a:
+        expected = [{**item, 'value': item['other_value'], 'other_value': item['value']} for item in expected]
+    assert first['conflicts'] == expected
+    # `value` always belongs to the task's document (job_id = low).
+    second = by_excerpt[('Frist: 30 Tage.', 'Frist: 60 Tage.') if low == a else ('Frist: 60 Tage.', 'Frist: 30 Tage.')]
+    assert second['conflicts'] == [
+        {'label': 'Frist', 'value': '30 Tage' if low == a else '60 Tage', 'other_value': '60 Tage' if low == a else '30 Tage'}
+    ]
+
+
+def test_conflicts_bounds_and_absence():
+    space = _space()
+    a, b = _job(space, 'a.pdf'), _job(space, 'b.pdf')
+    many = [{'label': f'L{i}', 'value': f'{i}', 'other_value': f'{i + 1}'} for i in range(12)]
+    assert _post(_report(space, a, b, conflicts=many)).json() == {'accepted': 1}
+    assert len(_contradiction_tasks(space.id)[0].details['pairs'][0]['conflicts']) == 10
+    assert _post(_report(space, a, b, conflicts=many * 5)).status_code == 422
+    assert _post(_report(space, a, b, conflicts=[{'label': 'x'}])).status_code == 422
+
+    other_space = _space()
+    c, d = _job(other_space, 'c.pdf'), _job(other_space, 'd.pdf')
+    assert _post(_report(other_space, c, d)).json() == {'accepted': 1}
+    # Reports without `conflicts` (older Weave-Knowledge) store no key.
+    assert 'conflicts' not in _contradiction_tasks(other_space.id)[0].details['pairs'][0]

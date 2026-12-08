@@ -28,6 +28,17 @@ class QualitySignalBatchResponse(BaseModel):
     accepted: int
 
 
+class ContradictionConflictIn(BaseModel):
+    """One differing value pair Weave-Knowledge matched to the same subject:
+    `value` in the report's source chunk, `other_value` in the other chunk,
+    `label` the shared subject word/phrase (or null). Contract: <= 100 chars
+    each; longer texts are accepted up to the bound below and trimmed."""
+
+    label: str | None = Field(default=None, max_length=1000)
+    value: str = Field(max_length=1000)
+    other_value: str = Field(max_length=1000)
+
+
 class ContradictionReportIn(BaseModel):
     """One possible contradiction found by Weave-Knowledge after indexing
     (app/services/quality_tasks.ingest_contradiction): two chunks of
@@ -44,6 +55,9 @@ class ContradictionReportIn(BaseModel):
     other_excerpt: str | None = Field(default=None, max_length=20000)
     facts: list[str] = Field(default_factory=list, max_length=200)
     other_facts: list[str] = Field(default_factory=list, max_length=200)
+    # Contract: at most 10; up to 50 are accepted and the first 10 kept, so a
+    # slightly larger list never fails the sender's whole batch.
+    conflicts: list[ContradictionConflictIn] | None = Field(default=None, max_length=50)
 
 
 class ContradictionBatch(BaseModel):
@@ -84,11 +98,28 @@ class ReviewTaskOut(BaseModel):
     details: dict[str, Any] = {}
 
 
+class ReviewTaskKindCounts(BaseModel):
+    """Tasks per kind for the list's status + collection filter (ignoring
+    kind/origin), for the tab counts."""
+
+    knowledge_gap: int = 0
+    answer_feedback: int = 0
+    review_due: int = 0
+    contradiction: int = 0
+
+
 class ReviewTaskListResponse(BaseModel):
     items: list[ReviewTaskOut]
     total: int
     page: int
     page_size: int
+    kind_counts: ReviewTaskKindCounts = Field(default_factory=ReviewTaskKindCounts)
+
+
+class ReviewTaskAiCheckRequest(BaseModel):
+    """Optional body of POST /review-tasks/{id}/ai-check: answer language."""
+
+    locale: Literal['de', 'en'] = 'de'
 
 
 class ReviewTaskCountResponse(BaseModel):
@@ -139,3 +170,27 @@ class QualitySummaryResponse(BaseModel):
     unanswered: int
     tasks: QualityTaskCounts
     documents: list[QualityDocumentStats]
+
+
+class QualityFeedbackItem(BaseModel):
+    """One chat feedback of the last 90 days (anonymous: no chat-user
+    identity). `documents` = the cited documents of the caller's visible
+    spaces; `task_id` = the active (else latest) Prüfaufgabe it feeds, null
+    for `helpful`."""
+
+    id: str
+    rating: Literal['helpful', 'wrong', 'outdated']
+    question: str | None = None
+    answer_excerpt: str | None = None
+    comment: str | None = None
+    created_at: datetime
+    collection: ReviewTaskCollectionRef
+    documents: list[ReviewTaskDocumentRef]
+    task_id: str | None = None
+
+
+class QualityFeedbackListResponse(BaseModel):
+    items: list[QualityFeedbackItem]
+    total: int
+    page: int
+    page_size: int

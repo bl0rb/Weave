@@ -783,6 +783,12 @@ HELM_VALUES_PREAMBLE = """\
 # decided in the cluster, by the Secret named in secrets.existingSecret or
 # built from secrets.values (see the chart's values.yaml).
 #
+# `sharedConfig` names the non-secret settings weave.yaml declares ONCE for
+# several services (`targets`), as `<service>.<VAR>` per target. The chart
+# refuses to render when an override gives them different values for
+# enabled services -- e.g. WEAVE_API_PUBLIC_BASE_URL set for chat but not
+# for api, which makes the two disagree on the session cookie's name.
+#
 # The values here are weave.yaml's own defaults. Unlike `render`, this
 # command deliberately ignores environment variables that happen to match a
 # rendered variable name: a generated chart values file must describe the
@@ -793,6 +799,18 @@ HELM_VALUES_PREAMBLE = """\
 #     helm install weave deploy/charts/weave \\
 #         -f deploy/charts/weave/values.generated.yaml
 """
+
+
+def build_shared_config(items: list[Item]) -> dict[str, list[str]]:
+    """{weave.yaml key: ["<service>.<VAR>", ...]} for every non-secret setting
+    with more than one target -- what the chart's weave.requireSharedConfig
+    compares. Secrets are left out: their values never reach the chart's
+    values, and a shared secret resolves from one Secret key anyway."""
+    return {
+        item.key: sorted(f"{service}.{var}" for service, var in item.targets)
+        for item in items
+        if not item.secret and item.is_shared
+    }
 
 
 def build_helm_values(items: list[Item]) -> tuple[dict[str, dict[str, str]], dict[str, list[str]]]:
@@ -857,6 +875,15 @@ def helm_values(config_path: Path, out_path: Path) -> int:
         lines.append(f"  {service}:")
         for var in names:
             lines.append(f"    - {var}")
+    lines.append("")
+    lines.append("sharedConfig:")
+    shared = build_shared_config(items)
+    if not shared:
+        lines[-1] = "sharedConfig: {}"
+    for key in sorted(shared):
+        lines.append(f"  {key}:")
+        for target in shared[key]:
+            lines.append(f"    - {target}")
     lines.append("")
 
     _write_atomic(out_path, "\n".join(lines))

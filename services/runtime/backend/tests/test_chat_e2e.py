@@ -455,13 +455,17 @@ def test_guard_flow_returns_no_context_reply_when_retrieval_finds_nothing(monkey
 
 
 def _spy_fake_llm(monkeypatch):
+    """Records the prompts of the answering calls; the suggestions call
+    that follows a sourced answer (`_suggestions`) is left out."""
+    from app.services.chat import _SUGGESTIONS_SYSTEM_PROMPT
     from app.services.llm import FakeLLM
 
     seen: list[list[dict[str, str]]] = []
     original = FakeLLM.chat
 
     def _chat(self, messages, model=None, temperature=None):
-        seen.append(messages)
+        if messages[0]['content'] != _SUGGESTIONS_SYSTEM_PROMPT:
+            seen.append(messages)
         return original(self, messages, model=model, temperature=temperature)
 
     monkeypatch.setattr(FakeLLM, 'chat', _chat)
@@ -759,7 +763,7 @@ def test_rewrite_query_is_skipped_without_history_provider_or_opt_in(monkeypatch
     assert _rewrite_query(_rewrite_bot(True), 'Frage?', [], provider) is None
     assert _rewrite_query(_rewrite_bot(True), 'Frage?', _HISTORY, None) is None
     assert _rewrite_query(_rewrite_bot(False), 'Frage?', _HISTORY, provider) is None
-    # None on the bot defers to the runtime default (off unless configured).
+    # None on the bot defers to the runtime default (on unless configured otherwise).
     monkeypatch.setattr('app.services.chat.settings.retrieval_query_rewrite_default', False)
     assert _rewrite_query(_rewrite_bot(None), 'Frage?', _HISTORY, provider) is None
     monkeypatch.setattr('app.services.chat.settings.retrieval_query_rewrite_default', True)

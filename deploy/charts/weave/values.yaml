@@ -1513,3 +1513,56 @@ ingress:
       nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
     hosts: []
     tls: []
+    # mTLS fuer externe MCP-Anbindungen (technische Identitaeten mit
+    # Authentifizierung mTLS oder Bearer + mTLS, docs/betrieb.md). Der
+    # Ingress (ingress-nginx) fordert beim TLS-Handshake ein Client-
+    # Zertifikat an und reicht es im Header ssl-client-cert an tools-mcp
+    # weiter; Weave-Ingest gleicht dessen Fingerabdruck mit dem pro
+    # Anbindung ausgewaehlten Zertifikat ab. Eingeschaltet rendert das Chart
+    # die vier auth-tls-Annotationen selbst (eigene auth-tls-* unter
+    # annotations werden ueberschrieben) und eine NetworkPolicy, die
+    # tools-mcp nur noch fuer den Ingress-Controller oeffnet. Voraussetzungen,
+    # sonst bricht das Rendern ab: tls ist gesetzt, caSecret ist gesetzt,
+    # config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES nennt die Pod-CIDR des
+    # Ingress-Controllers, und networkPolicy.enabled ist an (oder
+    # externalNetworkPolicy bestaetigt eine eigene Policy). Umgekehrt bricht
+    # es auch ab, wenn MCP_CLIENT_CERT_TRUSTED_PROXIES ohne clientCertificates
+    # gesetzt ist.
+    clientCertificates:
+      enabled: false
+      # "<namespace>/<secret>" mit ca.crt. ingress-nginx verlangt es auch
+      # fuer optional_no_ca; es kann einfach die hochgeladenen
+      # Client-Zertifikate oder ihre ausstellende CA enthalten.
+      caSecret: ""
+      # optional_no_ca: der Handshake beweist den Besitz des privaten
+      # Schluessels, die Kette prueft niemand -- Weave pinnt den
+      # Fingerabdruck. optional: zusaetzlich gegen die CA in caSecret
+      # pruefen. "on" ist bewusst nicht erlaubt: Bearer-Anbindungen ohne
+      # Zertifikat auf demselben Host wuerden abgewiesen.
+      verifyClient: optional_no_ca
+      verifyDepth: 1
+      # Namespace des Ingress-Controllers (NetworkPolicy tools-mcp).
+      controllerNamespace: ingress-nginx
+      # Weitere erlaubte Aufrufer von tools-mcp im Cluster (NetworkPolicyPeer-
+      # Eintraege, z.B. ein n8n in einem anderen Namespace). Jeder Pod mit
+      # einer Adresse aus MCP_CLIENT_CERT_TRUSTED_PROXIES koennte den Header
+      # setzen -- nur die Controller-Pods gehoeren dorthin. Achtung beim
+      # Einschalten: interne Aufrufer, die tools-mcp bisher direkt ueber den
+      # Service erreicht haben (etwa n8n mit Bearer-Token), muessen hier
+      # stehen, sonst sind sie danach auf Netzwerkebene ausgesperrt.
+      additionalFrom: []
+      # Nur mit networkPolicy.enabled=false: bestaetigt, dass eine eigene
+      # Policy (etwa aus einem Wrapper-Chart) tools-mcp genauso auf den
+      # Ingress-Controller begrenzt -- sonst bricht das Rendern ab.
+      externalNetworkPolicy: false
+      # Nur mit ingress.toolsMcp.enabled=false: bestaetigt, dass ein eigener
+      # Ingress (etwa aus einem Wrapper-Chart) das Client-Zertifikat prueft
+      # und den Header ssl-client-cert bei jeder Anfrage selbst setzt --
+      # sonst bricht das Rendern ab.
+      externalIngress: false
+      # Nur mit einer className, die kein ingress-nginx ist: bestaetigt, dass
+      # dieser Controller das Client-Zertifikat prueft und den Header selbst
+      # setzt (die auth-tls-Annotationen gelten nur fuer ingress-nginx) --
+      # sonst bricht das Rendern ab. Leere className verlaesst sich darauf,
+      # dass die Default-IngressClass ingress-nginx ist.
+      nonNginxController: false

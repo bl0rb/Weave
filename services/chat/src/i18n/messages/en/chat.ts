@@ -142,6 +142,7 @@ export const chat: Record<keyof typeof de, string> = {
   'messageBubble.stillWorking': 'The assistant is still working …',
   'messageBubble.noticeLabel': 'Answer flag',
   'messageBubble.spacesLabel': 'Knowledge spaces',
+  'messageBubble.spaceLabel': 'Knowledge space',
   'messageBubble.viaFallback': 'Not streamed — answered as a fallback through the non-streaming interface.',
   'messageBubble.sourcedBy': 'Backed by {count} source|Backed by {count} sources',
   'messageBubble.noMatchingSource': 'No matching source',
@@ -182,6 +183,12 @@ export const chat: Record<keyof typeof de, string> = {
   // components/chat/message-bubble.tsx (clarification chips)
   'clarification.optionsLabel': 'Possible documents',
   'clarification.intakeOptionsLabel': 'Answer options',
+  // components/chat/message-bubble.tsx (follow-ups and "Search further" under the latest answer)
+  'suggestions.followUpsLabel': 'Suggested follow-up questions',
+  'suggestions.openQuestionsLabel': 'Unanswered parts of the question',
+  'suggestions.openQuestion': 'Open: {question}',
+  'suggestions.continueSearch': 'Search further',
+  'suggestions.continueSearchHint': 'Searches all sources released for this assistant for: {question}',
   'guard.reason.noContext': 'No matching evidence was found in the searchable collections.',
   'guard.reason.noCollections':
     'No collection is available for this request that this assistant is allowed to search.',

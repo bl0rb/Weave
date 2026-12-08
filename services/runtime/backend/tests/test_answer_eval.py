@@ -336,7 +336,8 @@ def test_evaluate_answers_runs_the_real_pipeline_and_scores_every_group(pipeline
     assert answered.answer == _ANSWERS[QUESTION_TERMINATION]
     assert answered.retrieved == ['job-vertrag', 'job-other'] and answered.searches == 1
     assert answered.sources == ['job-vertrag']  # only the cited source is returned
-    assert (answered.llm_calls, answered.prompt_tokens, answered.completion_tokens) == (1, 100, 7)
+    # The answer plus the suggestions call after it (chat.py's `_suggestions`).
+    assert (answered.llm_calls, answered.prompt_tokens, answered.completion_tokens) == (2, 200, 14)
     assert answered.abstained is False and answered.faithfulness_method == 'lexical'
     m = answered.metrics
     assert (m['context_recall'], m['context_precision'], m['mrr']) == (1.0, 1.0, 1.0)
@@ -359,7 +360,7 @@ def test_evaluate_answers_runs_the_real_pipeline_and_scores_every_group(pipeline
     assert summary.metrics['abstention_accuracy'] == 1.0 and summary.counts['abstention_accuracy'] == 2
     assert summary.metrics['key_fact_recall'] == pytest.approx(2 / 3) and summary.counts['key_fact_recall'] == 1
     assert summary.metrics['judge_correctness'] is None and summary.counts['judge_correctness'] == 0
-    assert summary.prompt_tokens_mean == 100
+    assert summary.prompt_tokens_mean == 200
 
 
 def test_evaluate_answers_flags_an_answer_where_abstention_was_expected(pipeline):
@@ -380,8 +381,9 @@ def test_evaluate_answers_with_judge_uses_it_for_correctness_and_faithfulness(pi
     assert result.metrics['judge_correctness'] == 0.9
     assert result.metrics['faithfulness'] == 1.0 and result.faithfulness_method == 'judge'
     assert evaluation.judge == 'judge-ep'
-    # The judge's own calls are never counted as the turn's token usage.
-    assert result.llm_calls == 1
+    # The judge's own calls are never counted as the turn's token usage
+    # (the two are the answer and the suggestions call).
+    assert result.llm_calls == 2
 
 
 def test_evaluate_answers_compares_endpoints_and_passes_them_to_the_pipeline():

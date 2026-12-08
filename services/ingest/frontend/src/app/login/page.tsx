@@ -45,12 +45,18 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [checkError, setCheckError] = useState<string | null>(null);
+  // A flag, not the translated message: `t` changes with the locale, and the
+  // provider check must not re-run (and re-layout the page) on a language switch.
+  const [checkTimedOut, setCheckTimedOut] = useState(false);
   const [retry, setRetry] = useState(0);
+  const [showLocal, setShowLocal] = useState(false);
 
-  // Also load enabled OIDC providers.
+  // The enabled OIDC providers decide the layout (provider sign-in on top,
+  // local form collapsed), so they load before the spinner goes away;
+  // otherwise the local form would flash open and then collapse.
   useEffect(() => {
     let cancelled = false;
+    let timedOut = false;
 
     (async () => {
       const params = new URLSearchParams(window.location.search);
@@ -60,9 +66,10 @@ export default function LoginPage() {
       if (!cancelled) setHandoff(requestedHandoff);
       if (!cancelled) setDeniedBy(params.get('denied'));
       const timeout = window.setTimeout(() => {
+        timedOut = true;
         if (!cancelled) {
           setChecking(false);
-          setCheckError(t('portal.login.checkTimeout'));
+          setCheckTimedOut(true);
         }
       }, 10000);
 
@@ -80,23 +87,37 @@ export default function LoginPage() {
         }
       }
 
-      if (!cancelled) setChecking(false);
-      window.clearTimeout(timeout);
-
+      let items: PublicProvider[] = [];
       try {
         const list = await apiJson<ListResponse<PublicProvider>>('/api/v1/auth/providers', {
           skipAuthRedirect: true,
         });
-        if (!cancelled) setProviders(list.items);
+        items = list.items;
       } catch {
-        // Providers are optional — local login still works without them.
+        // Providers are optional — the local form shows and still works.
       }
+
+      window.clearTimeout(timeout);
+      if (cancelled) return;
+      if (timedOut) {
+        // The local form is already showing after the timeout. A late
+        // provider list still puts the organisation sign-in on top, but the
+        // local form stays open so nothing collapses under the cursor.
+        if (items.length > 0) {
+          setShowLocal(true);
+          setProviders(items);
+          setCheckTimedOut(false);
+        }
+        return;
+      }
+      setProviders(items);
+      setChecking(false);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [retry, t]);
+  }, [retry]);
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -153,6 +174,10 @@ export default function LoginPage() {
   const deniedMessage = deniedBy
     ? providers.find((provider) => provider.slug === deniedBy)?.access_denied_message?.trim() || t('portal.login.accessDeniedDefault')
     : null;
+  // Any enabled OIDC provider (Entra ID among them) is the primary sign-in:
+  // the public provider list deliberately does not say which IdP is which.
+  const ssoPrimary = providers.length > 0;
+  const localVisible = !ssoPrimary || showLocal;
 
   return (
     <AuthShell
@@ -164,58 +189,21 @@ export default function LoginPage() {
           {deniedMessage}
         </p>
       )}
-      <form onSubmit={onSubmit} className="flex flex-col gap-4">
-        {checkError && (
-          <div className="space-y-2">
-            <FormError message={checkError} />
-            <Button type="button" variant="outline" onClick={() => { setCheckError(null); setChecking(true); setRetry((value) => value + 1); }}>
-              {t('portal.login.retryCheck')}
-            </Button>
-          </div>
-        )}
-        <AuthField
-          id="identifier"
-          label={t('portal.login.identifierLabel')}
-          name="username"
-          autoComplete="username"
-          required
-          autoFocus
-          value={identifier}
-          onChange={(e) => setIdentifier(e.target.value)}
-        />
-        <AuthField
-          id="password"
-          label={t('common.password')}
-          name="password"
-          type="password"
-          autoComplete="current-password"
-          required
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-        />
-
-        <FormError message={error} />
-
-        <Button type="submit" disabled={pending} className="mt-1 w-full rounded-xl">
-          {pending ? t('portal.login.signingIn') : t('portal.login.title')}
-        </Button>
-      </form>
-
-      {providers.length > 0 && (
-        <div className="mt-6">
-          <div className="flex items-center gap-3" aria-hidden="true">
-            <div className="h-px flex-1 bg-slate-200" />
-            <span className="text-xs font-medium uppercase tracking-wide text-slate-400">
-              {t('portal.login.orDivider')}
-            </span>
-            <div className="h-px flex-1 bg-slate-200" />
-          </div>
-          <div className="mt-4 flex flex-col gap-2">
+      {checkTimedOut && (
+        <div className="mb-4 space-y-2">
+          <FormError message={t('portal.login.checkTimeout')} />
+          <Button type="button" variant="outline" onClick={() => { setCheckTimedOut(false); setChecking(true); setRetry((value) => value + 1); }}>
+            {t('portal.login.retryCheck')}
+          </Button>
+        </div>
+      )}
+      {ssoPrimary && (
+        <div>
+          <div className="flex flex-col gap-2">
             {providers.map((provider) => (
               <Button
                 key={provider.slug}
                 type="button"
-                variant="outline"
                 onClick={() => loginWithProvider(provider.slug)}
                 className="w-full rounded-xl"
               >
@@ -224,7 +212,52 @@ export default function LoginPage() {
               </Button>
             ))}
           </div>
+          <div className="my-6 h-px bg-slate-200" aria-hidden="true" />
+          {!showLocal && (
+            <Button
+              type="button"
+              variant="outline"
+              aria-expanded={false}
+              aria-controls="local-login-form"
+              onClick={() => setShowLocal(true)}
+              className="w-full rounded-xl"
+            >
+              {t('portal.login.localToggle')}
+            </Button>
+          )}
         </div>
+      )}
+      {localVisible && (
+        <form id="local-login-form" onSubmit={onSubmit} className="flex flex-col gap-4">
+          <AuthField
+            id="identifier"
+            label={t('portal.login.identifierLabel')}
+            name="username"
+            autoComplete="username"
+            required
+            // Mounts with the page when no provider is enabled, otherwise on
+            // the "Lokal anmelden" click, so focus lands in the first field.
+            autoFocus
+            value={identifier}
+            onChange={(e) => setIdentifier(e.target.value)}
+          />
+          <AuthField
+            id="password"
+            label={t('common.password')}
+            name="password"
+            type="password"
+            autoComplete="current-password"
+            required
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+          />
+
+          <FormError message={error} />
+
+          <Button type="submit" disabled={pending} className="mt-1 w-full rounded-xl">
+            {pending ? t('portal.login.signingIn') : t('portal.login.title')}
+          </Button>
+        </form>
       )}
     </AuthShell>
   );

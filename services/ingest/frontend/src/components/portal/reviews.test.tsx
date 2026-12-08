@@ -5,7 +5,7 @@ import { ApiError, apiFetch, apiJson } from '@/lib/api';
 import { ReviewDocument, ReviewInbox, resetReviewQueueCache } from './reviews';
 import { useVisiblePolling } from '@/lib/data-cache';
 
-const auth = vi.hoisted(() => ({ user: { role: 'admin' as 'admin' | 'user' } }));
+const auth = vi.hoisted(() => ({ user: { role: 'admin' } as { role: 'admin' | 'user'; advanced_options_enabled?: boolean } }));
 const push = vi.fn();
 const refresh = vi.fn();
 const replace = vi.fn();
@@ -154,6 +154,18 @@ it('does not offer approval to a reader', async () => {
   expect((box as HTMLInputElement).disabled).toBe(true);
   expect((screen.getByRole('button', { name: 'Geprüften Stand freigeben' }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.queryByRole('button', { name: 'Erneut verarbeiten' })).toBeNull();
+  expect(screen.queryByRole('link', { name: 'Profile vergleichen' })).toBeNull();
+});
+it('offers the profile comparison next to reprocessing only with can_benchmark', async () => {
+  mockDocument({ can_benchmark: true });
+  render(<ReviewDocument id="doc" />);
+  const link = await screen.findByRole('link', { name: 'Profile vergleichen' });
+  expect(link.getAttribute('href')).toBe('/reviews/doc/benchmark');
+  cleanup();
+  mockDocument({ can_benchmark: false });
+  render(<ReviewDocument id="doc" />);
+  await screen.findByRole('button', { name: 'Erneut verarbeiten' });
+  expect(screen.queryByRole('link', { name: 'Profile vergleichen' })).toBeNull();
 });
 it('requires another review after a stale-hash conflict', async () => {
   render(<ReviewDocument id="doc" />);
@@ -165,16 +177,19 @@ it('requires another review after a stale-hash conflict', async () => {
   await waitFor(() => expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false));
 });
 
+const pickProfile = (value: string) => fireEvent.click(screen.getAllByRole('radio').find(radio => (radio as HTMLInputElement).value === value)!);
+
 it.each(['ppocrv6_medium_structurev3', 'vl:vision'])('reprocesses the reviewed hash with %s and removes the old approval UI', async profileId => {
   render(<ReviewDocument id="doc" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Erneut verarbeiten' }));
-  const select = await screen.findByRole('combobox', { name: 'Neues Verarbeitungsprofil' });
-  expect(screen.getByRole('option', { name: 'Standard – schnell' })).toBeTruthy();
-  expect(screen.getByRole('option', { name: 'Gründlich – komplexe Dokumente' })).toBeTruthy();
-  expect(screen.getByRole('option', { name: 'Dokumenten-KI' })).toBeTruthy();
-  expect(screen.queryByRole('option', { name: 'Unconfigured vision' })).toBeNull();
+  await screen.findByRole('radiogroup', { name: 'Neues Verarbeitungsprofil' });
+  expect(screen.getByRole('radio', { name: /^Standard – schnell/ })).toBeTruthy();
+  expect(screen.getByRole('radio', { name: /^Gründlich – komplexe Dokumente/ })).toBeTruthy();
+  expect(screen.getByRole('radio', { name: /^Dokumenten-KI/ })).toBeTruthy();
+  expect(screen.queryByRole('radio', { name: /Unconfigured vision/ })).toBeNull();
+  expect(screen.getAllByRole('radio').some(radio => (radio as HTMLInputElement).checked)).toBe(false);
   expect((screen.getByRole('button', { name: 'Neu verarbeiten' }) as HTMLButtonElement).disabled).toBe(true);
-  fireEvent.change(select, { target: { value: profileId } });
+  pickProfile(profileId);
   api.mockResolvedValueOnce({ job_id: 'doc', status: 'queued', profile_id: profileId });
   fireEvent.click(screen.getByRole('button', { name: 'Neu verarbeiten' }));
   const heading = await screen.findByRole('heading', { name: 'Erneute Verarbeitung gestartet' });
@@ -188,13 +203,41 @@ it.each(['ppocrv6_medium_structurev3', 'vl:vision'])('reprocesses the reviewed h
   expect(api.mock.calls.some(([path]) => path.endsWith('/release'))).toBe(false);
 });
 
+it('lists every server profile under Advanced only with the personal advanced options setting', async () => {
+  render(<ReviewDocument id="doc" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Erneut verarbeiten' }));
+  await screen.findByRole('radiogroup', { name: 'Neues Verarbeitungsprofil' });
+  expect(screen.queryByRole('heading', { name: 'Erweitert' })).toBeNull();
+  cleanup();
+
+  auth.user = { role: 'user', advanced_options_enabled: true };
+  try {
+    render(<ReviewDocument id="doc" />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Erneut verarbeiten' }));
+    await screen.findByRole('radiogroup', { name: 'Neues Verarbeitungsprofil' });
+    // Curated choices keep their labels; the rest appear with server labels.
+    expect(screen.getByRole('radio', { name: /^Standard – schnell/ })).toBeTruthy();
+    expect(screen.getByRole('radio', { name: /^Dokumenten-KI/ })).toBeTruthy();
+    const advanced = screen.getByRole('heading', { name: 'Erweitert' }).nextElementSibling!;
+    expect(Array.from(advanced.querySelectorAll('strong')).map(label => label.textContent)).toEqual(['Unconfigured vision']);
+    pickProfile('openai_vision');
+    api.mockResolvedValueOnce({ job_id: 'doc', status: 'queued', profile_id: 'openai_vision' });
+    fireEvent.click(screen.getByRole('button', { name: 'Neu verarbeiten' }));
+    await screen.findByRole('heading', { name: 'Erneute Verarbeitung gestartet' });
+    const calls = api.mock.calls.filter(([path]) => path.endsWith('/reprocess'));
+    expect(JSON.parse(calls[0][1]?.body as string).profile_id).toBe('openai_vision');
+  } finally {
+    auth.user = { role: 'admin' };
+  }
+});
+
 it('allows another profile for blocked quality without allowing approval', async () => {
   mockDocument({ can_release: false, quality_grade: 'C', quality_recommendation: 'block' });
   render(<ReviewDocument id="doc" />);
   await screen.findByRole('checkbox');
   expect((screen.getByRole('checkbox') as HTMLInputElement).disabled).toBe(true);
   fireEvent.click(screen.getByRole('button', { name: 'Erneut verarbeiten' }));
-  await screen.findByRole('combobox', { name: 'Neues Verarbeitungsprofil' });
+  await screen.findByRole('radiogroup', { name: 'Neues Verarbeitungsprofil' });
   expect(screen.queryByRole('checkbox')).toBeNull();
 });
 
@@ -202,7 +245,7 @@ it('clears the approval confirmation when the profile action is cancelled', asyn
   render(<ReviewDocument id="doc" />);
   fireEvent.click(await screen.findByRole('checkbox'));
   fireEvent.click(screen.getByRole('button', { name: 'Erneut verarbeiten' }));
-  await screen.findByRole('combobox', { name: 'Neues Verarbeitungsprofil' });
+  await screen.findByRole('radiogroup', { name: 'Neues Verarbeitungsprofil' });
   fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
   expect((screen.getByRole('checkbox') as HTMLInputElement).checked).toBe(false);
   expect(api.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(false);
@@ -235,7 +278,8 @@ it('does not offer indexing diagnostics to regular users', async () => {
 it('shows a reprocessing conflict and does not claim the job was started', async () => {
   render(<ReviewDocument id="doc" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Erneut verarbeiten' }));
-  fireEvent.change(await screen.findByRole('combobox', { name: 'Neues Verarbeitungsprofil' }), { target: { value: 'ppocrv6_medium_structurev3' } });
+  await screen.findByRole('radiogroup', { name: 'Neues Verarbeitungsprofil' });
+  pickProfile('ppocrv6_medium_structurev3');
   api.mockRejectedValueOnce(new ApiError(409, 'Preview changed'));
   fireEvent.click(screen.getByRole('button', { name: 'Neu verarbeiten' }));
   const alert = await screen.findByRole('alert');
@@ -250,7 +294,7 @@ it('offers no invented profile when the server reports none', async () => {
   render(<ReviewDocument id="doc" />);
   fireEvent.click(await screen.findByRole('button', { name: 'Erneut verarbeiten' }));
   await screen.findByText(/kein passendes Profil verfügbar/);
-  expect(screen.queryByRole('combobox')).toBeNull();
+  expect(screen.queryByRole('radio')).toBeNull();
   expect((screen.getByRole('button', { name: 'Neu verarbeiten' }) as HTMLButtonElement).disabled).toBe(true);
 });
 

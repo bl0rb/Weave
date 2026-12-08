@@ -103,7 +103,7 @@ updates:
   # (3.2.1 and the latest 3.3.1) publishes no cp314 wheels, and the worker
   # installs it on top of the same base image. Its own entry, because an
   # ignore rule applies to every directory of an entry. Lift this once
-  # PaddlePaddle ships cp314 wheels (PyPI and the cu126 index).
+  # PaddlePaddle ships cp314 wheels (PyPI and the cu129 index).
   - package-ecosystem: "docker"
     directory: "/services/ingest/backend"
     schedule:

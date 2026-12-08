@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
-import { ArrowRight, BookOpenText, Braces, CheckCheck, Clock3, FileUp, Globe, Link2, Plus } from 'lucide-react';
+import { ArrowRight, BookOpenText, Braces, CheckCheck, Clock3, FileUp, Globe, Link2, Plus, X } from 'lucide-react';
 import { apiJson } from '@/lib/api';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { jsonBody, loadWritableSpaces, portalError, type KnowledgeSpace } from '@/lib/portal';
@@ -12,6 +12,10 @@ import { attachmentsProblem, initialEndpointConfig, loadApiPresets } from '@/lib
 import { loadSourceCatalog, type SourceCatalogEntry } from '@/lib/source-catalog';
 import { useImportSourceTest } from '@/lib/use-import-source-test';
 import { portalProfiles, type PortalProfile, type ProcessingProfile } from '@/lib/portal-profiles';
+import { UPLOAD_ACCEPT, mergePicked, type PickedFile } from '@/lib/upload-files';
+import { FileDrop } from '@/components/ui/file-drop';
+import { ProfileChoices } from '@/components/ui/profile-choices';
+import { useAuth } from '@/lib/auth-context';
 import { ConfluenceSetupDialog } from '@/components/connections/confluence-setup-dialog';
 import { WebsiteSetupDialog } from '@/components/connections/website-setup-dialog';
 import { ApiSetupDialog } from '@/components/connections/api-setup-dialog';
@@ -43,6 +47,7 @@ function readDraft(): SourceDraft | null {
  * Confluence setup in the new knowledge space flow, or from a catalog card) and win over a saved draft. */
 export function SourceForm({ initialCollection = '', initialKind, initialSourceId, initialCatalogEntryId }: { initialCollection?: string; initialKind?: SourceFormKind; initialSourceId?: string; initialCatalogEntryId?: string }) {
   const { t, locale } = useI18n();
+  const advanced = Boolean(useAuth().user?.advanced_options_enabled);
   const [spaces, setSpaces] = useState<KnowledgeSpace[] | null>(null);
   const [sources, setSources] = useState<ImportSource[]>([]);
   const [collectionId, setCollectionId] = useState(() => {
@@ -83,9 +88,9 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   // connection; one is created on the fly when none exists yet.
   const catalogSource = catalogEntry ? websiteSources.find(source => originOf(source.base_url) === originOf(catalogEntry.start_url)) : undefined;
   const intervalOptions = refreshIntervalOptions(locale);
-  const [files, setFiles] = useState<File[]>([]);
+  const [files, setFiles] = useState<PickedFile[]>([]);
   const [transcriptInstructions, setTranscriptInstructions] = useState('');
-  const hasTranscripts = files.some(file => file.name.toLowerCase().endsWith('.vtt'));
+  const hasTranscripts = files.some(({ file }) => file.name.toLowerCase().endsWith('.vtt'));
   const [sourceId, setSourceId] = useState(() => {
     if (initialSourceId) return initialSourceId;
     if (typeof window === 'undefined') return '';
@@ -218,12 +223,12 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
         apiJson<{ profiles: ProcessingProfile[] }>('/api/v1/paddle/capabilities'),
         apiJson<{ default_profile: string }>('/api/v1/paddle/settings'),
       ]);
-      const choices = portalProfiles(capabilities.profiles, locale);
+      const choices = portalProfiles(capabilities.profiles, locale, { advanced });
       setProfiles(choices);
       setProfileId(current => choices.some(profile => profile.value === current) ? current
         : choices.find(profile => profile.value === settings.default_profile)?.value || choices[0]?.value || '');
     } catch (err) { setProfileError(portalError(err, locale)); }
-  }, [locale]);
+  }, [locale, advanced]);
   useEffect(() => { void load(); }, [load]);
   useEffect(() => { void loadProfiles(); }, [loadProfiles]);
   useEffect(() => {
@@ -260,8 +265,8 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     try {
       if (kind === 'files') {
         for (let index = 0; index < files.length; index++) {
-          const file = files[index];
-          setProgress(t('portal.sourceForm.progress', { current: index + 1, total: files.length, name: file.name }));
+          const { file, path } = files[index];
+          setProgress(t('portal.sourceForm.progress', { current: index + 1, total: files.length, name: path }));
           let jobId: string | undefined;
           try {
             const body = new FormData(); body.append('file', file);
@@ -273,9 +278,9 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
             const upload = await apiJson<{ job_id: string; start_error?: string | null }>(`/api/v1/collections/${encodeURIComponent(collectionId)}/upload`, { method: 'POST', body });
             jobId = upload.job_id;
             if (upload.start_error) throw new Error(upload.start_error);
-            setResults(current => [...current, { name: file.name, id: jobId, ok: true, message: t('portal.sourceForm.uploadSuccess') }]);
+            setResults(current => [...current, { name: path, id: jobId, ok: true, message: t('portal.sourceForm.uploadSuccess') }]);
           } catch (err) {
-            setResults(current => [...current, { name: file.name, id: jobId, ok: false, message: jobId ? t('portal.sourceForm.uploadPartialFail') : portalError(err, locale) }]);
+            setResults(current => [...current, { name: path, id: jobId, ok: false, message: jobId ? t('portal.sourceForm.uploadPartialFail') : portalError(err, locale) }]);
           }
         }
         setFiles([]);
@@ -349,7 +354,14 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
         {selected && <p className="portal-field-hint">{t('portal.spaces.authorizedLabel')} {accessSummary(selected, locale)}.</p>}
       </fieldset>
       <fieldset disabled={saving || Boolean(run)}><legend><span className="portal-step">02</span> {t('portal.sourceForm.step2Legend')}</legend><div className="portal-source-types"><label className={kind === 'files' ? 'selected' : ''}><input type="radio" name="kind" value="files" checked={kind === 'files'} onChange={() => setKind('files')} /><FileUp size={23} /><span><strong>{t('portal.sourceForm.filesOption')}</strong><small>{t('portal.sourceForm.filesHint')}</small></span></label><label className={kind === 'confluence' ? 'selected' : ''}><input type="radio" name="kind" value="confluence" checked={kind === 'confluence'} onChange={() => setKind('confluence')} /><Globe size={23} /><span><strong>{t('portal.sourceForm.confluenceOption')}</strong><small>{t('portal.sourceForm.confluenceHint')}</small></span></label><label className={kind === 'website' ? 'selected' : ''}><input type="radio" name="kind" value="website" checked={kind === 'website'} onChange={() => setKind('website')} /><Link2 size={23} /><span><strong>{t('portal.sourceForm.websiteOption')}</strong><small>{t('portal.sourceForm.websiteHint')}</small></span></label><label className={kind === 'catalog' ? 'selected' : ''}><input type="radio" name="kind" value="catalog" checked={kind === 'catalog'} onChange={() => setKind('catalog')} /><BookOpenText size={23} /><span><strong>{t('portal.sourceForm.catalogOption')}</strong><small>{t('portal.sourceForm.catalogHint')}</small></span></label><label className={kind === 'api' ? 'selected' : ''}><input type="radio" name="kind" value="api" checked={kind === 'api'} onChange={() => setKind('api')} /><Braces size={23} /><span><strong>{t('portal.sourceForm.apiOption')}</strong><small>{t('portal.sourceForm.apiHint')}</small></span></label></div>
-        {kind === 'files' ? <><label className="portal-upload">{t('portal.sourceForm.chooseFiles')}<RequiredMark /><input type="file" multiple required accept=".pdf,.docx,.pptx,.xlsx,.xls,.png,.jpg,.jpeg,.eml,.md,.xml,.vtt" onChange={event => setFiles(Array.from(event.target.files || []))} /><span>{files.length ? t('portal.sourceForm.filesSelectedCount', { count: files.length }) : t('portal.sourceForm.filesPlaceholder')}</span><span>{t('portal.sourceForm.emailAttachmentsHint')}</span></label>
+        {kind === 'files' ? <><FileDrop multiple folders accept={UPLOAD_ACCEPT} disabled={saving || Boolean(run)}
+            label={<>{t('portal.sourceForm.filesOption')}<RequiredMark /></>} hint={t('portal.sourceForm.filesPlaceholder')}
+            onFiles={added => setFiles(current => mergePicked(current, added))} onError={err => setError(portalError(err, locale))} />
+          {files.length > 0 && <div className="portal-upload-selection">
+            <div className="portal-upload-selection-head"><strong role="status">{t('portal.sourceForm.filesSelectedCount', { count: files.length })}</strong><button type="button" className="portal-inline-link" onClick={() => setFiles([])}>{t('portal.sourceForm.clearFiles')}</button></div>
+            <ul>{files.map(picked => <li key={`${picked.path}:${picked.file.size}:${picked.file.lastModified}`}><span title={picked.path}>{picked.path}</span><button type="button" aria-label={t('common.fileDrop.remove', { name: picked.path })} onClick={() => setFiles(current => current.filter(other => other !== picked))}><X size={15} aria-hidden="true" /></button></li>)}</ul>
+          </div>}
+          <p className="portal-field-hint">{t('portal.sourceForm.emailAttachmentsHint')}</p>
           {hasTranscripts && <div className="portal-form"><label>{t('portal.sourceForm.transcriptInstructionsLabel')}<textarea rows={4} maxLength={4000} value={transcriptInstructions} placeholder={t('portal.sourceForm.transcriptInstructionsPlaceholder')} onChange={event => setTranscriptInstructions(event.target.value)} /></label><p className="portal-field-hint">{t('portal.sourceForm.transcriptInstructionsHint')}</p></div>}</> : kind === 'api' ? apiFields : websiteKind ? <div className="portal-form">
           {sourceError && <Notice error action={() => loadSources(kind === 'website' ? 'website' : null)}>{sourceError}</Notice>}
           {kind === 'catalog' ? <>
@@ -399,17 +411,12 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
         {profileError && <Notice error action={loadProfiles}>{profileError}</Notice>}
         {!profiles && !profileError && <Notice>{t('portal.reprocess.loading')}</Notice>}
         {profiles?.length === 0 && <Notice error>{t('portal.sourceForm.noProfile')}</Notice>}
-        {/* The default profile is preselected; the choice is folded away so step 03 stays a one-liner for most people. */}
-        {Boolean(profiles?.length) && <details className="portal-quality-legend"><summary>{t('portal.sourceForm.profileSummary', { label: selectedProfile?.label ?? '' })}</summary>
-          <label>{t('portal.sourceForm.profileSelectLabel')}<RequiredMark />
-            <select required value={profileId} onChange={event => setProfileId(event.target.value)} aria-describedby="profile-description profile-scope">
-              {profiles?.some(profile => profile.kind === 'ocr') && <optgroup label={t('portal.reprocess.ocrGroup')}>{profiles.filter(profile => profile.kind === 'ocr').map(profile => <option key={profile.value} value={profile.value}>{profile.label}</option>)}</optgroup>}
-              {profiles?.some(profile => profile.kind === 'vl') && <optgroup label={t('portal.reprocess.vlGroup')}>{profiles.filter(profile => profile.kind === 'vl').map(profile => <option key={profile.value} value={profile.value}>{profile.label}</option>)}</optgroup>}
-            </select>
-          </label>
-          <p id="profile-description" className="portal-field-hint">{selectedProfile?.description}</p>
+        {/* Chosen like the source type above; the default profile is preselected. */}
+        {profiles && profiles.length > 0 && <>
+          <ProfileChoices name="profile" required profiles={profiles} selected={[profileId]} onToggle={setProfileId} describedBy="profile-scope"
+            label={<>{t('portal.sourceForm.profileSelectLabel')}<RequiredMark /></>} />
           <p id="profile-scope" className="portal-field-hint">{kind === 'confluence' ? t('portal.sourceForm.profileScopeConfluence') : kind === 'api' ? t('portal.sourceForm.profileScopeApi') : websiteKind ? t('portal.sourceForm.profileScopeWebsite') : t('portal.sourceForm.profileScopeFiles')}</p>
-        </details>}
+        </>}
       </fieldset>
       <div className="portal-source-summary"><ShieldNotice /><div className="portal-form-actions"><Button type="submit" disabled={saving || !selected || !selectedProfile || Boolean(run) || (kind === 'files' ? files.length === 0 : kind === 'catalog' ? !catalogEntry || !confirmedAccess : kind === 'api' ? !selectedSource || untested || !apiEndpoint || !apiUsable || !confirmedAccess : kind === 'website' ? !selectedSource || untested || !startUrl.trim() || !confirmedAccess : !selectedSource || untested || !pageUrl.trim() || !confirmedAccess)}>{saving ? t('common.starting') : kind === 'files' ? t('portal.sourceForm.uploadSubmit') : t('portal.sourceForm.importSubmit')}</Button><Link href={initialCollection ? `/knowledge/${encodeURIComponent(initialCollection)}` : '/knowledge'} className={buttonVariants({ variant: 'ghost' })}>{t('common.cancel')}</Link></div></div>
     </form>}

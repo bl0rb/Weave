@@ -395,11 +395,20 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
         "WEAVE_API_BASE_URL": Deviation("chart", "Compose fest verdrahtet, weave.yaml fuehrt sie nicht."),
         "RETRIEVAL_BASE_URL": Deviation("chart", "wie WEAVE_API_BASE_URL"),
         "INGEST_BASE_URL": Deviation("chart", "wie WEAVE_API_BASE_URL (Introspektion technischer Identitaeten, Schritt 5)"),
+        "MCP_CLIENT_CERT_PROXY_SECRET": Deviation(
+            "dropped",
+            "Liest nur der MCP-Prozess (app/mcp_client_cert.py), und nur in "
+            "Compose. Im Cluster begrenzt die NetworkPolicy tools-mcp "
+            "(ingress.toolsMcp.clientCertificates) den Zugang auf den "
+            "Ingress-Controller; ein neuer Pflicht-Schluessel braeche jedes "
+            "bestehende existingSecret.",
+        ),
     },
     "tools-mcp": {
         "WEAVE_API_BASE_URL": Deviation("chart", "wie tools-backend"),
         "RETRIEVAL_BASE_URL": Deviation("chart", "wie tools-backend"),
         "INGEST_BASE_URL": Deviation("chart", "wie tools-backend"),
+        "MCP_CLIENT_CERT_PROXY_SECRET": Deviation("dropped", "wie tools-backend"),
         "TOOLS_API_TOKEN": Deviation(
             "dropped",
             "Die Tuer VOR der REST-Spiegelung. Gelesen wird sie allein in "
