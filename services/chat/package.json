@@ -13,7 +13,7 @@
   "dependencies": {
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "lucide-react": "^1.81.0",
+    "lucide-react": "^1.87.0",
     "next": "16.4.6",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -21,7 +21,7 @@
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1",
     "server-only": "^0.0.1",
-    "tailwind-merge": "^3.7.1"
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@eslint/compat": "^2.1.1",
@@ -31,7 +31,7 @@
     "@types/node": "^26.6.11",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-config-next": "16.4.6",
     "jsdom": "^31.0.1",
     "tailwindcss": "^4.3.3",
