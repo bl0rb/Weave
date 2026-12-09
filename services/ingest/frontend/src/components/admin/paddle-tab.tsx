@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 
 import { Button } from '@/components/ui/button';
+import { ProfileChoices } from '@/components/ui/profile-choices';
 import { apiJson } from '@/lib/api';
 import { setCached } from '@/lib/data-cache';
 import { useI18n } from '@/i18n/provider';
@@ -57,10 +58,6 @@ export function PaddleTab() {
     };
   }, []);
 
-  const selectedDescription = capabilities.profiles.find(
-    (option) => option.value === settings?.default_profile,
-  )?.description;
-
   async function saveSettings() {
     if (!settings) return;
     setSaving(true);
@@ -107,25 +104,10 @@ export function PaddleTab() {
         <LoadingState label={t('admin.paddle.loading')} />
       ) : (
         <div className="space-y-4">
+          <ProfileChoices name="default-profile" profiles={capabilities.profiles} selected={[settings.default_profile]}
+            onToggle={(value) => setSettings((prev) => (prev ? { ...prev, default_profile: value } : prev))}
+            label={t('admin.paddle.defaultProfileLabel')} />
           <div className="grid gap-4 md:grid-cols-2">
-            <Field label={t('admin.paddle.defaultProfileLabel')}>
-              <select
-                className={inputClass}
-                value={settings.default_profile}
-                onChange={(event) =>
-                  setSettings((prev) => (prev ? { ...prev, default_profile: event.target.value } : prev))
-                }
-              >
-                {capabilities.profiles.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </select>
-              {selectedDescription && (
-                <span className="mt-1 block text-xs font-normal text-slate-400">{selectedDescription}</span>
-              )}
-            </Field>
             <Field label={t('admin.paddle.timeoutLabel')}>
               <input
                 type="number"

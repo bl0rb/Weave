@@ -147,3 +147,41 @@ def fetch_managed_bots() -> list[dict] | None:
         return [*items, *({'id': bot_id, 'enabled': False} for bot_id in disabled_ids)]
     except (ValueError, TypeError, KeyError) as exc:
         raise ChatConfigUnavailable('Zentrale Bot-Konfiguration hat ungültige Daten geliefert.') from exc
+
+
+def fetch_glossary(collections: list[str]) -> list[dict] | None:
+    """The effective glossary entries of the given spaces (slugs) from the
+    source catalog: one item per space and term with `collection`,
+    `collection_name`, `term`, `meaning` (the space's own meaning when it set
+    one) and `overridden`. ``None`` in standalone mode; ``[]`` without a
+    request when no space is in scope. Callers pass only the turn's already
+    authorized scope -- Ingest does no per-user check on this route."""
+    base_url = settings.chat_config_base_url.rstrip('/')
+    token = settings.chat_config_service_token
+    if not base_url and not token:
+        return None
+    if not base_url or not token:
+        raise ChatConfigUnavailable('Zentrale Glossar-Konfiguration ist unvollständig.')
+    if not collections:
+        return []
+    try:
+        response = httpx.get(
+            f'{base_url}/api/v1/internal/glossary',
+            headers={'Authorization': f'Bearer {token}'},
+            params={'collections': collections},
+            timeout=settings.chat_config_timeout_seconds,
+        )
+    except httpx.HTTPError as exc:
+        raise ChatConfigUnavailable('Glossar ist vorübergehend nicht erreichbar.') from exc
+    if response.status_code != 200:
+        raise ChatConfigUnavailable('Glossar ist vorübergehend nicht verfügbar.')
+    try:
+        items = response.json()['items']
+        if not isinstance(items, list) or not all(
+            isinstance(item, dict) and all(isinstance(item.get(key), str) and item[key] for key in ('collection', 'term', 'meaning'))
+            for item in items
+        ):
+            raise TypeError
+        return items
+    except (ValueError, TypeError, KeyError) as exc:
+        raise ChatConfigUnavailable('Glossar hat ungültige Daten geliefert.') from exc

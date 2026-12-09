@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, type FormEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Plus, RefreshCw, ShieldOff } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, KeyRound, LockKeyhole, Plus, RefreshCw, ShieldOff } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
@@ -19,6 +19,7 @@ import {
   inputClass,
   useAdminList,
 } from './admin-shared';
+import { CLIENT_CERTIFICATES_PATH, shortFingerprint, type ClientCertificate } from './client-certificates-tab';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey, MessageVars } from '@/i18n/messages';
 
@@ -35,7 +36,14 @@ type TechnicalIdentity = {
   expires_at: string | null;
   revoked_at: string | null;
   created_by: string | null;
+  // Optional: an Ingest before migration 0075 does not send them (= bearer).
+  auth_mode?: AuthMode;
+  client_certificate_id?: string | null;
+  client_certificate?: { id: string; name: string; fingerprint_sha256: string; not_after: string } | null;
 };
+
+export type AuthMode = 'bearer' | 'mtls' | 'bearer_mtls';
+const AUTH_MODES: AuthMode[] = ['bearer', 'mtls', 'bearer_mtls'];
 
 type TechnicalIdentityCreateResponse = TechnicalIdentity & { token: string };
 
@@ -60,7 +68,9 @@ export function TechnicalIdentitiesTab() {
   const { t, formatDate } = useI18n();
   const identities = useAdminList<TechnicalIdentity>(BASE_PATH);
   const spaces = useAdminList<KnowledgeSpace>('/api/v1/collections');
+  const certificates = useAdminList<ClientCertificate>(CLIENT_CERTIFICATES_PATH);
   const [creating, setCreating] = useState(false);
+  const [editingAuth, setEditingAuth] = useState<TechnicalIdentity | null>(null);
   const [revoking, setRevoking] = useState<TechnicalIdentity | null>(null);
   const [rotating, setRotating] = useState<TechnicalIdentity | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -68,8 +78,8 @@ export function TechnicalIdentitiesTab() {
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const loading = identities.loading || spaces.loading;
-  const error = identities.error || spaces.error;
+  const loading = identities.loading || spaces.loading || certificates.loading;
+  const error = identities.error || spaces.error || certificates.error;
 
   function fmtDate(value: string | null): string {
     return value ? formatDate(value, { dateStyle: 'medium', timeStyle: 'short' }) : '–';
@@ -116,15 +126,18 @@ export function TechnicalIdentitiesTab() {
                   <h3 className="font-semibold text-slate-950">{item.name}</h3>
                   <Badge tone={status.tone}>{status.label}</Badge>
                   <code className="rounded bg-slate-100 px-1.5 py-0.5 text-xs text-slate-500">{item.token_prefix}…</code>
+                  <Badge tone="slate">{t(`admin.identities.authMode.${item.auth_mode ?? 'bearer'}`)}</Badge>
                 </div>
                 {item.description && <p className="mt-1 text-sm text-slate-600">{item.description}</p>}
                 <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-500">
                   <span>{t('admin.identities.knowledgeSpaces', { list: item.allowed_collections.length ? item.allowed_collections.join(', ') : t('admin.identities.none') })}</span>
                   <span>{t('admin.identities.lastUsed', { date: fmtDate(item.last_used_at) })}</span>
                   {item.expires_at && <span>{t('admin.identities.expiresAt', { date: fmtDate(item.expires_at) })}</span>}
+                  {item.client_certificate && <span>{t('admin.identities.certificateInfo', { name: item.client_certificate.name })}</span>}
                 </div>
               </div>
               <div className="flex flex-wrap gap-1">
+                <Button variant="ghost" size="sm" onClick={() => setEditingAuth(item)} aria-label={t('admin.identities.authEditAria', { name: item.name })}><LockKeyhole size={15} />{t('admin.identities.authEdit')}</Button>
                 <Button variant="ghost" size="sm" onClick={() => setRotating(item)} aria-label={t('admin.identities.rotateAria', { name: item.name })}><RefreshCw size={15} />{t('admin.identities.rotate')}</Button>
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setRevoking(item)} aria-label={t('admin.identities.revokeAria', { name: item.name })}><ShieldOff size={15} />{t('admin.identities.revoke')}</Button>}
                 <Button variant="ghost" size="sm" onClick={() => setExpanded(isExpanded ? null : item.id)} aria-label={isExpanded ? t('admin.identities.auditCollapseAria', { name: item.name }) : t('admin.identities.auditExpandAria', { name: item.name })}>
@@ -140,11 +153,23 @@ export function TechnicalIdentitiesTab() {
 
     {creating && <CreateDialog
       spaces={spaces.items}
+      certificates={certificates.items}
       onClose={() => setCreating(false)}
       onCreated={async created => {
         setCreating(false);
         setIssuedToken(created);
         await identities.reload();
+      }}
+    />}
+
+    {editingAuth && <AuthDialog
+      identity={editingAuth}
+      certificates={certificates.items}
+      onClose={() => setEditingAuth(null)}
+      onSaved={async () => {
+        setEditingAuth(null);
+        setNotice(t('admin.identities.authSavedNotice'));
+        await Promise.all([identities.reload(), certificates.reload()]);
       }}
     />}
 
@@ -176,8 +201,37 @@ export function TechnicalIdentitiesTab() {
   </div>;
 }
 
-function CreateDialog({ spaces, onClose, onCreated }: {
+/**
+ * Authentication mode plus, for the two mTLS modes, the centrally managed
+ * client certificate (Admin › Betrieb › Client-Zertifikate). Shared by the
+ * create dialog and AuthDialog.
+ */
+function AuthFields({ mode, certificateId, certificates, onModeChange, onCertificateChange }: {
+  mode: AuthMode;
+  certificateId: string;
+  certificates: ClientCertificate[];
+  onModeChange: (mode: AuthMode) => void;
+  onCertificateChange: (id: string) => void;
+}) {
+  const { t } = useI18n();
+  return <>
+    <Field label={t('admin.identities.authModeLabel')} hint={t(`admin.identities.authModeHint.${mode}`)}>
+      <select className={inputClass} value={mode} onChange={event => onModeChange(event.target.value as AuthMode)}>
+        {AUTH_MODES.map(option => <option key={option} value={option}>{t(`admin.identities.authMode.${option}`)}</option>)}
+      </select>
+    </Field>
+    {mode !== 'bearer' && (certificates.length ? <Field label={t('admin.identities.certificateLabel')} hint={t('admin.identities.certificateHint')}>
+      <select className={inputClass} required value={certificateId} onChange={event => onCertificateChange(event.target.value)}>
+        <option value="">{t('admin.identities.certificatePlaceholder')}</option>
+        {certificates.map(certificate => <option key={certificate.id} value={certificate.id}>{certificate.name} ({shortFingerprint(certificate.fingerprint_sha256)})</option>)}
+      </select>
+    </Field> : <p className="text-sm text-amber-700">{t('admin.identities.noCertificates')}</p>)}
+  </>;
+}
+
+function CreateDialog({ spaces, certificates, onClose, onCreated }: {
   spaces: KnowledgeSpace[];
+  certificates: ClientCertificate[];
   onClose: () => void;
   onCreated: (created: TechnicalIdentityCreateResponse) => Promise<void>;
 }) {
@@ -186,9 +240,11 @@ function CreateDialog({ spaces, onClose, onCreated }: {
   const [description, setDescription] = useState('');
   const [collections, setCollections] = useState<string[]>([]);
   const [expiresInDays, setExpiresInDays] = useState('');
+  const [authMode, setAuthMode] = useState<AuthMode>('bearer');
+  const [certificateId, setCertificateId] = useState('');
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const canSave = Boolean(name.trim() && !saving);
+  const canSave = Boolean(name.trim() && !saving && (authMode === 'bearer' || certificateId));
 
   const toggle = (slug: string) => setCollections(current => current.includes(slug) ? current.filter(item => item !== slug) : [...current, slug]);
 
@@ -205,6 +261,8 @@ function CreateDialog({ spaces, onClose, onCreated }: {
           description: description || null,
           allowed_collections: collections,
           expires_in_days: expiresInDays.trim() ? Number(expiresInDays) : null,
+          auth_mode: authMode,
+          client_certificate_id: authMode === 'bearer' ? null : certificateId,
         }),
       });
       await onCreated(created);
@@ -217,6 +275,7 @@ function CreateDialog({ spaces, onClose, onCreated }: {
       <Field label={t('admin.identities.nameLabel')} hint={t('admin.identities.nameHint')}><input className={inputClass} required value={name} onChange={event => setName(event.target.value)} placeholder={t('admin.identities.namePlaceholder')} /></Field>
       <Field label={t('admin.identities.descriptionLabel')}><textarea className={inputClass} rows={2} value={description} onChange={event => setDescription(event.target.value)} /></Field>
       <Field label={t('admin.identities.expiryLabel')} hint={t('admin.identities.expiryHint')}><input className={inputClass} type="number" min={1} max={3650} value={expiresInDays} onChange={event => setExpiresInDays(event.target.value)} placeholder={t('admin.identities.expiryPlaceholder')} /></Field>
+      <AuthFields mode={authMode} certificateId={certificateId} certificates={certificates} onModeChange={setAuthMode} onCertificateChange={setCertificateId} />
       <fieldset>
         <legend className="text-sm font-medium text-slate-700">{t('admin.identities.knowledgeSpacesLegend')}</legend>
         <p className="mt-1 text-xs text-slate-400">{t('admin.identities.knowledgeSpacesHint')}</p>
@@ -229,6 +288,48 @@ function CreateDialog({ spaces, onClose, onCreated }: {
       <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
         <Button type="submit" disabled={!canSave}>{saving ? t('admin.identities.creating') : t('admin.identities.save')}</Button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function AuthDialog({ identity, certificates, onClose, onSaved }: {
+  identity: TechnicalIdentity;
+  certificates: ClientCertificate[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [authMode, setAuthMode] = useState<AuthMode>(identity.auth_mode ?? 'bearer');
+  const [certificateId, setCertificateId] = useState(identity.client_certificate_id ?? '');
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const canSave = Boolean(!saving && (authMode === 'bearer' || certificateId));
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (!canSave) return;
+    setSaving(true); setError(null);
+    try {
+      await apiJson<TechnicalIdentity>(`${BASE_PATH}/${encodeURIComponent(identity.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          auth_mode: authMode,
+          client_certificate_id: authMode === 'bearer' ? null : certificateId,
+        }),
+      });
+      await onSaved();
+    } catch (err) { setError(errorMessage(err)); setSaving(false); }
+  }
+
+  return <Modal title={t('admin.identities.authModalTitle', { name: identity.name })} onClose={onClose}>
+    <ErrorNotice message={error} />
+    <form className="space-y-5" onSubmit={save}>
+      <AuthFields mode={authMode} certificateId={certificateId} certificates={certificates} onModeChange={setAuthMode} onCertificateChange={setCertificateId} />
+      <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
+        <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
+        <Button type="submit" disabled={!canSave}>{saving ? t('admin.identities.authSaving') : t('admin.identities.authSave')}</Button>
       </div>
     </form>
   </Modal>;
@@ -259,6 +360,8 @@ function TokenDisplay({ identity, onClose }: { identity: TechnicalIdentityCreate
       </div>
       <p className="mt-2 text-xs font-medium text-emerald-800">{t('admin.identities.afterCloseWarning', { prefix: identity.token_prefix })}</p>
     </div>
+    {identity.auth_mode === 'mtls' && <p className="mt-3 text-sm text-slate-600">{t('admin.identities.tokenUnusedForMtls')}</p>}
+    {identity.auth_mode === 'bearer_mtls' && <p className="mt-3 text-sm text-slate-600">{t('admin.identities.tokenWithCertificate')}</p>}
     <div className="mt-4 flex justify-end"><Button type="button" onClick={onClose}>{t('admin.identities.understood')}</Button></div>
   </Modal>;
 }

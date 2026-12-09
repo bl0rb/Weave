@@ -6,6 +6,7 @@ shared test.db never makes counts ambiguous; portal assertions are scoped by
 `collection_id` or made as a user who only sees the test's own space.
 """
 
+import hashlib
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -126,6 +127,10 @@ def _key(prefix: str = 'feedback') -> str:
 
 # --- normalisation ------------------------------------------------------------
 
+
+
+def _opaque(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:24]
 
 def test_normalize_terms_folds_umlauts_drops_stopwords_and_stems():
     assert normalize_terms('Wie hoch ist die Erstattung für Übernachtungen?') == normalize_terms(
@@ -600,3 +605,109 @@ def test_quality_summary_counts_visible_spaces_once_per_signal():
     assert old['feedback'] == {'helpful': 0, 'wrong': 0, 'outdated': 0}
     assert old['unanswered'] == 0 and old['documents'] == []
     assert old['tasks'] == {'open': 3, 'in_progress': 0}
+
+
+def test_portal_list_origin_filter_kind_counts_and_user_first_sorting():
+    space = _space()
+    job = _seed_tasks(space)  # knowledge_gap + answer_feedback (older)
+    with _db() as db:
+        due, _ = quality_tasks.ensure_task(
+            db, collection_id=space.id, kind='review_due', cluster_key=f'review_due:{job}', title='Prüfung fällig',
+            job_id=job, seen_at=datetime.now(timezone.utc) + timedelta(minutes=5),
+        )
+        db.commit()
+        due_id = due.id
+    session = login_as(space.member.username)
+    params = {'collection_id': space.id}
+
+    listing = session.get('/api/v1/portal/review-tasks', params=params).json()
+    # Newer automatic task still sorts after the user-raised ones.
+    assert [item['kind'] for item in listing['items']][-1] == 'review_due'
+    assert listing['kind_counts'] == {'knowledge_gap': 1, 'answer_feedback': 1, 'review_due': 1, 'contradiction': 0}
+
+    user = session.get('/api/v1/portal/review-tasks', params={**params, 'origin': 'user'}).json()
+    assert user['total'] == 2 and {item['kind'] for item in user['items']} == {'knowledge_gap', 'answer_feedback'}
+    automatic = session.get('/api/v1/portal/review-tasks', params={**params, 'origin': 'automatic'}).json()
+    assert [item['id'] for item in automatic['items']] == [due_id]
+    # kind_counts ignore kind/origin, but follow status + collection.
+    assert automatic['kind_counts'] == listing['kind_counts']
+    both = session.get('/api/v1/portal/review-tasks', params={**params, 'origin': 'automatic', 'kind': 'knowledge_gap'}).json()
+    assert both['total'] == 0 and both['items'] == []
+    assert session.get('/api/v1/portal/review-tasks', params={**params, 'origin': 'bogus'}).status_code == 422
+
+    assert session.patch(f'/api/v1/portal/review-tasks/{due_id}', json={'status': 'done'}).status_code == 200
+    done = session.get('/api/v1/portal/review-tasks', params={**params, 'status': 'done'}).json()
+    assert done['kind_counts'] == {'knowledge_gap': 0, 'answer_feedback': 0, 'review_due': 1, 'contradiction': 0}
+
+
+def test_quality_feedback_list_matches_summary_and_hides_identity():
+    space, hidden = _space(), _space()
+    job_a, job_b = _job(space, 'a.pdf'), _job(space, 'b.pdf')
+    hidden_job = _job(hidden, 'h.pdf')
+    now = datetime.now(timezone.utc)
+    two_docs, outdated, helpful, retracted = _key(), _key(), _key(), _key()
+
+    def at(payload, minutes):
+        return {**payload, 'created_at': (now - timedelta(minutes=minutes)).isoformat(), 'user_id': 'leak', 'email': 'x@y'}
+
+    _post(
+        (two_docs, at(_feedback('wrong', jobs=[job_a, job_b, hidden_job], comment='stimmt nicht'), 30)),
+        (outdated, at(_feedback('outdated', jobs=[job_b]), 20)),
+        (helpful, at(_feedback('helpful', jobs=[job_a]), 10)),
+        (retracted, at(_feedback('wrong', jobs=[job_a], retracted=True), 5)),
+        ('unanswered:' + uuid.uuid4().hex, _unanswered('Fahrradleasing', space.slug)),
+        (_key(), _feedback('wrong', slugs=[hidden.slug])),
+    )
+    session = login_as(space.member.username)
+    response = session.get('/api/v1/portal/quality/feedback')
+    assert response.status_code == 200, response.text
+    body = response.json()
+    summary = session.get('/api/v1/portal/quality/summary').json()
+    assert body['total'] == sum(summary['feedback'].values()) == 3
+    assert (body['page'], body['page_size']) == (1, 25)
+    # newest first; the id is opaque, never Weave-API's own feedback key
+    assert [item['id'] for item in body['items']] == [_opaque(helpful), _opaque(outdated), _opaque(two_docs)]
+    assert not any(item['id'] in (helpful, outdated, two_docs) for item in body['items'])
+    wrong = body['items'][2]
+    assert wrong['rating'] == 'wrong' and wrong['comment'] == 'stimmt nicht'
+    assert wrong['question'] == 'Wie hoch ist das Tagegeld?' and wrong['answer_excerpt'] == 'Das Tagegeld beträgt 24 Euro.'
+    assert wrong['collection'] == {'id': space.id, 'name': space.name, 'slug': space.slug}
+    # Only documents of visible spaces.
+    assert {doc['job_id'] for doc in wrong['documents']} == {job_a, job_b}
+    feedback_tasks = {task.id for task in _tasks(space.id, 'answer_feedback')}
+    assert wrong['task_id'] in feedback_tasks
+    assert body['items'][0]['task_id'] is None  # helpful
+    assert set(wrong) == {
+        'id', 'rating', 'question', 'answer_excerpt', 'comment', 'created_at', 'collection', 'documents', 'task_id',
+    }
+    assert 'leak' not in response.text and 'x@y' not in response.text
+
+    for rating in ('helpful', 'wrong', 'outdated'):
+        filtered = session.get('/api/v1/portal/quality/feedback', params={'rating': rating, 'collection_id': space.id}).json()
+        assert filtered['total'] == summary['feedback'][rating] == 1
+        assert all(item['rating'] == rating for item in filtered['items'])
+    paged = session.get('/api/v1/portal/quality/feedback', params={'page': 2, 'page_size': 2}).json()
+    assert paged['total'] == 3 and [item['id'] for item in paged['items']] == [_opaque(two_docs)]
+    assert session.get('/api/v1/portal/quality/feedback', params={'rating': 'bogus'}).status_code == 422
+    assert session.get('/api/v1/portal/quality/feedback', params={'page_size': 101}).status_code == 422
+    assert session.get('/api/v1/portal/quality/feedback', params={'collection_id': hidden.id}).status_code == 404
+    assert login_as(space.reader.username).get(
+        '/api/v1/portal/quality/feedback', params={'collection_id': space.id}
+    ).status_code == 404
+    assert TestClient(app).get('/api/v1/portal/quality/feedback').status_code == 401
+
+    # The active task first; a closed one when no active task is left.
+    closed = wrong['task_id']
+    assert session.patch(f'/api/v1/portal/review-tasks/{closed}', json={'status': 'done'}).status_code == 200
+    active = session.get('/api/v1/portal/quality/feedback', params={'rating': 'wrong'}).json()['items'][0]['task_id']
+    assert active in feedback_tasks - {closed}
+    assert session.patch(f'/api/v1/portal/review-tasks/{active}', json={'status': 'dismissed'}).status_code == 200
+    again = session.get('/api/v1/portal/quality/feedback', params={'rating': 'wrong'}).json()
+    assert again['items'][0]['task_id'] in feedback_tasks
+
+    # Outside the 90-day window: gone, like in the summary.
+    with _db() as db:
+        for row in db.scalars(select(QualitySignal).where(QualitySignal.collection_id == space.id)).all():
+            row.created_at = datetime.now(timezone.utc) - timedelta(days=91)
+        db.commit()
+    assert session.get('/api/v1/portal/quality/feedback', params={'collection_id': space.id}).json()['total'] == 0

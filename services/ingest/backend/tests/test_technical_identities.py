@@ -97,6 +97,7 @@ def test_introspect_active_identity_returns_grants():
         'name': 'mcp-agent',
         'allowed_collections': ['handbuch', 'faq'],
         'expires_at': None,
+        'auth_mode': 'bearer',
     }
 
 
@@ -124,6 +125,7 @@ def test_introspect_unknown_token_is_inactive_not_an_error():
     client = admin_client('introspect-unknown')
     assert introspect(client, 'wti_this-was-never-issued') == {
         'active': False, 'identity_id': None, 'name': None, 'allowed_collections': None, 'expires_at': None,
+        'auth_mode': None,
     }
 
 

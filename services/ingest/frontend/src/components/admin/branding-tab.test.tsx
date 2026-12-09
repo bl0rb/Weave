@@ -120,7 +120,7 @@ it('shows the backend error of a rejected upload', async () => {
     return empty;
   });
   render(<BrandingTab />);
-  fireEvent.change(await screen.findByLabelText('Datei für Logo'), { target: { files: [new File(['x'], 'logo.bmp')] } });
+  fireEvent.change(await screen.findByLabelText('Datei für Logo'), { target: { files: [new File(['x'], 'logo.png', { type: 'image/png' })] } });
   fireEvent.click(screen.getByRole('button', { name: 'Logo hochladen' }));
   expect((await screen.findByRole('alert')).textContent).toBe('Nur SVG, GIF oder PNG.');
   expect(branding.refresh).not.toHaveBeenCalled();

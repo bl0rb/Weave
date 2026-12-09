@@ -12,7 +12,7 @@ Topology (`_build_graph`):
     START -> route -> {n8n_smalltalk | n8n_scope | agent_prepare | unsupported
                        | blocked | intake | overview | knowledge | conversational}
           -> trace -> {n8n_call | agent_single | agent_multi | generate}
-          -> generate -> finish -> END
+          -> generate -> suggest -> finish -> END
 
 Everything BEFORE `trace` is work that may still fail with a pre-stream HTTP
 status (`retrieval_client.RetrievalUnavailable` from scope resolution or
@@ -41,6 +41,7 @@ as `delta` events (n8n live/buffered deltas, the agent paths' final-answer
 streaming) and `generate` must not emit it again.
 """
 
+import contextvars
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -68,6 +69,7 @@ from app.schemas.chat import (
     N8nTrace,
     RetrievalTrace,
     Source,
+    Suggestions,
 )
 from app.services import agent_graph as agent_graph_service
 from app.services import agents as agents_service
@@ -100,6 +102,9 @@ class TurnContext:
     # rejected answer to it (asked again whatever the intent).
     intake_pending: bool = False
     intake_retry: bool = False
+    # ChatRequest.continue_search: a "Weitersuchen" turn (see `_route` and
+    # chat.py's `_run_knowledge_turn(clarify=...)`).
+    continue_search: bool = False
     # `perf_counter()` of the first answer `delta` written to the client
     # (`_write_delta`), on whichever path wrote it -- a mutable holder
     # because the n8n and multi-agent nodes write deltas long before they
@@ -144,6 +149,8 @@ class TurnState(TypedDict, total=False):
     answer_model: str | None
     streamed: bool
     errored: bool
+    # `suggest`'s result for the complete trace (`_build_trace`).
+    suggestions: Suggestions | None
 
 
 _AGENT_BRANCHES = frozenset({'agent', 'multi_agent'})
@@ -153,6 +160,13 @@ _AGENT_BRANCHES = frozenset({'agent', 'multi_agent'})
 _DIRECT_BRANCHES = frozenset({'overview', 'knowledge', 'conversational'})
 # Intents the intake question is asked before -- never small talk.
 _INTAKE_INTENTS = frozenset({'knowledge', 'complex'})
+# Branches a "Weitersuchen" turn (`TurnContext.continue_search`) re-routes
+# as a knowledge question (`_route`).
+_CONTINUE_SEARCH_FORCED_BRANCHES = frozenset({'conversational', 'overview', 'unsupported'})
+# Branches whose sourced answer gets `ChatTrace.suggestions` (`_suggest`).
+_SUGGESTION_BRANCHES = frozenset({'knowledge', 'overview', 'agent', 'multi_agent'})
+# How often `_suggest` checks the turn's cancel flag while it waits.
+_SUGGESTIONS_POLL_SECONDS = 0.1
 
 
 def _timing(state: TurnState, key: str, start: float) -> dict[str, float]:
@@ -220,10 +234,20 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         else None
     )
     decision = router_service.route(state['message'], bot, router_mode, llm_call, memory=ctx.memory)
+    branch = _choose_branch(bot, decision, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
+    if ctx.continue_search and branch in _CONTINUE_SEARCH_FORCED_BRANCHES:
+        # "Weitersuchen" exists to search: an open question the router would
+        # answer without retrieval is routed like a knowledge question --
+        # the knowledge search, or an agent bot's own agent. A bot that can
+        # do neither keeps the router's branch.
+        forced = replace(decision, intent='knowledge', needs_retrieval=True)
+        forced_branch = _choose_branch(bot, forced, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
+        if forced_branch not in _CONTINUE_SEARCH_FORCED_BRANCHES:
+            decision, branch = forced, forced_branch
     return {
         'decision': decision,
         'router_mode': router_mode,
-        'branch': _choose_branch(bot, decision, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry),
+        'branch': branch,
         'timings_ms': _timing(state, 'router_ms', router_start),
     }
 
@@ -295,6 +319,7 @@ def _knowledge_step(state: TurnState, ctx: TurnContext, messages: list[dict[str,
     result = chat_service._run_knowledge_turn(
         bot, ctx.user, state['message'], messages, ctx.requested_collections,
         history=messages[1:], llm_provider=ctx.llm_provider, readable=ctx.readable_slugs, memory=memory,
+        clarify=not ctx.continue_search,
     )
     timings = _timing(state, 'retrieval_ms', retrieval_start)
     if result.memory_ms is not None:
@@ -450,6 +475,7 @@ def _build_trace(state: TurnState, *, model: str | None) -> ChatTrace:
         needs_tool=decision.needs_tool,
         retrieval=state.get('retrieval_trace'),
         clarification=state.get('clarification'),
+        suggestions=state.get('suggestions'),
         model=model,
         router_mode=state.get('router_mode') or settings.router_mode,
         timings_ms=state['timings_ms'],
@@ -732,11 +758,14 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
                 detail = 'Das Sprachmodell hat die Anfrage nicht beantwortet.'
             writer(ChatStreamErrorEvent(detail=detail))
             return {'errored': True, 'streamed': True}
+        answer = ''.join(parts)
         return {
             'timings_ms': _timing(state, 'llm_ms', llm_start), 'streamed': True,
             # Reported on the stream's closing `trace` event (`_finish`).
             'answer_model': bot.model.model,
-            **_cited(state, ''.join(parts)),
+            # Kept for `suggest`; the client already has it as deltas.
+            'answer': answer,
+            **_cited(state, answer),
         }
 
     llm_result = ctx.llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
@@ -746,6 +775,53 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         'answer': llm_result.content,
         'answer_model': llm_result.model,
     }
+
+
+def _suggest(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
+    """One extra LLM call after a sourced, unguarded answer of a knowledge,
+    overview or agent turn: follow-up questions and the parts of the
+    question left open (chat.py's `_suggestions`). Runs after the last
+    delta and before the closing trace, which carries the result. Never
+    for n8n bots, guard outcomes, failed or cancelled turns."""
+    ctx = runtime.context
+    guard = state.get('guard')
+    if (
+        state.get('errored')
+        or ctx.cancel.is_set()
+        or state['branch'] not in _SUGGESTION_BRANCHES
+        or (guard is not None and guard.triggered)
+        or not state.get('sources')
+        or not chat_service.suggestions_enabled(ctx.bot)
+    ):
+        return {}
+    answer = state.get('answer') or state.get('final_answer') or ''
+    suggest_start = time.perf_counter()
+    # On a worker thread, so a slow or retrying provider cannot hold back
+    # `done` (and with it Weave-API's save of the answer the user already
+    # read) past the deadline or a cancelled turn. A call still running
+    # then finishes in the background and its result is dropped. The
+    # turn's context goes along (answer_eval counts LLM calls through it).
+    result: list = []
+    turn_context = contextvars.copy_context()
+    worker = threading.Thread(
+        target=lambda: result.append(turn_context.run(
+            chat_service._suggestions, ctx.bot, state['message'], answer, state['sources'], ctx.llm_provider,
+        )),
+        name='weave-suggestions',
+        daemon=True,
+    )
+    worker.start()
+    deadline = time.monotonic() + settings.chat_suggestions_timeout_seconds
+    while worker.is_alive() and not ctx.cancel.is_set():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            chat_service.logger.warning(
+                'suggestions for bot %s dropped after %.1fs', ctx.bot.id, settings.chat_suggestions_timeout_seconds,
+            )
+            break
+        worker.join(min(remaining, _SUGGESTIONS_POLL_SECONDS))
+    suggestions = result[0] if result else None
+    return {'suggestions': suggestions, 'timings_ms': _timing(state, 'suggest_ms', suggest_start)}
 
 
 def _with_notices(bot, sources: list[Source]) -> list[Source]:
@@ -810,6 +886,7 @@ def _build_graph():
     graph.add_node('agent_single', _agent_single)
     graph.add_node('agent_multi', _agent_multi)
     graph.add_node('generate', _generate)
+    graph.add_node('suggest', _suggest)
     graph.add_node('finish', _finish)
 
     graph.add_edge(START, 'route')
@@ -819,7 +896,8 @@ def _build_graph():
     graph.add_conditional_edges('trace', _after_trace, list(_POST_TRACE_NODES))
     for node in ('n8n_call', 'agent_single', 'agent_multi'):
         graph.add_edge(node, 'generate')
-    graph.add_edge('generate', 'finish')
+    graph.add_edge('generate', 'suggest')
+    graph.add_edge('suggest', 'finish')
     graph.add_edge('finish', END)
     return graph.compile()
 

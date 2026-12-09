@@ -16,6 +16,7 @@ TechnicalIdentity.last_used_at for "was this identity used recently").
 from __future__ import annotations
 
 import hmac
+import logging
 import secrets
 from datetime import datetime, timedelta, timezone
 
@@ -26,7 +27,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import aware_utc, origin_guard, require_admin, require_session_admin
 from app.core.config import settings
 from app.database.session import get_db
-from app.models.models import Collection, TechnicalIdentity, TechnicalIdentityAudit, User
+from app.models.models import ClientCertificate, Collection, TechnicalIdentity, TechnicalIdentityAudit, User
+from app.schemas.client_certificates import ClientCertificateSummary
 from app.schemas.technical_identities import (
     TechnicalIdentityAuditListResponse,
     TechnicalIdentityCreateRequest,
@@ -38,6 +40,8 @@ from app.schemas.technical_identities import (
     TechnicalIdentityUpdateRequest,
 )
 from app.services.security import enforce_rate_limit, hash_session_token
+
+logger = logging.getLogger(__name__)
 
 router_admin = APIRouter(
     prefix='/api/v1/auth/admin/technical-identities',
@@ -85,6 +89,14 @@ def _response(identity: TechnicalIdentity) -> TechnicalIdentityResponse:
         expires_at=identity.expires_at,
         revoked_at=identity.revoked_at,
         created_by=identity.created_by,
+        auth_mode=identity.auth_mode,
+        client_certificate_id=identity.client_certificate_id,
+        client_certificate=ClientCertificateSummary(
+            id=identity.client_certificate.id,
+            name=identity.client_certificate.name,
+            fingerprint_sha256=identity.client_certificate.fingerprint_sha256,
+            not_after=identity.client_certificate.not_after,
+        ) if identity.client_certificate is not None else None,
     )
 
 
@@ -104,6 +116,46 @@ def _validate_collections(collections: list[str], db: Session) -> None:
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f'Unbekannte Wissensbereiche: {", ".join(unknown)}',
         )
+
+
+def _certificate_for_mode(
+    db: Session, *, identity_id: str | None, auth_mode: str, certificate_id: str | None,
+) -> ClientCertificate | None:
+    """The certificate an mTLS mode selects, validated; None for 'bearer'.
+
+    At most one live (not revoked) 'mtls' connection per certificate: a
+    certificate-only call is mapped to its connection by fingerprint alone,
+    so that lookup must be unambiguous. 'bearer_mtls' connections may share
+    a certificate, the token tells them apart."""
+    if auth_mode == 'bearer':
+        return None
+    if not certificate_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail='Für mTLS muss ein Client-Zertifikat ausgewählt sein.',
+        )
+    certificate = db.get(ClientCertificate, certificate_id)
+    if certificate is None:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail='Unbekanntes Client-Zertifikat.')
+    if aware_utc(certificate.not_after) <= datetime.now(timezone.utc):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail='Das Client-Zertifikat ist abgelaufen.'
+        )
+    if auth_mode == 'mtls':
+        other = db.scalar(
+            select(TechnicalIdentity.id).where(
+                TechnicalIdentity.client_certificate_id == certificate.id,
+                TechnicalIdentity.auth_mode == 'mtls',
+                TechnicalIdentity.revoked_at.is_(None),
+                TechnicalIdentity.id != (identity_id or ''),
+            ).limit(1)
+        )
+        if other is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail='Dieses Zertifikat nutzt bereits eine andere Anbindung mit reinem mTLS.',
+            )
+    return certificate
 
 
 def _get_or_404(db: Session, identity_id: str) -> TechnicalIdentity:
@@ -129,6 +181,9 @@ def create_technical_identity(
 ) -> TechnicalIdentityCreateResponse:
     enforce_rate_limit(request)
     _validate_collections(payload.allowed_collections, db)
+    certificate = _certificate_for_mode(
+        db, identity_id=None, auth_mode=payload.auth_mode, certificate_id=payload.client_certificate_id,
+    )
     raw_token = _generate_token()
     identity = TechnicalIdentity(
         name=payload.name.strip(),
@@ -137,11 +192,15 @@ def create_technical_identity(
         token_hash=hash_session_token(raw_token),
         token_prefix=raw_token[:_TOKEN_PREFIX_LEN],
         expires_at=_expires_at_from_days(payload.expires_in_days),
+        auth_mode=payload.auth_mode,
+        client_certificate=certificate,
         created_by=user.id,
     )
     db.add(identity)
     db.flush()
-    _audit(db, identity_id=identity.id, event='created', actor=user.username, details={'name': identity.name})
+    _audit(db, identity_id=identity.id, event='created', actor=user.username, details={
+        'name': identity.name, 'auth_mode': identity.auth_mode, 'client_certificate_id': identity.client_certificate_id,
+    })
     db.commit()
     return TechnicalIdentityCreateResponse(**_response(identity).model_dump(), token=raw_token)
 
@@ -179,6 +238,19 @@ def update_technical_identity(
     elif payload.expires_in_days is not None:
         identity.expires_at = _expires_at_from_days(payload.expires_in_days)
         changed['expires_at'] = 'set'
+    if payload.auth_mode is not None or payload.client_certificate_id is not None:
+        auth_mode = payload.auth_mode or identity.auth_mode
+        certificate = _certificate_for_mode(
+            db, identity_id=identity.id, auth_mode=auth_mode,
+            certificate_id=payload.client_certificate_id or identity.client_certificate_id,
+        )
+        new_certificate_id = certificate.id if certificate is not None else None
+        if auth_mode != identity.auth_mode:
+            identity.auth_mode = auth_mode
+            changed['auth_mode'] = auth_mode
+        if new_certificate_id != identity.client_certificate_id:
+            identity.client_certificate = certificate
+            changed['client_certificate_id'] = new_certificate_id
 
     if changed:
         _audit(db, identity_id=identity.id, event='updated', actor=user.username, details=changed)
@@ -272,19 +344,60 @@ def introspect_technical_identity(
     audited; an unknown token is not (there is no identity_id to attach
     the audit row to, and auditing "someone probed a token that never
     existed" would need its own, un-keyed audit shape this table doesn't
-    have)."""
-    token_hash = hash_session_token(payload.token)
-    identity = db.scalar(select(TechnicalIdentity).where(TechnicalIdentity.token_hash == token_hash))
+    have).
+
+    mTLS (auth_mode, migration 0075). `client_cert_fingerprint` comes from
+    Weave-Tools, which computed it from the certificate its edge proxy
+    verified. With a token, the token identifies the connection and its
+    mode decides: 'bearer' ignores any fingerprint (existing connections
+    behave exactly as before), 'bearer_mtls' also requires the fingerprint
+    of its selected certificate, 'mtls' rejects the token (it must not
+    stand in for the certificate). Without a token, the fingerprint
+    identifies the one live 'mtls' connection selecting that certificate.
+    In every mode with a certificate, the certificate must be inside its
+    validity window. Every denial is the same `{"active": false}`."""
+    fingerprint = payload.client_cert_fingerprint
+    if payload.token is not None:
+        token_hash = hash_session_token(payload.token)
+        identity = db.scalar(select(TechnicalIdentity).where(TechnicalIdentity.token_hash == token_hash))
+    else:
+        candidates = db.scalars(
+            select(TechnicalIdentity)
+            .join(ClientCertificate, TechnicalIdentity.client_certificate_id == ClientCertificate.id)
+            .where(
+                ClientCertificate.fingerprint_sha256 == fingerprint,
+                TechnicalIdentity.auth_mode == 'mtls',
+                TechnicalIdentity.revoked_at.is_(None),
+            )
+            .limit(2)
+        ).unique().all()
+        if len(candidates) > 1:
+            # The admin API keeps this unique; reaching it means the data was
+            # changed around it. Never guess which connection was meant.
+            logger.warning('client certificate %s selected by several mTLS connections; denying', fingerprint)
+            return TechnicalIdentityIntrospectionResponse(active=False)
+        identity = candidates[0] if candidates else None
     if identity is None:
         return TechnicalIdentityIntrospectionResponse(active=False)
 
     now = datetime.now(timezone.utc)
     expired = identity.expires_at is not None and aware_utc(identity.expires_at) <= now
     inactive = identity.revoked_at is not None or not identity.enabled or expired
+    details = {'revoked': identity.revoked_at is not None, 'disabled': not identity.enabled, 'expired': expired}
+    if identity.auth_mode != 'bearer':
+        certificate = identity.client_certificate
+        details['auth_mode_mismatch'] = identity.auth_mode == 'mtls' and payload.token is not None
+        details['certificate_mismatch'] = (
+            certificate is None or fingerprint is None or not hmac.compare_digest(certificate.fingerprint_sha256, fingerprint)
+        )
+        details['certificate_expired'] = certificate is not None and not (
+            aware_utc(certificate.not_before) <= now < aware_utc(certificate.not_after)
+        )
+        inactive = inactive or any(
+            details[key] for key in ('auth_mode_mismatch', 'certificate_mismatch', 'certificate_expired')
+        )
     if inactive:
-        _audit(db, identity_id=identity.id, event='introspected_denied', actor=None, details={
-            'revoked': identity.revoked_at is not None, 'disabled': not identity.enabled, 'expired': expired,
-        })
+        _audit(db, identity_id=identity.id, event='introspected_denied', actor=None, details=details)
         db.commit()
         return TechnicalIdentityIntrospectionResponse(active=False)
 
@@ -306,4 +419,5 @@ def introspect_technical_identity(
         name=identity.name,
         allowed_collections=[slug for slug in granted if slug not in chat_only],
         expires_at=identity.expires_at,
+        auth_mode=identity.auth_mode,
     )

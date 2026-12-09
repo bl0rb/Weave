@@ -19,6 +19,12 @@
 # decided in the cluster, by the Secret named in secrets.existingSecret or
 # built from secrets.values (see the chart's values.yaml).
 #
+# `sharedConfig` names the non-secret settings weave.yaml declares ONCE for
+# several services (`targets`), as `<service>.<VAR>` per target. The chart
+# refuses to render when an override gives them different values for
+# enabled services -- e.g. WEAVE_API_PUBLIC_BASE_URL set for chat but not
+# for api, which makes the two disagree on the session cookie's name.
+#
 # The values here are weave.yaml's own defaults. Unlike `render`, this
 # command deliberately ignores environment variables that happen to match a
 # rendered variable name: a generated chart values file must describe the
@@ -185,6 +191,8 @@ config:
     DELEGATION_TOKEN_TTL_SECONDS: "300"
     INGEST_TIMEOUT_SECONDS: "10"
     MCP_ALLOWED_HOSTS: "[\"weave-tools-mcp:*\"]"
+    MCP_CLIENT_CERT_HEADER: "ssl-client-cert"
+    MCP_CLIENT_CERT_TRUSTED_PROXIES: "[]"
     MCP_OAUTH_ISSUER: ""
     MCP_OAUTH_RESOURCE_URL: ""
     MCP_OAUTH_SCOPES: "[\"mcp.read\"]"
@@ -260,6 +268,75 @@ secrets:
     - WEAVE_RUNTIME_RETRIEVAL_TOKEN
   tools:
     - INTROSPECTION_SERVICE_TOKEN
+    - MCP_CLIENT_CERT_PROXY_SECRET
     - TOOLS_API_TOKEN
     - TOOLS_INTROSPECTION_TOKEN
     - WEAVE_TOOLS_RETRIEVAL_TOKEN
+
+sharedConfig:
+  API_DOCS_ENABLED:
+    - api.API_DOCS_ENABLED
+    - ingest.API_DOCS_ENABLED
+  EMBEDDING_BASE_URL:
+    - ingest.EMBEDDING_BASE_URL
+    - knowledge.EMBEDDING_BASE_URL
+    - retrieval.EMBEDDING_BASE_URL
+  EMBEDDING_BATCH_SIZE:
+    - ingest.EMBEDDING_BATCH_SIZE
+    - knowledge.EMBEDDING_BATCH_SIZE
+    - retrieval.EMBEDDING_BATCH_SIZE
+  EMBEDDING_DIMENSION:
+    - ingest.EMBEDDING_DIMENSION
+    - knowledge.EMBEDDING_DIMENSION
+    - retrieval.EMBEDDING_DIMENSION
+  EMBEDDING_MODEL:
+    - ingest.EMBEDDING_MODEL
+    - knowledge.EMBEDDING_MODEL
+    - retrieval.EMBEDDING_MODEL
+  EMBEDDING_PROVIDER:
+    - ingest.EMBEDDING_PROVIDER
+    - knowledge.EMBEDDING_PROVIDER
+    - retrieval.EMBEDDING_PROVIDER
+  KNOWLEDGE_MEMORY_MODE:
+    - knowledge.KNOWLEDGE_MEMORY_MODE
+    - runtime.KNOWLEDGE_MEMORY_MODE
+  POSTGRES_DB:
+    - ingest.POSTGRES_DB
+    - postgres.POSTGRES_DB
+  POSTGRES_PORT:
+    - api.POSTGRES_PORT
+    - ingest.POSTGRES_PORT
+    - knowledge.POSTGRES_PORT
+  RERANK_BASE_URL:
+    - ingest.RERANK_BASE_URL
+    - retrieval.RERANK_BASE_URL
+  RERANK_MODEL:
+    - ingest.RERANK_MODEL
+    - retrieval.RERANK_MODEL
+  RERANK_PROVIDER:
+    - ingest.RERANK_PROVIDER
+    - retrieval.RERANK_PROVIDER
+  S3VECTORS_ACCESS_KEY_ID:
+    - knowledge.S3VECTORS_ACCESS_KEY_ID
+    - retrieval.S3VECTORS_ACCESS_KEY_ID
+  S3VECTORS_BUCKET:
+    - knowledge.S3VECTORS_BUCKET
+    - retrieval.S3VECTORS_BUCKET
+  S3VECTORS_ENDPOINT_URL:
+    - knowledge.S3VECTORS_ENDPOINT_URL
+    - retrieval.S3VECTORS_ENDPOINT_URL
+  S3VECTORS_INDEX:
+    - knowledge.S3VECTORS_INDEX
+    - retrieval.S3VECTORS_INDEX
+  S3VECTORS_REGION:
+    - knowledge.S3VECTORS_REGION
+    - retrieval.S3VECTORS_REGION
+  TRUSTED_PROXY_HOPS:
+    - api.TRUSTED_PROXY_HOPS
+    - ingest.TRUSTED_PROXY_HOPS
+  TRUSTED_PROXY_IPS:
+    - api.TRUSTED_PROXY_IPS
+    - ingest.TRUSTED_PROXY_IPS
+  WEAVE_API_PUBLIC_BASE_URL:
+    - api.WEAVE_API_PUBLIC_BASE_URL
+    - chat.WEAVE_API_PUBLIC_BASE_URL

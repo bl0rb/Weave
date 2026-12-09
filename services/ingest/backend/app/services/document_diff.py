@@ -240,6 +240,72 @@ def diff_markdown(base_markdown: str | None, target_markdown: str | None) -> dic
     return {'stats': stats, 'summary': summary, 'sections': sections}
 
 
+def align_sections(markdowns: list[str | None]) -> dict:
+    """Section-by-section alignment of several results of one document (the
+    profile comparison, app/api/portal_benchmark.py). `None` stands for a
+    variant without a result (failed); its cells are never present and it
+    does not count when deciding whether a row differs.
+
+    Sections are keyed like diff_markdown (heading path, duplicates paired by
+    order). Rows keep each variant's own order: a section missing from the
+    earlier variants is placed after the last section it follows in its own
+    variant. A row `differs` when a variant with a result lacks the section
+    or the available cells' lines are not all equal.
+
+    Returns {variants: [{available, sections, lines, sections_only_here}],
+    sections: [{heading_path, differs, cells: [{present, lines}]}]}.
+    """
+    keyed = [_keyed(split_sections(markdown)) if markdown is not None else None for markdown in markdowns]
+    # A linked list (successor per key, `None` as the head) keeps inserting
+    # after an arbitrary row linear in the number of sections.
+    successor: dict[tuple | None, tuple | None] = {None: None}
+    for sections in keyed:
+        if sections is None:
+            continue
+        after: tuple | None = None
+        for key in sections:
+            if key not in successor:
+                successor[key] = successor[after]
+                successor[after] = key
+            after = key
+    order: list[tuple] = []
+    key = successor[None]
+    while key is not None:
+        order.append(key)
+        key = successor[key]
+    rows: list[dict] = []
+    for key in order:
+        cells = []
+        heading_path: list[str] = []
+        for sections in keyed:
+            section = sections.get(key) if sections is not None else None
+            if section is not None:
+                heading_path = section.heading_path
+            cells.append({'present': section is not None, 'lines': list(section.lines) if section is not None else []})
+        available = [cell for cell, sections in zip(cells, keyed) if sections is not None]
+        differs = any(not cell['present'] for cell in available) or any(
+            cell['lines'] != available[0]['lines'] for cell in available[1:]
+        )
+        rows.append({'heading_path': heading_path, 'differs': differs, 'cells': cells})
+    variants = []
+    for index, sections in enumerate(keyed):
+        if sections is None:
+            variants.append({'available': False, 'sections': 0, 'lines': 0, 'sections_only_here': 0})
+            continue
+        only_here = sum(
+            1 for row in rows
+            if row['cells'][index]['present']
+            and not any(cell['present'] for other, cell in enumerate(row['cells']) if other != index)
+        )
+        variants.append({
+            'available': True,
+            'sections': len(sections),
+            'lines': sum(len(section.lines) for section in sections.values()),
+            'sections_only_here': only_here,
+        })
+    return {'variants': variants, 'sections': rows}
+
+
 def changed_text(diff: dict) -> list[str]:
     """Heading paths and inserted/replaced target lines of a diff -- the
     text a change-feed keyword must occur in (plus the removed lines, so a

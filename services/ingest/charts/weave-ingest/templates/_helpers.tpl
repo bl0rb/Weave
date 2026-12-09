@@ -166,6 +166,8 @@ checks both against the app's routes.
   pathType: Prefix
 - path: /api/v1/folders
   pathType: Prefix
+- path: /api/v1/glossary
+  pathType: Prefix
 - path: /api/v1/health
   pathType: Exact
 - path: /api/v1/import

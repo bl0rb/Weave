@@ -44,4 +44,12 @@ export const common: Record<keyof typeof de, string> = {
   'starting': 'Starting …',
   'start': 'Start',
   'status': 'Status',
+  'fileDrop.dropFiles': 'Drag files here',
+  'fileDrop.dropFilesAndFolders': 'Drag files or folders here',
+  'fileDrop.dropFile': 'Drag a file here',
+  'fileDrop.chooseFile': 'Choose file',
+  'fileDrop.chooseFiles': 'Choose files',
+  'fileDrop.chooseFolder': 'Choose folder',
+  'fileDrop.rejected': '{count} file(s) in an unsupported format skipped.',
+  'fileDrop.remove': 'Remove {name}',
 };

@@ -13,6 +13,7 @@ import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { EmptyState, Notice, PortalPage, RequiredMark } from './shared';
 import { KnowledgeTabs } from './page-tabs';
+import { CatalogGlossary } from './glossary';
 
 const SCOPES: CrawlScope[] = ['page', 'prefix', 'host'];
 
@@ -48,7 +49,8 @@ export function SourceCatalog() {
     {error && <Notice error action={load}>{error}</Notice>}
     <p className="mb-5 text-sm text-[var(--muted)]">{t('portal.catalog.readRightsHint')} {!canManage && t('portal.catalog.manageHint')}</p>
     {entries === null && !error ? <Notice>{t('portal.catalog.loading')}</Notice> : entries?.length ? <>
-      <div className="mb-5 flex flex-wrap items-end gap-4">
+      {/* Search on its own row, the category chips below (their row carries the bottom margin). */}
+      <div className="grid gap-4">
         <label className="portal-search">{t('portal.catalog.searchLabel')}<input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder={t('portal.catalog.searchPlaceholder')} /></label>
         <div className="portal-filter-row" role="group" aria-label={t('portal.catalog.form.category')}>
           <button type="button" aria-pressed={category === ''} onClick={() => setCategory('')}>{t('portal.catalog.categoryAll')}</button>
@@ -73,6 +75,7 @@ export function SourceCatalog() {
       </div>
       {visible?.length === 0 && <EmptyState title={t('portal.catalog.noMatchTitle')}>{t('portal.catalog.noMatchBody')}</EmptyState>}
     </> : !error && <EmptyState title={t('portal.catalog.emptyTitle')}>{t('portal.catalog.emptyBody')}</EmptyState>}
+    <CatalogGlossary />
     {editing && <CatalogEntryEditor entry={editing === 'new' ? null : editing} onClose={() => setEditing(null)} onSaved={async () => { setEditing(null); setNotice(t('portal.catalog.savedNotice')); await load(); }} />}
     {deleting && <ConfirmDialog title={t('portal.catalog.deleteDialogTitle')} confirmLabel={t('portal.catalog.deleteConfirm')}
       body={<p><strong className="text-slate-950">{deleting.title}</strong> – {t('portal.catalog.deleteDialogBody')}</p>}

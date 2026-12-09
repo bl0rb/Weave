@@ -73,6 +73,7 @@ from app.models.models import (
     User,
 )
 from app.services import document_freshness
+from app.services.benchmark_runs import delete_runs_for_document
 from app.services.publications import (
     PublicationValidationError,
     _parse_frontmatter,
@@ -1016,6 +1017,8 @@ def _discard_version(db, job: Job, item: ReingestItem | None = None) -> bool:
         return False
     if item is not None:
         item.new_job_id = None
+    # An unreleased version can have profile comparisons; nothing cascades to them.
+    delete_runs_for_document(db, job.id)
     db.delete(job)
     return True
 

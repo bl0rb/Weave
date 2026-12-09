@@ -134,14 +134,16 @@ export function buildChatRequestBody(params: {
   conversationId: string | null;
   selectedCollections: string[];
   llmEndpoint?: string | null;
+  continueSearch?: boolean;
 }): ChatRequestBody {
-  const { botId, message, conversationId, selectedCollections, llmEndpoint } = params;
+  const { botId, message, conversationId, selectedCollections, llmEndpoint, continueSearch } = params;
   return {
     bot_id: botId,
     message,
     ...(conversationId ? { conversation_id: conversationId } : {}),
     ...(selectedCollections.length > 0 ? { collections: selectedCollections } : {}),
     ...(llmEndpoint ? { llm_endpoint: llmEndpoint } : {}),
+    ...(continueSearch ? { continue_search: true } : {}),
   };
 }
 

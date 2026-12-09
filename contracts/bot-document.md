@@ -34,6 +34,13 @@ JSON Schema ist daraus erzeugt. Konsument ist `services/ingest`
   und `guard.blocked_topic_reply` sperren Themen technisch: Treffer (Router-
   Klassifikation bei `ROUTER_MODE=llm`, Stichwörter immer) erhalten den festen
   Text ohne Retrieval und ohne Antwort-LLM.
+  `suggestions` (`bool | null`, Default `null` = Runtime-Schalter
+  `CHAT_SUGGESTIONS_DEFAULT`, Default an): nach einer belegten Antwort schlägt
+  der Bot Folgefragen vor und nennt offene Teilfragen zum Weitersuchen (ein
+  zusätzlicher LLM-Aufruf; nie für n8n-Bots). `retrieval.query_rewrite`
+  (`bool | null`, Default `null` = `RETRIEVAL_QUERY_REWRITE_DEFAULT`, Default
+  an) formuliert eine Folgefrage vor der Suche anhand des Verlaufs zu einer
+  eigenständigen Suchanfrage um; `false` schaltet das ab.
   `retrieval.top_k` und `retrieval.final_k` sind je optional (Default
   `null`): ein leerer Wert wird nicht an Weave-Retrieval geschickt, das dann
   den zentralen Wert nutzt (Ingest-Admin „Suche und Modelle > Trefferzahl“,

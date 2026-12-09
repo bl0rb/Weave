@@ -57,6 +57,8 @@ from starlette.concurrency import run_in_threadpool
 from app.core.body_limit import MAX_REQUEST_BODY_BYTES
 from app.core.config import settings
 from app.mcp_auth import MCPOAuthMiddleware, mcp_transport_security
+from app.mcp_client_cert import STATE_KEY as CLIENT_CERT_STATE_KEY
+from app.mcp_client_cert import MCPClientCertMiddleware
 from app.schemas.tools import SearchK, SearchQuery, check_final_k
 from app.services.scope import (
     Scope,
@@ -96,7 +98,15 @@ def _authorization_from_context(ctx: Context[Any, Any] | None) -> str | None:
     return headers.get('authorization')
 
 
+def _client_cert_fingerprint(request: Any) -> str | None:
+    """The fingerprint MCPClientCertMiddleware stored for this HTTP request
+    -- only ever from a trusted proxy's header, never from the caller."""
+    fingerprint = getattr(getattr(request, 'state', None), CLIENT_CERT_STATE_KEY, None)
+    return fingerprint if isinstance(fingerprint, str) else None
+
+
 def _resolve_scope(ctx: Context[Any, Any] | None) -> Scope:
+    request = None
     if ctx is not None:
         request_context = getattr(ctx, 'request_context', None)
         request = getattr(request_context, 'request', None)
@@ -104,7 +114,7 @@ def _resolve_scope(ctx: Context[Any, Any] | None) -> Scope:
         if isinstance(resolved, Scope):
             return resolved
     try:
-        return resolve_scope(_authorization_from_context(ctx))
+        return resolve_scope(_authorization_from_context(ctx), _client_cert_fingerprint(request))
     except (ScopeConfigurationError, ScopeError) as exc:
         # Re-raised as the SDK's ToolError: only a ToolError reaches the
         # client as CallToolResult(is_error=True) carrying its str(), logged
@@ -211,3 +221,6 @@ mcp_app = mcp_server.streamable_http_app(
     transport_security=mcp_transport_security(),
 )
 mcp_app.add_middleware(MCPOAuthMiddleware)
+# Added last = outermost: the forwarded client certificate is resolved (or
+# dropped) before the OAuth middleware or any tool call reads the request.
+mcp_app.add_middleware(MCPClientCertMiddleware)

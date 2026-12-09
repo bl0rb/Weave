@@ -15,14 +15,18 @@ everything that doesn't need real per-user authz (create-time
 slug/description persistence); this file is only for what does.
 """
 
+import hashlib
 from io import BytesIO
 import uuid
 from unittest.mock import patch
 
 import pytest
 import yaml
+from sqlalchemy import event
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.engine import Engine
 
-from app.models.models import Collection, ImportRun, ImportRunStatus, Job, JobStatus, ManagedBot, Team, UserRole, user_teams
+from app.models.models import BenchmarkRun, Collection, ImportRun, ImportRunStatus, Job, JobStatus, ManagedBot, Team, UserRole, user_teams
 from app.services.security import rate_limiter
 from conftest import TestingSessionLocal, create_test_user, login_as
 
@@ -858,3 +862,111 @@ def test_duplicate_space_name_check_folds_non_ascii_and_spares_legacy_duplicates
     )
     assert edited.status_code == 200, edited.text
     assert edited.json()['description'] == 'Neuer Zweck'
+
+
+def _space_job(owner_id: str, collection_id: str | None, size: int | None, **fields) -> Job:
+    with TestingSessionLocal() as db:
+        settings_info = {'collection_id': collection_id} if collection_id else {}
+        job = Job(original_filename='size.pdf', upload_path='/tmp/size.pdf', owner_id=owner_id,
+                  upload_size_bytes=size, processing_info={'settings': settings_info}, **fields)
+        db.add(job)
+        db.commit()
+        db.refresh(job)
+        db.expunge(job)
+        return job
+
+
+def _sizes(client) -> dict[str, tuple[int | None, int | None]]:
+    response = client.get('/api/v1/collections')
+    assert response.status_code == 200, response.text
+    return {item['collection_id']: (item['document_count'], item['total_upload_bytes']) for item in response.json()['items']}
+
+
+def test_collection_list_reports_size_of_current_versions_for_every_role():
+    """F7 acceptance: the overview shows "<size> · <N> Dokumente" per space.
+    A document is the current version of a lineage, whatever its state: an
+    edited version copies upload_size_bytes and counts once, a legacy job
+    without a size counts with 0 bytes, benchmark variants, other spaces and
+    jobs without a space never leak in. An empty space is 0/0. Readers
+    (explicit grant or public space) get the same aggregate as owners."""
+    team_id = _make_team('size-readers')
+    owner = _user('size-owner')
+    reader = _user('size-reader', team_id=team_id)
+    admin = _user('size-admin', role=UserRole.ADMIN)
+    owner_client = login_as(owner.username)
+    space = _create(owner_client, f'Groesse {uuid.uuid4().hex[:8]}', team_id=team_id, team_role='reader').json()['collection_id']
+    empty = _create(owner_client, f'Leer {uuid.uuid4().hex[:8]}', team_id=team_id, team_role='reader').json()['collection_id']
+    other = _create(owner_client, f'Andere {uuid.uuid4().hex[:8]}').json()['collection_id']
+    public = owner_client.post('/api/v1/collections', json={
+        'name': f'Oeffentlich {uuid.uuid4().hex[:8]}', 'description': 'Test purpose', 'visibility': 'public',
+    }).json()['collection_id']
+
+    first = _space_job(owner.id, space, 100 * 1024 * 1024, status=JobStatus.FINISHED)
+    _space_job(owner.id, space, 100 * 1024 * 1024, status=JobStatus.FINISHED,
+               previous_job_id=first.id, document_version=2)
+    _space_job(owner.id, space, 40 * 1024 * 1024, status=JobStatus.FAILED)
+    _space_job(owner.id, space, None, status=JobStatus.PENDING)
+    with TestingSessionLocal() as db:
+        run = BenchmarkRun(owner_id=owner.id, original_filename='bench.pdf',
+                           content_sha256=hashlib.sha256(uuid.uuid4().bytes).hexdigest())
+        db.add(run)
+        db.commit()
+        run_id = run.id
+    _space_job(owner.id, space, 999, benchmark_run_id=run_id)
+    _space_job(owner.id, other, 7)
+    _space_job(owner.id, None, 11)
+    _space_job(owner.id, public, 5)
+
+    expected = (3, 140 * 1024 * 1024)
+    owner_sizes = _sizes(owner_client)
+    assert owner_sizes[space] == expected
+    assert owner_sizes[empty] == (0, 0)
+    assert owner_sizes[other] == (1, 7)
+    assert owner_sizes[public] == (1, 5)
+
+    reader_sizes = _sizes(login_as(reader.username))
+    assert reader_sizes[space] == expected
+    assert reader_sizes[empty] == (0, 0)
+    assert reader_sizes[public] == (1, 5)
+    assert other not in reader_sizes
+
+    admin_sizes = _sizes(login_as(admin.username))
+    assert {key: admin_sizes[key] for key in (space, empty, other, public)} == {
+        space: expected, empty: (0, 0), other: (1, 7), public: (1, 5),
+    }
+
+    # The detail endpoint does not compute the size.
+    detail = owner_client.get(f'/api/v1/collections/{space}').json()
+    assert detail['document_count'] is None and detail['total_upload_bytes'] is None
+
+
+def test_collection_list_size_is_one_aggregate_query_ready_for_postgres():
+    """No N+1: one aggregate statement however many spaces are listed, and
+    the PostgreSQL rendering groups by the extracted text only, never by a
+    JSON column."""
+    from app.api.routes import _collection_size_statement
+
+    owner = _user('size-queries')
+    client = login_as(owner.username)
+    for index in range(3):
+        _create(client, f'Abfrage {index} {uuid.uuid4().hex[:8]}')
+
+    statements: list[str] = []
+
+    def _record(conn, cursor, statement, parameters, context, executemany):
+        if 'upload_size_bytes' in statement and 'GROUP BY' in statement.upper():
+            statements.append(statement)
+
+    # On the Engine class: the app's session may be bound to either import
+    # of the test engine (conftest / tests.conftest).
+    event.listen(Engine, 'before_cursor_execute', _record)
+    try:
+        assert len(_sizes(client)) >= 3
+    finally:
+        event.remove(Engine, 'before_cursor_execute', _record)
+    assert len(statements) == 1
+
+    compiled = str(_collection_size_statement(['a', 'b']).compile(dialect=postgresql.dialect())).lower()
+    group_by_sql = compiled.split('group by', 1)[1]
+    assert "->>" in group_by_sql or "#>>" in group_by_sql
+    assert 'processing_info' in group_by_sql and 'upload_size_bytes' not in group_by_sql

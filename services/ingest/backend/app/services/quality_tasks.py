@@ -40,8 +40,13 @@ matching signal opens a new task.
   (`cluster_key = contradiction:<min job id>:<max job id>`, job_id = the
   smaller id, related_job_id = the other); every distinct excerpt pair is
   one signal (`contradiction:<min>:<max>:<hash>`), the task's details keep
-  the latest 5 pairs. Reports naming an unknown space or a job outside it
-  are ignored.
+  the latest 5 pairs. A pair may carry `conflicts` (the differing values
+  Weave-Knowledge matched to one shared subject), oriented like the excerpts:
+  `value` belongs to job_id, `other_value` to related_job_id. Reports naming
+  an unknown space or a job outside it are ignored. An on-demand AI check of
+  the pairs (app/services/contradiction_check.py) is kept in
+  `details.ai_check` while the set of pairs it judged (`pairs_digest`) is
+  unchanged.
 `occurrence_count`, `last_seen_at` and `details` are always recomputed from
 the non-retracted linked rows (`refresh_task`), so updates and retractions
 stay correct; an `open` task left without live signals is dismissed
@@ -54,6 +59,7 @@ whitelist of fields (`_sanitize`) before anything is stored.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import unicodedata
@@ -299,7 +305,7 @@ def refresh_task(db: Session, task: ReviewTask) -> None:
     elif task.kind == ReviewTaskKind.ANSWER_FEEDBACK.value:
         task.details = _feedback_details(live)
     elif task.kind == ReviewTaskKind.CONTRADICTION.value:
-        task.details = _contradiction_details(live)
+        task.details = _contradiction_details(live, task.details)
     if not live and task.status == ReviewTaskStatus.OPEN.value:
         resolve_task(task, ReviewTaskStatus.DISMISSED.value, user_id=None, note=_RETRACTED_NOTE)
 
@@ -364,9 +370,18 @@ def _feedback_details(live: list[QualitySignal]) -> dict:
 
 _CONTRADICTION_PAIRS = 5
 _PAIR_FIELDS = ('excerpt', 'heading_path', 'facts')
+_CONFLICTS_MAX = 10
+_CONFLICT_TEXT_MAX = 100
 
 
-def _contradiction_details(live: list[QualitySignal]) -> dict:
+def contradiction_pairs_digest(pairs: list[dict]) -> str:
+    """Identity of a task's set of excerpt pairs (order-independent), so an
+    AI check stays attached only to the pairs it judged."""
+    keys = sorted(json.dumps([pair.get('excerpt') or '', pair.get('other_excerpt') or '']) for pair in pairs)
+    return hashlib.sha256('\n'.join(keys).encode()).hexdigest()[:32]
+
+
+def _contradiction_details(live: list[QualitySignal], previous: dict | None = None) -> dict:
     pairs: list[dict] = []
     similarities: list[float] = []
     for row in live:  # newest first
@@ -374,12 +389,19 @@ def _contradiction_details(live: list[QualitySignal]) -> dict:
         if isinstance(payload.get('similarity'), (int, float)):
             similarities.append(float(payload['similarity']))
         if len(pairs) < _CONTRADICTION_PAIRS:
-            pairs.append({
+            pair = {
                 **{key: payload.get(key) for key in ('job_id', 'other_job_id', 'similarity')},
                 **{key: payload.get(key) for field_ in _PAIR_FIELDS for key in (field_, f'other_{field_}')},
                 'created_at': _signal_time(row).isoformat(),
-            })
-    return {'pairs': pairs, 'max_similarity': max(similarities) if similarities else None}
+            }
+            if isinstance(payload.get('conflicts'), list):
+                pair['conflicts'] = payload['conflicts']
+            pairs.append(pair)
+    details = {'pairs': pairs, 'max_similarity': max(similarities) if similarities else None}
+    ai_check = (previous or {}).get('ai_check') if isinstance(previous, dict) else None
+    if pairs and isinstance(ai_check, dict) and ai_check.get('pairs_digest') == contradiction_pairs_digest(pairs):
+        details['ai_check'] = ai_check
+    return details
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +738,32 @@ def _similarity(value) -> float | None:
     return round(min(max(float(value), -1.0), 1.0), 4)
 
 
+def _conflicts(value, *, swap: bool) -> list[dict] | None:
+    """Sanitized `conflicts` of a report, oriented to the task (`value` =
+    job_id's side): swapped when the report's source is the higher job id.
+    None when the report carries none (older Weave-Knowledge); entries
+    without both values are dropped, texts trimmed, at most 10 kept."""
+    if not isinstance(value, list):
+        return None
+    result: list[dict] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        label = _text(item.get('label'), _CONFLICT_TEXT_MAX)
+        mine = _text(item.get('value'), _CONFLICT_TEXT_MAX)
+        theirs = _text(item.get('other_value'), _CONFLICT_TEXT_MAX)
+        if mine is None or theirs is None:
+            continue
+        if swap:
+            mine, theirs = theirs, mine
+        entry = {'label': label, 'value': mine, 'other_value': theirs}
+        if entry not in result:
+            result.append(entry)
+        if len(result) >= _CONFLICTS_MAX:
+            break
+    return result
+
+
 def ingest_contradiction(db: Session, report: dict) -> bool:
     """Store one possible-contradiction report (see module docstring);
     False when it is ignored (unknown space, unknown job, a job outside
@@ -743,6 +791,8 @@ def ingest_contradiction(db: Session, report: dict) -> bool:
     low, high = sorted((source.id, other.id))
     low_job, high_job = (source, other) if low == source.id else (other, source)
 
+    conflicts = _conflicts(report.get('conflicts'), swap=source.id != low)
+
     def side(job_id: str) -> dict:
         values = sides[job_id]
         return {
@@ -762,6 +812,8 @@ def ingest_contradiction(db: Session, report: dict) -> bool:
         **{f'other_{key}': value for key, value in second.items()},
         'created_at': now.isoformat(),
     }
+    if conflicts is not None:
+        payload['conflicts'] = conflicts
     digest = hashlib.sha256(f"{first['excerpt'] or ''}\x00{second['excerpt'] or ''}".encode()).hexdigest()[:16]
     signal_key = f'contradiction:{low}:{high}:{digest}'
     row = db.scalar(select(QualitySignal).where(QualitySignal.signal_key == signal_key))

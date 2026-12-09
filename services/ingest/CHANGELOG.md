@@ -11,9 +11,143 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.38] - 2026-12-08
+
+### Added
+- **Enable advanced options:** every user can switch it on in their own settings (profile menu →
+  Settings, formerly "API tokens"). It is stored on the account (`users.advanced_options_enabled`,
+  migration `0072_user_advanced_options`) and kept across sessions. When on, the upload/source form
+  and the reprocess form list every processing profile the server offers the user, the extra ones
+  under "Advanced" with their technical names; when off, the curated choices stay. It changes only
+  what is listed: the server accepts the same profiles and checks the same access rights either way.
+- `GET /api/v1/auth/me` returns `advanced_options_enabled`; `PATCH /api/v1/auth/me` accepts it next
+  to `locale`. Fields left out stay unchanged, an empty body is a 422, and the flag can be changed
+  from a browser session only (403 with a personal API token). The handoff locale sync still
+  changes `locale` only.
+- **Size of knowledge spaces in the overview:** every space card under Wissensbereiche shows the
+  sum of the uploaded file sizes and the number of documents, e.g. "240 MB · 38 Dokumente" (an
+  empty space shows "0 MB · 0 Dokumente"). Only the current version of a document counts. Readers
+  see the totals too, but still no documents. `GET /api/v1/collections` carries the new optional
+  fields `document_count` and `total_upload_bytes`.
+- **Glossary in the source catalog:** internal abbreviations of the installation (Wissensbereiche ›
+  Quellenkatalog › Glossar). Every portal user proposes entries and sees the status of their own
+  proposals; admins approve, reject, edit and delete them, and approved entries are searchable by
+  everyone. A knowledge space's owner selects individual approved entries under Wissensbereich ›
+  Glossar and may set a meaning of its own, which takes precedence in that space; everyone who sees
+  the space reads its glossary. Weave Runtime reads the effective entries of a chat turn's spaces
+  per turn from the new runtime-only `GET /api/v1/internal/glossary` and adds them to the bot's
+  prompt, grouped by space. A rejected or deleted entry leaves every space. Migration
+  `0073_source_catalog_glossary` adds `glossary_entries` and `collection_glossary_selections`.
+- **Follow-up questions and "Weitersuchen" in the chat:** below the latest sourced answer the chat
+  offers clickable follow-up questions tied to statements of that answer, and names each part of
+  the question the answer could not answer with a "Weitersuchen" button. A click searches exactly
+  that question again across all sources released for the bot (no space filter, no narrowing to a
+  few documents, no clarifying question in between). The suggestions are stored with the answer and
+  appear again after a reload. They cost one extra LLM call per sourced answer; administrators and
+  bot owners can switch them off per bot in the bot editor (`suggestions` in the bot document),
+  operators runtime-wide with `CHAT_SUGGESTIONS_DEFAULT=false`. n8n bots never get them.
+
+- **Compare three extraction profiles on one document ("Profile vergleichen"):** wherever a
+  document can be reprocessed (same people, unreleased drafts only), the document review offers a
+  comparison of three profiles. Standard, Gründlich and the next visible profile are preselected and
+  can be swapped within the user's visible profile list (all permitted profiles with "Enable
+  advanced options"). All three process the same stored upload as hidden jobs that never appear in
+  lists, counts or webhooks. The results are shown section by section in three columns: differing
+  sections are highlighted, a section missing from one result is marked as such, and a filter shows
+  only the differences. Picking one finished result replaces the document's complete extraction
+  (Markdown, quality rating, profile, artifacts) in place; the editor history and a skip/park
+  decision are reset, the other two results are deleted. The adopted Markdown carries the
+  document's own identity in its frontmatter, and the document's webhook receives `job.finished` and
+  `document.processed` as after a reprocess. A change of the document after the start
+  blocks the adoption (409). Starting a new comparison replaces an unadopted one, and deleting the
+  document deletes its comparisons. New endpoints `POST`/`GET /api/v1/portal/documents/{id}/benchmark`
+  and `POST /api/v1/portal/documents/{id}/benchmark/adopt`; `GET /api/v1/portal/documents/{id}`
+  carries `can_benchmark`. Migration `0074_benchmark_document_source` adds the source document and
+  the adoption to `benchmark_runs`.
+- **mTLS for external MCP connections:** each technical identity (Administration › Betrieb ›
+  Technische Identitäten) now chooses its authentication on Weave's MCP server: Bearer (the
+  default; every existing connection keeps working unchanged), mTLS (the selected client
+  certificate only) or Bearer + mTLS (certificate and token together). Client certificates are
+  managed centrally under the new tab Betrieb › Client-Zertifikate: public PEM only (private keys,
+  chains and already expired certificates are rejected), with fingerprint, expiry badge and the
+  connections using it; a certificate in use cannot be deleted. Migration
+  `0075_mcp_client_certificates` adds `client_certificates` and `technical_identities.auth_mode` /
+  `client_certificate_id`. New admin routes `/api/v1/auth/admin/client-certificates`; the
+  technical-identity routes accept the optional `auth_mode` and `client_certificate_id`, and the
+  internal introspection accepts an optional `client_cert_fingerprint` and returns `auth_mode`
+  (contracts/technical-identities.md). TLS ends at the edge proxy, which forwards the verified
+  certificate; Weave-Tools honours it only from `MCP_CLIENT_CERT_TRUSTED_PROXIES` (empty by
+  default) and optionally `MCP_CLIENT_CERT_PROXY_SECRET`, and the Helm chart renders the
+  ingress-nginx annotations and a tools-mcp NetworkPolicy via `ingress.toolsMcp.clientCertificates`
+  (docs/betrieb.md 9.2). The REST mirror stays bearer-only. Update Ingest before Tools.
+- **Prüfaufgaben: AI check of possible contradictions.** A reviewer can ask the central chat
+  provider whether the excerpt pairs of a `contradiction` task really state incompatible things
+  about the same subject (references, IDs, URLs or different subjects do not count). New
+  `POST /api/v1/portal/review-tasks/{id}/ai-check` (optional body `{"locale": "de"|"en"}`, 10 calls
+  per minute and user) stores the verdict in `details.ai_check` (`verdict`, `summary`, per-pair
+  `pairs`, `checked_at`, `pairs_digest`); it stays while the set of excerpt pairs is unchanged and
+  is dropped when new pairs arrive. 422 for other task kinds, 503 "AI check not configured" without
+  an enabled `default` chat provider, 502 when the provider fails, 409 when the pairs changed during
+  the call.
+- **Prüfaufgaben: the values that differ.** `POST /api/v1/quality/contradictions` accepts an
+  optional `conflicts` list per report (`label`, `value`, `other_value`; at most 10 kept, texts
+  trimmed to 100 characters). Each excerpt pair of a task carries them as `details.pairs[].conflicts`,
+  oriented like the excerpts (`value` belongs to the task's document); older pairs have no key.
+- **Prüfaufgaben: user reports first.** `GET /api/v1/portal/review-tasks` accepts
+  `origin=user|automatic` (user = `answer_feedback` + `knowledge_gap`, automatic = `contradiction`
+  + `review_due`), returns `kind_counts` for the current status and space filter, and sorts
+  user-raised tasks before automatic ones within a status.
+- **Feedback list behind the quality tiles:** new `GET /api/v1/portal/quality/feedback`
+  (`rating`, `collection_id`, `page`, `page_size`) lists the chat feedback of the last 90 days,
+  newest first, with question, answer excerpt, comment, space, cited documents and the Prüfaufgabe
+  it feeds. Same window, visibility and per-signal counting as `GET /api/v1/portal/quality/summary`,
+  so the totals match the tiles; no chat-user identity is returned.
+### Changed
+- **Free follow-up questions search with the conversation's context by default:** when a chat has
+  earlier turns, Runtime rewrites the new message into a standalone search query before searching
+  (`RETRIEVAL_QUERY_REWRITE_DEFAULT` is now `true`). A bot opts out by switching off "Folgefragen vor
+  der Suche aus dem Verlauf präzisieren" (`retrieval.query_rewrite: false`).
+- **Login page: organisation sign-in first.** When an OIDC connection (e.g. Entra ID) is enabled,
+  its sign-in button is the primary action at the top of `/login`; below it a single secondary
+  button "Lokal anmelden" / "Sign in locally" opens the username/password form on the same page.
+  With no enabled connection, or if the connection list cannot be loaded, the local form shows
+  straight away as before. The page now waits for the connection list before rendering, so the
+  layout no longer shifts after load. This also applies when the chat hands sign-in over to Ingest.
+- **Uploads: drop zone with folder support.** Every file upload (Quelle hinzufügen and, as a compact
+  single-file field, bot import, branding, backup and client certificates) is a drop zone with
+  picker buttons. Quelle hinzufügen also takes whole folders with all subfolders, chosen or dropped,
+  lists the selected files with their folder path and lets single files be removed. Files in a
+  format the field does not take are skipped with a notice; hidden files (`.DS_Store`, `._*`,
+  `.git`) are ignored.
+- **Processing profiles as selection cards** instead of dropdowns: Quelle hinzufügen (no longer
+  folded away), reprocess, both rerun dialogs, the import wizard and the admin default profile.
+  "Profile vergleichen" uses checkbox cards: three profiles are ticked, the rest locked until one is
+  unticked, so the same profile can no longer be chosen twice.
+- **Chat: hovering answer text lights up its knowledge space(s)** in the legend below the answer,
+  several when a passage draws on several spaces; hovering a space marks its passages. An answer
+  from a single space now names it ("Wissensbereich: …").
+- **Portal form type matches the chat:** fields 15px, labels 14px, help text 13px. Fields inherited
+  their label's 13px before.
+
+### Fixed
+- **Helm chart: shared settings can no longer drift apart per service.** Settings that `weave.yaml`
+  declares once for several services (e.g. `WEAVE_API_PUBLIC_BASE_URL` for api and chat,
+  `EMBEDDING_*` for ingest, knowledge and retrieval) reach the chart as separate
+  `config.<service>.<VAR>` keys. `values.generated.yaml` now lists them under `sharedConfig`, and
+  rendering fails when enabled services get different values, naming the keys but not the values.
+  With 0.7.37 a wrapper that set `WEAVE_API_PUBLIC_BASE_URL` for chat only made the chat send
+  `__Host-weave_api_session` while Weave-API looked for `weave_api_session`: every chat request
+  after login ended in 401. Such a configuration now stops at `helm template`; set the value for
+  both services.
+
 ## [0.7.37] - 2026-12-08
 
 ### Security
+- **GPU worker build on PaddlePaddle 3.4.0 (CUDA 12.9):** `--build-arg PADDLE_GPU=true` installs
+  `paddlepaddle-gpu==3.4.0` from Paddle's `cu129` index instead of 3.2.1 from `cu126`. 3.4.0 fixes
+  a pickle deserialization RCE (CWE-502) and a Zip Slip path traversal; the `cu126` index stops at
+  3.3.1. **GPU hosts need an NVIDIA driver for CUDA 12.9 (R575 or newer).** The published CPU image
+  stays on `paddlepaddle==3.2.1` from PyPI until 3.4.x is published there.
 - **Separate signing keys for delegation and n8n:** `WEAVE_DELEGATION_SECRET` signs delegation
   tokens only (Runtime, Tools REST, Tools MCP); the requests to n8n are signed with the new
   `WEAVE_N8N_WEBHOOK_SECRET`, which n8n and its task runners receive instead. Webhook calls carry

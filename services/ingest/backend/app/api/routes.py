@@ -21,6 +21,7 @@ from app.api.managed_bots import _runtime_bots
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import (
+    BenchmarkRun,
     BotGrant,
     BotRole,
     BotTombstone,
@@ -84,6 +85,8 @@ from app.schemas.jobs import (
     UploadResponse,
 )
 from app.schemas.import_ import JobArtifactListResponse, JobArtifactResponse
+from app.services.benchmark_runs import delete_runs_for_document
+from app.services.document_freshness import newer_version_exists
 from app.services.collection_access import (
     collection_role,
     user_team_roles,
@@ -272,7 +275,14 @@ def _owner_visible(db: Session, owner_id: str | None, user: User) -> bool:
 
 def _job_visible(db: Session, job: Job, user: User) -> bool:
     """Python counterpart of `_visible_job_filter`: a job in a knowledge
-    space needs member rights there, any other job the owner/team rule."""
+    space needs member rights there, any other job the owner/team rule.
+    A portal comparison variant carries no collection of its own, so it is
+    exactly as visible as its source document (space roles, chat_only)."""
+    if job.benchmark_run_id is not None:
+        run = db.get(BenchmarkRun, job.benchmark_run_id)
+        if run is not None and run.source_job_id is not None:
+            source = db.get(Job, run.source_job_id)
+            return source is not None and source.benchmark_run_id is None and _job_visible(db, source, user)
     collection_id = None
     info = job.processing_info if isinstance(job.processing_info, dict) else {}
     settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
@@ -1059,6 +1069,37 @@ def _collection_job_ids(db: Session, collection_id: str, user: User) -> list[str
     return ids
 
 
+def _collection_size_statement(collection_ids: list[str]):
+    """One aggregate over every listed space: (collection_id, document
+    count, sum of Job.upload_size_bytes). A document is the current version
+    of a lineage, whatever its state; superseded versions are left out
+    because edits and re-ingests copy upload_size_bytes, which would count
+    the same file again. Benchmark variants are no documents. The only GROUP
+    BY is on the extracted collection-id text (no JSON comparison on
+    PostgreSQL), like portal_management._build_admin_collections_query."""
+    collection_id_expr = Job.processing_info['settings']['collection_id'].as_string()
+    return (
+        select(
+            collection_id_expr.label('collection_id'),
+            func.count(Job.id),
+            func.coalesce(func.sum(Job.upload_size_bytes), 0),
+        )
+        .where(
+            collection_id_expr.in_(collection_ids),
+            Job.benchmark_run_id.is_(None),
+            ~newer_version_exists(),
+        )
+        .group_by(collection_id_expr)
+    )
+
+
+def _collection_size_stats(db: Session, collection_ids: list[str]) -> dict[str, tuple[int, int]]:
+    if not collection_ids:
+        return {}
+    rows = db.execute(_collection_size_statement(collection_ids)).all()
+    return {collection_id: (int(count), int(size)) for collection_id, count, size in rows}
+
+
 @router.post('/collections', response_model=CollectionResponse)
 def create_collection(
     request: Request, payload: CollectionCreateRequest, db: Session = Depends(get_db), user: User = Depends(get_current_user)
@@ -1138,7 +1179,10 @@ def create_collection(
 def list_collections(db: Session = Depends(get_db), user: User = Depends(get_current_user)) -> CollectionListResponse:
     """Every collection the caller may read (ADR 0008 grants, public
     spaces, admins everything). Does not populate `job_ids` per item -- use
-    GET /collections/{id} for a single collection's job membership."""
+    GET /collections/{id} for a single collection's job membership.
+    Each item carries the space's size (`document_count`,
+    `total_upload_bytes`, see `_collection_size_statement`) for readers
+    too: an aggregate that names no document."""
     collections = db.scalars(select(Collection).order_by(Collection.created_at.desc())).all()
     team_roles = user_team_roles(db, user)
     items = []
@@ -1146,6 +1190,9 @@ def list_collections(db: Session = Depends(get_db), user: User = Depends(get_cur
         response = _collection_to_response(db, collection, user, team_roles=team_roles)
         if response.role is not None:
             items.append(response)
+    stats = _collection_size_stats(db, [item.collection_id for item in items])
+    for item in items:
+        item.document_count, item.total_upload_bytes = stats.get(item.collection_id, (0, 0))
     return CollectionListResponse(items=items)
 
 
@@ -2521,6 +2568,12 @@ def _withdraw_and_delete_job(db: Session, job: Job) -> bool:
             db.delete(release)
         # `document_releases.job_id` is ON DELETE RESTRICT.
         db.flush()
+    # Profile comparisons of this document: no FK cascades from the
+    # document to them, so their variant jobs go explicitly. The row lock
+    # first: a comparison start holds it until its run is committed, so the
+    # lookup below sees that run instead of leaving it orphaned.
+    db.execute(select(Job.id).where(Job.id == job.id).with_for_update())
+    delete_runs_for_document(db, job.id)
     db.delete(job)
     return queued
 

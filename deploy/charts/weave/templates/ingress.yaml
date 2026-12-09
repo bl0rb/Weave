@@ -21,6 +21,14 @@ auch /.well-known/oauth-protected-resource und
 /.well-known/oauth-protected-resource/mcp, daher die Vorgabe path "/"
 (siehe docs/integrations/vscode-mcp-sso.md).
 
+mTLS fuer externe MCP-Anbindungen: ingress.toolsMcp.clientCertificates
+rendert die auth-tls-Annotationen von ingress-nginx (Client-Zertifikat
+anfordern, im Header ssl-client-cert weiterreichen). Halb konfiguriert --
+ohne tls, ohne caSecret oder ohne MCP_CLIENT_CERT_TRUSTED_PROXIES in
+config.tools -- bricht das Rendern ab: ohne die Annotationen koennte jeder
+Client den Header selbst setzen, ohne vertrauenswuerdige Proxies verwirft
+tools-mcp jedes Zertifikat.
+
 PFADE
 Ohne hosts[].paths gilt je Dienst eine Vorgabe. Fuer api sind das /v1 und
 /health: die Routen unter /internal (nur fuer Weave-Tools, per
@@ -98,7 +106,29 @@ metadata:
   name: {{ $svcName }}
   labels:
     {{- include "weave.labels" (dict "ctx" $ "component" $i.component) | nindent 4 }}
-  {{- $ann := include "weave.annotations" (dict "ctx" $ "extra" $ing.annotations) }}
+  {{- $extra := $ing.annotations | default dict }}
+  {{- $mtls := (get $ing "clientCertificates") | default dict }}
+  {{- if and (eq $i.key "toolsMcp") $mtls.enabled }}
+  {{- if not $ing.tls }}
+  {{- fail (printf "ingress.%s.clientCertificates.enabled=true braucht ingress.%s.tls: ohne TLS am Ingress gibt es kein Client-Zertifikat." $i.key $i.key) }}
+  {{- end }}
+  {{- if not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?/[a-z0-9]([-.a-z0-9]*[a-z0-9])?$" (toString $mtls.caSecret)) }}
+  {{- fail (printf "ingress.%s.clientCertificates.caSecret muss \"<namespace>/<secret>\" sein; ingress-nginx verlangt es auch fuer optional_no_ca." $i.key) }}
+  {{- end }}
+  {{- if not (has $mtls.verifyClient (list "optional" "optional_no_ca")) }}
+  {{- fail (printf "ingress.%s.clientCertificates.verifyClient muss optional oder optional_no_ca sein (\"on\" wuerde Bearer-Anbindungen ohne Zertifikat abweisen)." $i.key) }}
+  {{- end }}
+  {{- $toolsCfg := get (include "weave.mergedConfig" $ | fromYaml) "tools" | default dict }}
+  {{- if eq (toString (get $toolsCfg "MCP_CLIENT_CERT_TRUSTED_PROXIES" | default "[]") | replace " " "") "[]" }}
+  {{- fail (printf "ingress.%s.clientCertificates.enabled=true braucht config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES (Pod-CIDR des Ingress-Controllers), sonst verwirft tools-mcp jedes weitergereichte Zertifikat." $i.key) }}
+  {{- end }}
+  {{- $extra = merge (dict
+        "nginx.ingress.kubernetes.io/auth-tls-secret" $mtls.caSecret
+        "nginx.ingress.kubernetes.io/auth-tls-verify-client" $mtls.verifyClient
+        "nginx.ingress.kubernetes.io/auth-tls-verify-depth" (toString (int $mtls.verifyDepth))
+        "nginx.ingress.kubernetes.io/auth-tls-pass-certificate-to-upstream" "true") (deepCopy $extra) }}
+  {{- end }}
+  {{- $ann := include "weave.annotations" (dict "ctx" $ "extra" $extra) }}
   {{- with $ann }}
   annotations:
     {{- . | nindent 4 }}

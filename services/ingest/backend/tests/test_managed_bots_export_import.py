@@ -273,6 +273,36 @@ def test_chat_options_project_to_runtime_and_round_trip_through_the_bot_document
     assert updated.json()['show_sources'] is True and updated.json()['disclaimer'] is None
 
 
+def test_suggestions_switch_projects_to_runtime_and_round_trips_through_the_bot_document(monkeypatch):
+    admin_client, team_name, collection_slug = _setup('suggestions-admin')
+    plain = _payload(team_name, collection_slug)
+    assert admin_client.post('/api/v1/auth/admin/bots', json=plain).status_code == 201
+    payload = _llm_payload(team_name, collection_slug)
+    payload['config_extras'] = {**payload['config_extras'], 'suggestions': False}
+    created = admin_client.post('/api/v1/auth/admin/bots', json=payload)
+    assert created.status_code == 201, created.text
+    assert created.json()['config_extras']['suggestions'] is False
+
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-control-token')
+    projected = {item['id']: item for item in admin_client.get('/api/v1/internal/bots', headers=INTERNAL).json()['items']}
+    assert projected[payload['id']]['suggestions'] is False
+    # Unset = Runtime's default (on).
+    assert projected[plain['id']]['suggestions'] is None
+
+    exported = admin_client.get(f"/api/v1/auth/admin/bots/{payload['id']}/export").content
+    doc = yaml.safe_load(exported)
+    assert doc['suggestions'] is False and 'suggestions' not in doc['guard']
+    assert doc['guard']['clarify_max_options'] == 5
+    plain_doc = yaml.safe_load(admin_client.get(f"/api/v1/auth/admin/bots/{plain['id']}/export").content)
+    assert 'suggestions' not in plain_doc
+
+    applied = _import(admin_client, exported, dry_run=False, bot_id='kopie-ohne-folgefragen')
+    assert applied.status_code == 200, applied.text
+    assert applied.json()['bot']['config_extras'] == {
+        'clarify_max_options': 5, 'clarify_question': 'Welches Dokument meinst du?', 'suggestions': False,
+    }
+
+
 _INTAKE = {
     'question': 'Um welche Beschäftigungsart geht es?', 'options': ['Vollzeit', 'Teilzeit'],
     'allow_free_text': False, 'label': 'Beschäftigungsart',

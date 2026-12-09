@@ -760,6 +760,16 @@ Update mit `https://`-Adressen gehen damit bestehende Sitzungen verloren
 (einmal neu anmelden), und eine nur im Browser-Cookie gespeicherte
 Sprachwahl der Ingest-Oberfläche greift einmal nicht mehr.
 
+`WEAVE_API_PUBLIC_BASE_URL` muss bei Weave-API und beim Chat **gleich**
+sein: Der Chat reicht die Sitzung unter dem Namen weiter, den er aus seinem
+eigenen Wert ableitet (`__Host-weave_api_session` bei `https://`), Weave-API
+sucht sie unter dem aus ihrem Wert. Ist sie nur beim Chat gesetzt, endet
+jeder Aufruf nach der Anmeldung mit 401. Im Helm-Chart sind das die
+Schlüssel `config.api.WEAVE_API_PUBLIC_BASE_URL` und
+`config.chat.WEAVE_API_PUBLIC_BASE_URL`; das Chart bricht das Rendern ab,
+wenn sie (oder ein anderer geteilter Wert aus `weave.yaml`, Liste
+`sharedConfig` in `values.generated.yaml`) auseinanderlaufen.
+
 **Compose mit einem Host und reinem HTTP** (Ports `3000`, `8000`, `8004`,
 `8008`, `3001`) ist nur für die lokale Evaluierung gedacht.
 
@@ -1324,6 +1334,13 @@ Passwort oder einem beliebigen OIDC-Anbieter. Zurück kommt ein **Einmal-Code**,
 den Weave-API server-zu-server gegen das geteilte Secret einlöst. Der Code
 reist durch eine URL und ist deshalb absichtlich für sich genommen wertlos:
 einmalig, eine Minute gültig, ohne Secret nicht einlösbar.
+
+Die Anmeldeseite richtet sich nach den aktivierten OIDC-Verbindungen: Ist
+mindestens eine aktiv (etwa Entra ID), steht ihr Knopf als Hauptweg oben,
+darunter ein einzelner Knopf **Lokal anmelden**, der das Passwort-Formular auf
+derselben Seite aufklappt. Ohne aktive Verbindung — oder wenn die Liste nicht
+geladen werden kann — ist das Passwort-Formular sofort sichtbar. Lokale Konten
+bleiben damit immer erreichbar, auch wenn der IdP ausfällt.
 
 Zwei Dinge, die still schiefgehen:
 
@@ -2210,6 +2227,106 @@ Bearer-Token erhalten, solange die Webhook-URL gleich bleibt. Nach dem Import
 sind Freigaben und — bei einem neuen n8n-Bot — das Token im Bot-Editor zu
 ergänzen; bis dahin können den Bot nur Besitzer und Administratoren nutzen
 (sofern er nicht `permissions.public: true` mitbringt).
+
+### 9.2 mTLS für externe MCP-Anbindungen
+
+Externe Systeme nutzen den MCP-Server von Weave über eine **technische
+Identität** (Administration › Betrieb › Technische Identitäten). Pro Anbindung
+ist die Authentifizierung wählbar:
+
+| Modus | Was der Client vorlegt |
+|---|---|
+| Bearer (Vorgabe, alle bestehenden Anbindungen) | `Authorization: Bearer wti_…` — unverändert wie bisher |
+| mTLS | nur das ausgewählte Client-Zertifikat; das Token wird nicht akzeptiert |
+| Bearer + mTLS | beides: das ausgewählte Zertifikat und das Token |
+
+Die Zertifikate liegen zentral unter Administration › Betrieb ›
+Client-Zertifikate: nur das **öffentliche** Zertifikat (PEM), nie den privaten
+Schlüssel — die Oberfläche lehnt ihn ab. Abgelaufene Zertifikate lassen sich
+nicht hochladen; die Liste markiert ablaufende (30 Tage) und abgelaufene.
+Ein Zertifikat, das noch eine Anbindung auswählt, lässt sich nicht löschen.
+Widerrufen heißt: Anbindung auf ein neues Zertifikat umstellen oder
+widerrufen — CRL/OCSP prüft Weave nicht. Wie bei Bearer wirkt eine Änderung
+nach spätestens `TECHNICAL_IDENTITY_CACHE_SECONDS`.
+
+**Wo TLS endet.** Weave-Tools spricht selbst nur HTTP. Ein Rand-Proxy (Helm:
+ingress-nginx; Compose: der eigene Proxy des Betriebs) fordert beim
+TLS-Handshake ein Client-Zertifikat an — optional, damit Bearer-Anbindungen
+auf demselben Host weiter funktionieren — und reicht es an `weave-tools-mcp`
+weiter. Weave-Tools berechnet den SHA-256-Fingerabdruck selbst, Weave-Ingest
+vergleicht ihn mit dem Zertifikat der Anbindung. Den Header übernimmt
+Weave-Tools **nur** von den Adressen in `MCP_CLIENT_CERT_TRUSTED_PROXIES`
+(und, falls gesetzt, mit passendem `X-Weave-Proxy-Secret`); von allen anderen
+verwirft es ihn. Leer (Vorgabe) heißt: mTLS-Anbindungen scheitern,
+Bearer-Anbindungen laufen unverändert.
+
+| Variable | Dienst | Bedeutung |
+|---|---|---|
+| `MCP_CLIENT_CERT_HEADER` | Tools MCP | Header mit dem Zertifikat. Vorgabe `ssl-client-cert` (ingress-nginx, URL-kodiertes PEM); Traefik: `x-forwarded-tls-client-cert`. Base64-DER wird ebenso verstanden |
+| `MCP_CLIENT_CERT_TRUSTED_PROXIES` | Tools MCP | JSON-Liste von IPs/CIDRs des Proxys, wie `weave-tools-mcp` ihn sieht |
+| `MCP_CLIENT_CERT_PROXY_SECRET` | Tools MCP (nur Compose) | Optional, mindestens 32 Zeichen. Der Proxy sendet es als `X-Weave-Proxy-Secret` |
+
+**Der Proxy muss den Header immer überschreiben** — auch mit einem leeren
+Wert, wenn der Client kein Zertifikat vorlegt. Reicht er einen vom Client
+gesendeten Header durch, kann sich jeder als mTLS-Anbindung ausgeben.
+
+**Helm.** `ingress.toolsMcp.clientCertificates.enabled=true` mit
+`caSecret: <namespace>/<secret>` (ingress-nginx verlangt es auch bei
+`optional_no_ca`; es kann die hochgeladenen Zertifikate oder ihre CA
+enthalten). Das Chart setzt die vier `auth-tls-*`-Annotationen selbst
+(`verifyClient` `optional_no_ca` oder `optional`, nie `on`) und rendert eine
+NetworkPolicy, die `tools-mcp` nur noch für den Namespace des
+Ingress-Controllers (`controllerNamespace`), `ingest-backend` und
+`additionalFrom` öffnet. In `config.tools` gehört
+`MCP_CLIENT_CERT_TRUSTED_PROXIES` mit der Pod-CIDR des Ingress-Controllers.
+Ohne `tls`, `caSecret` oder diese Variable bricht das Rendern ab, ebenso
+umgekehrt, wenn die Variable gesetzt ist, `clientCertificates` aber nicht.
+
+Unter Helm gibt es kein `MCP_CLIENT_CERT_PROXY_SECRET`: allein die
+NetworkPolicy hält andere Pods aus derselben Pod-CIDR davon ab, den Header
+selbst zu setzen. Sie und ein CNI, das sie durchsetzt, sind daher eine
+Sicherheitsvoraussetzung. Mit `networkPolicy.enabled=false` bricht das
+Rendern ab, es sei denn, `clientCertificates.externalNetworkPolicy=true`
+bestätigt eine gleichwertige eigene Policy.
+
+Die `auth-tls-*`-Annotationen wirken nur am Ingress dieses Charts und nur
+unter ingress-nginx. Das Rendern bricht daher auch ab, wenn
+`clientCertificates` an ist, aber `ingress.toolsMcp.enabled=false` (es sei
+denn, `clientCertificates.externalIngress=true` bestätigt einen eigenen
+Ingress, der das Zertifikat prüft und den Header immer selbst setzt), oder
+wenn `ingress.toolsMcp.className` gesetzt ist und kein ingress-nginx nennt (es
+sei denn, `clientCertificates.nonNginxController=true`). Eine leere
+`className` setzt voraus, dass die Default-IngressClass ingress-nginx ist.
+
+Beim Einschalten beachten: interne Aufrufer, die `tools-mcp` bisher direkt
+über den Service erreicht haben (etwa n8n mit Bearer-Token), sind danach auf
+Netzwerkebene ausgesperrt, bis sie unter `additionalFrom` stehen.
+
+**Compose.** Einen TLS-Proxy vor `weave-tools-mcp` stellen, den veröffentlichten
+Port nur für ihn binden (`127.0.0.1:8008:8000` oder gar nicht veröffentlichen),
+`MCP_CLIENT_CERT_TRUSTED_PROXIES` auf seine Adresse setzen und
+`MCP_CLIENT_CERT_PROXY_SECRET` verwenden — über das Bridge-Gateway sehen alle
+lokalen Clients dieselbe Adresse. Beispiel nginx:
+
+```nginx
+ssl_verify_client optional_no_ca;
+location / {
+    proxy_pass http://127.0.0.1:8008;
+    proxy_set_header ssl-client-cert $ssl_client_escaped_cert;
+    proxy_set_header X-Weave-Proxy-Secret "<MCP_CLIENT_CERT_PROXY_SECRET>";
+}
+```
+
+`weave-tools-mcp` läuft mit `uvicorn --no-proxy-headers`, damit
+`FORWARDED_ALLOW_IPS` den geprüften TCP-Peer nicht umschreiben kann. Die
+REST-Spiegelung (`weave-tools-backend`) liest nie ein Zertifikat: mTLS- und
+Bearer-+-mTLS-Anbindungen funktionieren nur über MCP. ADR-0002 lehnt mTLS nur
+zwischen den Diensten ab; dieses mTLS endet am Rand und betrifft nur externe
+Clients.
+
+Reihenfolge beim Update: erst Ingest (Migration 0075), dann Tools. Ein altes
+Tools mit neuem Ingest lässt Bearer-Anbindungen laufen und mTLS-Anbindungen
+scheitern; umgekehrt scheitern nur reine Zertifikat-Aufrufe.
 
 ---
 

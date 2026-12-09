@@ -175,3 +175,60 @@ def test_bot_roster_lists_selectable_endpoints_own_first(monkeypatch):
     bots = {bot['id']: bot for bot in client.get('/internal/bots', headers=AUTH_HEADERS).json()}
     assert [item['id'] for item in bots['general-assistant']['llm_endpoints']] == ['default', 'tools-llm']
     assert bots['legal-support']['llm_endpoints'] == []
+
+
+def test_glossary_is_none_standalone_and_skips_the_request_without_spaces(monkeypatch):
+    from app.services.chat_config_client import fetch_glossary
+
+    monkeypatch.setattr(settings, 'chat_config_base_url', '')
+    monkeypatch.setattr(settings, 'chat_config_service_token', '')
+    assert fetch_glossary(['vertrieb']) is None
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest:8000')
+    with pytest.raises(ChatConfigUnavailable):
+        fetch_glossary(['vertrieb'])
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'shared-token')
+    with patch('app.services.chat_config_client.httpx.get') as get:
+        assert fetch_glossary([]) == []
+    get.assert_not_called()
+
+
+def test_glossary_sends_the_spaces_with_service_auth(monkeypatch):
+    from app.services.chat_config_client import fetch_glossary
+
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest:8000/')
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'shared-token')
+    response = Mock(status_code=200)
+    items = [{'collection': 'vertrieb', 'collection_name': 'Vertrieb', 'term': 'KV', 'meaning': 'Kostenvoranschlag', 'overridden': False}]
+    response.json.return_value = {'items': items}
+    with patch('app.services.chat_config_client.httpx.get', return_value=response) as get:
+        assert fetch_glossary(['vertrieb', 'personal']) == items
+    assert get.call_args.args[0] == 'http://ingest:8000/api/v1/internal/glossary'
+    assert get.call_args.kwargs['headers'] == {'Authorization': 'Bearer shared-token'}
+    assert get.call_args.kwargs['params'] == {'collections': ['vertrieb', 'personal']}
+    assert get.call_args.kwargs['timeout'] == settings.chat_config_timeout_seconds
+
+
+@pytest.mark.parametrize('body', [{}, {'items': {}}, {'items': ['x']}, {'items': [{'collection': 'a', 'term': 'KV'}]}, {'items': [{'collection': 'a', 'term': '', 'meaning': 'm'}]}])
+def test_glossary_rejects_invalid_shapes(monkeypatch, body):
+    from app.services.chat_config_client import fetch_glossary
+
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest:8000')
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'shared-token')
+    response = Mock(status_code=200)
+    response.json.return_value = body
+    with patch('app.services.chat_config_client.httpx.get', return_value=response):
+        with pytest.raises(ChatConfigUnavailable):
+            fetch_glossary(['a'])
+
+
+def test_glossary_transport_and_status_errors_are_unavailable(monkeypatch):
+    from app.services.chat_config_client import fetch_glossary
+
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest:8000')
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'shared-token')
+    with patch('app.services.chat_config_client.httpx.get', side_effect=httpx.ConnectError('down')):
+        with pytest.raises(ChatConfigUnavailable):
+            fetch_glossary(['a'])
+    with patch('app.services.chat_config_client.httpx.get', return_value=Mock(status_code=500)):
+        with pytest.raises(ChatConfigUnavailable):
+            fetch_glossary(['a'])

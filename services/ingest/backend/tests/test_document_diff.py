@@ -4,7 +4,7 @@
 import time
 
 from app.models.models import Job
-from app.services.document_diff import changed_text, diff_markdown, split_sections, strip_frontmatter
+from app.services.document_diff import align_sections, changed_text, diff_markdown, split_sections, strip_frontmatter
 from tests.conftest import login_as
 from tests.test_document_freshness import _db, _setup, _space, make_doc, markdown, release  # noqa: F401
 
@@ -137,6 +137,48 @@ def test_large_repetitive_sections_are_diffed_in_linear_time():
     assert time.perf_counter() - start < 1
     assert diff['stats']['added_lines'] == 1 and diff['stats']['removed_lines'] == 0
     assert [hunk['op'] for hunk in diff['sections'][0]['hunks']] == ['equal', 'insert']
+
+
+def test_align_sections_identical_results_do_not_differ():
+    aligned = align_sections([BASE, BASE.replace('job_id: a', 'job_id: x'), BASE])
+    rows = aligned['sections']
+    assert [row['heading_path'] for row in rows] == [
+        [], ['Reisekosten'], ['Reisekosten', 'Tagegeld'], ['Reisekosten', 'Übernachtung'], ['Alt'],
+    ]
+    assert not any(row['differs'] for row in rows)  # frontmatter is ignored
+    assert all(cell['present'] for row in rows for cell in row['cells'])
+    assert rows[2]['cells'][1]['lines'] == ['Inland: 24 Euro.', 'Ausland: nach Tabelle.', 'Antrag binnen 30 Tagen.']
+    assert [variant['sections_only_here'] for variant in aligned['variants']] == [0, 0, 0]
+
+
+def test_align_sections_missing_and_differing_sections():
+    first = '# A\n\neins\n\n# C\n\ndrei\n'
+    second = '# A\n\neins\n\n# B\n\nzwei\n\n# C\n\ndrei\n'
+    third = '# A\n\nEINS\n\n# C\n\ndrei\n'
+    aligned = align_sections([first, second, third])
+    rows = {tuple(row['heading_path']): row for row in aligned['sections']}
+    # B only exists in the second result and keeps its place between A and C.
+    assert [row['heading_path'] for row in aligned['sections']] == [['A'], ['B'], ['C']]
+    assert [cell['present'] for cell in rows[('B',)]['cells']] == [False, True, False]
+    assert rows[('B',)]['differs'] is True and rows[('B',)]['cells'][0]['lines'] == []
+    assert rows[('A',)]['differs'] is True  # 'eins' vs 'EINS'
+    assert rows[('C',)]['differs'] is False
+    assert [variant['sections_only_here'] for variant in aligned['variants']] == [0, 1, 0]
+    assert aligned['variants'][1] == {'available': True, 'sections': 3, 'lines': 3, 'sections_only_here': 1}
+
+
+def test_align_sections_failed_variant_and_duplicate_headings():
+    first = 'Vorwort.\n\n# FAQ\n\neins\n\n# FAQ\n\nzwei\n'
+    aligned = align_sections([first, None, first])
+    assert [row['heading_path'] for row in aligned['sections']] == [[], ['FAQ'], ['FAQ']]
+    # A result that does not exist neither counts as missing sections nor as a difference.
+    assert not any(row['differs'] for row in aligned['sections'])
+    assert all(row['cells'][1] == {'present': False, 'lines': []} for row in aligned['sections'])
+    assert aligned['variants'][1] == {'available': False, 'sections': 0, 'lines': 0, 'sections_only_here': 0}
+    assert [row['cells'][0]['lines'] for row in aligned['sections']] == [['Vorwort.'], ['eins'], ['zwei']]
+    assert align_sections([None, None, None]) == {
+        'variants': [{'available': False, 'sections': 0, 'lines': 0, 'sections_only_here': 0}] * 3, 'sections': [],
+    }
 
     many = ''.join(f'# S{i}\n\n' + 'x\n' * 1000 for i in range(600))
     changed = ''.join(f'# S{i}\n\n' + 'x\n' * 999 + 'y\n' for i in range(600))

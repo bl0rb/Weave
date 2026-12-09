@@ -131,6 +131,12 @@ class CollectionResponse(BaseModel):
     review_interval_days: int | None = None
     memory_cards_enabled: bool = False
     chat_only: bool = False
+    # Size of the space, filled only by GET /collections (the overview) for
+    # every caller who sees the space, readers included (an aggregate, no
+    # document details): current versions of all states, benchmark variants
+    # excluded, and the sum of their upload sizes. None elsewhere.
+    document_count: int | None = None
+    total_upload_bytes: int | None = None
 
 
 class CollectionListResponse(BaseModel):

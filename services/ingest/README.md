@@ -296,7 +296,7 @@ Common endpoints:
 - `GET /api/v1/jobs/{id}/export.json` — structured JSON export (metadata + markdown)
 - `PUT /api/v1/jobs/{id}/save` — edit markdown (creates an edit version)
 - `GET /api/v1/vl-connections` — enabled VL connections (id, name, model)
-- `PATCH /api/v1/auth/me` — set or clear the caller's own UI language preference (`{"locale": "de" | "en" | null}`, 422 for any other value); `GET /api/v1/auth/me` and the admin user endpoints return the same `locale` field
+- `PATCH /api/v1/auth/me` — change the caller's own preferences; fields left out stay unchanged, an empty body is a 422. `locale` sets or clears the UI language (`"de" | "en" | null`, 422 for any other value); `advanced_options_enabled` (`true | false`, browser session only) makes the portal's profile selectors list every processing profile the server offers instead of the curated ones, without changing any access right. `GET /api/v1/auth/me` and the admin user endpoints return both fields
 - `POST /api/v1/auth/tokens` / `GET` / `DELETE /api/v1/auth/tokens/{id}` — API token management (session only)
 - `GET` / `POST /api/v1/auth/admin/bots`, `PUT` / `DELETE /api/v1/auth/admin/bots/{id}` — centrally manage n8n-backed bots (admin; secret values are write-only), including who may use them: `public` or `grants` to persons and teams with the role `owner` or `user` (ADR 0008). The list sets `runtime_rejected` on an enabled bot missing from Weave Runtime's validated roster (usually a webhook URL outside `N8N_ALLOWED_BASE_URLS`); the Bots tab shows it as "Not in Chat"
 - `GET /api/v1/auth/admin/bots/{id}/export?format=yaml|json`, `POST /api/v1/auth/admin/bots/import` — export a bot (managed or Runtime YAML) as a portable bot document and import one (multipart `file`, `dry_run`, `on_conflict=fail|overwrite`, optional `bot_id`; see `contracts/bot-document.md`). The secret becomes the `${WEAVE_SECRET}` placeholder and grants never travel; the import answers with a report of warnings and errors
@@ -311,6 +311,7 @@ Common endpoints:
 - `POST /api/v1/portal/documents/bulk` — release, skip, park, unskip or delete several review-portal documents in one call
 - `POST /api/v1/portal/documents/{job_id}/reindex`, `POST /api/v1/portal/collections/{collection_id}/reindex` — re-deliver an already-released document, or every release in a knowledge space, for re-indexing without reprocessing
 - `GET` / `POST /api/v1/auth/admin/technical-identities`, `PUT` / `POST .../rotate` / `POST .../revoke`, `GET .../audit` — manage technical identities for MCP/REST integrations (admin; the raw `wti_...` token is shown once, on create or rotate)
+- `GET` / `POST /api/v1/auth/admin/client-certificates`, `PUT` / `DELETE .../{id}` — central store of public client certificates for mTLS on the MCP server; a technical identity selects one with `auth_mode` `mtls` or `bearer_mtls` (admin browser session; 409 on delete while selected)
 - `python -m app.cli backup export|import` — passphrase-encrypted disaster-recovery export/import of users, knowledge spaces, connections and stored documents (see `docs/betrieb.md` section 12; also reachable from **Backup & Restore** in the admin console)
 - `GET /api/v1/stats`, `GET /api/v1/health`, `GET /api/v1/paddle/status`, `GET /api/v1/paddle/capabilities`
 
@@ -323,7 +324,7 @@ Rights on a knowledge space come only from its **grants** ([ADR 0008](../../docs
 Every document processed through a collection carries that collection's slug in its frontmatter (`collection: <slug>`, plus `collection_name` for display) — this is what lets a downstream RAG pipeline resolve "which collection is this chunk from" back to an access policy, without ever needing to look inside the document itself.
 
 - `POST /api/v1/collections` — create (`name`, optional `slug`, required `description`, `visibility`, `responsible_team_id`, `grants`, plus the existing `email`/`department`/`folder`/`subfolder`/`password`)
-- `GET /api/v1/collections` — list collections the caller may read (grants, public spaces; admins see all)
+- `GET /api/v1/collections` — list collections the caller may read (grants, public spaces; admins see all). Each item carries the space's size for every role, readers included: `document_count` (current versions of all states; superseded versions and benchmark variants do not count) and `total_upload_bytes` (sum of their upload sizes). Both are `null` on every other collection response
 - `PATCH /api/v1/collections/{id}` — rename or change the description/`visibility`/`responsible_team_id`/`grants` (owner or admin; the stable slug never changes). Also queues the internal [`collection.updated`](../../contracts/events/collection.updated.md) freshness notification for Weave-Knowledge.
 - `DELETE /api/v1/collections/{id}` — delete an empty knowledge area (owner or admin); with `with_content=true&confirm_name=<exact name>` also every document in it, released ones withdrawn from Knowledge first. Password-protected documents, active imports and assignments to a bot or an active technical identity always block deletion (ADR 0008)
 - `GET /api/v1/collections/{id}` — detail, including the ids of jobs uploaded into it, the caller's `role`, `visibility` and `grants` (`[{user_id, team_id, role, name, team, is_active}]` — never email or any other personal field)
@@ -424,7 +425,7 @@ docker compose -f docker-compose.dev.yml -f docker-compose.gpu.yml build --build
 docker compose -f docker-compose.dev.yml -f docker-compose.gpu.yml up -d --build
 ```
 
-The defaults target a desktop setup (`http://localhost:3000` / `http://localhost:8000`), so no further URL configuration is needed. Prerequisite: a current NVIDIA driver on the Windows host — Docker Desktop's WSL2 integration handles the CUDA passthrough itself.
+The defaults target a desktop setup (`http://localhost:3000` / `http://localhost:8000`), so no further URL configuration is needed. Prerequisite: an NVIDIA driver for CUDA 12.9 (R575 or newer) on the Windows host — the GPU build installs `paddlepaddle-gpu` 3.4.0 from Paddle's `cu129` index; Docker Desktop's WSL2 integration handles the CUDA passthrough itself.
 
 Behavior summary:
 

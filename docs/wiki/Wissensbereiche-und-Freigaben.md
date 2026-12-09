@@ -60,6 +60,13 @@ API-Quellen sind in
 beschrieben, die Anbindung von Serviceware Knowledge Schritt für Schritt in
 [docs/integrations/serviceware-knowledge.md](https://github.com/bl0rb/Weave/blob/main/docs/integrations/serviceware-knowledge.md).
 
+Interne Abkürzungen stehen im **Glossar** des Quellenkatalogs: Jede und jeder
+schlägt Einträge vor, die Administration gibt sie frei. Im Abschnitt **Glossar**
+eines Wissensbereichs wählt die Eigentümerin oder der Eigentümer einzelne
+freigegebene Einträge aus und kann für den Bereich eine eigene Bedeutung
+festlegen. Der Bot berücksichtigt bei Fragen zu diesem Bereich genau diese
+Auswahl, die eigene Bedeutung hat Vorrang.
+
 Ein Wissensbereich wird angelegt, *bevor* die Quelle hinzugefügt wird. Für
 Dokumente, die ohne Wissensbereich verarbeitet wurden, sieht diese Ausbaustufe
 keine nachträgliche Zuordnung vor: die Quelle wird im gewünschten Bereich erneut

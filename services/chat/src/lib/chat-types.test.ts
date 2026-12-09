@@ -23,6 +23,15 @@ describe('buildChatRequestBody', () => {
     expect(buildChatRequestBody({ ...base, llmEndpoint: null })).not.toHaveProperty('llm_endpoint');
   });
 
+  it('sends continue_search only for a "Weitersuchen" turn', () => {
+    const base = { botId: 'legal-support', message: 'Wer unterschreibt?', conversationId: 'c-1', selectedCollections: [] };
+
+    expect(buildChatRequestBody({ ...base, continueSearch: true })).toEqual({
+      bot_id: 'legal-support', message: 'Wer unterschreibt?', conversation_id: 'c-1', continue_search: true,
+    });
+    expect(buildChatRequestBody(base)).not.toHaveProperty('continue_search');
+  });
+
   it('sends the selected collections as the request filter when the sidebar selection is non-empty', () => {
     const body = buildChatRequestBody({
       botId: 'legal-support',

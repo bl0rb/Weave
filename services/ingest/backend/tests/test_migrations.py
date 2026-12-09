@@ -1991,3 +1991,184 @@ def test_0065_api_sources_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'api_config' in {column['name'] for column in inspect(engine).get_columns('import_sources')}
     engine.dispose()
+
+
+def test_0072_user_advanced_options_round_trips():
+    import importlib.util
+
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    path = Path(__file__).resolve().parents[1] / 'alembic/versions/0072_user_advanced_options.py'
+    spec = importlib.util.spec_from_file_location('user_advanced_options_migration', path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    engine = create_engine('sqlite://')
+    with engine.begin() as connection:
+        connection.execute(text('CREATE TABLE users (id TEXT PRIMARY KEY, email TEXT)'))
+        connection.execute(text("INSERT INTO users VALUES ('u1', 'u1@example.org')"))
+        with Operations.context(MigrationContext.configure(connection)):
+            migration.upgrade()
+            # Existing accounts keep the regular profile selection.
+            assert connection.execute(text('SELECT advanced_options_enabled FROM users')).scalar() == 0
+            column = {c['name']: c for c in inspect(connection).get_columns('users')}['advanced_options_enabled']
+            assert column['nullable'] is False
+            # A row written without the column (e.g. restored from an older
+            # backup archive) still gets the default.
+            connection.execute(text("INSERT INTO users (id, email) VALUES ('u2', 'u2@example.org')"))
+            assert connection.execute(text("SELECT advanced_options_enabled FROM users WHERE id = 'u2'")).scalar() == 0
+            migration.downgrade()
+            assert 'advanced_options_enabled' not in {c['name'] for c in inspect(connection).get_columns('users')}
+
+
+def _foreign_keys(inspector, table: str) -> set[tuple[str, str, str | None]]:
+    return {
+        (fk['constrained_columns'][0], fk['referred_table'], fk['options'].get('ondelete'))
+        for fk in inspector.get_foreign_keys(table)
+    }
+
+
+def test_0073_source_catalog_glossary_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "glossary.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, 'head')
+    inspector = inspect(engine)
+    entry_columns = {column['name']: column for column in inspector.get_columns('glossary_entries')}
+    assert entry_columns['term']['nullable'] is False and entry_columns['meaning']['nullable'] is False
+    assert entry_columns['reviewed_at']['nullable'] is True
+    assert _foreign_keys(inspector, 'glossary_entries') == {
+        ('proposed_by_id', 'users', 'SET NULL'),
+        ('reviewed_by_id', 'users', 'SET NULL'),
+    }
+    assert _foreign_keys(inspector, 'collection_glossary_selections') == {
+        ('collection_id', 'collections', 'CASCADE'),
+        ('entry_id', 'glossary_entries', 'CASCADE'),
+        ('updated_by_id', 'users', 'SET NULL'),
+    }
+    assert {'ix_glossary_entries_status', 'ix_glossary_entries_proposed_by_id'} <= {
+        index['name'] for index in inspector.get_indexes('glossary_entries')
+    }
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO collections (id, slug, name, email, department, folder, subfolder, visibility, created_at, updated_at) VALUES ('c1', 'space', 'Space', '', '', '', '', 'restricted', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"))
+        conn.execute(text("INSERT INTO glossary_entries (id, term, meaning) VALUES ('g1', 'KV', 'Kostenvoranschlag')"))
+        entry = conn.execute(text('SELECT status, note, created_at, updated_at FROM glossary_entries')).one()
+        assert (entry.status, entry.note) == ('proposed', '')
+        assert entry.created_at is not None and entry.updated_at is not None
+        conn.execute(text("INSERT INTO collection_glossary_selections (id, collection_id, entry_id) VALUES ('s1', 'c1', 'g1')"))
+        with pytest.raises(IntegrityError):
+            conn.execute(text("INSERT INTO collection_glossary_selections (id, collection_id, entry_id) VALUES ('s2', 'c1', 'g1')"))
+    with engine.begin() as conn, pytest.raises(IntegrityError):
+        conn.execute(text("INSERT INTO glossary_entries (id, term, meaning, status) VALUES ('g2', 'KV', 'x', 'draft')"))
+    command.downgrade(cfg, '0072_user_advanced_options')
+    tables = inspect(engine).get_table_names()
+    assert 'glossary_entries' not in tables and 'collection_glossary_selections' not in tables
+    command.upgrade(cfg, 'head')
+    assert {'glossary_entries', 'collection_glossary_selections'} <= set(inspect(engine).get_table_names())
+    engine.dispose()
+
+
+def test_0074_benchmark_document_source_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "benchmark_source.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0073_source_catalog_glossary')
+    with engine.begin() as conn:
+        conn.execute(text("INSERT INTO benchmark_runs (id, original_filename, content_sha256) VALUES ('r1', 'a.pdf', 'abc')"))
+    command.upgrade(cfg, '0074_benchmark_document_source')
+    inspector = inspect(engine)
+    columns = {column['name']: column for column in inspector.get_columns('benchmark_runs')}
+    assert {'source_job_id', 'source_markdown_sha256', 'adopted_job_id', 'adopted_at', 'adopted_by_id'} <= set(columns)
+    assert all(columns[name]['nullable'] for name in ('source_job_id', 'adopted_job_id', 'adopted_at', 'adopted_by_id'))
+    # No FK from the run to its document: jobs.benchmark_run_id already
+    # references benchmark_runs, a reverse FK would be a cycle.
+    assert _foreign_keys(inspector, 'benchmark_runs') == {
+        ('owner_id', 'users', 'SET NULL'),
+        ('adopted_by_id', 'users', 'SET NULL'),
+    }
+    assert 'ix_benchmark_runs_source_job_id' in {index['name'] for index in inspector.get_indexes('benchmark_runs')}
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT source_job_id FROM benchmark_runs WHERE id = 'r1'")).scalar_one() is None
+    command.downgrade(cfg, '0073_source_catalog_glossary')
+    columns = {column['name'] for column in inspect(engine).get_columns('benchmark_runs')}
+    assert 'source_job_id' not in columns and 'adopted_by_id' not in columns
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT original_filename FROM benchmark_runs WHERE id = 'r1'")).scalar_one() == 'a.pdf'
+    command.upgrade(cfg, 'head')
+    assert 'source_job_id' in {column['name'] for column in inspect(engine).get_columns('benchmark_runs')}
+    engine.dispose()
+
+
+def test_0075_mcp_client_certificates_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "client_certificates.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0074_benchmark_document_source')
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO technical_identities (id, name, token_hash, token_prefix) VALUES ('t1', 'Agent', 'hash-1', 'wti_abcde')"
+        ))
+    command.upgrade(cfg, '0075_mcp_client_certificates')
+    inspector = inspect(engine)
+    columns = {column['name']: column for column in inspector.get_columns('technical_identities')}
+    assert columns['auth_mode']['nullable'] is False
+    assert columns['client_certificate_id']['nullable'] is True
+    assert ('client_certificate_id', 'client_certificates', 'RESTRICT') in _foreign_keys(inspector, 'technical_identities')
+    indexes = {index['name']: index for index in inspector.get_indexes('technical_identities')}
+    # The batch rebuild keeps the token lookup index.
+    assert indexes['ix_technical_identities_token_hash']['unique']
+    assert 'ix_technical_identities_client_certificate_id' in indexes
+    assert {index['name'] for index in inspector.get_indexes('client_certificates')} >= {
+        'ix_client_certificates_fingerprint_sha256', 'ix_client_certificates_created_by',
+    }
+    with engine.begin() as conn:
+        # Existing connections stay bearer and keep working unchanged.
+        assert conn.execute(text(
+            "SELECT auth_mode, client_certificate_id FROM technical_identities WHERE id = 't1'"
+        )).one() == ('bearer', None)
+        conn.execute(text(
+            "INSERT INTO client_certificates (id, name, certificate_pem, fingerprint_sha256, subject, issuer, serial_number, not_before, not_after) "
+            "VALUES ('c1', 'Agent', 'pem', :fp, 'CN=a', 'CN=a', '01', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ), {'fp': 'a' * 64})
+    for statement in (
+        # mTLS without a certificate
+        "INSERT INTO technical_identities (id, name, token_hash, token_prefix, auth_mode) VALUES ('t2', 'x', 'hash-2', 'wti_x', 'mtls')",
+        # unknown mode
+        "INSERT INTO technical_identities (id, name, token_hash, token_prefix, auth_mode, client_certificate_id) "
+        "VALUES ('t3', 'x', 'hash-3', 'wti_x', 'tls', 'c1')",
+        # duplicate fingerprint
+        "INSERT INTO client_certificates (id, name, certificate_pem, fingerprint_sha256, subject, issuer, serial_number, not_before, not_after) "
+        f"VALUES ('c2', 'Dup', 'pem', '{'a' * 64}', 'CN=a', 'CN=a', '01', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+    ):
+        with engine.begin() as conn, pytest.raises(IntegrityError):
+            conn.execute(text(statement))
+    with engine.begin() as conn:
+        conn.execute(text(
+            "UPDATE technical_identities SET auth_mode = 'bearer_mtls', client_certificate_id = 'c1' WHERE id = 't1'"
+        ))
+    # A downgrade would silently turn the mTLS connection into a bearer one.
+    with pytest.raises(RuntimeError, match='mTLS'):
+        command.downgrade(cfg, '0074_benchmark_document_source')
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE technical_identities SET auth_mode = 'bearer', client_certificate_id = NULL"))
+    command.downgrade(cfg, '0074_benchmark_document_source')
+    inspector = inspect(engine)
+    assert 'client_certificates' not in inspector.get_table_names()
+    assert {'auth_mode', 'client_certificate_id'}.isdisjoint(
+        column['name'] for column in inspector.get_columns('technical_identities')
+    )
+    assert 'ix_technical_identities_token_hash' in {
+        index['name'] for index in inspector.get_indexes('technical_identities')
+    }
+    command.upgrade(cfg, 'head')
+    assert 'client_certificates' in inspect(engine).get_table_names()
+    engine.dispose()

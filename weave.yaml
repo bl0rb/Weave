@@ -1478,6 +1478,42 @@ services:
           n8n) calling http://weave-tools-mcp:8000/mcp; add the public
           host a reverse proxy forwards, and under Helm the release's own
           <fullname>-tools-mcp service name.
+      MCP_CLIENT_CERT_HEADER:
+        secret: false
+        value: ssl-client-cert
+        type: string
+        required: false
+        comment: >
+          mTLS for external MCP connections (technical identities with
+          authentication mTLS or Bearer + mTLS, docs/betrieb.md). The HTTP
+          header in which the TLS-terminating edge proxy forwards the
+          verified client certificate: ingress-nginx sends ssl-client-cert
+          (URL-escaped PEM), Traefik x-forwarded-tls-client-cert. The proxy
+          must ALWAYS overwrite it, also with an empty value.
+      MCP_CLIENT_CERT_TRUSTED_PROXIES:
+        secret: false
+        value: []
+        type: json_list
+        required: false
+        comment: >
+          IPs or CIDRs of the edge proxy as weave-tools-mcp sees it (the
+          immediate TCP peer). Only from these peers is the client
+          certificate header honoured; from anyone else it is dropped.
+          Empty (default) = never, so mTLS connections fail closed and
+          bearer connections are unaffected. Helm: the ingress controller's
+          pod CIDR. Compose: the proxy container's address, plus
+          MCP_CLIENT_CERT_PROXY_SECRET.
+      MCP_CLIENT_CERT_PROXY_SECRET:
+        secret: true
+        env_var: MCP_CLIENT_CERT_PROXY_SECRET
+        required: false
+        comment: >
+          Optional shared secret the edge proxy sends as X-Weave-Proxy-Secret
+          next to the client certificate header; when set, the header is
+          honoured only if it matches. Recommended for Compose, where every
+          host-local client reaches a published port through the same
+          bridge gateway IP (openssl rand -hex 32). Compose only: under
+          Helm the tools-mcp NetworkPolicy limits who can reach the pod.
       TOOLS_API_TOKEN:
         secret: true
         env_var: TOOLS_API_TOKEN

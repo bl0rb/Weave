@@ -43,4 +43,12 @@ export const common = {
   'starting': 'Wird gestartet …',
   'start': 'Starten',
   'status': 'Status',
+  'fileDrop.dropFiles': 'Dateien hierher ziehen',
+  'fileDrop.dropFilesAndFolders': 'Dateien oder Ordner hierher ziehen',
+  'fileDrop.dropFile': 'Datei hierher ziehen',
+  'fileDrop.chooseFile': 'Datei auswählen',
+  'fileDrop.chooseFiles': 'Dateien auswählen',
+  'fileDrop.chooseFolder': 'Ordner auswählen',
+  'fileDrop.rejected': '{count} Datei(en) in nicht unterstütztem Format übersprungen.',
+  'fileDrop.remove': '{name} entfernen',
 } as const;

@@ -772,3 +772,99 @@ def test_no_free_introspection_slot_fails_closed_and_is_not_cached(monkeypatch):
         slots.release()
         assert resolve_scope(f'Bearer {token}').user_id == 'ti-1'
     assert mock_post.call_count == 1
+
+
+# --- mTLS: client certificate fingerprint (app/mcp_client_cert.py) ---------
+
+_FP_A = 'a' * 64
+_FP_B = 'b' * 64
+
+
+def test_technical_token_and_fingerprint_go_to_ingest_together():
+    token = 'wti_' + 'c' * 43
+    active = {**_TECHNICAL_ACTIVE, 'auth_mode': 'bearer_mtls'}
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, active)) as mock_post:
+        assert resolve_scope(f'Bearer {token}', _FP_A).user_id == 'ti-1'
+    assert mock_post.call_args.kwargs['json'] == {'token': token, 'client_cert_fingerprint': _FP_A}
+
+
+def test_fingerprint_alone_resolves_a_certificate_only_identity():
+    active = {**_TECHNICAL_ACTIVE, 'auth_mode': 'mtls'}
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, active)) as mock_post:
+        scope = resolve_scope(None, _FP_A)
+    assert scope.kind == 'technical'
+    assert mock_post.call_args.kwargs['json'] == {'client_cert_fingerprint': _FP_A}
+
+
+@pytest.mark.parametrize('fingerprint', ['A' * 64, 'a' * 63, 'z' * 64, ''])
+def test_malformed_or_missing_fingerprint_never_reaches_ingest(fingerprint):
+    with patch('app.services.scope.httpx.post') as mock_post, pytest.raises(ScopeError):
+        resolve_scope(None, fingerprint)
+    mock_post.assert_not_called()
+
+
+def test_other_token_kinds_ignore_the_fingerprint():
+    token = make_delegation_token(team='kundenservice', collections=['handbuch'])
+    with patch('app.services.scope.httpx.post') as mock_post:
+        assert resolve_scope(f'Bearer {token}', _FP_A).kind == 'delegated'
+    mock_post.assert_not_called()
+
+
+def test_cache_is_keyed_on_token_and_fingerprint():
+    """A cached (token, certificate A) success must never answer a
+    token-only call or one with another certificate."""
+    token = 'wti_' + 'd' * 43
+    active = {**_TECHNICAL_ACTIVE, 'auth_mode': 'bearer_mtls'}
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, active)) as mock_post:
+        resolve_scope(f'Bearer {token}', _FP_A)
+        resolve_scope(f'Bearer {token}', _FP_A)
+        assert mock_post.call_count == 1
+        mock_post.return_value = fake_response(200, {'active': False})
+        with pytest.raises(ScopeError):
+            resolve_scope(f'Bearer {token}')
+        with pytest.raises(ScopeError):
+            resolve_scope(f'Bearer {token}', _FP_B)
+        assert mock_post.call_count == 3
+        # The negative cache is keyed the same way: the rejected pairs stay
+        # rejected without a call, the cached pair still resolves.
+        for fingerprint in (None, _FP_B):
+            with pytest.raises(ScopeError):
+                resolve_scope(f'Bearer {token}', fingerprint)
+        assert resolve_scope(f'Bearer {token}', _FP_A).user_id == 'ti-1'
+        assert mock_post.call_count == 3
+
+
+def test_certificate_only_cache_is_separate_from_token_cache():
+    token = 'wti_' + 'e' * 43
+    mtls = fake_response(200, {**_TECHNICAL_ACTIVE, 'auth_mode': 'mtls'})
+    with patch('app.services.scope.httpx.post', return_value=mtls) as mock_post:
+        resolve_scope(None, _FP_A)
+        resolve_scope(None, _FP_A)
+        assert mock_post.call_count == 1
+        mock_post.return_value = fake_response(200, {'active': False})
+        with pytest.raises(ScopeError):
+            resolve_scope(f'Bearer {token}', _FP_A)
+    assert mock_post.call_count == 2
+
+
+@pytest.mark.parametrize(('with_token', 'fingerprint', 'answered_mode'), [
+    (True, None, 'mtls'),
+    (True, None, 'bearer_mtls'),
+    (False, _FP_A, 'bearer'),
+    (False, _FP_A, 'bearer_mtls'),
+    (True, _FP_A, 'mtls'),
+])
+def test_auth_mode_not_matching_the_request_is_rejected(with_token, fingerprint, answered_mode):
+    header = f'Bearer wti_{"f" * 43}' if with_token else None
+    answer = {**_TECHNICAL_ACTIVE, 'auth_mode': answered_mode}
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, answer)), pytest.raises(ScopeError):
+        resolve_scope(header, fingerprint)
+
+
+def test_ingest_without_auth_mode_counts_as_bearer():
+    token = 'wti_' + 'g' * 43
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, _TECHNICAL_ACTIVE)):
+        assert resolve_scope(f'Bearer {token}').user_id == 'ti-1'
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, _TECHNICAL_ACTIVE)), \
+         pytest.raises(ScopeError):
+        resolve_scope(None, _FP_B)

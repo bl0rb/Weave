@@ -144,6 +144,7 @@ export const chat = {
   'messageBubble.stillWorking': 'Der Assistent arbeitet noch …',
   'messageBubble.noticeLabel': 'Kennzeichnung der Antwort',
   'messageBubble.spacesLabel': 'Wissensbereiche',
+  'messageBubble.spaceLabel': 'Wissensbereich',
   'messageBubble.viaFallback':
     'Nicht gestreamt — als Fallback über die nicht-streamende Schnittstelle beantwortet.',
   'messageBubble.sourcedBy': 'Belegt durch {count} Quelle|Belegt durch {count} Quellen',
@@ -186,6 +187,12 @@ export const chat = {
   // components/chat/message-bubble.tsx (Rückfrage-Chips)
   'clarification.optionsLabel': 'Mögliche Dokumente',
   'clarification.intakeOptionsLabel': 'Antwortmöglichkeiten',
+  // components/chat/message-bubble.tsx (Folgefragen und Weitersuchen unter der letzten Antwort)
+  'suggestions.followUpsLabel': 'Mögliche Folgefragen',
+  'suggestions.openQuestionsLabel': 'Nicht beantwortete Teilfragen',
+  'suggestions.openQuestion': 'Offen: {question}',
+  'suggestions.continueSearch': 'Weitersuchen',
+  'suggestions.continueSearchHint': 'Sucht in allen für diesen Assistenten freigegebenen Quellen nach: {question}',
   'guard.reason.noContext': 'Es wurden keine passenden Belege in den durchsuchbaren Collections gefunden.',
   'guard.reason.noCollections':
     'Für diese Anfrage steht keine Collection zur Verfügung, die dieser Bot durchsuchen darf.',

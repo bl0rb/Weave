@@ -1614,6 +1614,19 @@
       },
       "BackupExportRequest": {
         "properties": {
+          "current_password": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Password"
+          },
           "passphrase": {
             "maxLength": 256,
             "minLength": 12,
@@ -1808,8 +1821,21 @@
       },
       "Body_create_import_api_v1_admin_backup_imports_post": {
         "properties": {
+          "current_password": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Password"
+          },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -1856,6 +1882,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -1879,6 +1906,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           }
@@ -1898,6 +1926,7 @@
           },
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -1947,6 +1976,7 @@
         "properties": {
           "file": {
             "contentMediaType": "application/octet-stream",
+            "format": "binary",
             "title": "File",
             "type": "string"
           },
@@ -1984,7 +2014,7 @@
       },
       "BotConfigExtras": {
         "additionalProperties": false,
-        "description": "Guard fields of Runtime's `GuardConfig` that have no column of their\nown (`ManagedBot.config_extras`): every one optional, an omitted key\nmeans \"Runtime default\" and is not projected at all.",
+        "description": "Runtime `BotConfig` settings that have no column of their own\n(`ManagedBot.config_extras`): the clarify fields of `GuardConfig` and\nthe top-level `suggestions` switch. Every one optional, an omitted key\nmeans \"Runtime default\" and is not projected at all.",
         "properties": {
           "clarify_ambiguous_margin": {
             "anyOf": [
@@ -2037,6 +2067,17 @@
               }
             ],
             "title": "Clarify Question"
+          },
+          "suggestions": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggestions"
           }
         },
         "title": "BotConfigExtras",
@@ -3212,6 +3253,235 @@
         "title": "ClaimOwnerlessResponse",
         "type": "object"
       },
+      "ClientCertificateCreateRequest": {
+        "properties": {
+          "certificate_pem": {
+            "maxLength": 16384,
+            "minLength": 1,
+            "title": "Certificate Pem",
+            "type": "string"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "name": {
+            "maxLength": 100,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "certificate_pem"
+        ],
+        "title": "ClientCertificateCreateRequest",
+        "type": "object"
+      },
+      "ClientCertificateListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ClientCertificateResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "ClientCertificateListResponse",
+        "type": "object"
+      },
+      "ClientCertificateResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "fingerprint_sha256": {
+            "title": "Fingerprint Sha256",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "in_use_by": {
+            "items": {
+              "$ref": "#/components/schemas/ClientCertificateUsage"
+            },
+            "title": "In Use By",
+            "type": "array"
+          },
+          "issuer": {
+            "title": "Issuer",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "not_after": {
+            "format": "date-time",
+            "title": "Not After",
+            "type": "string"
+          },
+          "not_before": {
+            "format": "date-time",
+            "title": "Not Before",
+            "type": "string"
+          },
+          "serial_number": {
+            "title": "Serial Number",
+            "type": "string"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "fingerprint_sha256",
+          "subject",
+          "issuer",
+          "serial_number",
+          "not_before",
+          "not_after",
+          "created_at",
+          "updated_at",
+          "created_by",
+          "in_use_by"
+        ],
+        "title": "ClientCertificateResponse",
+        "type": "object"
+      },
+      "ClientCertificateSummary": {
+        "description": "Embedded in TechnicalIdentityResponse.",
+        "properties": {
+          "fingerprint_sha256": {
+            "title": "Fingerprint Sha256",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "not_after": {
+            "format": "date-time",
+            "title": "Not After",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "fingerprint_sha256",
+          "not_after"
+        ],
+        "title": "ClientCertificateSummary",
+        "type": "object"
+      },
+      "ClientCertificateUpdateRequest": {
+        "description": "Metadata only: the certificate itself is immutable (a replacement is\na new entry, so a connection never silently starts trusting another\ncertificate).",
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 100,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          }
+        },
+        "title": "ClientCertificateUpdateRequest",
+        "type": "object"
+      },
+      "ClientCertificateUsage": {
+        "properties": {
+          "auth_mode": {
+            "title": "Auth Mode",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "auth_mode"
+        ],
+        "title": "ClientCertificateUsage",
+        "type": "object"
+      },
       "CollectionCreateRequest": {
         "properties": {
           "chat_only": {
@@ -3320,6 +3590,112 @@
           }
         },
         "title": "CollectionCreateRequest",
+        "type": "object"
+      },
+      "CollectionGlossaryItem": {
+        "properties": {
+          "effective_meaning": {
+            "title": "Effective Meaning",
+            "type": "string"
+          },
+          "entry_id": {
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "meaning": {
+            "title": "Meaning",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "title": "Note",
+            "type": "string"
+          },
+          "override_meaning": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Meaning"
+          },
+          "term": {
+            "title": "Term",
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry_id",
+          "term",
+          "meaning",
+          "effective_meaning"
+        ],
+        "title": "CollectionGlossaryItem",
+        "type": "object"
+      },
+      "CollectionGlossaryResponse": {
+        "properties": {
+          "can_edit": {
+            "default": false,
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionGlossaryItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "CollectionGlossaryResponse",
+        "type": "object"
+      },
+      "CollectionGlossarySelectionInput": {
+        "properties": {
+          "entry_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Entry Id",
+            "type": "string"
+          },
+          "override_meaning": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Override Meaning"
+          }
+        },
+        "required": [
+          "entry_id"
+        ],
+        "title": "CollectionGlossarySelectionInput",
+        "type": "object"
+      },
+      "CollectionGlossaryUpdateRequest": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CollectionGlossarySelectionInput"
+            },
+            "maxItems": 500,
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "title": "CollectionGlossaryUpdateRequest",
         "type": "object"
       },
       "CollectionGrantInput": {
@@ -3566,6 +3942,17 @@
             ],
             "title": "Description"
           },
+          "document_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Count"
+          },
           "email": {
             "title": "Email",
             "type": "string"
@@ -3637,6 +4024,17 @@
             "default": "",
             "title": "Subfolder",
             "type": "string"
+          },
+          "total_upload_bytes": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Total Upload Bytes"
           },
           "visibility": {
             "$ref": "#/components/schemas/CollectionVisibility"
@@ -3970,6 +4368,39 @@
         "title": "ContradictionBatch",
         "type": "object"
       },
+      "ContradictionConflictIn": {
+        "description": "One differing value pair Weave-Knowledge matched to the same subject:\n`value` in the report's source chunk, `other_value` in the other chunk,\n`label` the shared subject word/phrase (or null). Contract: <= 100 chars\neach; longer texts are accepted up to the bound below and trimmed.",
+        "properties": {
+          "label": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "other_value": {
+            "maxLength": 1000,
+            "title": "Other Value",
+            "type": "string"
+          },
+          "value": {
+            "maxLength": 1000,
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "other_value"
+        ],
+        "title": "ContradictionConflictIn",
+        "type": "object"
+      },
       "ContradictionReportIn": {
         "description": "One possible contradiction found by Weave-Knowledge after indexing\n(app/services/quality_tasks.ingest_contradiction): two chunks of\ndifferent documents of the same space that are very similar but state\ndifferent facts. Texts are trimmed server-side.",
         "properties": {
@@ -3978,6 +4409,21 @@
             "minLength": 1,
             "title": "Collection Slug",
             "type": "string"
+          },
+          "conflicts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ContradictionConflictIn"
+                },
+                "maxItems": 50,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conflicts"
           },
           "excerpt": {
             "anyOf": [
@@ -4490,6 +4936,225 @@
         "title": "FolderActionResponse",
         "type": "object"
       },
+      "GlossaryEntryCreateRequest": {
+        "properties": {
+          "approve": {
+            "default": false,
+            "title": "Approve",
+            "type": "boolean"
+          },
+          "meaning": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Meaning",
+            "type": "string"
+          },
+          "note": {
+            "default": "",
+            "maxLength": 4000,
+            "title": "Note",
+            "type": "string"
+          },
+          "term": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Term",
+            "type": "string"
+          }
+        },
+        "required": [
+          "term",
+          "meaning"
+        ],
+        "title": "GlossaryEntryCreateRequest",
+        "type": "object"
+      },
+      "GlossaryEntryResponse": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "meaning": {
+            "title": "Meaning",
+            "type": "string"
+          },
+          "note": {
+            "title": "Note",
+            "type": "string"
+          },
+          "own": {
+            "default": false,
+            "title": "Own",
+            "type": "boolean"
+          },
+          "proposed_by_name": {
+            "default": "",
+            "title": "Proposed By Name",
+            "type": "string"
+          },
+          "reviewed_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reviewed At"
+          },
+          "status": {
+            "enum": [
+              "proposed",
+              "approved",
+              "rejected"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "term": {
+            "title": "Term",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "term",
+          "meaning",
+          "note",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "GlossaryEntryResponse",
+        "type": "object"
+      },
+      "GlossaryEntryUpdateRequest": {
+        "properties": {
+          "meaning": {
+            "anyOf": [
+              {
+                "maxLength": 300,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Meaning"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "term": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Term"
+          }
+        },
+        "title": "GlossaryEntryUpdateRequest",
+        "type": "object"
+      },
+      "GlossaryInternalItem": {
+        "properties": {
+          "collection": {
+            "title": "Collection",
+            "type": "string"
+          },
+          "collection_name": {
+            "title": "Collection Name",
+            "type": "string"
+          },
+          "meaning": {
+            "title": "Meaning",
+            "type": "string"
+          },
+          "overridden": {
+            "default": false,
+            "title": "Overridden",
+            "type": "boolean"
+          },
+          "term": {
+            "title": "Term",
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection",
+          "collection_name",
+          "term",
+          "meaning"
+        ],
+        "title": "GlossaryInternalItem",
+        "type": "object"
+      },
+      "GlossaryInternalResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/GlossaryInternalItem"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "GlossaryInternalResponse",
+        "type": "object"
+      },
+      "GlossaryListResponse": {
+        "properties": {
+          "can_review": {
+            "default": false,
+            "title": "Can Review",
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/GlossaryEntryResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "GlossaryListResponse",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -4526,7 +5191,7 @@
         "type": "object"
       },
       "HandoffExchangeResponse": {
-        "description": "The identity behind a redeemed handoff code.\n\n`subject` is this service's own user id and is what the consuming\nservice must key its local account on -- never `username` or `email`,\nboth of which an admin can change here without meaning to hand the\naccount to somebody else.\n\n`team` is the team's NAME, not its id: that is the exact string a\ncollection's `read_teams` entry is matched against (see\ncontracts/chunk-store.md), so passing anything else would silently\ngrant nothing.",
+        "description": "The identity behind a redeemed handoff code.\n\n`subject` is this service's own user id and is what the consuming\nservice must key its local account on -- never `username` or `email`,\nboth of which an admin can change here without meaning to hand the\naccount to somebody else.\n\n`team` (the primary team) and `teams` (every membership) are team IDS,\nnever names: a collection's `read_teams`, a bot's\n`permissions.teams` and a document's `team` all carry the same stable\nid, so a renamed team keeps and a recreated namesake never gains access.",
         "properties": {
           "email": {
             "title": "Email",
@@ -6942,7 +7607,7 @@
         "type": "object"
       },
       "LocaleUpdateRequest": {
-        "description": "Body of PATCH /auth/me and PUT /auth/handoff/identity/{id}/locale --\nthe only field either endpoint may change. `locale` is required (not\ndefaulted) so omitting it is a 422 like any other invalid value, and\n`None` explicitly clears a previously-set preference.",
+        "description": "Body of PUT /auth/handoff/identity/{id}/locale -- the only field the\nhandoff secret may change. `locale` is required (not defaulted) so\nomitting it is a 422 like any other invalid value, and `None` explicitly\nclears a previously-set preference.",
         "properties": {
           "locale": {
             "anyOf": [
@@ -7994,6 +8659,17 @@
             "title": "Streaming",
             "type": "boolean"
           },
+          "suggestions": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggestions"
+          },
           "system_prompt": {
             "anyOf": [
               {
@@ -8770,6 +9446,39 @@
         "title": "ManagedBotUpdate",
         "type": "object"
       },
+      "MeUpdateRequest": {
+        "description": "Body of PATCH /auth/me: the caller's own preferences. A field left out\nstays unchanged; at least one must be sent. `locale: null` clears the\nlanguage preference, `advanced_options_enabled` takes true or false only.",
+        "properties": {
+          "advanced_options_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advanced Options Enabled"
+          },
+          "locale": {
+            "anyOf": [
+              {
+                "enum": [
+                  "de",
+                  "en"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Locale"
+          }
+        },
+        "title": "MeUpdateRequest",
+        "type": "object"
+      },
       "ModelConfig": {
         "additionalProperties": false,
         "properties": {
@@ -9310,6 +10019,301 @@
         "title": "PortalAnalysisResponse",
         "type": "object"
       },
+      "PortalBenchmarkAdoptRequest": {
+        "properties": {
+          "markdown_sha256": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "title": "Markdown Sha256",
+            "type": "string"
+          },
+          "variant_job_id": {
+            "maxLength": 36,
+            "minLength": 1,
+            "title": "Variant Job Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "variant_job_id",
+          "markdown_sha256"
+        ],
+        "title": "PortalBenchmarkAdoptRequest",
+        "type": "object"
+      },
+      "PortalBenchmarkCell": {
+        "properties": {
+          "lines": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Lines",
+            "type": "array"
+          },
+          "present": {
+            "title": "Present",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "present",
+          "lines"
+        ],
+        "title": "PortalBenchmarkCell",
+        "type": "object"
+      },
+      "PortalBenchmarkResponse": {
+        "properties": {
+          "adopted_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adopted At"
+          },
+          "adopted_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adopted By"
+          },
+          "adopted_job_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Adopted Job Id"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "document_id": {
+            "title": "Document Id",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "sections": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/PortalBenchmarkSection"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sections"
+          },
+          "stale": {
+            "title": "Stale",
+            "type": "boolean"
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "running",
+              "completed",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "variants": {
+            "items": {
+              "$ref": "#/components/schemas/PortalBenchmarkVariant"
+            },
+            "title": "Variants",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "document_id",
+          "status",
+          "created_at",
+          "stale",
+          "variants"
+        ],
+        "title": "PortalBenchmarkResponse",
+        "type": "object"
+      },
+      "PortalBenchmarkSection": {
+        "description": "One aligned section; `cells` follow the order of `variants`.",
+        "properties": {
+          "cells": {
+            "items": {
+              "$ref": "#/components/schemas/PortalBenchmarkCell"
+            },
+            "title": "Cells",
+            "type": "array"
+          },
+          "differs": {
+            "title": "Differs",
+            "type": "boolean"
+          },
+          "heading_path": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Heading Path",
+            "type": "array"
+          }
+        },
+        "required": [
+          "heading_path",
+          "differs",
+          "cells"
+        ],
+        "title": "PortalBenchmarkSection",
+        "type": "object"
+      },
+      "PortalBenchmarkStartRequest": {
+        "properties": {
+          "markdown_sha256": {
+            "pattern": "^[0-9a-fA-F]{64}$",
+            "title": "Markdown Sha256",
+            "type": "string"
+          },
+          "profile_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 3,
+            "minItems": 3,
+            "title": "Profile Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "profile_ids",
+          "markdown_sha256"
+        ],
+        "title": "PortalBenchmarkStartRequest",
+        "type": "object"
+      },
+      "PortalBenchmarkVariant": {
+        "properties": {
+          "duration_seconds": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Seconds"
+          },
+          "error_message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Message"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "ocr",
+              "vl"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "output_chars": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Output Chars"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "quality_grade": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Quality Grade"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "used_fallback": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Used Fallback"
+          }
+        },
+        "required": [
+          "job_id",
+          "profile_id",
+          "label",
+          "kind",
+          "status"
+        ],
+        "title": "PortalBenchmarkVariant",
+        "type": "object"
+      },
       "PortalBulkActionRequest": {
         "properties": {
           "accept_quality_warnings": {
@@ -9565,6 +10569,11 @@
       },
       "PortalDocumentDetail": {
         "properties": {
+          "can_benchmark": {
+            "default": false,
+            "title": "Can Benchmark",
+            "type": "boolean"
+          },
           "can_edit": {
             "default": false,
             "title": "Can Edit",
@@ -11207,6 +12216,123 @@
         "title": "QualityFeedbackCounts",
         "type": "object"
       },
+      "QualityFeedbackItem": {
+        "description": "One chat feedback of the last 90 days (anonymous: no chat-user\nidentity). `documents` = the cited documents of the caller's visible\nspaces; `task_id` = the active (else latest) Pr\u00fcfaufgabe it feeds, null\nfor `helpful`.",
+        "properties": {
+          "answer_excerpt": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Excerpt"
+          },
+          "collection": {
+            "$ref": "#/components/schemas/ReviewTaskCollectionRef"
+          },
+          "comment": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Comment"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "documents": {
+            "items": {
+              "$ref": "#/components/schemas/ReviewTaskDocumentRef"
+            },
+            "title": "Documents",
+            "type": "array"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question"
+          },
+          "rating": {
+            "enum": [
+              "helpful",
+              "wrong",
+              "outdated"
+            ],
+            "title": "Rating",
+            "type": "string"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          }
+        },
+        "required": [
+          "id",
+          "rating",
+          "created_at",
+          "collection",
+          "documents"
+        ],
+        "title": "QualityFeedbackItem",
+        "type": "object"
+      },
+      "QualityFeedbackListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/QualityFeedbackItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "page": {
+            "title": "Page",
+            "type": "integer"
+          },
+          "page_size": {
+            "title": "Page Size",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "items",
+          "total",
+          "page",
+          "page_size"
+        ],
+        "title": "QualityFeedbackListResponse",
+        "type": "object"
+      },
       "QualitySignalBatch": {
         "properties": {
           "signals": {
@@ -12436,6 +13562,22 @@
         "title": "RetrievalProviderUpdateRequest",
         "type": "object"
       },
+      "ReviewTaskAiCheckRequest": {
+        "description": "Optional body of POST /review-tasks/{id}/ai-check: answer language.",
+        "properties": {
+          "locale": {
+            "default": "de",
+            "enum": [
+              "de",
+              "en"
+            ],
+            "title": "Locale",
+            "type": "string"
+          }
+        },
+        "title": "ReviewTaskAiCheckRequest",
+        "type": "object"
+      },
       "ReviewTaskCollectionRef": {
         "properties": {
           "id": {
@@ -12504,6 +13646,33 @@
         "title": "ReviewTaskDocumentRef",
         "type": "object"
       },
+      "ReviewTaskKindCounts": {
+        "description": "Tasks per kind for the list's status + collection filter (ignoring\nkind/origin), for the tab counts.",
+        "properties": {
+          "answer_feedback": {
+            "default": 0,
+            "title": "Answer Feedback",
+            "type": "integer"
+          },
+          "contradiction": {
+            "default": 0,
+            "title": "Contradiction",
+            "type": "integer"
+          },
+          "knowledge_gap": {
+            "default": 0,
+            "title": "Knowledge Gap",
+            "type": "integer"
+          },
+          "review_due": {
+            "default": 0,
+            "title": "Review Due",
+            "type": "integer"
+          }
+        },
+        "title": "ReviewTaskKindCounts",
+        "type": "object"
+      },
       "ReviewTaskListResponse": {
         "properties": {
           "items": {
@@ -12512,6 +13681,9 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "kind_counts": {
+            "$ref": "#/components/schemas/ReviewTaskKindCounts"
           },
           "page": {
             "title": "Page",
@@ -12797,6 +13969,19 @@
       },
       "S3BackupImportRequest": {
         "properties": {
+          "current_password": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Current Password"
+          },
           "force": {
             "default": false,
             "title": "Force",
@@ -13754,6 +14939,28 @@
             "title": "Allowed Collections",
             "type": "array"
           },
+          "auth_mode": {
+            "default": "bearer",
+            "enum": [
+              "bearer",
+              "mtls",
+              "bearer_mtls"
+            ],
+            "title": "Auth Mode",
+            "type": "string"
+          },
+          "client_certificate_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Certificate Id"
+          },
           "description": {
             "anyOf": [
               {
@@ -13801,6 +15008,37 @@
             },
             "title": "Allowed Collections",
             "type": "array"
+          },
+          "auth_mode": {
+            "default": "bearer",
+            "enum": [
+              "bearer",
+              "mtls",
+              "bearer_mtls"
+            ],
+            "title": "Auth Mode",
+            "type": "string"
+          },
+          "client_certificate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClientCertificateSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_certificate_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Certificate Id"
           },
           "created_at": {
             "format": "date-time",
@@ -13910,16 +15148,33 @@
         "type": "object"
       },
       "TechnicalIdentityIntrospectionRequest": {
+        "description": "At least one of both. `client_cert_fingerprint` is the lowercase hex\nSHA-256 over the DER of the client certificate an edge proxy verified\n-- computed by Weave-Tools itself, never taken from the MCP caller.",
         "properties": {
+          "client_cert_fingerprint": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Cert Fingerprint"
+          },
           "token": {
-            "minLength": 1,
-            "title": "Token",
-            "type": "string"
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Token"
           }
         },
-        "required": [
-          "token"
-        ],
         "title": "TechnicalIdentityIntrospectionRequest",
         "type": "object"
       },
@@ -13943,6 +15198,22 @@
               }
             ],
             "title": "Allowed Collections"
+          },
+          "auth_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "bearer",
+                  "mtls",
+                  "bearer_mtls"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Mode"
           },
           "expires_at": {
             "anyOf": [
@@ -14010,6 +15281,37 @@
             },
             "title": "Allowed Collections",
             "type": "array"
+          },
+          "auth_mode": {
+            "default": "bearer",
+            "enum": [
+              "bearer",
+              "mtls",
+              "bearer_mtls"
+            ],
+            "title": "Auth Mode",
+            "type": "string"
+          },
+          "client_certificate": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClientCertificateSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "client_certificate_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Certificate Id"
           },
           "created_at": {
             "format": "date-time",
@@ -14130,10 +15432,38 @@
             ],
             "title": "Allowed Collections"
           },
+          "auth_mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "bearer",
+                  "mtls",
+                  "bearer_mtls"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Mode"
+          },
           "clear_expiry": {
             "default": false,
             "title": "Clear Expiry",
             "type": "boolean"
+          },
+          "client_certificate_id": {
+            "anyOf": [
+              {
+                "maxLength": 36,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Client Certificate Id"
           },
           "description": {
             "anyOf": [
@@ -14381,6 +15711,11 @@
       },
       "UserResponse": {
         "properties": {
+          "advanced_options_enabled": {
+            "default": false,
+            "title": "Advanced Options Enabled",
+            "type": "boolean"
+          },
           "created_at": {
             "format": "date-time",
             "title": "Created At",
@@ -14389,6 +15724,17 @@
           "email": {
             "title": "Email",
             "type": "string"
+          },
+          "has_password": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Has Password"
           },
           "id": {
             "title": "Id",
@@ -15349,48 +16695,6 @@
           }
         },
         "summary": "Create Export",
-        "tags": [
-          "backup-admin"
-        ]
-      }
-    },
-    "/api/v1/admin/backup/exports/{run_id}": {
-      "delete": {
-        "operationId": "delete_export_api_v1_admin_backup_exports__run_id__delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "run_id",
-            "required": true,
-            "schema": {
-              "title": "Run Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/BackupRunResponse"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Delete Export",
         "tags": [
           "backup-admin"
         ]
@@ -16888,6 +18192,151 @@
         "summary": "Test Chat Provider",
         "tags": [
           "chat-provider-admin"
+        ]
+      }
+    },
+    "/api/v1/auth/admin/client-certificates": {
+      "get": {
+        "operationId": "list_client_certificates_api_v1_auth_admin_client_certificates_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCertificateListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Client Certificates",
+        "tags": [
+          "client-certificates-admin"
+        ]
+      },
+      "post": {
+        "operationId": "create_client_certificate_api_v1_auth_admin_client_certificates_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientCertificateCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCertificateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Client Certificate",
+        "tags": [
+          "client-certificates-admin"
+        ]
+      }
+    },
+    "/api/v1/auth/admin/client-certificates/{certificate_id}": {
+      "delete": {
+        "operationId": "delete_client_certificate_api_v1_auth_admin_client_certificates__certificate_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "certificate_id",
+            "required": true,
+            "schema": {
+              "title": "Certificate Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Client Certificate",
+        "tags": [
+          "client-certificates-admin"
+        ]
+      },
+      "put": {
+        "operationId": "update_client_certificate_api_v1_auth_admin_client_certificates__certificate_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "certificate_id",
+            "required": true,
+            "schema": {
+              "title": "Certificate Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClientCertificateUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClientCertificateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Client Certificate",
+        "tags": [
+          "client-certificates-admin"
         ]
       }
     },
@@ -18546,13 +19995,13 @@
         ]
       },
       "patch": {
-        "description": "Self-service preference update. `locale` is the only field this\nendpoint lets a user change about their own account -- everything else\n(email, role, team, ...) stays admin-only via /auth/admin/users.",
+        "description": "Self-service preference update: `locale` and `advanced_options_enabled`\nare the only fields this endpoint lets a user change about their own\naccount -- everything else (email, role, team, ...) stays admin-only via\n/auth/admin/users. Fields left out of the body stay unchanged.",
         "operationId": "update_me_api_v1_auth_me_patch",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/LocaleUpdateRequest"
+                "$ref": "#/components/schemas/MeUpdateRequest"
               }
             }
           },
@@ -18581,6 +20030,54 @@
           }
         },
         "summary": "Update Me",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/oidc/reauth": {
+      "get": {
+        "description": "Starts the backup re-authentication for the signed-in admin's own\nidentity provider. Browser session only (`require_session_admin` refuses\nAPI tokens); the flow is bound to this session and this account, and the\ncallback marks only this session (`sessions.reauthenticated_at`).",
+        "operationId": "oidc_reauth_api_v1_auth_oidc_reauth_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "return_to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Return To"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Oidc Reauth",
         "tags": [
           "auth"
         ]
@@ -19132,7 +20629,7 @@
     },
     "/api/v1/collections": {
       "get": {
-        "description": "Every collection the caller may read (ADR 0008 grants, public\nspaces, admins everything). Does not populate `job_ids` per item -- use\nGET /collections/{id} for a single collection's job membership.",
+        "description": "Every collection the caller may read (ADR 0008 grants, public\nspaces, admins everything). Does not populate `job_ids` per item -- use\nGET /collections/{id} for a single collection's job membership.\nEach item carries the space's size (`document_count`,\n`total_upload_bytes`, see `_collection_size_statement`) for readers\ntoo: an aggregate that names no document.",
         "operationId": "list_collections_api_v1_collections_get",
         "responses": {
           "200": {
@@ -19400,6 +20897,99 @@
           }
         },
         "summary": "Update Collection"
+      }
+    },
+    "/api/v1/collections/{collection_id}/glossary": {
+      "get": {
+        "operationId": "get_collection_glossary_api_v1_collections__collection_id__glossary_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionGlossaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Collection Glossary",
+        "tags": [
+          "glossary"
+        ]
+      },
+      "put": {
+        "description": "Replaces the space's selection. Only approved entries; an empty or\nwhitespace-only override means the catalog meaning applies.",
+        "operationId": "update_collection_glossary_api_v1_collections__collection_id__glossary_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CollectionGlossaryUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CollectionGlossaryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Collection Glossary",
+        "tags": [
+          "glossary"
+        ]
       }
     },
     "/api/v1/collections/{collection_id}/start": {
@@ -19696,6 +21286,298 @@
           }
         },
         "summary": "Restart Folder"
+      }
+    },
+    "/api/v1/glossary": {
+      "get": {
+        "description": "Approved entries for everyone, plus the caller's own proposals;\nreviewers see every entry (the review queue is `status=proposed`).",
+        "operationId": "list_glossary_api_v1_glossary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "proposed",
+                    "approved",
+                    "rejected"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlossaryListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Glossary",
+        "tags": [
+          "glossary"
+        ]
+      },
+      "post": {
+        "operationId": "propose_glossary_entry_api_v1_glossary_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlossaryEntryCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlossaryEntryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Propose Glossary Entry",
+        "tags": [
+          "glossary"
+        ]
+      }
+    },
+    "/api/v1/glossary/{entry_id}": {
+      "delete": {
+        "operationId": "delete_glossary_entry_api_v1_glossary__entry_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Delete Glossary Entry Api V1 Glossary  Entry Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Glossary Entry",
+        "tags": [
+          "glossary"
+        ]
+      },
+      "patch": {
+        "description": "Edits the catalog wording. Every space without an override of its\nown follows the new meaning from its next chat turn.",
+        "operationId": "update_glossary_entry_api_v1_glossary__entry_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlossaryEntryUpdateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlossaryEntryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Glossary Entry",
+        "tags": [
+          "glossary"
+        ]
+      }
+    },
+    "/api/v1/glossary/{entry_id}/approve": {
+      "post": {
+        "operationId": "approve_glossary_entry_api_v1_glossary__entry_id__approve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlossaryEntryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Glossary Entry",
+        "tags": [
+          "glossary"
+        ]
+      }
+    },
+    "/api/v1/glossary/{entry_id}/reject": {
+      "post": {
+        "description": "A rejected entry leaves every space that had selected it, so a later\nre-approval does not silently bring it back into those spaces.",
+        "operationId": "reject_glossary_entry_api_v1_glossary__entry_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "entry_id",
+            "required": true,
+            "schema": {
+              "title": "Entry Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlossaryEntryResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Glossary Entry",
+        "tags": [
+          "glossary"
+        ]
       }
     },
     "/api/v1/health": {
@@ -20568,6 +22450,53 @@
         ]
       }
     },
+    "/api/v1/internal/glossary": {
+      "get": {
+        "description": "The effective glossary of the given spaces (slugs), for the bot's\nprompt. Runtime sends only the turn's already authorized scope, so no\nper-user check happens here; unknown slugs are ignored.",
+        "operationId": "internal_glossary_api_v1_internal_glossary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "collections",
+            "required": false,
+            "schema": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "title": "Collections",
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GlossaryInternalResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Internal Glossary",
+        "tags": [
+          "glossary-internal"
+        ]
+      }
+    },
     "/api/v1/internal/knowledge-memory": {
       "get": {
         "operationId": "internal_knowledge_memory_api_v1_internal_knowledge_memory_get",
@@ -20649,7 +22578,7 @@
     },
     "/api/v1/internal/technical-identities/introspect": {
       "post": {
-        "description": "Non-enumerating, mirrors Weave-API's own POST /internal/tokens/\nintrospect: unknown/disabled/revoked/expired token all collapse into\nthe exact same `{\"active\": false}`, HTTP 200 -- see the response\nschema's own docstring. A denied lookup (found but inactive) is\naudited; an unknown token is not (there is no identity_id to attach\nthe audit row to, and auditing \"someone probed a token that never\nexisted\" would need its own, un-keyed audit shape this table doesn't\nhave).",
+        "description": "Non-enumerating, mirrors Weave-API's own POST /internal/tokens/\nintrospect: unknown/disabled/revoked/expired token all collapse into\nthe exact same `{\"active\": false}`, HTTP 200 -- see the response\nschema's own docstring. A denied lookup (found but inactive) is\naudited; an unknown token is not (there is no identity_id to attach\nthe audit row to, and auditing \"someone probed a token that never\nexisted\" would need its own, un-keyed audit shape this table doesn't\nhave).\n\nmTLS (auth_mode, migration 0075). `client_cert_fingerprint` comes from\nWeave-Tools, which computed it from the certificate its edge proxy\nverified. With a token, the token identifies the connection and its\nmode decides: 'bearer' ignores any fingerprint (existing connections\nbehave exactly as before), 'bearer_mtls' also requires the fingerprint\nof its selected certificate, 'mtls' rejects the token (it must not\nstand in for the certificate). Without a token, the fingerprint\nidentifies the one live 'mtls' connection selecting that certificate.\nIn every mode with a certificate, the certificate must be inside its\nvalidity window. Every denial is the same `{\"active\": false}`.",
         "operationId": "introspect_technical_identity_api_v1_internal_technical_identities_introspect_post",
         "requestBody": {
           "content": {
@@ -22523,6 +24452,150 @@
         "summary": "Analyze Portal Document"
       }
     },
+    "/api/v1/portal/documents/{job_id}/benchmark": {
+      "get": {
+        "description": "The document's latest comparison, or null when it has none.",
+        "operationId": "get_portal_benchmark_api_v1_portal_documents__job_id__benchmark_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/PortalBenchmarkResponse"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Get Portal Benchmark Api V1 Portal Documents  Job Id  Benchmark Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Portal Benchmark"
+      },
+      "post": {
+        "operationId": "start_portal_benchmark_api_v1_portal_documents__job_id__benchmark_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PortalBenchmarkStartRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalBenchmarkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Portal Benchmark"
+      }
+    },
+    "/api/v1/portal/documents/{job_id}/benchmark/adopt": {
+      "post": {
+        "operationId": "adopt_portal_benchmark_api_v1_portal_documents__job_id__benchmark_adopt_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PortalBenchmarkAdoptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalBenchmarkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Adopt Portal Benchmark"
+      }
+    },
     "/api/v1/portal/documents/{job_id}/diff": {
       "get": {
         "description": "Compare `job_id` (target) with `base` (default: the previous\nversion). Each version's Markdown is its release snapshot when released,\nelse the canonical portal snapshot.",
@@ -23079,6 +25152,97 @@
         "summary": "Indexing Status"
       }
     },
+    "/api/v1/portal/quality/feedback": {
+      "get": {
+        "description": "The chat feedback behind /quality/summary's tiles, newest first: same\n90-day window, visibility and one entry per signal however many\ndocuments it cited, so `total` matches the tile. Anonymous -- no\nchat-user identity is stored, so none is returned.",
+        "operationId": "list_quality_feedback_api_v1_portal_quality_feedback_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "rating",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "helpful",
+                    "wrong",
+                    "outdated"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Rating"
+            }
+          },
+          {
+            "in": "query",
+            "name": "collection_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Collection Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": false,
+            "schema": {
+              "default": 1,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Page Size",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QualityFeedbackListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Quality Feedback"
+      }
+    },
     "/api/v1/portal/quality/summary": {
       "get": {
         "description": "Feedback and unanswered questions of the last 90 days, current task\ncounts and the documents with the most negative feedback, over the\ncaller's spaces (or one of them: 404 when not visible). Each signal\ncounts once, however many documents of a space it cited.",
@@ -23253,7 +25417,7 @@
     },
     "/api/v1/portal/review-tasks": {
       "get": {
-        "description": "Tasks of the caller's spaces, sorted by status (open, in progress,\ndone, dismissed), then most recently seen first. `status=active`\n(default) = open + in_progress.",
+        "description": "Tasks of the caller's spaces, sorted by status (open, in progress,\ndone, dismissed), then user-raised kinds (answer_feedback,\nknowledge_gap) before automatic ones (contradiction, review_due), then\nmost recently seen first. `status=active` (default) = open +\nin_progress; `origin` (user|automatic) is ANDed with `kind`.\n`kind_counts` = tasks per kind for the status + collection filter,\nignoring kind/origin (the tab counts).",
         "operationId": "list_review_tasks_api_v1_portal_review_tasks_get",
         "parameters": [
           {
@@ -23287,6 +25451,26 @@
                 }
               ],
               "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "origin",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "user",
+                    "automatic"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Origin"
             }
           },
           {
@@ -23458,6 +25642,63 @@
           }
         },
         "summary": "Update Review Task"
+      }
+    },
+    "/api/v1/portal/review-tasks/{task_id}/ai-check": {
+      "post": {
+        "description": "Ask the central chat provider whether the stored excerpt pairs of a\n`contradiction` task really contradict each other about the same\nsubject; stored in `details.ai_check` (kept until the set of pairs\nchanges, `pairs_digest`). 422 for other kinds or a task without pairs,\n503 when no provider is configured, 502 when it fails, 409 when the\npairs changed during the check (reload the task and retry).",
+        "operationId": "ai_check_review_task_api_v1_portal_review_tasks__task_id__ai_check_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "task_id",
+            "required": true,
+            "schema": {
+              "title": "Task Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReviewTaskAiCheckRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Payload"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewTaskOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ai Check Review Task"
       }
     },
     "/api/v1/portal/sidebar-summary": {

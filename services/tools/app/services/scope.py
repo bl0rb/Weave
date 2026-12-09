@@ -649,19 +649,23 @@ _INTROSPECTION_SLOT_WAIT_SECONDS = 2.0
 _introspection_slots = threading.BoundedSemaphore(_MAX_CONCURRENT_INTROSPECTIONS)
 
 
-def _check_introspectable(token: str, shape: re.Pattern[str]) -> str:
+def _check_introspectable(token: str, shape: re.Pattern[str], fingerprint: str | None = None) -> str:
     """Reject a malformed or recently rejected token without any outbound
     call; otherwise return its cache key for `_remember_rejected`."""
     if len(token) > _JWT_MAX_LENGTH or not shape.fullmatch(token):
         raise ScopeError(_GENERIC_AUTH_ERROR)
-    cache_key = _technical_cache_key(token)
+    cache_key = _technical_cache_key(token, fingerprint)
+    _check_not_rejected(cache_key)
+    return cache_key
+
+
+def _check_not_rejected(cache_key: str) -> None:
     with _rejected_token_lock:
         expires_at = _rejected_token_cache.get(cache_key)
         if expires_at is not None:
             if expires_at > time.monotonic():
                 raise ScopeError(_GENERIC_AUTH_ERROR)
             del _rejected_token_cache[cache_key]
-    return cache_key
 
 
 def _remember_rejected(cache_key: str) -> None:
@@ -705,11 +709,37 @@ def _store_technical_scope_locked(cache_key: str, entry: tuple[float, Scope | No
     _technical_scope_cache[cache_key] = entry
 
 
-def _technical_cache_key(token: str) -> str:
-    return hashlib.sha256(token.encode('utf-8')).hexdigest()
+def _technical_cache_key(token: str | None, fingerprint: str | None = None) -> str:
+    """Cache key over EVERYTHING the caller presented: an mTLS connection's
+    answer depends on the client certificate as much as on the token, so a
+    cached ('wti_x', certificate A) success must never answer a later
+    token-only or ('wti_x', certificate B) call. A token never contains a
+    NUL byte (see _TECHNICAL_TOKEN_RE), so the two parts cannot be shifted
+    into each other; a certificate-only key is not a hex digest."""
+    if token is None:
+        return f'fp:{fingerprint}'
+    material = token if fingerprint is None else f'{token}\x00{fingerprint}'
+    return hashlib.sha256(material.encode('utf-8')).hexdigest()
 
 
-def _resolve_technical_scope(token: str) -> Scope:
+# Lowercase hex SHA-256 over the DER of the client certificate, as
+# app/mcp_client_cert.py computes it from what the edge proxy forwarded.
+_FINGERPRINT_RE = re.compile(r'[0-9a-f]{64}')
+
+
+def _expected_auth_modes(token: str | None, fingerprint: str | None) -> frozenset[str]:
+    """Which auth_mode Ingest may answer for what was presented. Ingest
+    enforces this itself; checking it again here keeps a mismatch from
+    ever widening access (defence in depth). An Ingest without mTLS
+    support answers no auth_mode at all, which means 'bearer'."""
+    if token is None:
+        return frozenset({'mtls'})
+    if fingerprint is None:
+        return frozenset({'bearer'})
+    return frozenset({'bearer', 'bearer_mtls'})
+
+
+def _resolve_technical_scope(token: str | None, fingerprint: str | None = None) -> Scope:
     """Introspect a `wti_...` Technical-Identity-Token against Weave-Ingest
     (app/api/technical_identities.py there), with a short in-process TTL
     cache (settings.technical_identity_cache_seconds, 30-60s) -- the ONE
@@ -735,8 +765,22 @@ def _resolve_technical_scope(token: str) -> Scope:
     `_resolve_personal_scope`: an unreachable/misbehaving Weave-Ingest is
     logged and raises the one generic ScopeError, never a distinguishable
     error for the caller.
+
+    mTLS: `fingerprint` is the SHA-256 of the client certificate a trusted
+    edge proxy verified (app/mcp_client_cert.py), never a value the caller
+    supplied. It travels to Ingest together with the token (or alone, for
+    a certificate-only connection), and both caches are keyed on the pair
+    (see `_technical_cache_key`).
     """
-    cache_key = _check_introspectable(token, _TECHNICAL_TOKEN_RE)
+    if fingerprint is not None and not _FINGERPRINT_RE.fullmatch(fingerprint):
+        raise ScopeError(_GENERIC_AUTH_ERROR)
+    if token is None:
+        if fingerprint is None:
+            raise ScopeError(_GENERIC_AUTH_ERROR)
+        cache_key = _technical_cache_key(None, fingerprint)
+        _check_not_rejected(cache_key)
+    else:
+        cache_key = _check_introspectable(token, _TECHNICAL_TOKEN_RE, fingerprint)
     with _technical_scope_lock:
         cached = _technical_scope_cache.get(cache_key)
         if cached is not None and cached[0] <= time.monotonic():
@@ -754,11 +798,16 @@ def _resolve_technical_scope(token: str) -> Scope:
         )
         return scope
 
+    body: dict[str, str] = {}
+    if token is not None:
+        body['token'] = token
+    if fingerprint is not None:
+        body['client_cert_fingerprint'] = fingerprint
     try:
         with _introspection_slot():
             response = httpx.post(
                 f'{settings.ingest_base_url}/api/v1/internal/technical-identities/introspect',
-                json={'token': token},
+                json=body,
                 headers={'Authorization': f'Bearer {settings.tools_introspection_token}'},
                 timeout=settings.ingest_timeout_seconds,
             )
@@ -782,6 +831,9 @@ def _resolve_technical_scope(token: str) -> Scope:
         raise ScopeError(_GENERIC_AUTH_ERROR)
     identity_id, name = data.get('identity_id'), data.get('name')
     if not isinstance(identity_id, str) or not identity_id or (name is not None and not isinstance(name, str)):
+        raise ScopeError(_GENERIC_AUTH_ERROR)
+    if (data.get('auth_mode') or 'bearer') not in _expected_auth_modes(token, fingerprint):
+        logger.warning('technical identity %s answered an auth_mode that does not match the request', identity_id)
         raise ScopeError(_GENERIC_AUTH_ERROR)
 
     scope = Scope(
@@ -833,7 +885,7 @@ def _resolve_oauth_scope(token: str) -> Scope:
     )
 
 
-def resolve_scope(authorization: str | None) -> Scope:
+def resolve_scope(authorization: str | None, client_cert_fingerprint: str | None = None) -> Scope:
     """Resolve one request's `Authorization` header to a Scope -- the ONLY
     entry point into this module every tool is expected to call, and it is
     called fresh on every single request for the Delegations- and
@@ -863,15 +915,26 @@ def resolve_scope(authorization: str | None) -> Scope:
     _verify_delegation_token and ScopeConfigurationError's own docstring for
     why that specific failure must stay distinguishable (503, not 401) all
     the way out to app/api/deps.py/app/mcp_server.py.
+
+    `client_cert_fingerprint` (MCP surface only, set by
+    app/mcp_client_cert.py from a trusted proxy's header): without any
+    Authorization header it selects a certificate-only ('mtls') technical
+    identity; with a `wti_` token both go to Ingest together. Every other
+    token kind ignores it -- a person's credentials are never tied to a
+    connection's certificate.
     """
-    if not authorization or not authorization.startswith(_BEARER_PREFIX):
+    if not authorization:
+        if client_cert_fingerprint:
+            return _resolve_technical_scope(None, client_cert_fingerprint)
+        raise ScopeError(_GENERIC_AUTH_ERROR)
+    if not authorization.startswith(_BEARER_PREFIX):
         raise ScopeError(_GENERIC_AUTH_ERROR)
 
     token = authorization[len(_BEARER_PREFIX):]
     if token.count('.') == 1:
         return _resolve_delegated_scope(token)
     if token.startswith(_TECHNICAL_IDENTITY_PREFIX):
-        return _resolve_technical_scope(token)
+        return _resolve_technical_scope(token, client_cert_fingerprint)
     if settings.mcp_oauth_issuer and token.count('.') == 2:
         return _resolve_oauth_scope(token)
     return _resolve_personal_scope(token)

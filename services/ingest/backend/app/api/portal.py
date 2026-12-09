@@ -946,6 +946,8 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         markdown, digest, _ = canonical_snapshot(db, job, collection)
     except PublicationValidationError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    # The profile comparison has the same preconditions as reprocessing.
+    can_reprocess = _can_reprocess_light(db, job, collection, user, release)
     return PortalDocumentDetail(
         **_item(
             db, job, collection, user, release,
@@ -958,7 +960,8 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         markdown=markdown,
         markdown_sha256=digest,
         profile_id=_profile_id(job),
-        can_reprocess=_can_reprocess_light(db, job, collection, user, release),
+        can_reprocess=can_reprocess,
+        can_benchmark=can_reprocess,
         quality=quality,
         quality_missing_reason=quality_missing_reason,
         can_edit=can_edit,

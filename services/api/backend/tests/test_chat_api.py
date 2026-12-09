@@ -41,11 +41,11 @@ class _RecordingChat:
 
     def __call__(
         self, *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None = None,
-        llm_endpoint: str | None = None,
+        llm_endpoint: str | None = None, continue_search: bool = False,
     ) -> dict:
         self.calls.append(
             {'bot_id': bot_id, 'message': message, 'history': history, 'user': user, 'collections': collections,
-             'llm_endpoint': llm_endpoint}
+             'llm_endpoint': llm_endpoint, 'continue_search': continue_search}
         )
         if self._error is not None:
             raise self._error
@@ -215,6 +215,24 @@ def test_chat_forwards_the_users_llm_endpoint_choice(db_session, monkeypatch):
     )
     assert response.status_code == 200
     assert recorder.calls[0]['llm_endpoint'] == 'tools-llm'
+    assert recorder.calls[0]['continue_search'] is False
+
+
+def test_chat_forwards_a_continue_search_turn(db_session, monkeypatch):
+    """"Weitersuchen": the chat sends the open question without a
+    collections filter and with continue_search, both reach Weave-Runtime."""
+    _, raw_token = make_user_with_token(db_session, username='chat-continue-search')
+    db_session.commit()
+    recorder = _RecordingChat(result={'answer': 'ok', 'sources': None, 'trace': None})
+    monkeypatch.setattr('app.services.runtime_client.chat', recorder)
+
+    response = client.post(
+        '/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Wer unterschreibt?', 'continue_search': True},
+        headers=auth_headers(raw_token),
+    )
+    assert response.status_code == 200
+    assert recorder.calls[0]['continue_search'] is True
+    assert recorder.calls[0]['collections'] is None
 
 def test_chat_forwards_an_empty_collections_filter_distinctly_from_no_filter(db_session, monkeypatch):
     """`[]` ("match nothing") must reach runtime_client.chat() as `[]`, not

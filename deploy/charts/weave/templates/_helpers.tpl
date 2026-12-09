@@ -1197,6 +1197,8 @@ services/ingest/charts/weave-ingest (weave-ingest.backendPublicPaths).
   pathType: Prefix
 - path: /api/v1/folders
   pathType: Prefix
+- path: /api/v1/glossary
+  pathType: Prefix
 - path: /api/v1/health
   pathType: Exact
 - path: /api/v1/import
@@ -1351,6 +1353,84 @@ Usage: {{- include "weave.validate" . }}
 {{- include "weave.requireRedisMode" . -}}
 {{- include "weave.requireRerankerLimits" . -}}
 {{- include "weave.requireDbBudget" . -}}
+{{- include "weave.requireSharedConfig" . -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Geteilte Werte muessen uebereinstimmen
+===========================================================================
+
+weave.yaml fuehrt manche Einstellung EINMAL fuer mehrere Dienste
+(`targets`), etwa WEAVE_API_PUBLIC_BASE_URL fuer api und chat oder
+EMBEDDING_MODEL fuer ingest, knowledge und retrieval. Das Chart bekommt sie
+als getrennte Schluessel config.<dienst>.<VAR>; values.generated.yaml
+listet unter sharedConfig, welche zusammengehoeren.
+
+Setzt ein Wrapper nur einen davon, laufen die Dienste still auseinander.
+Beispiel 0.7.37: WEAVE_API_PUBLIC_BASE_URL nur beim Chat gesetzt -- der
+Chat schickt die Sitzung als __Host-weave_api_session, die API sucht
+weave_api_session, und jeder Aufruf nach dem Login endet mit 401.
+
+Verglichen werden nur Dienste, die dieses Release ausrollt, und nur
+Variablen, die nicht per env.exclude herausgenommen sind. Die Werte selbst
+stehen nicht in der Meldung (ein Feld kann versehentlich einen Schluessel
+tragen), nur ob sie leer sind.
+
+POSTGRES_PORT bleibt aussen vor: das Chart liest den Port nie aus config.*,
+sondern aus weave.postgresPort (dort steht der Port des Compose-Stacks).
+*/}}
+{{- define "weave.configServiceActive" -}}
+{{- $v := .ctx.Values -}}
+{{- $components := dict
+      "api" (list "api")
+      "chat" (list "chat")
+      "embeddings" (list "embeddings")
+      "ingest" (list "ingestBackend" "ingestWorker" "ingestWorkerIo")
+      "knowledge" (list "knowledge" "knowledgeWorker")
+      "reranker" (list "reranker")
+      "retrieval" (list "retrieval")
+      "runtime" (list "runtime")
+      "tools" (list "toolsBackend") -}}
+{{- if hasKey $components .service -}}
+{{- range $c := get $components .service -}}
+{{- if (get $v $c | default dict).enabled -}}true{{- end -}}
+{{- end -}}
+{{- else -}}
+{{- /* postgres und alle unbekannten Dienste: immer vergleichen. config.postgres.POSTGRES_DB benennt die Ingest-Datenbank in jedem Modus. */ -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{- define "weave.requireSharedConfig" -}}
+{{- $ctx := . -}}
+{{- $shared := get (include "weave.generated" . | fromYaml) "sharedConfig" | default dict -}}
+{{- $cfg := include "weave.mergedConfig" . | fromYaml -}}
+{{- $excluded := default (list) .Values.env.exclude -}}
+{{- $problems := list -}}
+{{- range $key := keys $shared | sortAlpha -}}
+{{- if ne $key "POSTGRES_PORT" -}}
+{{- $compared := list -}}
+{{- $distinct := dict -}}
+{{- range $target := get $shared $key -}}
+{{- $parts := splitList "." $target -}}
+{{- $service := index $parts 0 -}}
+{{- $var := index $parts 1 -}}
+{{- if and (include "weave.configServiceActive" (dict "ctx" $ctx "service" $service)) (not (has $var $excluded)) -}}
+{{- $raw := get (get $cfg $service | default dict) $var -}}
+{{- $val := ternary "" (toString $raw) (kindIs "invalid" $raw) -}}
+{{- $_ := set $distinct $val true -}}
+{{- $compared = append $compared (printf "config.%s.%s (%s)" $service $var (ternary "leer" "gesetzt" (eq $val ""))) -}}
+{{- end -}}
+{{- end -}}
+{{- if gt (len $distinct) 1 -}}
+{{- $problems = append $problems (printf "%s: %s" $key (join ", " $compared)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $problems -}}
+{{- fail (printf "Geteilte Werte aus weave.yaml sind je Dienst unterschiedlich gesetzt -- jeder davon gilt fuer ALLE genannten Dienste und muss dort denselben Wert haben (sharedConfig in values.generated.yaml):\n  %s" (join "\n  " $problems)) -}}
+{{- end -}}
 {{- end -}}
 
 {{/*

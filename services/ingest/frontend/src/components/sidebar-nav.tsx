@@ -9,7 +9,7 @@ import {
   Cloud,
   FolderOpen,
   Home,
-  KeyRound,
+  Settings,
   LogOut,
   MessageSquare,
   ArrowLeft,
@@ -233,8 +233,8 @@ export function SidebarNav({ open, onOpenChange }: { open: boolean; onOpenChange
               {menuOpen && (
                 <div role="menu" className="shell-profile-menu">
                   <Link role="menuitem" href="/settings" onClick={() => { setMenuOpen(false); onOpenChange(false); }} className="flex min-h-10 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] font-medium text-[var(--ink-2)] no-underline hover:bg-[var(--hover)] hover:text-[var(--ink)]">
-                    <KeyRound className="h-4 w-4 text-[var(--muted)]" aria-hidden="true" />
-                    {t('portal.chrome.apiTokens')}
+                    <Settings className="h-4 w-4 text-[var(--muted)]" aria-hidden="true" />
+                    {t('portal.chrome.settings')}
                   </Link>
                   <ThemeToggle menuLabel={t('portal.chrome.colorScheme')} />
                   <div role="menuitem" className="flex min-h-10 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-[13.5px] font-medium text-[var(--ink-2)]">

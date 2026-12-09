@@ -772,6 +772,18 @@
       "title": "Show Sources",
       "type": "boolean"
     },
+    "suggestions": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Suggestions"
+    },
     "system_prompt": {
       "title": "System Prompt",
       "type": "string"

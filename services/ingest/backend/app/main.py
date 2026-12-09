@@ -40,14 +40,19 @@ from app.api.knowledge_memory import router_maintenance as knowledge_memory_main
 from app.api.retrieval_provider import router_admin as retrieval_provider_admin_router
 from app.api.retrieval_provider import router_internal as retrieval_provider_internal_router
 from app.api.retrieval_provider import router_maintenance as retrieval_provider_maintenance_router
+from app.api.client_certificates import router_admin as client_certificates_admin_router
 from app.api.technical_identities import router_admin as technical_identities_admin_router
 from app.api.technical_identities import router_internal as technical_identities_internal_router
 from app.api.mcp_oauth import router as mcp_oauth_router
 from app.api.deps import origin_guard, require_knowledge_access
 from app.api.import_routes import router as import_router
 from app.api.source_catalog import router as source_catalog_router
+from app.api.glossary import router as glossary_router
+from app.api.glossary import router_collections as glossary_collections_router
+from app.api.glossary import router_internal as glossary_internal_router
 from app.api.portal import router as portal_router
 from app.api.portal import knowledge_router as knowledge_release_router
+from app.api.portal_benchmark import router as portal_benchmark_router
 from app.api.portal_management import router as portal_management_router
 from app.api.portal_indexing import router as portal_indexing_router
 from app.api.routes import router
@@ -259,6 +264,8 @@ app.include_router(chat_provider_bot_admin_router)
 app.include_router(chat_provider_internal_router)
 app.include_router(managed_bots_admin_router)
 app.include_router(managed_bots_internal_router)
+# Effective space glossary for the bot prompt: runtime service bearer only.
+app.include_router(glossary_internal_router)
 # Own bots ("Meine Bots" in the portal): portal surface, same access gate.
 app.include_router(managed_bots_owner_router, dependencies=[Depends(require_knowledge_access)])
 app.include_router(system_status_router)
@@ -274,6 +281,7 @@ app.include_router(reingest_admin_router)
 app.include_router(admin_statistics_router)
 app.include_router(technical_identities_admin_router)
 app.include_router(technical_identities_internal_router)
+app.include_router(client_certificates_admin_router)
 app.include_router(mcp_oauth_router)
 app.include_router(backup_admin_router)
 app.include_router(runtime_config_admin_router)
@@ -297,6 +305,11 @@ app.include_router(import_router, dependencies=[Depends(require_knowledge_access
 # Shared source catalog (/api/v1/source-catalog): readable by every signed-in
 # user, managed by admins (checked inside the module).
 app.include_router(source_catalog_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
+# Customer glossary in the source catalog (/api/v1/glossary) and a space's
+# selection (/api/v1/collections/{id}/glossary): lookup and proposals for
+# every portal user, review by admins, selection by space owners.
+app.include_router(glossary_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
+app.include_router(glossary_collections_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
 
 # User-facing VL-connections list: same session + CSRF gate as the main
 # router, no separate kill-switch.
@@ -312,6 +325,8 @@ app.include_router(webhook_router, dependencies=[Depends(require_knowledge_acces
 app.include_router(portal_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
 app.include_router(portal_management_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
 app.include_router(portal_indexing_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
+# 'Profile vergleichen' (/api/v1/portal/documents/{id}/benchmark): same gate as reprocess.
+app.include_router(portal_benchmark_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
 # Prüfaufgaben inbox + quality summary (/api/v1/portal/review-tasks,
 # /api/v1/portal/quality/summary): per-space visibility inside the module.
 app.include_router(review_tasks_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])

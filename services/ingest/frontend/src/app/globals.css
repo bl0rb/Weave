@@ -258,8 +258,11 @@ body :is(a, button, input, select, textarea):focus-visible {
 .portal-loading { padding: 28px; color: var(--muted); font-size: 14px; }
 .portal-form-panel { padding: 20px; margin-bottom: 28px; }
 .portal-form { display: grid; gap: 20px; margin-top: 24px; max-width: 760px; }
-.portal-page label:not(.portal-choice), .portal-page legend { font-weight: 600; font-size: 13px; }
-.portal-page :is(input:not([type='checkbox']):not([type='radio']), select, textarea) { display: block; background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-weight: 400; color: var(--ink); width: 100%; margin-top: 6px; }
+/* Form type matches the chat: labels 14px, fields 15px (its composer), help text 13px. */
+.portal-page label:not(.portal-choice), .portal-page legend { font-weight: 600; font-size: 14px; }
+.portal-page form .text-xs { font-size: 13px; }
+/* `font: inherit` alone handed a field its label's size (fields sit inside their <label>). */
+.portal-page :is(input:not([type='checkbox']):not([type='radio']), select, textarea) { display: block; background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); width: 100%; margin-top: 6px; }
 .portal-page :is(input:not([type='checkbox']):not([type='radio']), select) { height: 40px; padding: 0 12px; }
 .portal-page textarea { min-height: 96px; padding: 10px 12px; }
 .portal-page :is(input:not([type='checkbox']):not([type='radio']), select, textarea):focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
@@ -360,12 +363,57 @@ button.portal-inline-link { padding: 0; border: 0; background: none; font-family
 .portal-source-types { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 22px; }
 .portal-source-types > label { display: flex; align-items: center; gap: 12px; padding: 18px; border: 1px solid var(--line-2); border-radius: var(--radius-control); cursor: pointer; }
 .portal-source-types > label.selected { border-color: var(--accent); background: var(--accent-soft); }
-.portal-source-types small { display: block; font-weight: 400; font-size: 12px; color: var(--muted); margin-top: 3px; }
+.portal-source-types small { display: block; font-weight: 400; font-size: 13px; color: var(--muted); margin-top: 3px; }
 /* An odd number of source types: the last one spans the row instead of leaving a gap. */
 .portal-source-types > label:last-child:nth-child(odd) { grid-column: 1 / -1; }
-.portal-upload { display: block; padding: 0; }
-.portal-source-form .portal-upload input[type="file"] { border: 0; border-radius: 0; background: transparent; padding: 8px 0; }
-.portal-upload span { display: block; margin-top: 10px; font-size: 12px; font-weight: 400; color: var(--muted); }
+.portal-upload-selection { margin-top: 14px; border: 1px solid var(--line-2); border-radius: var(--radius-control); }
+.portal-upload-selection-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.portal-source-form .portal-upload-selection-head .portal-inline-link { margin-top: 0; }
+.portal-upload-selection ul { list-style: none; margin: 0; max-height: 15rem; overflow-y: auto; }
+.portal-upload-selection li { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 14px; font-size: 13px; border-top: 1px solid var(--line); }
+.portal-upload-selection li:first-child { border-top: 0; }
+.portal-upload-selection li > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.portal-upload-selection li > button { display: inline-flex; padding: 4px; border: 0; border-radius: var(--radius-control); background: none; color: var(--muted); cursor: pointer; }
+.portal-upload-selection li > button:hover { color: var(--ink); background: var(--surface-2); }
+/* FileDrop (components/ui/file-drop.tsx): every upload, portal and admin. The native inputs sit
+   inside the picker buttons, visually hidden but focusable. */
+.file-drop-label { display: block; margin-bottom: 6px; font-weight: 600; }
+.file-drop { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 28px 20px; border: 1.5px dashed var(--line-2); border-radius: var(--radius-control); background: var(--surface-2); text-align: center; color: var(--muted); transition: border-color .15s, background-color .15s; }
+.file-drop[data-compact] { flex-direction: row; flex-wrap: wrap; gap: 12px; padding: 14px 16px; text-align: left; }
+.file-drop[data-dragging] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
+.file-drop[data-disabled] { opacity: .55; }
+.file-drop-text { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.file-drop[data-compact] .file-drop-text { flex: 1 1 12rem; }
+.file-drop-text strong { font-size: 15px; font-weight: 600; color: var(--ink); }
+.file-drop[data-compact] .file-drop-text strong { font-size: 14px; }
+.file-drop-text span { max-width: 36rem; font-size: 13px; font-weight: 400; }
+.file-drop-buttons { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 8px; }
+.file-drop[data-compact] .file-drop-buttons { margin-top: 0; }
+.file-drop-buttons > label { position: relative; gap: 8px; cursor: pointer; }
+.file-drop-buttons > label[data-disabled] { cursor: not-allowed; }
+.file-drop-buttons > label:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); border-color: var(--accent); }
+/* Beats .portal-page :is(input…) (0,3,1). */
+.file-drop-field .file-drop .file-drop-buttons > label > input[type='file'] { position: absolute; inset: 0; width: 1px; height: 1px; margin: 0; padding: 0; border: 0; opacity: 0; overflow: hidden; pointer-events: none; }
+.file-drop-chosen { display: flex; align-items: center; gap: 8px; margin-top: 8px; padding: 8px 8px 8px 12px; border: 1px solid var(--line-2); border-radius: var(--radius-control); font-size: 13px; font-weight: 400; color: var(--ink); }
+.file-drop-chosen > span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-drop-chosen > small { color: var(--muted); font-size: 12px; }
+.file-drop-chosen > button { display: inline-flex; padding: 4px; border: 0; border-radius: var(--radius-control); background: none; color: var(--muted); cursor: pointer; }
+.file-drop-chosen > button:hover { color: var(--ink); background: var(--surface-2); }
+.file-drop-rejected { margin-top: 6px; font-size: 13px; font-weight: 400; color: var(--muted); }
+/* ProfileChoices (components/ui/profile-choices.tsx): processing profiles as selection cards. */
+.profile-choices-label { margin-bottom: 10px; font-size: 14px; font-weight: 600; color: var(--ink); }
+.profile-choices-group { margin: 4px 0 8px; font-size: 13px; font-weight: 600; color: var(--muted); }
+.choice-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 12px; margin-bottom: 14px; }
+.choice-cards > label { display: flex; align-items: center; gap: 12px; margin: 0; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: var(--radius-control); background: var(--surface); color: var(--ink); font-size: 14px; font-weight: 600; cursor: pointer; transition: border-color .15s, background-color .15s; }
+.choice-cards > label:hover { border-color: var(--accent); }
+.choice-cards > label.selected { border-color: var(--accent); background: var(--accent-soft); }
+.choice-cards > label:focus-within { box-shadow: 0 0 0 3px var(--accent-soft); }
+.choice-cards > label:has(input:disabled) { cursor: not-allowed; opacity: .55; }
+.choice-cards > label:has(input:disabled):hover { border-color: var(--line-2); }
+.choice-cards input { flex: none; accent-color: var(--accent); }
+.choice-cards svg { flex: none; color: var(--muted); }
+.choice-cards > label.selected svg { color: var(--accent-ink); }
+.choice-cards small { display: block; margin-top: 3px; font-size: 13px; font-weight: 400; color: var(--muted); }
 .portal-source-summary { padding: 20px; border-top: 1px solid var(--line); background: var(--surface-2); }
 .portal-source-summary > p { font-size: 14px; color: var(--ink-2); margin-bottom: 20px; }
 .portal-upload-results { list-style: none; margin: 20px 0; overflow-wrap: anywhere; }
@@ -408,6 +456,20 @@ a.portal-tile:hover small svg, a.portal-tile:focus-visible small svg { transform
 .portal-quality-documents li { margin-top: 6px; }
 .portal-quality-documents li > span { margin-left: 8px; color: var(--muted); font-size: 12.5px; }
 .portal-quality-documents a { color: var(--accent); font-weight: 600; }
+/* Summary tiles are filter buttons: same look as the link tiles, the active one carries its colour. */
+.portal-tile-button { width: 100%; text-align: left; font: inherit; cursor: pointer; }
+.portal-tile-button:hover { border-color: var(--line-2); box-shadow: 0 4px 14px rgb(20 34 29 / 7%); }
+.portal-tile-button:hover small, .portal-tile-button:focus-visible small { color: var(--ink); }
+.portal-tile-button[aria-pressed='true'] { border-color: var(--c, var(--accent)); box-shadow: inset 0 0 0 1px var(--c, var(--accent)); background: color-mix(in srgb, var(--c, var(--accent)) 6%, var(--surface)); }
+.portal-tile-button[aria-pressed='true'] small { color: var(--ink); }
+/* Origin tabs + badges: chat users vs. Weave's automatic checks. */
+.portal-origin-tabs { margin: 0; padding: 14px 20px 0; }
+.portal-origin-tabs button { display: inline-flex; align-items: center; gap: 7px; }
+.portal-origin-badge { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: var(--radius-pill); font-size: 11.5px; font-weight: 600; white-space: nowrap; }
+.portal-origin-user { background: var(--accent-soft); color: var(--accent-ink); }
+.portal-origin-automatic { background: var(--surface); color: var(--idx); border: 1px dashed currentColor; }
+.portal-task-icon-auto { background: var(--idx-bg); color: var(--idx); }
+.portal-review-task-user { box-shadow: inset 3px 0 0 var(--accent); }
 .portal-tasks-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--portal-gap); align-items: start; }
 .portal-tasks-grid-open { grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr); }
 .portal-page:has(.portal-tasks-grid-open) > * { max-width: 1600px; }
@@ -436,16 +498,64 @@ a.portal-tile:hover small svg, a.portal-tile:focus-visible small svg { transform
 .portal-review-task-counts { display: flex; flex-wrap: wrap; gap: 8px; }
 .portal-review-task-actions { display: grid; gap: 12px; padding-top: 16px; border-top: 1px solid var(--line); }
 .portal-review-task-actions textarea { display: block; width: 100%; margin-top: 6px; font-weight: 400; }
-.portal-contradiction-docs, .portal-contradiction-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.portal-contradiction-docs, .portal-contradiction-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .portal-contradiction-docs > div { display: grid; gap: 2px; overflow-wrap: anywhere; }
-.portal-contradiction-pair { padding-top: 12px; border-top: 1px solid var(--line); }
+.portal-contradiction-hint { display: flex; gap: 8px; align-items: flex-start; padding: 10px 12px; border-radius: var(--radius-control); background: var(--idx-bg); color: var(--ink-2); font-size: 13px; }
+.portal-contradiction-hint svg { flex-shrink: 0; margin-top: 2px; color: var(--idx); }
+.portal-contradiction-pair { display: grid; gap: 10px; padding-top: 12px; border-top: 1px solid var(--line); }
+.portal-contradiction-pair-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; }
+.portal-contradiction-similarity { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.portal-contradiction-explanation { display: flex; gap: 6px; align-items: flex-start; font-size: 13px; color: var(--ink-2); }
+.portal-contradiction-explanation svg { flex-shrink: 0; margin-top: 3px; color: var(--idx); }
+.portal-contradiction-table { font-size: 13px; }
+.portal-contradiction-table th, .portal-contradiction-table td { padding: 8px 12px; overflow-wrap: anywhere; vertical-align: top; }
+.portal-contradiction-table tbody th { font-weight: 600; color: var(--ink-2); }
+.portal-contradiction-table td { font-weight: 600; }
 .portal-contradiction-side { display: grid; gap: 6px; align-content: start; min-width: 0; }
+.portal-contradiction-side-document { font-size: 12.5px; font-weight: 600; color: var(--ink-2); overflow-wrap: anywhere; }
+.portal-contradiction-side mark { background: var(--warn-bg); color: var(--warn); font-weight: 700; border-radius: 3px; padding: 0 2px; }
+.portal-ai-check { display: grid; gap: 8px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface-2); font-size: 13.5px; }
+.portal-ai-check-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.portal-ai-check-head h3 { display: inline-flex; align-items: center; gap: 6px; margin: 0 auto 0 0; }
+.portal-ai-check small { color: var(--muted); font-size: 12.5px; }
+.portal-ai-check-dismiss { font-weight: 600; color: var(--ok); }
+/* Rückmeldungen view (the ratings behind the summary tiles). */
+.portal-feedback-list { list-style: none; margin: 0; padding: 4px 20px 8px; }
+.portal-feedback-item { display: grid; gap: 6px; padding: 14px 0; font-size: 14px; line-height: 1.55; overflow-wrap: anywhere; }
+.portal-feedback-item + .portal-feedback-item { border-top: 1px solid var(--line); }
+.portal-feedback-item small { color: var(--muted); font-size: 12.5px; }
+.portal-feedback-item blockquote { margin: 0; padding: 8px 12px; border-left: 3px solid var(--line-2); background: var(--surface-2); border-radius: 4px; white-space: pre-wrap; }
+.portal-feedback-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; }
+.portal-feedback-documents { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13px; color: var(--muted); }
+.portal-feedback-documents a { color: var(--accent); font-weight: 600; }
 /* ---------- Prüfung & Aktualität, Versionsvergleich, Änderungen (document-review-panel.tsx, document-changes.tsx, changes.tsx) ---------- */
 .portal-freshness { display: grid; gap: 12px; margin: 20px 0; padding-top: 18px; border-top: 1px solid var(--line); }
 .portal-freshness > h3 { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; }
 .portal-release-panel .portal-freshness dl { margin-bottom: 0; }
 .portal-freshness-actions { display: grid; gap: 10px; }
-.portal-freshness-actions input[type='date'] { margin-top: 6px; }
+.portal-date-field { display: grid; gap: 6px; }
+.portal-date-field-control { display: flex; gap: 8px; }
+/* input[type='text'] matches the specificity of the generic .portal-page input rule above, so these win. */
+.portal-page .portal-date-field-control input[type='text'] { margin-top: 0; height: 44px; font-size: 16px; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.portal-page .portal-date-field-control input[type='text'][aria-invalid='true'] { border-color: var(--err); }
+.portal-date-field-toggle { display: inline-flex; flex-shrink: 0; align-items: center; justify-content: center; width: 44px; height: 44px; border: 1px solid var(--line-2); border-radius: var(--radius-control); background: var(--surface); color: var(--accent); }
+.portal-date-field-toggle[aria-expanded='true'] { background: var(--accent-soft); border-color: var(--accent); }
+.portal-date-field-toggle:disabled { cursor: not-allowed; opacity: .55; }
+.portal-date-field > .portal-field-error { font-size: 13px; line-height: 1.5; }
+.portal-date-calendar { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--line-2); border-radius: var(--radius-control); background: var(--surface); box-shadow: 0 8px 24px rgb(0 0 0 / .08); }
+.portal-date-calendar-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.portal-date-calendar-head strong { font-size: 16px; font-weight: 700; text-align: center; }
+.portal-date-calendar-head button, .portal-date-calendar-foot button { display: inline-flex; align-items: center; justify-content: center; min-width: 40px; height: 40px; border-radius: var(--radius-control); color: var(--accent); }
+.portal-date-calendar-row { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 2px; }
+.portal-date-calendar-row [role='columnheader'] { padding: 4px 0; text-align: center; font-size: 12px; font-weight: 700; color: var(--muted); }
+.portal-date-day { width: 100%; aspect-ratio: 1; min-height: 34px; max-height: 44px; border-radius: var(--radius-control); font-size: 15px; font-variant-numeric: tabular-nums; color: var(--ink); }
+.portal-date-day.is-outside { color: var(--muted); font-weight: 400; }
+.portal-date-day.is-today { box-shadow: inset 0 0 0 1px var(--accent); font-weight: 700; }
+.portal-date-day.is-selected { background: var(--accent); color: var(--surface); font-weight: 700; opacity: 1; }
+.portal-date-calendar :is(button):hover:not(.is-selected) { background: var(--accent-soft); }
+.portal-date-calendar :is(button):focus-visible, .portal-date-field-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.portal-date-calendar-foot { display: flex; justify-content: flex-end; border-top: 1px solid var(--line); padding-top: 6px; }
+.portal-date-calendar-foot button { padding: 0 12px; font-size: 14px; font-weight: 600; }
 .portal-diff-selectors { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 12px; margin-bottom: var(--portal-gap); }
 .portal-diff-selectors label { min-width: 220px; flex: 1; max-width: 360px; }
 .portal-diff-selectors > svg { margin-bottom: 12px; color: var(--muted); }
@@ -469,6 +579,23 @@ p.portal-diff-summary { padding-left: 20px; margin-top: 0; }
 .portal-diff-del { background: var(--err-bg); }
 .portal-diff-del .portal-diff-marker { color: var(--err); }
 .portal-diff-del del { text-decoration: line-through; text-decoration-color: color-mix(in srgb, var(--err) 45%, transparent); }
+/* 'Profile vergleichen' (components/portal/document-benchmark.tsx): three columns per section. */
+.portal-benchmark { margin-top: var(--portal-gap); padding-bottom: 8px; }
+.portal-benchmark-row { display: grid; gap: 12px; padding: 0 20px; }
+.portal-benchmark-head { padding: 18px 20px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--surface, #fff); z-index: 1; }
+.portal-benchmark-variant { display: grid; gap: 6px; align-content: start; }
+.portal-benchmark-variant h2 { font-size: 15px; font-weight: 700; overflow-wrap: anywhere; }
+.portal-benchmark-meta { display: flex; flex-wrap: wrap; gap: 6px; }
+.portal-benchmark-filter { margin: 14px 20px 4px; }
+.portal-benchmark-empty { padding: 0 20px; }
+.portal-benchmark-section { padding: 12px 0 14px; border-top: 1px solid var(--line); }
+.portal-benchmark-section > header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 0 20px 8px; }
+.portal-benchmark-section h3 { font-size: 14px; font-weight: 700; overflow-wrap: anywhere; }
+.portal-benchmark-differs { background: color-mix(in srgb, var(--warn-bg) 45%, transparent); box-shadow: inset 3px 0 0 var(--warn); }
+.portal-benchmark-cell { display: grid; align-content: start; gap: 2px; font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.portal-benchmark-line-differs { background: var(--warn-bg); color: inherit; border-radius: 3px; padding: 0 2px; }
+.portal-benchmark-missing { padding: 10px; border: 1px dashed var(--line); border-radius: 6px; color: var(--muted); font-style: italic; }
+@media (max-width: 760px) { .portal-benchmark-row { grid-template-columns: minmax(0, 1fr) !important; } }
 .portal-changes-grid { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(280px, 1fr); gap: var(--portal-gap); align-items: start; margin-top: var(--portal-gap); }
 .portal-change-search { display: grid; grid-template-columns: minmax(220px, 2fr) minmax(160px, 1fr) minmax(140px, .8fr) auto; align-items: end; gap: 12px; padding: 16px 20px 20px; }
 .portal-change-results { padding: 0 20px 18px; }
@@ -630,7 +757,7 @@ html.dark .branding-color-field input { background: transparent !important; }
 
 @media (max-width: 1200px) { .portal-journey { grid-template-columns: 1fr; } .portal-journey > a + a { border-left: 0; border-top: 1px solid var(--line-2); } .portal-journey > a { padding: 17px 22px; } }
 @media (max-width: 1180px) { .portal-overview-grid, .portal-tasks-grid-open, .portal-changes-grid { grid-template-columns: 1fr; } .portal-change-search { grid-template-columns: 1fr 1fr; } .portal-review-task-detail { position: static; max-height: none; overflow: visible; } }
-@media (max-width: 640px) { .portal-contradiction-docs, .portal-contradiction-pair, .portal-change-search { grid-template-columns: 1fr; } }
+@media (max-width: 640px) { .portal-contradiction-docs, .portal-contradiction-sides, .portal-change-search { grid-template-columns: 1fr; } }
 @media (max-width: 899px) { .portal-page { padding: 16px; } }
 @media (max-width: 800px) { .portal-header { flex-direction: column; align-items: flex-start; gap: 20px; } .portal-actions { width: 100%; } .portal-home-grid, .portal-review-grid, .portal-source-types, .portal-space-grid { grid-template-columns: minmax(0, 1fr); } .portal-release-panel { position: static; max-height: none; overflow: visible; } .portal-section-heading { align-items: flex-start; } .portal-section-heading > a { font-size: 12px; } .portal-notice, .portal-pagination { flex-wrap: wrap; } .portal-pagination { justify-content: flex-start; } .portal-pagination > span { flex-basis: 100%; margin-right: 0; } }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: .001ms !important; animation-iteration-count: 1 !important; transition-duration: .001ms !important; scroll-behavior: auto !important; } }
@@ -642,7 +769,7 @@ html.dark .branding-color-field input { background: transparent !important; }
    (settings, jobs, document browser, webhook dialogs, processing). Token-
    driven so dark mode Just Works without the html.dark !important patches
    further up this file. */
-.ui-control { display: block; width: 100%; background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 14px; font-weight: 400; color: var(--ink); transition: border-color .15s, box-shadow .15s; }
+.ui-control { display: block; width: 100%; background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); transition: border-color .15s, box-shadow .15s; }
 .ui-control:not(textarea) { height: 40px; padding: 0 12px; }
 textarea.ui-control { min-height: 96px; padding: 10px 12px; }
 .ui-control::placeholder { color: var(--muted); }

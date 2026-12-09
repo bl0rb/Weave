@@ -267,6 +267,31 @@ it('sends the intake question and blocked topics', async () => {
   expect(body.blocked_topic_reply).toBeNull();
 });
 
+it('shows follow-up rewrite and suggestions as on by default and sends an explicit opt-out', async () => {
+  render(<BotsTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Bot hinzufügen' }));
+
+  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'ohne-vorschlaege' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'Ohne Vorschläge' } });
+  step(/Verhalten/);
+  fireEvent.change(screen.getByRole('textbox', { name: 'System-Prompt' }), { target: { value: 'Antworte normal.' } });
+  step(/Wissen$/);
+  fireEvent.click(screen.getByRole('switch', { name: 'Wissen durchsuchen' }));
+  const rewrite = screen.getByRole('switch', { name: /^Folgefragen vor der Suche/ });
+  const suggestions = screen.getByRole('switch', { name: /^Nach belegten Antworten Folgefragen vorschlagen/ });
+  expect(rewrite.getAttribute('aria-checked')).toBe('true');
+  expect(suggestions.getAttribute('aria-checked')).toBe('true');
+  fireEvent.click(rewrite);
+  fireEvent.click(suggestions);
+  step(/Überprüfen/);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
+  expect(body.query_rewrite).toBe(false);
+  expect(body.config_extras).toEqual({ suggestions: false });
+});
+
 it('keeps config_extras when editing an existing bot', async () => {
   const extras = { clarify_max_options: 3, clarify_question: 'Welches Produkt?' };
   json.mockImplementation(async (path, init) => {

@@ -39,9 +39,9 @@ it('saves a new due date and clears it', async () => {
   const save = screen.getByRole('button', { name: 'Datum speichern' }) as HTMLButtonElement;
   expect(save.disabled).toBe(true); // unchanged date
   const input = screen.getByLabelText('Nächste Prüfung am') as HTMLInputElement;
-  expect(input.value).toBe('2026-11-01');
+  expect(input.value).toBe('01.11.2026');
   response = (path, init) => (path.endsWith('/versions') ? versions : init?.method === 'PUT' ? { ...review, review_due_at: '2027-02-01T00:00:00Z', overdue: false } : review);
-  fireEvent.change(input, { target: { value: '2027-02-01' } });
+  fireEvent.change(input, { target: { value: '01.02.2027' } });
   fireEvent.click(save);
   await screen.findByText('Prüfdatum gespeichert.');
   const [path, init] = mutations().at(-1)!;
@@ -57,6 +57,19 @@ it('saves a new due date and clears it', async () => {
   expect(screen.queryByRole('button', { name: 'Datum entfernen' })).toBeNull();
 });
 
+it('drops unsaved invalid text from the date field once the date is cleared', async () => {
+  render(<DocumentReviewPanel jobId="doc" review={review} released canManage />);
+  const input = screen.getByLabelText('Nächste Prüfung am') as HTMLInputElement;
+  fireEvent.change(input, { target: { value: '15.13.2026' } });
+  fireEvent.blur(input);
+  expect(screen.getByText(/Kein gültiges Datum/)).toBeTruthy();
+  response = (path, init) => (path.endsWith('/versions') ? versions : init?.method === 'PUT' ? { ...review, review_due_at: null, overdue: false } : review);
+  fireEvent.click(screen.getByRole('button', { name: 'Datum entfernen' }));
+  await screen.findByText('Prüfdatum entfernt.');
+  expect((screen.getByLabelText('Nächste Prüfung am') as HTMLInputElement).value).toBe('');
+  expect(screen.queryByText(/Kein gültiges Datum/)).toBeNull();
+});
+
 it('confirms the review without a body and shows the new state', async () => {
   response = (path, init) => (path.endsWith('/versions') ? versions
     : init?.method === 'POST' ? { review_due_at: '2027-11-01T00:00:00Z', last_reviewed_at: '2026-11-17T08:00:00Z', last_reviewed_by: 'ada', overdue: false } : review);
@@ -65,7 +78,7 @@ it('confirms the review without a body and shows the new state', async () => {
   await screen.findByText('Prüfung bestätigt.');
   expect(mutations().at(-1)).toEqual(['/api/v1/portal/documents/doc/review/confirm', { method: 'POST' }]);
   expect(screen.getByText(/von ada$/)).toBeTruthy();
-  expect((screen.getByLabelText('Nächste Prüfung am') as HTMLInputElement).value).toBe('2027-11-01');
+  expect((screen.getByLabelText('Nächste Prüfung am') as HTMLInputElement).value).toBe('01.11.2027');
 });
 
 it('shows a forbidden error from the backend', async () => {

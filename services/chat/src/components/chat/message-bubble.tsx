@@ -58,6 +58,15 @@ interface MessageBubbleProps {
    * answer offers (`trace.clarification`, see types/weave-api.ts). Without
    * it the chips are not rendered at all. */
   onClarifyOption?: (message: string) => void;
+  /** Whether this is the conversation's latest answer: only that one offers
+   * its follow-up questions and "Weitersuchen" (`trace.suggestions`). */
+  isLatestAnswer?: boolean;
+  /** Sends one of the suggested follow-up questions as the next message.
+   * Without it the follow-up chips are not rendered. */
+  onFollowUp?: (question: string) => void;
+  /** "Weitersuchen": re-asks one open question across all of the bot's
+   * sources. Without it the open questions are not rendered. */
+  onContinueSearch?: (question: string) => void;
   /** Records this answer's changed rating in the transcript state (see
    * answer-feedback.tsx). The feedback row itself only needs
    * `message.serverId`. */
@@ -71,12 +80,19 @@ export function MessageBubble({
   isSelectedForSourcesPanel,
   onSelectForSourcesPanel,
   onClarifyOption,
+  isLatestAnswer = false,
+  onFollowUp,
+  onContinueSearch,
   onFeedbackChange,
   showSources = true,
 }: MessageBubbleProps) {
   const { t } = useI18n();
   const clarification =
     message.role !== 'user' && !message.streaming ? (message.trace?.clarification ?? null) : null;
+  const suggestions =
+    message.role !== 'user' && !message.streaming && isLatestAnswer ? (message.trace?.suggestions ?? null) : null;
+  const openQuestions = onContinueSearch ? (suggestions?.open_questions ?? []) : [];
+  const followUps = onFollowUp ? (suggestions?.follow_ups ?? []) : [];
   const isUser = message.role === 'user';
   const sourceCount = message.sources?.length ?? 0;
   // The answer's knowledge spaces, in order of first appearance: their
@@ -212,7 +228,54 @@ export function MessageBubble({
             ))}
           </div>
         ) : null}
-        {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} /> : null}
+        {openQuestions.length > 0 && onContinueSearch ? (
+          <div
+            className="mt-3 flex flex-col gap-2"
+            role="group"
+            aria-label={t('chat.suggestions.openQuestionsLabel')}
+            data-testid="open-questions"
+          >
+            {openQuestions.map((question, index) => (
+              <div
+                key={question}
+                className="flex flex-wrap items-center gap-2 rounded-[var(--radius-control)] border border-[var(--line)] px-3 py-2 text-xs"
+              >
+                <span id={`${message.id}-open-${index}`} className="min-w-0 flex-1">
+                  {t('chat.suggestions.openQuestion', { question })}
+                </span>
+                <button
+                  type="button"
+                  aria-describedby={`${message.id}-open-${index}`}
+                  title={t('chat.suggestions.continueSearchHint', { question })}
+                  className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 font-medium hover:bg-[var(--surface-hover)]"
+                  onClick={() => onContinueSearch(question)}
+                >
+                  {t('chat.suggestions.continueSearch')}
+                </button>
+              </div>
+            ))}
+          </div>
+        ) : null}
+        {followUps.length > 0 && onFollowUp ? (
+          <div
+            className="mt-2 flex flex-wrap gap-2"
+            role="group"
+            aria-label={t('chat.suggestions.followUpsLabel')}
+            data-testid="follow-up-suggestions"
+          >
+            {followUps.map((question) => (
+              <button
+                key={question}
+                type="button"
+                className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-left text-xs hover:bg-[var(--surface-hover)]"
+                onClick={() => onFollowUp(question)}
+              >
+                {question}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} messageId={message.id} /> : null}
         {/* Only on the ≥1180px layout that has a sources panel at all (see
             globals.css's `.chat-sources-panel-control`); below it the
             inline source cards right after carry their own toggle. */}

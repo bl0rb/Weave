@@ -24,6 +24,9 @@ export interface AuthUser {
   role_from_oidc?: boolean;
   created_at: string;
   locale: Locale | null;
+  /** Personal "Enable advanced options" (PATCH /auth/me): profile selectors
+   * list every profile the server offers, not just the curated ones. */
+  advanced_options_enabled?: boolean;
   /** Only on GET/PATCH /auth/me: false for a non-admin without any explicit
    * knowledge-space grant -- the backend then answers 403 on every portal
    * route and app-chrome.tsx shows the "no access" screen instead. */

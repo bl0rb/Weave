@@ -1249,7 +1249,10 @@ services:
     cap_drop:
       - ALL
     image: ghcr.io/bl0rb/weave-tools-backend:${WEAVE_TOOLS_TAG:-latest}
-    command: ["uvicorn", "app.mcp_server:mcp_app", "--host", "0.0.0.0", "--port", "8000"]
+    # --no-proxy-headers: the client-certificate check
+    # (MCP_CLIENT_CERT_TRUSTED_PROXIES, app/mcp_client_cert.py) relies on
+    # the real TCP peer, which FORWARDED_ALLOW_IPS would otherwise rewrite.
+    command: ["uvicorn", "app.mcp_server:mcp_app", "--host", "0.0.0.0", "--port", "8000", "--no-proxy-headers"]
     restart: always
     container_name: weave_tools_mcp
     ports:
@@ -1271,6 +1274,13 @@ services:
       MCP_OAUTH_RESOURCE_URL: ${MCP_OAUTH_RESOURCE_URL:-}
       MCP_OAUTH_SCOPES: '${MCP_OAUTH_SCOPES:-["mcp.read"]}'
       MCP_ALLOWED_HOSTS: '${MCP_ALLOWED_HOSTS:-["weave-tools-mcp:*"]}'
+      # mTLS for external MCP connections: the TLS proxy in front of this
+      # container verifies the client certificate and ALWAYS sets this
+      # header (docs/betrieb.md). Honoured only from the trusted proxy
+      # addresses and, if set, with the matching X-Weave-Proxy-Secret.
+      MCP_CLIENT_CERT_HEADER: ${MCP_CLIENT_CERT_HEADER:-ssl-client-cert}
+      MCP_CLIENT_CERT_TRUSTED_PROXIES: '${MCP_CLIENT_CERT_TRUSTED_PROXIES:-[]}'
+      MCP_CLIENT_CERT_PROXY_SECRET: ${MCP_CLIENT_CERT_PROXY_SECRET:-}
     depends_on:
       weave-api:
         condition: service_healthy

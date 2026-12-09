@@ -28,13 +28,16 @@ RUN pip install --no-cache-dir --require-hashes -r /app/requirements.txt
 
 # PaddlePaddle: the CPU wheel from PyPI by default, on every architecture --
 # the published image is CPU-only. Build with --build-arg PADDLE_GPU=true to
-# get the CUDA 12.6 wheel from Paddle's own index instead (amd64 only; no GPU
+# get the CUDA 12.9 wheel from Paddle's own index instead (amd64 only; no GPU
 # wheel exists for aarch64). That index is outside our control and has been
 # unreachable or missing the version, which must not break the release.
+# The GPU wheel is ahead of the CPU one: 3.4.0 (pickle RCE / Zip Slip fixes)
+# exists only on Paddle's own index, and only for cu129/cu130 -- the cu126
+# index stops at 3.3.1. Bring the CPU pin up once 3.4.x reaches PyPI.
 ARG PADDLE_GPU=false
 RUN if [ "$PADDLE_GPU" = "true" ] && [ "$TARGETARCH" = "amd64" ]; then \
-			pip install --no-cache-dir paddlepaddle-gpu==3.2.1 \
-				--extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu126/; \
+			pip install --no-cache-dir paddlepaddle-gpu==3.4.0 \
+				--extra-index-url https://www.paddlepaddle.org.cn/packages/stable/cu129/; \
 		else \
 			pip install --no-cache-dir paddlepaddle==3.2.1; \
 		fi

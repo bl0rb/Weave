@@ -852,6 +852,27 @@ curl -s -X DELETE "https://ingest.example.com/api/v1/collections/coll_7a1c...?wi
 
 > **Wichtig:** Bereits freigegebene (released) Dokumente werden beim Löschen mit `with_content=true` automatisch aus dem Wissensindex zurückgezogen. Laufende Confluence-Importe, passwortgeschützte Dokumente sowie ein Bot oder eine aktive technische Identität, die diesen Slug noch nutzen, verhindern das Löschen — sonst würde ein späterer, gleichnamiger Wissensbereich deren Zugriff erben.
 
+### Glossar (Quellenkatalog)
+
+Installationsweites Glossar interner Abkürzungen. Alle Routen setzen Portalzugang voraus (wie die übrigen Portal-Routen).
+
+| Route | Wer | Wirkung |
+|---|---|---|
+| `GET /api/v1/glossary?q=&status=` | alle | freigegebene Einträge plus eigene Vorschläge; Admins sehen alle (`status=proposed` = Prüfliste). Antwort `{items, can_review}` |
+| `POST /api/v1/glossary` | alle mit Browser-Sitzung (kein API-Token) | Vorschlag `{term, meaning, note}` → `status=proposed`; Admins dürfen `approve: true` senden. `409` bei gleicher Abkürzung (ohne Groß-/Kleinschreibung) mit gleicher Bedeutung |
+| `PATCH /api/v1/glossary/{id}` | Admins | `term`, `meaning`, `note` ändern |
+| `POST /api/v1/glossary/{id}/approve` / `…/reject` | Admins | freigeben bzw. ablehnen; Ablehnen entfernt den Eintrag aus allen Wissensbereichen |
+| `DELETE /api/v1/glossary/{id}` | Admins | löschen, ebenfalls aus allen Wissensbereichen |
+| `GET /api/v1/collections/{id}/glossary` | alle, die den Wissensbereich sehen | `{items: [{entry_id, term, meaning, note, override_meaning, effective_meaning}], can_edit}` |
+| `PUT /api/v1/collections/{id}/glossary` | Eigentümer, Admins | ersetzt die Auswahl: `{items: [{entry_id, override_meaning}]}`; nur freigegebene Einträge (`422` sonst), leere `override_meaning` = kundenweite Bedeutung |
+
+```bash
+curl -s -X PUT https://ingest.example.com/api/v1/collections/coll_7a1c.../glossary \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"items": [{"entry_id": "3f2c...", "override_meaning": "Krankenversicherung"}]}'
+```
+
 ### Dokumente hochladen und verarbeiten
 
 #### `POST /api/v1/collections/{id}/upload`

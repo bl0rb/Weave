@@ -5,10 +5,16 @@ carries the raw token value, and only at creation/rotation time.
 """
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
+from app.schemas.client_certificates import ClientCertificateSummary
 from app.schemas.jobs import MAX_LIST_ITEMS
+
+# How a connection authenticates on the MCP surface, see
+# TechnicalIdentity.auth_mode.
+AuthMode = Literal['bearer', 'mtls', 'bearer_mtls']
 
 
 class TechnicalIdentityCreateRequest(BaseModel):
@@ -18,6 +24,10 @@ class TechnicalIdentityCreateRequest(BaseModel):
     # (Step 5: new integrations get NO access until collections are granted).
     allowed_collections: list[str] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
+    # Optional, so existing clients keep creating bearer connections. The
+    # mTLS modes require client_certificate_id (a stored certificate).
+    auth_mode: AuthMode = 'bearer'
+    client_certificate_id: str | None = Field(default=None, max_length=36)
 
 
 class TechnicalIdentityUpdateRequest(BaseModel):
@@ -30,6 +40,10 @@ class TechnicalIdentityUpdateRequest(BaseModel):
     # "the field was simply not sent" -- same reasoning as ManagedBotUpdate's
     # clear_auth_token.
     clear_expiry: bool = False
+    # None = unchanged. Switching to 'bearer' clears the certificate; an
+    # mTLS mode keeps the current certificate unless another one is sent.
+    auth_mode: AuthMode | None = None
+    client_certificate_id: str | None = Field(default=None, max_length=36)
 
 
 class TechnicalIdentityResponse(BaseModel):
@@ -47,6 +61,9 @@ class TechnicalIdentityResponse(BaseModel):
     expires_at: datetime | None
     revoked_at: datetime | None
     created_by: str | None
+    auth_mode: AuthMode = 'bearer'
+    client_certificate_id: str | None = None
+    client_certificate: ClientCertificateSummary | None = None
 
 
 class TechnicalIdentityCreateResponse(TechnicalIdentityResponse):
@@ -76,7 +93,18 @@ class TechnicalIdentityAuditListResponse(BaseModel):
 # --- internal: Weave-Tools' own introspection call --------------------------
 
 class TechnicalIdentityIntrospectionRequest(BaseModel):
-    token: str = Field(min_length=1)
+    """At least one of both. `client_cert_fingerprint` is the lowercase hex
+    SHA-256 over the DER of the client certificate an edge proxy verified
+    -- computed by Weave-Tools itself, never taken from the MCP caller."""
+
+    token: str | None = Field(default=None, min_length=1)
+    client_cert_fingerprint: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
+
+    @model_validator(mode='after')
+    def _token_or_certificate(self):
+        if self.token is None and self.client_cert_fingerprint is None:
+            raise ValueError('token or client_cert_fingerprint is required')
+        return self
 
 
 class TechnicalIdentityIntrospectionResponse(BaseModel):
@@ -91,3 +119,6 @@ class TechnicalIdentityIntrospectionResponse(BaseModel):
     name: str | None = None
     allowed_collections: list[str] | None = None
     expires_at: datetime | None = None
+    # What the identity requires; lets Weave-Tools double-check that the
+    # credentials it presented match (defence in depth).
+    auth_mode: AuthMode | None = None

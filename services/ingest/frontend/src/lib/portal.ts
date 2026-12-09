@@ -27,6 +27,9 @@ export type KnowledgeSpace = {
   memory_cards_enabled?: boolean;
   /** "Nur im Chat": content is answered only in the Weave chat, never via search API, OpenAI API, MCP or tool REST. Off by default; only owners and admins may change it. */
   chat_only?: boolean;
+  /** Size of the space, only in the GET /collections list (also for readers): current versions of all states, and the sum of their upload sizes. */
+  document_count?: number | null;
+  total_upload_bytes?: number | null;
 };
 export type Publication = { id: string; created_at: string; status: 'pending' | 'sent' | 'failed'; error_message: string | null; released_by: string | null };
 export type PortalSource = {
@@ -75,6 +78,8 @@ export type DocumentPreview = PortalDocument & {
   quality: QualityDetail | null; quality_missing_reason: QualityMissingReason | null;
   /** The portal editor may change this document (and releases the change). */
   can_edit?: boolean;
+  /** 'Profile vergleichen' is offered (same preconditions as can_reprocess). */
+  can_benchmark?: boolean;
   /** 'Prüfung & Aktualität' (lib/document-freshness.ts); null when the version has neither a due date nor a recorded review. */
   review?: DocumentReview | null;
 };

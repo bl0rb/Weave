@@ -1,10 +1,11 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { LoaderCircle, RotateCcw, Trash2, Upload } from 'lucide-react';
 
 import { useBranding } from '@/components/branding-provider';
 import { Button } from '@/components/ui/button';
+import { FileDrop } from '@/components/ui/file-drop';
 import { BrandingAssetImage, WeaveIngestMark } from '@/components/weave-ingest-logo';
 import { useI18n } from '@/i18n/provider';
 import { apiJson } from '@/lib/api';
@@ -17,7 +18,7 @@ import {
   type BrandingAssetKind,
   type BrandingColors,
 } from '@/lib/branding';
-import { ErrorNotice, LoadingState, SectionCard, errorMessage, inputClass } from './admin-shared';
+import { ErrorNotice, LoadingState, SectionCard, errorMessage } from './admin-shared';
 
 type BrandingAssetInfo = { content_type: string; sha256: string; size_bytes: number; url: string };
 
@@ -273,8 +274,6 @@ function AssetEditor({
   onChanged: (next: BrandingAdmin) => void;
 }) {
   const { t } = useI18n();
-  const inputId = useId();
-  const fileInput = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [pending, setPending] = useState<'upload' | 'remove' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -308,7 +307,6 @@ function AssetEditor({
       body.append('file', file, file.name);
       const next = await apiJson<BrandingAdmin>(path, { method: 'PUT', body });
       setFile(null);
-      if (fileInput.current) fileInput.current.value = '';
       return next;
     }, t('admin.branding.assets.uploaded'));
   }
@@ -338,18 +336,9 @@ function AssetEditor({
         </p>
       </div>
       <ErrorNotice message={error} />
-      <div className="text-[13px] font-semibold text-[var(--ink-2)]">
-        <label htmlFor={inputId}>{t('admin.branding.assets.file', { label })}</label>
-        <input
-          id={inputId}
-          ref={fileInput}
-          className={inputClass}
-          type="file"
-          accept={ACCEPT}
-          onChange={event => { setFile(event.target.files?.[0] ?? null); setError(null); setMessage(null); }}
-        />
-        <span className="mt-1.5 block text-xs font-normal text-[var(--muted)]">{t('admin.branding.assets.fileHint')}</span>
-      </div>
+      <FileDrop className="text-[13px] text-[var(--ink-2)]" label={t('admin.branding.assets.file', { label })} hint={t('admin.branding.assets.fileHint')} accept={ACCEPT}
+        disabled={pending !== null} file={file} onClear={() => setFile(null)}
+        onFiles={([picked]) => { setFile(picked.file); setError(null); setMessage(null); }} />
       <div className="flex flex-wrap items-center gap-3">
         <Button type="button" onClick={upload} disabled={!file || pending !== null} aria-label={t('admin.branding.assets.uploadLabel', { label })}>
           {pending === 'upload' ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}

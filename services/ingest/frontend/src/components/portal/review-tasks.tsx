@@ -2,15 +2,20 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
-import { ArrowRight, CheckCheck, CircleQuestionMark, Clock, FileText, GitCompare, MessageSquareX, RefreshCw, UserCheck, X, CircleX } from 'lucide-react';
+import {
+  ArrowLeft, ArrowRight, Bot, CheckCheck, CircleQuestionMark, Clock, FileText, GitCompare, Info, LoaderCircle, MessageSquareX, RefreshCw, Sparkles, UserCheck, Users, X, CircleX,
+} from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { ApiError } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { loadWritableSpaces, portalError, type KnowledgeSpace } from '@/lib/portal';
 import {
-  REVIEW_TASK_KINDS, REVIEW_TASK_PAGE_SIZE, REVIEW_TASK_STATUSES, REVIEW_TASKS_CHANGED_EVENT,
-  contradictionDetails, feedbackDetails, gapDetails, isActiveTask, loadQualitySummary, loadReviewTask, loadReviewTasks, reviewDueDetails, updateReviewTask,
-  type QualitySummary, type ReviewTask, type ReviewTaskDocumentRef, type ReviewTaskKind, type ReviewTaskPage, type ReviewTaskStatus, type ReviewTaskStatusFilter, type ReviewTaskUpdate,
+  FEEDBACK_RATINGS, QUALITY_FEEDBACK_PAGE_SIZE, REVIEW_TASK_KINDS, REVIEW_TASK_ORIGIN_KINDS, REVIEW_TASK_PAGE_SIZE, REVIEW_TASK_STATUSES, REVIEW_TASKS_CHANGED_EVENT,
+  aiCheckDetails, contradictionDetails, feedbackDetails, gapDetails, highlightSegments, isActiveTask, loadQualityFeedback, loadQualitySummary, loadReviewTask, loadReviewTasks,
+  originCount, reviewDueDetails, reviewTaskOrigin, runContradictionAiCheck, updateReviewTask,
+  type AiCheckVerdict, type ContradictionPair, type FeedbackRating, type QualityFeedbackPage, type QualitySummary, type ReviewTask, type ReviewTaskDocumentRef,
+  type ReviewTaskKind, type ReviewTaskOrigin, type ReviewTaskPage, type ReviewTaskStatus, type ReviewTaskStatusFilter, type ReviewTaskUpdate,
 } from '@/lib/review-tasks';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
@@ -21,9 +26,12 @@ import { EmptyState, Notice, PortalPage } from './shared';
  * tasks -- knowledge gaps from unanswered chat questions, negative answer
  * feedback, due document reviews and possible contradictions between two
  * documents (lib/review-tasks.ts, backend app/api/review_tasks.py). A quality
- * summary strip over the last 90 days sits on top; the list opens a detail
- * panel with kind-specific details and the actions Übernehmen / Erledigt /
- * Verwerfen. The chat side is anonymous: no detail names a chat user.
+ * summary strip over the last 90 days sits on top; every tile is a button:
+ * the rating tiles open the 'Rückmeldungen' view (the ratings themselves),
+ * the others filter the task list. Tabs split the list by origin -- signals
+ * of chat users vs. findings of Weave's automatic checks. The list opens a
+ * detail panel with kind-specific details and the actions Übernehmen /
+ * Erledigt / Verwerfen. The chat side is anonymous: no detail names a chat user.
  */
 
 type T = (key: MessageKey, vars?: Record<string, string | number>) => string;
@@ -41,18 +49,39 @@ const STATUS_LABEL: Record<ReviewTaskStatus, MessageKey> = {
   dismissed: 'portal.reviewTasks.status.dismissed',
 };
 const STATUS_TONE: Record<ReviewTaskStatus, string> = { open: 'warning', in_progress: 'working', done: 'success', dismissed: 'neutral' };
+const ORIGIN_LABEL: Record<ReviewTaskOrigin, MessageKey> = { user: 'portal.reviewTasks.origin.user', automatic: 'portal.reviewTasks.origin.automatic' };
+const ORIGIN_TAB_LABEL: Record<ReviewTaskOrigin | '', MessageKey> = {
+  '': 'portal.reviewTasks.origin.tabAll', user: 'portal.reviewTasks.origin.tabUser', automatic: 'portal.reviewTasks.origin.tabAutomatic',
+};
+const RATING_LABEL: Record<FeedbackRating, MessageKey> = {
+  helpful: 'portal.reviewTasks.feedback.helpful', wrong: 'portal.reviewTasks.feedback.wrong', outdated: 'portal.reviewTasks.feedback.outdated',
+};
+const RATING_TONE: Record<FeedbackRating, string> = { helpful: 'success', wrong: 'error', outdated: 'warning' };
+const VERDICT_LABEL: Record<AiCheckVerdict, MessageKey> = {
+  contradiction: 'portal.reviewTasks.aiCheck.verdict.contradiction',
+  no_contradiction: 'portal.reviewTasks.aiCheck.verdict.no_contradiction',
+  unclear: 'portal.reviewTasks.aiCheck.verdict.unclear',
+};
+const VERDICT_TONE: Record<AiCheckVerdict, string> = { contradiction: 'error', no_contradiction: 'success', unclear: 'warning' };
 const KIND_ICON: Record<ReviewTaskKind, typeof CircleQuestionMark> = { knowledge_gap: CircleQuestionMark, answer_feedback: MessageSquareX, review_due: Clock, contradiction: GitCompare };
 
 const kindLabel = (t: T, kind: string) => (kind in KIND_LABEL ? t(KIND_LABEL[kind as ReviewTaskKind]) : kind);
 const statusLabel = (t: T, status: string) => (status in STATUS_LABEL ? t(STATUS_LABEL[status as ReviewTaskStatus]) : status);
 const statusTone = (status: string) => STATUS_TONE[status as ReviewTaskStatus] ?? 'neutral';
 const documentHref = (document: ReviewTaskDocumentRef) => `/reviews/${encodeURIComponent(document.job_id)}`;
+const ratingLabel = (t: T, rating: string) => (rating in RATING_LABEL ? t(RATING_LABEL[rating as FeedbackRating]) : rating);
+const ratingTone = (rating: string) => RATING_TONE[rating as FeedbackRating] ?? 'neutral';
 
 function notifyChanged() {
   if (typeof window !== 'undefined') window.dispatchEvent(new Event(REVIEW_TASKS_CHANGED_EVENT));
 }
 
-export type ReviewTasksInitialFilters = { aufgabe?: string; art?: string; status?: string; bereich?: string };
+/** URL params of /pruefaufgaben; `ansicht=rueckmeldungen` (+ `bewertung=helpful|wrong|outdated`) opens the ratings view. */
+export type ReviewTasksInitialFilters = { aufgabe?: string; art?: string; status?: string; bereich?: string; ansicht?: string; bewertung?: string };
+type View = 'tasks' | 'feedback';
+/** The summary tiles: the three ratings, unanswered questions, open tasks. */
+type TileKey = FeedbackRating | 'unanswered' | 'tasks';
+const ORIGIN_TABS: (ReviewTaskOrigin | '')[] = ['', 'user', 'automatic'];
 
 function initialStatus(value?: string): ReviewTaskStatusFilter {
   return value === 'active' || REVIEW_TASK_STATUSES.includes(value as ReviewTaskStatus) ? value as ReviewTaskStatusFilter : 'active';
@@ -60,9 +89,17 @@ function initialStatus(value?: string): ReviewTaskStatusFilter {
 function initialKind(value?: string): ReviewTaskKind | '' {
   return REVIEW_TASK_KINDS.includes(value as ReviewTaskKind) ? value as ReviewTaskKind : '';
 }
+function initialRating(value?: string): FeedbackRating | '' {
+  return FEEDBACK_RATINGS.includes(value as FeedbackRating) ? value as FeedbackRating : '';
+}
 
 export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilters }) {
-  const { t, locale } = useI18n();
+  const { t, locale, formatNumber } = useI18n();
+  // A deep-linked task always shows in the task view.
+  const [view, setView] = useState<View>(() => (initial.ansicht === 'rueckmeldungen' && !initial.aufgabe ? 'feedback' : 'tasks'));
+  const [rating, setRating] = useState<FeedbackRating | ''>(() => initialRating(initial.bewertung));
+  const [feedbackPage, setFeedbackPage] = useState(1);
+  const [origin, setOrigin] = useState<ReviewTaskOrigin | ''>('');
   const [status, setStatus] = useState<ReviewTaskStatusFilter>(() => initialStatus(initial.status));
   const [kind, setKind] = useState<ReviewTaskKind | ''>(() => initialKind(initial.art));
   const [collectionId, setCollectionId] = useState(initial.bereich ?? '');
@@ -76,11 +113,13 @@ export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilt
   const summaryRequestId = useRef(0);
   const listRef = useRef<HTMLUListElement>(null);
   const listHeadingRef = useRef<HTMLHeadingElement>(null);
+  // Set by the ratings view's back button: the list heading takes focus once the task view is rendered again.
+  const focusListHeading = useRef(false);
 
   // Only the newest request may update the list (filters can change faster than responses arrive).
   const load = useCallback(() => {
     const current = ++requestId.current;
-    return loadReviewTasks({ status, kind, collectionId: collectionId || undefined, page })
+    return loadReviewTasks({ status, kind, origin, collectionId: collectionId || undefined, page })
       .then(result => {
         if (current !== requestId.current) return;
         setTasks(result);
@@ -89,7 +128,7 @@ export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilt
         if (!result.items.length && page > 1) setPage(Math.max(1, Math.min(page - 1, Math.ceil(result.total / REVIEW_TASK_PAGE_SIZE))));
       })
       .catch(reason => { if (current === requestId.current) setError(portalError(reason, locale)); });
-  }, [status, kind, collectionId, page, locale]);
+  }, [status, kind, origin, collectionId, page, locale]);
 
   // Same guard for the summary: a slow response for a previous space must not overwrite the current one.
   const loadSummary = useCallback(() => {
@@ -99,8 +138,14 @@ export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilt
       .catch(() => { if (current === summaryRequestId.current) setSummary(null); });
   }, [collectionId]);
 
-  useEffect(() => { void load(); }, [load]);
+  // The task list loads only while it is shown (and again when the user comes back to it).
+  useEffect(() => { if (view === 'tasks') void load(); }, [load, view]);
   useEffect(() => { loadSummary(); }, [loadSummary]);
+  useEffect(() => {
+    if (view !== 'tasks' || !focusListHeading.current) return;
+    focusListHeading.current = false;
+    listHeadingRef.current?.focus();
+  }, [view]);
   useEffect(() => {
     loadWritableSpaces()
       .then(result => {
@@ -114,6 +159,47 @@ export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilt
   function changeFilter(update: () => void) {
     update();
     setPage(1);
+  }
+
+  /** The kind filter keeps only kinds of the chosen origin. */
+  function changeOrigin(value: ReviewTaskOrigin | '') {
+    changeFilter(() => {
+      setOrigin(value);
+      if (value && kind && !REVIEW_TASK_ORIGIN_KINDS[value].includes(kind)) setKind('');
+    });
+  }
+
+  function changeSpace(value: string) {
+    changeFilter(() => { setCollectionId(value); setSummary(null); });
+    setFeedbackPage(1);
+  }
+
+  function selectTile(key: TileKey) {
+    if (key === 'unanswered' || key === 'tasks') {
+      setView('tasks');
+      changeFilter(() => {
+        setOrigin('');
+        setKind(key === 'unanswered' ? 'knowledge_gap' : '');
+        setStatus('active');
+      });
+      return;
+    }
+    setView('feedback');
+    setRating(key);
+    setFeedbackPage(1);
+    setSelectedId(null);
+  }
+
+  /** Back from the ratings view: focus lands on the task list heading instead of getting lost with the removed button. */
+  function backToTasks() {
+    focusListHeading.current = true;
+    setView('tasks');
+  }
+
+  /** "Zur Prüfaufgabe" in the ratings view: back to the tasks, with that task open. */
+  function openTaskFromFeedback(taskId: string) {
+    setView('tasks');
+    setSelectedId(taskId);
   }
 
   /** A changed task replaces its row, or leaves the list when it no longer matches the status filter. */
@@ -142,98 +228,138 @@ export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilt
   }
 
   const totalPages = tasks ? Math.max(1, Math.ceil(tasks.total / REVIEW_TASK_PAGE_SIZE)) : 1;
-  const hasFilters = Boolean(kind || collectionId || status !== 'active');
+  const hasFilters = Boolean(kind || origin || collectionId || status !== 'active');
   const selectedFromList = tasks?.items.find(item => item.id === selectedId) ?? null;
+  const activeTile: TileKey | null = view === 'feedback'
+    ? rating || null
+    : kind === 'knowledge_gap' && status === 'active' ? 'unanswered' : !kind && !origin && status === 'active' ? 'tasks' : null;
+  const kindOptions = origin ? REVIEW_TASK_ORIGIN_KINDS[origin] : REVIEW_TASK_KINDS;
+  const spaceSelect = <SpaceSelect value={collectionId} spaces={spaces} onChange={changeSpace} />;
 
   return (
     <PortalPage title={t('portal.reviewTasks.title')} description={t('portal.reviewTasks.description')} eyebrow={t('portal.reviewTasks.eyebrow')}>
-      <QualitySummaryStrip summary={summary} />
+      <QualitySummaryStrip summary={summary} active={activeTile} onSelect={selectTile} />
 
-      {error && <Notice error action={() => void load()}>{error}</Notice>}
+      {view === 'feedback' ? (
+        <FeedbackView
+          rating={rating}
+          onRatingChange={value => { setRating(value); setFeedbackPage(1); }}
+          collectionId={collectionId}
+          spaceFilter={spaceSelect}
+          page={feedbackPage}
+          onPageChange={setFeedbackPage}
+          onOpenTask={openTaskFromFeedback}
+          onBack={backToTasks}
+        />
+      ) : (
+        <>
+          {error && <Notice error action={() => void load()}>{error}</Notice>}
 
-      <div className={`portal-tasks-grid ${selectedId ? 'portal-tasks-grid-open' : ''}`}>
-        <section className="portal-panel" aria-labelledby="review-tasks-list-title">
-          <div className="portal-section-heading">
-            <div>
-              <p className="portal-eyebrow">{t('portal.reviewTasks.listEyebrow')}</p>
-              <h2 id="review-tasks-list-title" ref={listHeadingRef} tabIndex={-1}>{t('portal.reviewTasks.listHeading')}{tasks ? ` · ${tasks.total}` : ''}</h2>
-            </div>
-            <Button variant="ghost" size="sm" onClick={() => { void load(); loadSummary(); }}>
-              <RefreshCw size={15} aria-hidden="true" /> {t('common.refresh')}
-            </Button>
+          <div className={`portal-tasks-grid ${selectedId ? 'portal-tasks-grid-open' : ''}`}>
+            <section className="portal-panel" aria-labelledby="review-tasks-list-title">
+              <div className="portal-section-heading">
+                <div>
+                  <p className="portal-eyebrow">{t('portal.reviewTasks.listEyebrow')}</p>
+                  <h2 id="review-tasks-list-title" ref={listHeadingRef} tabIndex={-1}>{t('portal.reviewTasks.listHeading')}{tasks ? ` · ${tasks.total}` : ''}</h2>
+                </div>
+                <Button variant="ghost" size="sm" onClick={() => { void load(); loadSummary(); }}>
+                  <RefreshCw size={15} aria-hidden="true" /> {t('common.refresh')}
+                </Button>
+              </div>
+
+              <div className="portal-filter-row portal-view-row portal-origin-tabs" role="group" aria-label={t('portal.reviewTasks.origin.aria')}>
+                {ORIGIN_TABS.map(value => {
+                  const tabCount = originCount(tasks?.kind_counts, value);
+                  return (
+                    <button key={value || 'all'} type="button" aria-pressed={origin === value} onClick={() => changeOrigin(value)}>
+                      {value === 'user' ? <Users size={15} aria-hidden="true" /> : value === 'automatic' ? <Bot size={15} aria-hidden="true" /> : null}
+                      {t(ORIGIN_TAB_LABEL[value])}
+                      {tabCount !== null && <b>{formatNumber(tabCount)}</b>}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-wrap items-end gap-3 border-b border-[var(--line)] px-5 py-4">
+                <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
+                  {t('portal.reviewTasks.filter.status')}
+                  <select value={status} onChange={event => changeFilter(() => setStatus(event.target.value as ReviewTaskStatusFilter))}>
+                    <option value="active">{t('portal.reviewTasks.status.active')}</option>
+                    {REVIEW_TASK_STATUSES.map(value => <option key={value} value={value}>{statusLabel(t, value)}</option>)}
+                  </select>
+                </label>
+                <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
+                  {t('portal.reviewTasks.filter.kind')}
+                  <select value={kind} onChange={event => changeFilter(() => setKind(event.target.value as ReviewTaskKind | ''))}>
+                    <option value="">{t('portal.reviewTasks.filter.allKinds')}</option>
+                    {kindOptions.map(value => <option key={value} value={value}>{kindLabel(t, value)}</option>)}
+                  </select>
+                </label>
+                {spaceSelect}
+              </div>
+
+              {tasks === null && !error ? (
+                <Notice>{t('portal.reviewTasks.loading')}</Notice>
+              ) : tasks?.items.length ? (
+                <ul ref={listRef} className="portal-task-list" aria-label={t('portal.reviewTasks.listHeading')}>
+                  {tasks.items.map(task => (
+                    <TaskRow key={task.id} task={task} selected={task.id === selectedId} onSelect={() => setSelectedId(task.id)} />
+                  ))}
+                </ul>
+              ) : tasks ? (
+                <EmptyState title={hasFilters ? t('portal.reviewTasks.empty.filteredTitle') : t('portal.reviewTasks.empty.title')}>
+                  {hasFilters ? t('portal.reviewTasks.empty.filteredBody') : t('portal.reviewTasks.empty.body')}
+                </EmptyState>
+              ) : null}
+              {/* Also on an emptied page, so the user can always get back to the other pages. */}
+              {tasks && (totalPages > 1 || page > 1) && (
+                <nav className="portal-pagination" aria-label={t('portal.reviewTasks.paginationAria')}>
+                  <span>{t('portal.reviewTasks.pageOf', { page, totalPages: Math.max(page, totalPages) })}</span>
+                  <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage(page - 1)}>{t('common.back')}</Button>
+                  <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>{t('common.next')}</Button>
+                </nav>
+              )}
+            </section>
+
+            {selectedId && (
+              <TaskDetail
+                key={selectedId}
+                taskId={selectedId}
+                fallback={selectedFromList}
+                onClose={closeDetail}
+                onChanged={onTaskChanged}
+              />
+            )}
           </div>
-
-          <div className="flex flex-wrap items-end gap-3 border-b border-[var(--line)] px-5 py-4">
-            <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
-              {t('portal.reviewTasks.filter.status')}
-              <select value={status} onChange={event => changeFilter(() => setStatus(event.target.value as ReviewTaskStatusFilter))}>
-                <option value="active">{t('portal.reviewTasks.status.active')}</option>
-                {REVIEW_TASK_STATUSES.map(value => <option key={value} value={value}>{statusLabel(t, value)}</option>)}
-              </select>
-            </label>
-            <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
-              {t('portal.reviewTasks.filter.kind')}
-              <select value={kind} onChange={event => changeFilter(() => setKind(event.target.value as ReviewTaskKind | ''))}>
-                <option value="">{t('portal.reviewTasks.filter.allKinds')}</option>
-                {REVIEW_TASK_KINDS.map(value => <option key={value} value={value}>{kindLabel(t, value)}</option>)}
-              </select>
-            </label>
-            <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
-              {t('portal.reviewTasks.filter.space')}
-              <select value={collectionId} onChange={event => changeFilter(() => { setCollectionId(event.target.value); setSummary(null); })}>
-                <option value="">{t('portal.reviewTasks.filter.allSpaces')}</option>
-                {spaces.map(space => <option key={space.collection_id} value={space.collection_id}>{space.name || space.slug}</option>)}
-              </select>
-            </label>
-          </div>
-
-          {tasks === null && !error ? (
-            <Notice>{t('portal.reviewTasks.loading')}</Notice>
-          ) : tasks?.items.length ? (
-            <ul ref={listRef} className="portal-task-list" aria-label={t('portal.reviewTasks.listHeading')}>
-              {tasks.items.map(task => (
-                <TaskRow key={task.id} task={task} selected={task.id === selectedId} onSelect={() => setSelectedId(task.id)} />
-              ))}
-            </ul>
-          ) : tasks ? (
-            <EmptyState title={hasFilters ? t('portal.reviewTasks.empty.filteredTitle') : t('portal.reviewTasks.empty.title')}>
-              {hasFilters ? t('portal.reviewTasks.empty.filteredBody') : t('portal.reviewTasks.empty.body')}
-            </EmptyState>
-          ) : null}
-          {/* Also on an emptied page, so the user can always get back to the other pages. */}
-          {tasks && (totalPages > 1 || page > 1) && (
-            <nav className="portal-pagination" aria-label={t('portal.reviewTasks.paginationAria')}>
-              <span>{t('portal.reviewTasks.pageOf', { page, totalPages: Math.max(page, totalPages) })}</span>
-              <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage(page - 1)}>{t('common.back')}</Button>
-              <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage(page + 1)}>{t('common.next')}</Button>
-            </nav>
-          )}
-        </section>
-
-        {selectedId && (
-          <TaskDetail
-            key={selectedId}
-            taskId={selectedId}
-            fallback={selectedFromList}
-            onClose={closeDetail}
-            onChanged={onTaskChanged}
-          />
-        )}
-      </div>
+        </>
+      )}
     </PortalPage>
   );
 }
 
-function QualitySummaryStrip({ summary }: { summary: QualitySummary | null }) {
+function SpaceSelect({ value, spaces, onChange }: { value: string; spaces: KnowledgeSpace[]; onChange: (value: string) => void }) {
+  const { t } = useI18n();
+  return (
+    <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
+      {t('portal.reviewTasks.filter.space')}
+      <select value={value} onChange={event => onChange(event.target.value)}>
+        <option value="">{t('portal.reviewTasks.filter.allSpaces')}</option>
+        {spaces.map(space => <option key={space.collection_id} value={space.collection_id}>{space.name || space.slug}</option>)}
+      </select>
+    </label>
+  );
+}
+
+function QualitySummaryStrip({ summary, active, onSelect }: { summary: QualitySummary | null; active: TileKey | null; onSelect: (key: TileKey) => void }) {
   const { t, formatNumber } = useI18n();
   if (!summary) return null;
-  const tiles: { label: string; value: number; color: string; hint?: string }[] = [
-    { label: t('portal.reviewTasks.summary.helpful'), value: summary.feedback.helpful, color: 'var(--ok)' },
-    { label: t('portal.reviewTasks.summary.wrong'), value: summary.feedback.wrong, color: 'var(--err)' },
-    { label: t('portal.reviewTasks.summary.outdated'), value: summary.feedback.outdated, color: 'var(--warn)' },
-    { label: t('portal.reviewTasks.summary.unanswered'), value: summary.unanswered, color: 'var(--warn)' },
+  const tiles: { key: TileKey; label: string; value: number; color: string; hint?: string }[] = [
+    { key: 'helpful', label: t('portal.reviewTasks.summary.helpful'), value: summary.feedback.helpful, color: 'var(--ok)' },
+    { key: 'wrong', label: t('portal.reviewTasks.summary.wrong'), value: summary.feedback.wrong, color: 'var(--err)' },
+    { key: 'outdated', label: t('portal.reviewTasks.summary.outdated'), value: summary.feedback.outdated, color: 'var(--warn)' },
+    { key: 'unanswered', label: t('portal.reviewTasks.summary.unanswered'), value: summary.unanswered, color: 'var(--warn)' },
     {
-      label: t('portal.reviewTasks.summary.tasks'), value: summary.tasks.open + summary.tasks.in_progress, color: 'var(--accent)',
+      key: 'tasks', label: t('portal.reviewTasks.summary.tasks'), value: summary.tasks.open + summary.tasks.in_progress, color: 'var(--accent)',
       hint: t('portal.reviewTasks.summary.tasksHint', { open: summary.tasks.open, inProgress: summary.tasks.in_progress }),
     },
   ];
@@ -242,11 +368,18 @@ function QualitySummaryStrip({ summary }: { summary: QualitySummary | null }) {
       <h2 id="quality-summary-title" className="portal-eyebrow">{t('portal.reviewTasks.summary.heading')}</h2>
       <div className="portal-tiles">
         {tiles.map(tile => (
-          <div key={tile.label} className="portal-tile" style={{ '--c': tile.color } as React.CSSProperties}>
+          <button
+            key={tile.key}
+            type="button"
+            className="portal-tile portal-tile-button"
+            style={{ '--c': tile.color } as React.CSSProperties}
+            aria-pressed={active === tile.key}
+            onClick={() => onSelect(tile.key)}
+          >
             <span className="portal-tile-label">{tile.label}</span>
             <strong>{formatNumber(tile.value)}</strong>
-            {tile.hint && <small>{tile.hint}</small>}
-          </div>
+            <small>{tile.hint ?? t(tile.key === 'unanswered' || tile.key === 'tasks' ? 'portal.reviewTasks.summary.showTasks' : 'portal.reviewTasks.summary.showFeedback')}</small>
+          </button>
         ))}
       </div>
       {summary.documents.length > 0 && (
@@ -266,12 +399,24 @@ function QualitySummaryStrip({ summary }: { summary: QualitySummary | null }) {
   );
 }
 
+/** Origin badge: chat users vs. Weave's automatic checks, styled apart so the two never blur. */
+function OriginBadge({ kind }: { kind: string }) {
+  const { t } = useI18n();
+  const origin = reviewTaskOrigin(kind);
+  if (!origin) return null;
+  const Icon = origin === 'user' ? Users : Bot;
+  return <span className={`portal-origin-badge portal-origin-${origin}`}><Icon size={13} aria-hidden="true" />{t(ORIGIN_LABEL[origin])}</span>;
+}
+
 function TaskRow({ task, selected, onSelect }: { task: ReviewTask; selected: boolean; onSelect: () => void }) {
   const { t, formatDate } = useI18n();
   const Icon = KIND_ICON[task.kind as ReviewTaskKind] ?? CircleQuestionMark;
-  const iconTone = task.kind === 'answer_feedback' || task.kind === 'contradiction' ? 'portal-task-icon-err' : '';
+  const origin = reviewTaskOrigin(task.kind);
+  // Red is reserved for users reporting a wrong answer; automatic findings are hints, not errors.
+  const iconTone = origin === 'automatic' ? 'portal-task-icon-auto'
+    : task.kind === 'answer_feedback' && feedbackDetails(task.details ?? {}).wrong > 0 ? 'portal-task-icon-err' : '';
   return (
-    <li className={`portal-task portal-review-task ${selected ? 'portal-review-task-selected' : ''}`}>
+    <li className={`portal-task portal-review-task ${origin ? `portal-review-task-${origin}` : ''} ${selected ? 'portal-review-task-selected' : ''}`}>
       <span className={`portal-task-icon ${iconTone}`} aria-hidden="true"><Icon size={18} /></span>
       <span className="portal-task-text">
         <button type="button" className="portal-review-task-open" data-task-id={task.id} aria-current={selected ? 'true' : undefined} onClick={onSelect}>
@@ -284,6 +429,7 @@ function TaskRow({ task, selected, onSelect }: { task: ReviewTask; selected: boo
         </small>
       </span>
       <span className="portal-review-task-meta">
+        <OriginBadge kind={task.kind} />
         <span className={`portal-badge portal-badge-${statusTone(task.status)}`}>{statusLabel(t, task.status)}</span>
         {task.occurrence_count > 1 && (
           <span className="portal-pill" title={t('portal.reviewTasks.occurrences', { count: task.occurrence_count })}>
@@ -339,6 +485,7 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
   const active = task ? isActiveTask(task) : false;
   const assignedToMe = Boolean(task?.assignee && user && task.assignee.id === user.id);
   const trimmedNote = note.trim();
+  const taskOrigin = task ? reviewTaskOrigin(task.kind) : null;
 
   function onKeyDown(event: React.KeyboardEvent<HTMLElement>) {
     if (event.key !== 'Escape' || event.defaultPrevented || event.nativeEvent.isComposing) return;
@@ -352,7 +499,9 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
     <section className="portal-panel portal-review-task-detail" aria-labelledby="review-task-detail-title" onKeyDown={onKeyDown}>
       <div className="portal-section-heading">
         <div className="min-w-0">
-          <p className="portal-eyebrow">{task ? kindLabel(t, task.kind) : t('portal.reviewTasks.detail.eyebrow')}</p>
+          <p className="portal-eyebrow">
+            {task ? [taskOrigin ? t(ORIGIN_LABEL[taskOrigin]) : '', kindLabel(t, task.kind)].filter(Boolean).join(' · ') : t('portal.reviewTasks.detail.eyebrow')}
+          </p>
           <h2 id="review-task-detail-title" ref={headingRef} tabIndex={-1}>{task?.title ?? t('portal.reviewTasks.loading')}</h2>
         </div>
         <Button variant="ghost" size="icon" onClick={onClose} aria-label={t('portal.reviewTasks.detail.close')}><X size={18} aria-hidden="true" /></Button>
@@ -381,7 +530,7 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
             </p>
           )}
 
-          <KindDetails task={task} />
+          <KindDetails task={task} onTaskUpdated={setTask} onTaskReloaded={updated => { setTask(updated); onChanged(updated); }} />
 
           {active && (
             <div className="portal-review-task-actions">
@@ -411,12 +560,14 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
   );
 }
 
-function KindDetails({ task }: { task: ReviewTask }) {
+function KindDetails({ task, onTaskUpdated, onTaskReloaded }: {
+  task: ReviewTask; onTaskUpdated: (task: ReviewTask) => void; onTaskReloaded: (task: ReviewTask) => void;
+}) {
   switch (task.kind) {
     case 'knowledge_gap': return <GapDetails task={task} />;
     case 'answer_feedback': return <FeedbackDetails task={task} />;
     case 'review_due': return <ReviewDueDetails task={task} />;
-    case 'contradiction': return <ContradictionDetails task={task} />;
+    case 'contradiction': return <ContradictionDetails task={task} onTaskUpdated={onTaskUpdated} onTaskReloaded={onTaskReloaded} />;
     default: return null;
   }
 }
@@ -455,7 +606,6 @@ function GapDetails({ task }: { task: ReviewTask }) {
 function FeedbackDetails({ task }: { task: ReviewTask }) {
   const { t, formatDate } = useI18n();
   const { wrong, outdated, samples } = feedbackDetails(task.details);
-  const ratingLabel = (rating: string) => (rating === 'wrong' ? t('portal.reviewTasks.feedback.wrong') : rating === 'outdated' ? t('portal.reviewTasks.feedback.outdated') : rating);
   return (
     <div className="portal-review-task-section">
       <p className="portal-review-task-counts">
@@ -468,7 +618,7 @@ function FeedbackDetails({ task }: { task: ReviewTask }) {
           {samples.map((sample, index) => (
             <li key={`${sample.created_at ?? ''}-${index}`}>
               <small>
-                <span className={`portal-badge portal-badge-${sample.rating === 'wrong' ? 'error' : 'warning'}`}>{ratingLabel(sample.rating)}</span>
+                <span className={`portal-badge portal-badge-${ratingTone(sample.rating)}`}>{ratingLabel(t, sample.rating)}</span>
                 {sample.created_at ? ` ${formatDate(sample.created_at)}` : ''}
                 {sample.heading_path ? ` · ${sample.heading_path}` : ''}
               </small>
@@ -500,36 +650,256 @@ function ReviewDueDetails({ task }: { task: ReviewTask }) {
   );
 }
 
-function ContradictionDetails({ task }: { task: ReviewTask }) {
-  const { t } = useI18n();
+function ContradictionDetails({ task, onTaskUpdated, onTaskReloaded }: {
+  task: ReviewTask; onTaskUpdated: (task: ReviewTask) => void; onTaskReloaded: (task: ReviewTask) => void;
+}) {
+  const { t, locale, formatDate } = useI18n();
   const pairs = contradictionDetails(task.details);
+  const aiCheck = aiCheckDetails(task.details);
+  const [checking, setChecking] = useState(false);
+  const [checkError, setCheckError] = useState('');
+  const [checkNotice, setCheckNotice] = useState('');
+  const titleA = task.document?.title ?? t('portal.reviewTasks.contradiction.documentA');
+  const titleB = task.related_document?.title ?? t('portal.reviewTasks.contradiction.documentB');
   const documentHeader = (document: ReviewTaskDocumentRef | null) => document
     ? <Link href={documentHref(document)}>{document.title} <span className="portal-field-hint">{t('portal.reviewTasks.detail.version', { version: document.document_version })}</span></Link>
     : <span>{t('portal.reviewTasks.contradiction.unknownDocument')}</span>;
+
+  async function runAiCheck() {
+    if (checking) return;
+    setChecking(true);
+    setCheckError('');
+    setCheckNotice('');
+    try {
+      onTaskUpdated(await runContradictionAiCheck(task.id, locale));
+    } catch (reason) {
+      const status = reason instanceof ApiError ? reason.status : null;
+      if (status === 409) {
+        // New excerpts arrived during the check: show them, the user can check again.
+        try {
+          onTaskReloaded(await loadReviewTask(task.id));
+          setCheckNotice(t('portal.reviewTasks.aiCheck.pairsChanged'));
+        } catch (loadReason) {
+          setCheckError(portalError(loadReason, locale));
+        }
+      } else {
+        setCheckError(status === 503 ? t('portal.reviewTasks.aiCheck.notConfigured') : status === 502 ? t('portal.reviewTasks.aiCheck.failed') : portalError(reason, locale));
+      }
+    } finally {
+      setChecking(false);
+    }
+  }
+
   return (
     <div className="portal-review-task-section">
-      <p className="portal-field-hint">{t('portal.reviewTasks.contradiction.hint')}</p>
+      <p className="portal-contradiction-hint"><Info size={16} aria-hidden="true" /><span>{t('portal.reviewTasks.contradiction.hint')}</span></p>
       <div className="portal-contradiction-docs">
         <div><span className="portal-field-hint">{t('portal.reviewTasks.contradiction.documentA')}</span>{documentHeader(task.document)}</div>
         <div><span className="portal-field-hint">{t('portal.reviewTasks.contradiction.documentB')}</span>{documentHeader(task.related_document)}</div>
       </div>
-      {pairs.length ? pairs.map((pair, index) => (
-        <div key={index} className="portal-contradiction-pair" role="group" aria-label={t('portal.reviewTasks.contradiction.pair', { number: index + 1 })}>
-          <ContradictionSide heading={pair.heading_path} excerpt={pair.excerpt} facts={pair.facts} />
-          <ContradictionSide heading={pair.other_heading_path} excerpt={pair.other_excerpt} facts={pair.other_facts} />
-        </div>
+
+      {pairs.length > 0 && (
+        <section className="portal-ai-check" aria-labelledby="review-task-ai-check-title" aria-busy={checking}>
+          <div className="portal-ai-check-head">
+            <h3 id="review-task-ai-check-title"><Sparkles size={15} aria-hidden="true" /> {t('portal.reviewTasks.aiCheck.heading')}</h3>
+            {aiCheck && <span className={`portal-badge portal-badge-${VERDICT_TONE[aiCheck.verdict]}`}>{t(VERDICT_LABEL[aiCheck.verdict])}</span>}
+            <Button variant="outline" size="sm" disabled={checking} onClick={() => void runAiCheck()}>
+              {checking ? <LoaderCircle size={15} className="animate-spin" aria-hidden="true" /> : <Sparkles size={15} aria-hidden="true" />}
+              {checking ? t('portal.reviewTasks.aiCheck.running') : aiCheck ? t('portal.reviewTasks.aiCheck.rerun') : t('portal.reviewTasks.aiCheck.run')}
+            </Button>
+          </div>
+          {checkError && <Notice error>{checkError}</Notice>}
+          {checkNotice && <Notice>{checkNotice}</Notice>}
+          {aiCheck ? (
+            <>
+              {aiCheck.summary && <p>{aiCheck.summary}</p>}
+              {aiCheck.checked_at && <small>{t('portal.reviewTasks.aiCheck.checkedAt', { date: formatDate(aiCheck.checked_at, { dateStyle: 'medium', timeStyle: 'short' }) })}</small>}
+              {aiCheck.verdict === 'no_contradiction' && isActiveTask(task) && <p className="portal-ai-check-dismiss">{t('portal.reviewTasks.aiCheck.dismissHint')}</p>}
+            </>
+          ) : <p className="portal-field-hint">{t('portal.reviewTasks.aiCheck.intro')}</p>}
+        </section>
+      )}
+
+      {pairs.length ? pairs.map((pair, number) => (
+        <ContradictionPairView
+          key={pair.index}
+          pair={pair}
+          number={number + 1}
+          titleA={titleA}
+          titleB={titleB}
+          check={aiCheck?.pairs.find(entry => entry.index === pair.index) ?? null}
+        />
       )) : <p className="portal-field-hint">{t('portal.reviewTasks.contradiction.noExcerpts')}</p>}
     </div>
   );
 }
 
-function ContradictionSide({ heading, excerpt, facts }: { heading: string; excerpt: string; facts: string[] }) {
-  const { t } = useI18n();
+function ContradictionPairView({ pair, number, titleA, titleB, check }: {
+  pair: ContradictionPair; number: number; titleA: string; titleB: string;
+  check: { verdict: AiCheckVerdict; explanation: string } | null;
+}) {
+  const { t, formatNumber } = useI18n();
+  // Old pairs (stored before the check named its conflicts) only carry the bare figures of each side.
+  const legacy = pair.conflicts.length === 0;
+  const rows = legacy
+    ? (pair.facts.length || pair.other_facts.length ? [{ label: t('portal.reviewTasks.contradiction.factsRow'), value: pair.facts.join(', ') || '–', other: pair.other_facts.join(', ') || '–' }] : [])
+    : pair.conflicts.map(conflict => ({ label: conflict.label ?? '–', value: conflict.value, other: conflict.other_value }));
+  const marksA = legacy ? pair.facts : pair.conflicts.map(conflict => conflict.value);
+  const marksB = legacy ? pair.other_facts : pair.conflicts.map(conflict => conflict.other_value);
+  const similarity = pair.similarity === null ? null : formatNumber(pair.similarity > 1 ? pair.similarity / 100 : pair.similarity, { style: 'percent', maximumFractionDigits: 0 });
+  const label = t('portal.reviewTasks.contradiction.pair', { number });
+  return (
+    <div className="portal-contradiction-pair" role="group" aria-label={label}>
+      <div className="portal-contradiction-pair-head">
+        <strong>{label}</strong>
+        {similarity && <span className="portal-contradiction-similarity">{t('portal.reviewTasks.contradiction.similarity', { value: similarity })}</span>}
+        {check && <span className={`portal-badge portal-badge-${VERDICT_TONE[check.verdict]}`}>{t('portal.reviewTasks.aiCheck.pairVerdict', { verdict: t(VERDICT_LABEL[check.verdict]) })}</span>}
+      </div>
+      {check?.explanation && <p className="portal-contradiction-explanation"><Sparkles size={14} aria-hidden="true" /><span>{check.explanation}</span></p>}
+      {rows.length > 0 && (
+        <div className="portal-table-scroll">
+          <table className="portal-table portal-contradiction-table">
+            <caption className="sr-only">{t('portal.reviewTasks.contradiction.tableCaption', { number })}</caption>
+            <thead>
+              <tr>
+                <th scope="col">{t('portal.reviewTasks.contradiction.subject')}</th>
+                <th scope="col">{titleA}</th>
+                <th scope="col">{titleB}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, index) => (
+                <tr key={index}>
+                  <th scope="row">{row.label}</th>
+                  <td>{row.value}</td>
+                  <td>{row.other}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <div className="portal-contradiction-sides">
+        <ContradictionSide document={titleA} heading={pair.heading_path} excerpt={pair.excerpt} marks={marksA} />
+        <ContradictionSide document={titleB} heading={pair.other_heading_path} excerpt={pair.other_excerpt} marks={marksB} />
+      </div>
+    </div>
+  );
+}
+
+function ContradictionSide({ document, heading, excerpt, marks }: { document: string; heading: string; excerpt: string; marks: string[] }) {
   return (
     <div className="portal-contradiction-side">
+      <span className="portal-contradiction-side-document">{document}</span>
       {heading && <small>{heading}</small>}
-      <blockquote>{excerpt || '–'}</blockquote>
-      {facts.length > 0 && <small>{t('portal.reviewTasks.contradiction.facts', { facts: facts.join(', ') })}</small>}
+      <blockquote>
+        {excerpt ? highlightSegments(excerpt, marks).map((segment, index) => (segment.mark ? <mark key={index}>{segment.text}</mark> : <span key={index}>{segment.text}</span>)) : '–'}
+      </blockquote>
     </div>
+  );
+}
+
+function FeedbackView({ rating, onRatingChange, collectionId, spaceFilter, page, onPageChange, onOpenTask, onBack }: {
+  rating: FeedbackRating | ''; onRatingChange: (rating: FeedbackRating | '') => void;
+  collectionId: string; spaceFilter: React.ReactNode;
+  page: number; onPageChange: (page: number) => void;
+  onOpenTask: (taskId: string) => void; onBack: () => void;
+}) {
+  const { t, locale, formatDate } = useI18n();
+  // Result and error belong to the filters they were loaded for; for other filters the view shows "loading", never a stale list.
+  const [loaded, setLoaded] = useState<{ key: string; result: QualityFeedbackPage | null; error: string } | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+  const filterKey = JSON.stringify([rating, collectionId, page]);
+  const current = loaded?.key === filterKey ? loaded : null;
+  const result = current?.result ?? null;
+  const error = current?.error ?? '';
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const key = JSON.stringify([rating, collectionId, page]);
+    loadQualityFeedback({ rating, collectionId: collectionId || undefined, page }, controller.signal)
+      .then(next => {
+        setLoaded({ key, result: next, error: '' });
+        // A page past the end (e.g. after a space change): step back to the last page with entries.
+        if (!next.items.length && page > 1) onPageChange(Math.max(1, Math.min(page - 1, Math.ceil(next.total / QUALITY_FEEDBACK_PAGE_SIZE))));
+      })
+      .catch(reason => { if (!controller.signal.aborted) setLoaded({ key, result: null, error: portalError(reason, locale) }); });
+    return () => controller.abort();
+    // onPageChange is a state setter of the parent and stable.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rating, collectionId, page, locale, reloadKey]);
+
+  const totalPages = result ? Math.max(1, Math.ceil(result.total / QUALITY_FEEDBACK_PAGE_SIZE)) : 1;
+  const heading = rating ? t('portal.reviewTasks.feedbackView.headingRating', { rating: ratingLabel(t, rating) }) : t('portal.reviewTasks.feedbackView.heading');
+
+  return (
+    <section className="portal-panel" aria-labelledby="review-feedback-title">
+      <div className="portal-section-heading">
+        <div>
+          <p className="portal-eyebrow">{t('portal.reviewTasks.feedbackView.eyebrow')}</p>
+          <h2 id="review-feedback-title">{heading}{result ? ` · ${result.total}` : ''}</h2>
+        </div>
+        <Button variant="ghost" size="sm" onClick={onBack}>
+          <ArrowLeft size={15} aria-hidden="true" /> {t('portal.reviewTasks.feedbackView.back')}
+        </Button>
+      </div>
+      <p className="portal-field-hint px-5 pt-4">{t('portal.reviewTasks.feedbackView.hint')}</p>
+
+      <div className="flex flex-wrap items-end gap-3 border-b border-[var(--line)] px-5 py-4">
+        <label className="min-w-[160px] flex-1 text-sm font-semibold text-[var(--ink-2)]">
+          {t('portal.reviewTasks.feedbackView.rating')}
+          <select value={rating} onChange={event => onRatingChange(event.target.value as FeedbackRating | '')}>
+            <option value="">{t('portal.reviewTasks.feedbackView.allRatings')}</option>
+            {FEEDBACK_RATINGS.map(value => <option key={value} value={value}>{ratingLabel(t, value)}</option>)}
+          </select>
+        </label>
+        {spaceFilter}
+      </div>
+
+      {error && <Notice error action={() => setReloadKey(key => key + 1)}>{error}</Notice>}
+      {result === null && !error ? (
+        <Notice>{t('portal.reviewTasks.feedbackView.loading')}</Notice>
+      ) : result?.items.length ? (
+        <ul className="portal-feedback-list" aria-label={heading}>
+          {result.items.map(item => (
+            <li key={item.id} className="portal-feedback-item">
+              <p className="portal-feedback-meta">
+                <span className={`portal-badge portal-badge-${ratingTone(item.rating)}`}>{ratingLabel(t, item.rating)}</span>
+                <span>{formatDate(item.created_at)}</span>
+                <span>· {item.collection.name || item.collection.slug}</span>
+              </p>
+              {item.question && <p><strong>{t('portal.reviewTasks.feedback.question')}</strong> {item.question}</p>}
+              {item.answer_excerpt && <blockquote>{item.answer_excerpt}</blockquote>}
+              {item.comment
+                ? <p><strong>{t('portal.reviewTasks.feedback.comment')}</strong> {item.comment}</p>
+                : <small>{t('portal.reviewTasks.feedback.noComment')}</small>}
+              {item.documents.length > 0 && (
+                <p className="portal-feedback-documents">
+                  <FileText size={15} aria-hidden="true" />
+                  <span>{t('portal.reviewTasks.feedbackView.documents')}</span>
+                  {item.documents.map(document => <Link key={document.job_id} href={documentHref(document)}>{document.title}</Link>)}
+                </p>
+              )}
+              {item.task_id && (
+                <div>
+                  <Button variant="outline" size="sm" onClick={() => onOpenTask(item.task_id as string)}>
+                    {t('portal.reviewTasks.feedbackView.openTask')} <ArrowRight size={14} aria-hidden="true" />
+                  </Button>
+                </div>
+              )}
+            </li>
+          ))}
+        </ul>
+      ) : result ? (
+        <EmptyState title={t('portal.reviewTasks.feedbackView.emptyTitle')}>{t('portal.reviewTasks.feedbackView.emptyBody')}</EmptyState>
+      ) : null}
+      {result && (totalPages > 1 || page > 1) && (
+        <nav className="portal-pagination" aria-label={t('portal.reviewTasks.feedbackView.paginationAria')}>
+          <span>{t('portal.reviewTasks.pageOf', { page, totalPages: Math.max(page, totalPages) })}</span>
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => onPageChange(page - 1)}>{t('common.back')}</Button>
+          <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => onPageChange(page + 1)}>{t('common.next')}</Button>
+        </nav>
+      )}
+    </section>
   );
 }

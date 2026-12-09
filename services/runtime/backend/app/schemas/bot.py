@@ -171,7 +171,7 @@ class RetrievalConfig(BaseModel):
     # implausible rewrite, or an empty history falls back to the raw
     # message, so this can only ever change WHAT is searched, never
     # whether. `None` (the default) defers to the runtime-wide
-    # RETRIEVAL_QUERY_REWRITE_DEFAULT (app/core/config.py), off by default.
+    # RETRIEVAL_QUERY_REWRITE_DEFAULT (app/core/config.py), on by default.
     query_rewrite: bool | None = None
 
     # Which Collections (the cross-service Collections contract -- see
@@ -626,6 +626,11 @@ class BotConfig(BaseModel):
     # None (the default): no intake question -- see IntakeConfig. Not valid
     # for an n8n-provider bot (its flow never sees this pipeline's prompt).
     intake: IntakeConfig | None = None
+    # Follow-up questions and unanswered parts after a sourced answer
+    # (ChatTrace.suggestions, one extra LLM call per such answer). `None`
+    # (the default) defers to the runtime-wide CHAT_SUGGESTIONS_DEFAULT
+    # (app/core/config.py), on by default. Never applies to n8n bots.
+    suggestions: bool | None = None
 
     @field_validator('id')
     @classmethod

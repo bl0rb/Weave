@@ -18,7 +18,7 @@ import pytest
 from app.core.config import settings
 from app.models.models import Chunk, Document, DocumentStatus
 from app.services import contradictions, ingest_client
-from app.services.contradictions import conflicting_facts, extract_facts, find_candidates
+from app.services.contradictions import conflict_label, conflicting_facts, extract_facts, find_candidates
 from app.workers import tasks as tasks_module
 from app.workers.tasks import index_document
 from tests.conftest import TestingSessionLocal
@@ -152,6 +152,85 @@ def test_extract_facts_context_words_are_stemmed_and_filtered():
     assert 'die' not in fact.context and 'tage' not in fact.context
 
 
+def test_extract_facts_masks_noise_spans():
+    assert _values('Siehe [AWS](/jobs/7c4bed78-ff6a-43c5-80d4-6ab973b6f507).') == []
+    assert _values('![Bild](assets/img/2024/plan-15.png)') == []
+    assert _values('Download: https://example.com/v2/items/12345?page=20 oder www.example.org/45') == []
+    assert _values('Kontakt: team42@example.com') == []
+    assert _values('Port `8080` setzen.') == []
+    assert _values('```\nTIMEOUT=30\nRETRIES=12\n```') == []
+    assert _values('```yaml\nreplicas: 12') == []  # fence cut off by the chunker
+    assert _values('Job 7c4bed78-ff6a-43c5-80d4-6ab973b6f507 und Commit 0a1b2c3d4e5f') == []
+    assert _values('Ticket ff6a-43c5, Build abc123def456') == []
+    assert _values('Pfade /var/lib/data/2024 und reports/2024/q3 und C:\\Daten\\2024') == []
+    assert _values('Datei bericht-2024.pdf') == []
+
+
+def test_extract_facts_masking_keeps_offsets():
+    text = 'Siehe https://example.com/a/b. Die Kündigungsfrist beträgt 30 Tage.'
+    (fact,) = extract_facts(text)
+    assert text[fact.start:fact.end] == '30 Tage'
+    assert fact.anchors[0][0] == 'kuendigungsfrist'
+
+
+def test_extract_facts_number_glued_to_letters_is_ignored():
+    assert _values('Kennung 43c5 und 80d4') == []
+    assert _values('Paragraph 12a') == []
+    # units still attach without a space, dates and money keep working
+    assert _values('30Tage, 19%, €50, 1.4.2026') == [
+        ('duration', 'tag', '30'), ('percent', '%', '19'), ('money', 'eur', '50'), ('date', '', '2026-04-01'),
+    ]
+
+
+def test_extract_facts_anchor_is_nearest_content_words_before():
+    (fact,) = extract_facts(FRIST_30)
+    assert [stem for stem, _, _ in fact.anchors] == ['mitarbeitend', 'kuendigungsfrist']
+
+
+def test_extract_facts_reference_number_has_no_anchor():
+    (fact,) = extract_facts('per Merge-Request-Review geprüft (siehe FAQ 10 zu externen Plugins/Skills).')
+    # "FAQ 10" is a reference: no anchors, neither before nor after it
+    assert fact.anchors == ()
+
+
+def test_extract_facts_anchor_does_not_cross_sentences_or_numbers():
+    (fact,) = extract_facts('Die Kündigungsfrist ist geregelt. 30 Tage Bedenkzeit.')
+    assert [stem for stem, _, _ in fact.anchors] == ['bedenkzeit']
+    _, second = extract_facts('Kündigungsfrist 30 Tage 14 Tage')
+    assert second.anchors == ()
+    # "ca." is an abbreviation, not a sentence end
+    (fact,) = extract_facts('Die Lieferzeit beträgt ca. 30 Tage.')
+    assert [stem for stem, _, _ in fact.anchors] == ['lieferzeit']
+    (fact,) = extract_facts('Die Lieferzeit beträgt z.B. 30 Tage.')
+    assert [stem for stem, _, _ in fact.anchors] == ['lieferzeit']
+
+
+def test_extract_facts_short_word_before_period_ends_the_sentence():
+    # regression: any word of <= 3 letters before a period was taken as an abbreviation
+    (fact,) = extract_facts('Die Frist ist neu. 14 Tage gelten.')
+    assert fact.anchors == ()
+
+
+def test_extract_facts_inline_triple_backtick_does_not_mask_the_rest():
+    text = 'Mit ``` beginnt ein Codeblock. Die Kündigungsfrist beträgt 30 Tage.'
+    assert _values(text) == [('duration', 'tag', '30')]
+    # a fence at line start (indented up to 3 spaces) is still masked
+    assert _values('Text\n   ```\nTIMEOUT=30\n   ```\nDie Frist beträgt 14 Tage.') == [('duration', 'tag', '14')]
+
+
+def test_extract_facts_url_with_balanced_parentheses_is_masked():
+    assert _values('https://x.de/page_(2024)') == []
+    assert _values('(siehe https://x.de/page_(2024)) Die Frist beträgt 14 Tage.') == [('duration', 'tag', '14')]
+
+
+def test_extract_facts_counted_noun_of_bare_numbers():
+    (fact,) = extract_facts('Im Gebäude gibt es 12 Räume.')
+    assert fact.counted == 'raeum'
+    assert [stem for stem, _, _ in fact.anchors] == ['gebaeud']
+    (fact,) = extract_facts('Version 12.')
+    assert fact.counted is None
+
+
 def test_extract_facts_empty_and_none():
     assert extract_facts('') == []
     assert extract_facts(None) == []
@@ -173,6 +252,100 @@ def test_conflicting_facts_equivalent_date_formats_agree():
     a = extract_facts('Die Regelung gilt ab 1.4.2026 für alle Standorte.')
     b = extract_facts('Die Regelung gilt ab 2026-04-01 für alle Standorte.')
     assert conflicting_facts(a, b) == []
+
+
+def test_conflicting_facts_screenshot_case_link_uuid_vs_faq_reference():
+    # regression: the UUID inside a markdown link target produced "43", "80",
+    # which were reported against "FAQ 10" because both mention "siehe"
+    a = ('…Netzwerkverbindungen, für die keine HTTPS-Allowlist reicht (reguläre Firewall-Regeln, Ingress). '
+         'Siehe [AWS - Was beantrage ich wo?](/jobs/7c4bed78-ff6a-43c5-80d4-6ab973b6f507).')
+    b = ('…merkur.de/ai-gateway/hm-claude-code-skills-marketplace); es wird vom Cloud Native Platform Team '
+         'selbst gepflegt und per Merge-Request-Review geprüft (siehe FAQ 10 zu externen Plugins/Skills).')
+    assert extract_facts(a) == []
+    assert conflicting_facts(extract_facts(a), extract_facts(b)) == []
+    # even with a number left on side A, "siehe"/"FAQ" never anchor anything
+    a_with_number = a + ' Siehe FAQ 12 zur Firewall.'
+    assert conflicting_facts(extract_facts(a_with_number), extract_facts(b)) == []
+
+
+def test_conflicting_facts_label_is_the_shared_anchor():
+    a_text, b_text = 'Kündigungsfrist 30 Tage', 'Kündigungsfrist 14 Tage'
+    ((a, b),) = conflicting_facts(extract_facts(a_text), extract_facts(b_text))
+    assert (a.text, b.text) == ('30 Tage', '14 Tage')
+    assert conflict_label(a_text, a, b) == 'Kündigungsfrist'
+
+
+def test_conflicting_facts_anchor_matches_nearest_word_of_either_side():
+    a_text = 'Kündigungsfrist für Mitarbeitende: 30 Tage'
+    ((a, b),) = conflicting_facts(extract_facts(a_text), extract_facts('Kündigungsfrist: 14 Tage'))
+    assert conflict_label(a_text, a, b) == 'Kündigungsfrist'
+    # anchor after the value when there is none before it
+    assert len(conflicting_facts(extract_facts('30 Tage Kündigungsfrist.'),
+                                 extract_facts('Kündigungsfrist 14 Tage.'))) == 1
+
+
+def test_conflicting_facts_bare_numbers_need_a_shared_anchor():
+    # plenty of shared context words, but "Version 12" and "Raum 15" are different things
+    a = extract_facts('Für den Betrieb der Software gilt Version 12 laut Betriebshandbuch.')
+    b = extract_facts('Für den Betrieb der Software gilt Raum 15 laut Betriebshandbuch.')
+    assert conflicting_facts(a, b) == []
+    # same anchor -> candidate
+    a = extract_facts('Für den Betrieb der Software gilt Version 12.')
+    b = extract_facts('Für den Betrieb der Software gilt Version 15.')
+    assert [(x.text, y.text) for x, y in conflicting_facts(a, b)] == [('12', '15')]
+
+
+def test_conflicting_facts_unit_kinds_fall_back_to_two_context_words():
+    # no shared anchor ("Frist" vs. "Mitarbeitende"), but two shared context words
+    a_text = 'Für die Kündigung durch Arbeitgeber gilt eine Frist von 30 Tagen.'
+    b_text = 'Für die Kündigung durch Arbeitgeber gilt für Mitarbeitende 14 Tage.'
+    ((a, b),) = conflicting_facts(extract_facts(a_text), extract_facts(b_text))
+    assert conflict_label(a_text, a, b) is None
+    # a single shared context word is not enough
+    a = extract_facts('Für die Kündigung gilt eine Frist von 30 Tagen.')
+    b = extract_facts('Die Lieferzeit beträgt 14 Tage ab Kündigung.')
+    assert conflicting_facts(a, b) == []
+
+
+@pytest.mark.parametrize('a_text, b_text', [
+    # regression: the pronoun "Wir" was the shared anchor
+    ('Wir haben 20 Standorte in Deutschland.', 'Wir haben 500 Mitarbeitende in Deutschland.'),
+    # regression: "Gebäude gibt" was the shared anchor; different things are counted
+    ('Im Gebäude gibt es 12 Räume.', 'Im Gebäude gibt es 40 Parkplätze.'),
+    ('Das Gebäude verfügt über 12 Besprechungsräume.', 'Das Gebäude verfügt über 40 Stellplätze.'),
+])
+def test_conflicting_facts_bare_numbers_counting_different_things(a_text, b_text):
+    assert conflicting_facts(extract_facts(a_text), extract_facts(b_text)) == []
+
+
+def test_conflicting_facts_bare_numbers_same_counted_noun_conflict():
+    a_text = 'Im Gebäude gibt es 12 Räume.'
+    ((a, b),) = conflicting_facts(extract_facts(a_text), extract_facts('Im Gebäude gibt es 14 Räume.'))
+    assert (a.text, b.text) == ('12', '14')
+    assert conflict_label(a_text, a, b) == 'Gebäude'
+    # the counted noun may be the other fact's anchor
+    assert len(conflicting_facts(extract_facts('Wir haben 20 Standorte.'),
+                                 extract_facts('Standorte: 25'))) == 1
+
+
+@pytest.mark.parametrize('a_text, b_text', [
+    ('Der Zuschuss für das Jobticket beträgt 50 € im Monat.',
+     'Für das Jobticket zahlt die Firma monatlich 40 € dazu.'),
+    ('Die Jahresgebühr für Premium: 120 €', 'Premium kostet jährlich 99 €'),
+])
+def test_conflicting_facts_unit_kinds_recall(a_text, b_text):
+    assert len(conflicting_facts(extract_facts(a_text), extract_facts(b_text))) == 1
+
+
+def test_conflicting_facts_unit_kinds_anchor_in_other_context():
+    # anchors differ ("Jobticket" vs. "Firma"), but "Jobticket" is near the other value
+    a = extract_facts('Jobticket: 50 €')
+    b = extract_facts('Beim Jobticket zahlt die Firma 40 € dazu.')
+    assert [(x.text, y.text) for x, y in conflicting_facts(a, b)] == [('50 €', '40 €')]
+
+
+def test_conflicting_facts_lieferzeit_vs_kuendigungsfrist():
+    assert conflicting_facts(extract_facts('Lieferzeit 3 Tage'), extract_facts('Kündigungsfrist 14 Tage')) == []
 
 
 def test_conflicting_facts_requires_shared_context():
@@ -208,7 +381,7 @@ def test_find_candidates_happy_path(db):
     report = reports[0]
     assert set(report) == {
         'collection_slug', 'source_job_id', 'other_source_job_id', 'similarity', 'heading_path',
-        'other_heading_path', 'excerpt', 'other_excerpt', 'facts', 'other_facts',
+        'other_heading_path', 'excerpt', 'other_excerpt', 'facts', 'other_facts', 'conflicts',
     }
     assert report['collection_slug'] == SLUG
     assert report['source_job_id'] == new.source_job_id
@@ -220,6 +393,15 @@ def test_find_candidates_happy_path(db):
     assert '30 Tage' in report['excerpt'] and '14 Tage' in report['other_excerpt']
     assert report['facts'] == ['30 Tage']
     assert report['other_facts'] == ['14 Tage']
+    assert report['conflicts'] == [
+        {'label': 'Kündigungsfrist für Mitarbeitende', 'value': '30 Tage', 'other_value': '14 Tage'}
+    ]
+
+
+def test_find_candidates_link_target_ids_are_not_reported(db):
+    _doc(db, texts=['Externe Plugins werden per Review geprüft (siehe FAQ 10 zu externen Plugins).'])
+    new = _doc(db, texts=['Für Firewall-Regeln siehe [AWS](/jobs/7c4bed78-ff6a-43c5-80d4-6ab973b6f507).'])
+    assert find_candidates(db, new) == []
 
 
 def test_find_candidates_excerpt_is_trimmed_around_fact(db):
@@ -562,3 +744,36 @@ def test_index_document_hands_the_check_to_the_post_index_task(db, pipeline, mon
         index_document(str(new.id))
     mock_report.assert_not_called()
     assert enqueued and enqueued[0][0] == str(new.id)
+
+
+# --- references, years, phone numbers, generic verbs --------------------------
+
+
+@pytest.mark.parametrize(('text', 'other'), [
+    ('Details regelt siehe Kapitel 12 der Betriebsvereinbarung.', 'Details regelt siehe Kapitel 15 der Betriebsvereinbarung.'),
+    ('See section 12 of the runbook.', 'See section 15 of the runbook.'),
+])
+def test_a_reference_number_never_takes_anchors_from_around_it(text, other):
+    facts, other_facts = extract_facts(text), extract_facts(other)
+    assert all(not fact.anchors for fact in facts + other_facts)
+    assert conflicting_facts(facts, other_facts) == []
+
+
+def test_a_bare_year_is_not_a_fact():
+    assert extract_facts('Das Unternehmen wurde 1998 gegründet.') == []
+    assert [fact.value for fact in extract_facts('Im Lager stehen 2024 Paletten.')] == ['2024']
+
+
+@pytest.mark.parametrize('text', [
+    'Der IT-Service ist unter Tel. 089 123456-10 erreichbar.',
+    'Hotline: +49 30 987654 22',
+    'Rufen Sie 030 987654-22 an.',
+])
+def test_phone_numbers_are_masked(text):
+    assert extract_facts(text) == []
+
+
+def test_generic_verbs_are_no_anchor_for_dates():
+    facts = extract_facts('Die Betriebsversammlung findet am 12.05.2026 statt.')
+    other_facts = extract_facts('Das Sommerfest findet am 03.07.2026 statt.')
+    assert conflicting_facts(facts, other_facts) == []

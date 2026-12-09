@@ -23,20 +23,61 @@ deliberately conservative so the review inbox is not flooded:
    pgvector (`<=>`, HNSW) for the top `_TOP_K_PER_CHUNK` neighbours per
    chunk; SQLite (local dev, the pytest suite) computes cosine in Python
    over at most `_SQLITE_MAX_CANDIDATE_CHUNKS` candidate chunks.
-3. Fact tokens: both chunks must contain "fact tokens" (see
+3. Noise masking: before any fact is extracted, spans that only *look*
+   like data are blanked out with spaces (character offsets stay intact,
+   so excerpts are still cut from the original text): fenced code (fence
+   at line start) and inline code, markdown link/image targets `](...)`, URLs (`http(s)://`,
+   `www.`), e-mail addresses, UUIDs, long hex/alphanumeric ids
+   (`7c4bed78`, `ff6a-43c5`, `a1b2c3d4e5`), file paths (`/jobs/x/y`,
+   `a/b/c`, `C:\\...`), file names (`bericht-2024.pdf`) and phone/fax
+   numbers (`Tel. 089 123456-10`, `+49 30 ...`, `030 987654-22`). The digits of
+   `/jobs/7c4bed78-ff6a-43c5-...` therefore never become facts.
+4. Fact tokens: both chunks must contain "fact tokens" (see
    `extract_facts`): dates (`1.4.2026`, `01.04.26`, `2026-04-01`), money
    (`50 €`, `EUR 1.200,50`), percentages (`19 %`, `19 Prozent`), durations
    (`30 Tage`, `6 Wochen`, `2 days`), a few measures (`km`, `kg`, `GB`, ...)
-   and bare numbers with at least two digits. Single digits, list markers
-   and dotted section numbers (`3.2.1`) are ignored.
-4. Conflict: a fact in one chunk and a fact in the other are a conflicting
+   and bare numbers with at least two digits. Single digits, list markers,
+   dotted section numbers (`3.2.1`) and numbers glued to letters (`43c5`,
+   `12a`) are ignored, and so is a bare year (`1998 gegründet`) unless a
+   noun follows it (`2024 Paletten`).
+5. Anchor: each fact gets up to `_ANCHOR_WORDS` content words directly
+   preceding it (nearest first), scanning at most `_ANCHOR_MAX_TOKENS` words
+   back and never across a sentence end (a period after a known
+   abbreviation such as `ca.`/`z.B.` is none), comma, semicolon, parenthesis,
+   line break or another number; only when there is none, the content words
+   directly following it are used instead. Content words have >= 3 letters
+   and are not stop words; the stop words include filler and reference words
+   (`siehe`, `vgl`, `FAQ`, `Seite`, `Abschnitt`, `Nr`, `see`, `section`, ...)
+   so they are never an anchor. A reference word directly before the value
+   ends the scan with no anchor and no fallback to the words after it:
+   "siehe FAQ 10", "Kapitel 12", "section 15" name a place in a document,
+   not a value of a subject. Two facts share an
+   anchor when the nearest anchor word of either one is among the other's
+   anchor words.
+6. Conflict: a fact in one chunk and a fact in the other are a conflicting
    pair when they are of the same kind and unit, have different normalized
    values, neither value occurs (same kind/unit) anywhere in the other chunk,
-   AND the words right around them (`_CONTEXT_CHARS` on each side, stop
-   words and unit words removed, umlauts folded, light suffix stemming)
-   share at least one word -- "Kündigungsfrist ... 30 Tage" vs.
-   "Kündigungsfrist ... 14 Tage" qualifies, "Lieferzeit 3 Tage" vs.
-   "Kündigungsfrist 14 Tage" does not.
+   AND
+   - bare numbers (kind `number`): they share an anchor, AND a content word
+     directly following either number (the counted noun, "12 Räume") is
+     the other's counted noun or one of its anchors ("12 Räume" vs.
+     "40 Parkplätze" in the same building is no conflict);
+   - everything else (dates, money, percentages, durations, measures): they
+     share an anchor, OR the nearest anchor of either one is among the
+     other's context words, OR the words around them (`_CONTEXT_CHARS` on
+     each side, stop words and unit words removed) share at least two words.
+   Words are compared with umlauts folded and light suffix stemming.
+   "Kündigungsfrist 30 Tage" vs. "Kündigungsfrist 14 Tage" qualifies,
+   "Lieferzeit 3 Tage" vs. "Kündigungsfrist 14 Tage" and "Version 12" vs.
+   "Raum 15" do not.
+
+Each report carries `conflicts`: up to `_MAX_FACTS_PER_REPORT` entries
+`{"label", "value", "other_value"}` -- `label` is the shared anchor in the
+source chunk's surface form ("Kündigungsfrist für Mitarbeitende") or None
+when only context words matched, `value` the fact in the source chunk,
+`other_value` the one in the other chunk; each string at most
+`_MAX_CONFLICT_CHARS`. Both excerpts are centred on the first conflict.
+`facts`/`other_facts` (unique surface forms per side) are kept.
 
 At most settings.contradiction_max_reports_per_document reports (default 10)
 are produced per run, highest similarity first, at most one per chunk pair
@@ -49,6 +90,7 @@ any ORM.
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import re
@@ -78,6 +120,70 @@ _EXCERPT_CHARS = 160
 _MAX_FACTS_PER_REPORT = 10
 # Reports per other document (Ingest keeps up to 5 excerpt pairs per job pair).
 _MAX_REPORTS_PER_OTHER_DOCUMENT = 5
+# Anchor words kept per fact, and how many words (stop words included) are
+# scanned on one side of the fact to find them.
+_ANCHOR_WORDS = 2
+_ANCHOR_MAX_TOKENS = 5
+# Shared context words needed when two non-number facts share no anchor.
+_MIN_SHARED_CONTEXT_WORDS = 2
+# Max length of a conflict label/value string (Ingest contract).
+_MAX_CONFLICT_CHARS = 100
+
+# --- noise masking -------------------------------------------------------------
+
+_FILE_EXTENSIONS = (
+    'pdf', 'docx', 'doc', 'xlsx', 'xls', 'pptx', 'ppt', 'odt', 'ods', 'md', 'txt', 'csv', 'json', 'yaml',
+    'yml', 'xml', 'html', 'htm', 'png', 'jpg', 'jpeg', 'gif', 'svg', 'zip', 'tar', 'gz', 'log', 'py', 'js', 'ts',
+)
+# Applied in order; every match is blanked out (see `_mask_noise`).
+_NOISE_PATTERNS = (
+    # fenced code (fence at line start, up to the closing fence line); a
+    # fence the chunker cut off runs to the end of the chunk
+    re.compile(r'(?m)^[ \t]{0,3}(```|~~~)[\s\S]*?(?:^[ \t]{0,3}\1[^\n]*|\Z)'),
+    re.compile(r'`[^`\n]+`'),
+    # markdown link/image target: "[text](target "title")"
+    re.compile(r'\]\([^)\n]*\)'),
+    # URLs; balanced parentheses stay part of the URL ("page_(2024)")
+    re.compile(r'(?:\bhttps?://|\bwww\.)(?:[^\s<>()\[\]"\'`]|\([^\s<>()\[\]"\'`]*\))+', re.IGNORECASE),
+    re.compile(r'(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+'),
+    re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.IGNORECASE),
+    # paths: "/a/b", "~/a/b", "./a/b", "a/b/c", "C:\dir\file"
+    re.compile(r'(?<![\w/.])(?:~|\.{1,2})?/(?:[\w.~%+-]+/)+[\w.~%+-]*'),
+    re.compile(r'(?<![\w/.])[\w.~%+-]*[^\W\d_][\w.~%+-]*(?:/[\w.~%+-]+){2,}'),
+    re.compile(r'(?<!\w)[A-Za-z]:\\[^\s,;()]*'),
+    re.compile(r'(?<![\w.-])[\w-]+\.(?:' + '|'.join(_FILE_EXTENSIONS) + r')\b', re.IGNORECASE),
+    # phone and fax numbers: after a label, international, or leading-zero groups
+    re.compile(r'\b(?:tel|telefon|fax|telefax|mobil|handy|phone|hotline)\b\.?:?\s*\+?\d[\d \t/().-]{4,}\d', re.IGNORECASE),
+    re.compile(r'(?<![\w+])\+\d{1,3}[ \t/().-]?\d[\d \t/().-]{5,}\d'),
+    re.compile(r'(?<![\w.,])0\d{2,5}[ \t/-]\d{3,}(?:[ \t-]\d+)*'),
+    # hex ids with at least one digit and one letter: "7c4bed78", "deadbeef01"
+    re.compile(r'(?<![\w-])(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,}(?![\w-])', re.IGNORECASE),
+    # long alphanumeric ids: a letter followed later by a digit ("a1b2c3d4e5")
+    re.compile(r'(?<!\w)(?=\w{8,}(?!\w))[^\W\d_]*\d*[^\W\d_]+\d\w*'),
+)
+# hyphenated ids such as "ff6a-43c5" (filtered in `_mask_hyphenated_id`)
+_HYPHENATED_RE = re.compile(r'(?<![\w-])[^\W_]+(?:-[^\W_]+)+(?![\w-])')
+_MIXED_SEGMENT_RE = re.compile(r'[^\W\d_]\d|\d[^\W\d_]')
+
+
+def _blank(match: re.Match) -> str:
+    return re.sub(r'[^\n]', ' ', match.group(0))
+
+
+def _mask_hyphenated_id(match: re.Match) -> str:
+    token = match.group(0)
+    if len(token) >= 8 and any(_MIXED_SEGMENT_RE.search(part) for part in token.split('-')):
+        return _blank(match)
+    return token
+
+
+def _mask_noise(text: str) -> str:
+    """`text` with code, link targets, URLs, e-mails, ids and paths replaced
+    by spaces (same length, newlines kept), so offsets into the result are
+    offsets into `text`."""
+    for pattern in _NOISE_PATTERNS:
+        text = pattern.sub(_blank, text)
+    return _HYPHENATED_RE.sub(_mask_hyphenated_id, text)
 
 # --- fact token extraction ---------------------------------------------------
 
@@ -124,7 +230,8 @@ _FACT_RE = re.compile(
     # dotted section numbers ("3.2.1"), but not German thousands ("1.234.567")
     r'|(?P<dotted>(?<![\d.,])(?!\d{1,3}(?:\.\d{3})+(?!\d|\.\d))\d+(?:\.\d+){2,}(?!\d))'
     rf'|(?P<prefix>(?:€|\$|\bEUR\b|\bCHF\b|\bUSD\b))\s?(?P<pnum>{_NUMBER})'
-    rf'|(?<![\w.,])(?P<num>{_NUMBER})(?:\s?(?P<unit>{_UNIT_ALT})(?![\w]))?',
+    # A number without a unit must not run into a letter ("43" in "43c5").
+    rf'|(?<![\w.,])(?P<num>{_NUMBER})(?:\s?(?P<unit>{_UNIT_ALT})(?![\w])|(?![\w]))',
     re.IGNORECASE,
 )
 _THOUSANDS_DOT_RE = re.compile(r'^\d{1,3}(?:\.\d{3})+(?:,\d+)?$')
@@ -134,7 +241,10 @@ _THOUSANDS_DOT_RE = re.compile(r'^\d{1,3}(?:\.\d{3})+(?:,\d+)?$')
 class Fact:
     """One fact token: `kind`/`unit`/`value` are the normalized comparison
     key, `text` the surface form shown to reviewers, `start`/`end` its span
-    in the chunk text, `context` the stemmed words around it."""
+    in the chunk text, `context` the stemmed words around it, `anchors`
+    the anchor words (module docstring, step 5) as `(stem, start, end)`,
+    nearest first, `counted` (bare numbers only) the stem of the content
+    word directly following the number ("12 Räume" -> "raeum") or None."""
 
     kind: str
     unit: str
@@ -143,6 +253,8 @@ class Fact:
     start: int
     end: int
     context: frozenset[str] = field(default_factory=frozenset)
+    anchors: tuple[tuple[str, int, int], ...] = ()
+    counted: str | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -191,10 +303,25 @@ _STOPWORDS = frozenset(_fold(word) for word in (
     'ohne', 'pro', 'seit', 'sich', 'sind', 'so', 'soll', 'sowie', 'über', 'um', 'und', 'unter', 'vom',
     'von', 'vor', 'wann', 'was', 'wenn', 'werden', 'wird', 'wie', 'zu', 'zum', 'zur', 'zwischen', 'ab',
     'etwa', 'ca', 'beträgt', 'betragen', 'gilt', 'gelten', 'liegt', 'sein', 'wurde', 'wurden', 'sowohl',
+    'laut',
+    # pronouns, generic verbs and adverbs: never the subject a value is about
+    'wir', 'sie', 'ihr', 'uns', 'unser', 'unsere', 'man', 'es', 'gibt', 'verfügt', 'bietet', 'erhält',
+    'erhalten', 'kostet', 'kosten', 'zahlt', 'monatlich', 'jährlich', 'wöchentlich', 'täglich', 'aktuell',
+    'derzeit', 'insgesamt', 'rund', 'knapp', 'findet', 'statt', 'endet', 'beginnt', 'steht', 'stehen', 'regelt',
+    'regeln', 'erfolgt', 'erfolgen', 'läuft', 'takes', 'place', 'ends', 'starts', 'begins',
+    'we', 'you', 'our', 'their', 'currently', 'total', 'monthly', 'yearly', 'annually', 'costs',
     # English
     'the', 'and', 'for', 'are', 'was', 'were', 'with', 'from', 'this', 'that', 'these', 'those', 'has',
     'have', 'had', 'not', 'but', 'within', 'per', 'up', 'to', 'of', 'at', 'by', 'or', 'on', 'is', 'be',
     'than', 'least', 'most', 'about', 'after', 'before', 'until', 'all', 'any', 'each', 'its', 'will',
+    # filler and reference words: never the subject a value is about
+    'siehe', 'vgl', 's', 'z', 'b', 'bzw', 'usw', 'etc', 'beispiel', 'beispiele', 'beispielsweise', 'seite',
+    'seiten', 'abschnitt', 'abschnitte', 'abschnitts', 'kapitel', 'punkt', 'punkte', 'nummer', 'nummern',
+    'nr', 'faq', 'faqs', 'link', 'links', 'hier', 'dort', 'oben', 'unten', 'folgend', 'folgende',
+    'folgenden', 'folgender', 'folgendes', 'anhang', 'anlage', 'hinweis', 'weitere', 'weiteren', 'details',
+    'see', 'cf', 'e', 'g', 'eg', 'ie', 'example', 'examples', 'page', 'pages', 'section', 'sections',
+    'chapter', 'chapters', 'item', 'items', 'number', 'numbers', 'no', 'here', 'there', 'above', 'below',
+    'following', 'appendix', 'note', 'more',
 )) | frozenset(_UNITS)
 
 _WORD_RE = re.compile(r'[^\W\d_]{3,}', re.UNICODE)
@@ -227,11 +354,101 @@ def _context_words(text: str, start: int, end: int) -> frozenset[str]:
     return frozenset(words)
 
 
+# Words, numbers and the punctuation that ends an anchor scan.
+_ANCHOR_TOKEN_RE = re.compile(r'(?P<word>[^\W\d_]+)|(?P<num>\d+)|(?P<stop>[.!?;,()\n])')
+# A period after one of these ("ca.", "Nr.", "z.B.") does not end a sentence.
+_ABBREVIATIONS = frozenset((
+    'ca', 'nr', 'bzw', 'vgl', 'tel', 'abs', 'ggf', 'inkl', 'max', 'min', 'z', 'b', 's', 'u', 'usw', 'etc',
+    'evtl', 'zzgl', 'gem', 'lt', 'i', 'e', 'd', 'h',
+))
+
+
+def _anchor_tokens(masked: str) -> list[tuple[str, int, int]]:
+    """`(type, start, end)` tokens for the anchor scan: 'word', 'num' or
+    'stop'. A period is a stop only before whitespace (or the end) and not
+    right after a known abbreviation (`_ABBREVIATIONS`)."""
+    tokens: list[tuple[str, int, int]] = []
+    for match in _ANCHOR_TOKEN_RE.finditer(masked):
+        kind = match.lastgroup
+        if kind == 'stop' and match.group(0) == '.':
+            end = match.end()
+            if end < len(masked) and not masked[end].isspace():
+                continue
+            if tokens and tokens[-1][0] == 'word' and tokens[-1][2] == match.start() \
+                    and masked[tokens[-1][1]:tokens[-1][2]].lower() in _ABBREVIATIONS:
+                continue
+        tokens.append((kind, match.start(), match.end()))
+    return tokens
+
+
+# A reference word ends the anchor scan: "siehe Kapitel 12", "section 15",
+# "FAQ 10" name a place in a document, not a value of a subject.
+_REFERENCE_WORDS = frozenset(_fold(word) for word in (
+    'siehe', 'vgl', 'seite', 'seiten', 'abschnitt', 'abschnitte', 'abschnitts', 'kapitel', 'punkt', 'punkte',
+    'nummer', 'nr', 'faq', 'faqs', 'anhang', 'anlage', 'ziffer', 'absatz', 'abs', 'paragraph', 'paragraf',
+    'see', 'cf', 'page', 'pages', 'section', 'sections', 'chapter', 'chapters', 'item', 'items', 'appendix',
+    'no', 'number', 'step', 'schritt', 'tabelle', 'table', 'figure', 'abbildung', 'abb',
+))
+
+
+def _anchor_scan(masked: str, tokens) -> tuple[tuple[tuple[str, int, int], ...], bool]:
+    """Anchors found by scanning `tokens`, and whether the scan stopped at a
+    reference word before finding any."""
+    anchors: list[tuple[str, int, int]] = []
+    words_seen = 0
+    for kind, start, end in tokens:
+        if kind != 'word':
+            break
+        words_seen += 1
+        if words_seen > _ANCHOR_MAX_TOKENS:
+            break
+        folded = _fold(masked[start:end])
+        if folded in _REFERENCE_WORDS:
+            return tuple(anchors), not anchors
+        if len(folded) < 3 or folded in _STOPWORDS:
+            continue
+        anchors.append((_stem(folded), start, end))
+        if len(anchors) >= _ANCHOR_WORDS:
+            break
+    return tuple(anchors), False
+
+
+def _anchors(masked: str, tokens, start: int, end: int) -> tuple[tuple[str, int, int], ...]:
+    """Anchor words of the fact at `start:end` (module docstring, step 5):
+    the content words directly before it, else those directly after it --
+    none when a reference word comes first ("siehe Kapitel 12")."""
+    first_after = bisect.bisect_left(tokens, end, key=lambda token: token[1])
+    last_before = bisect.bisect_left(tokens, start, key=lambda token: token[1])
+    before, referenced = _anchor_scan(masked, reversed(tokens[:last_before]))
+    if before or referenced:
+        return before
+    after, _ = _anchor_scan(masked, tokens[first_after:])
+    return after
+
+
+def _counted_noun(masked: str, tokens, end: int) -> str | None:
+    """Stem of the content word directly (only whitespace between) after a
+    bare number ending at `end`: the thing being counted."""
+    index = bisect.bisect_left(tokens, end, key=lambda token: token[1])
+    if index >= len(tokens):
+        return None
+    kind, start, stop = tokens[index]
+    if kind != 'word' or masked[end:start].strip():
+        return None
+    folded = _fold(masked[start:stop])
+    if len(folded) < 3 or folded in _STOPWORDS:
+        return None
+    return _stem(folded)
+
+
 def extract_facts(text: str) -> list[Fact]:
     """All fact tokens in `text`, in order of appearance (see the module
-    docstring, step 3, for what counts)."""
+    docstring, steps 3 and 4, for what counts). Offsets refer to `text`;
+    noise spans are masked before matching."""
     facts: list[Fact] = []
-    for match in _FACT_RE.finditer(text or ''):
+    masked = _mask_noise(text or '')
+    tokens = _anchor_tokens(masked)
+    for match in _FACT_RE.finditer(masked):
         kind = unit = value = None
         if match.group('iso'):
             year, month, day = (int(part) for part in match.group('iso').split('-'))
@@ -257,17 +474,56 @@ def extract_facts(text: str) -> list[Fact]:
             value = _normalize_number(raw_number)
         if value is None:
             continue
+        counted = _counted_noun(masked, tokens, match.end()) if kind == 'number' else None
+        if kind == 'number' and re.fullmatch(r'(?:19|20)\d\d', raw_number) \
+                and not (counted and masked[match.end():].lstrip()[:1].isupper()):
+            # a bare year ("1998 gegründet") is a point in time, not a value of a
+            # subject -- unless a noun follows it ("2024 Paletten")
+            continue
         facts.append(Fact(
             kind=kind, unit=unit, value=value, text=match.group(0).strip(),
             start=match.start(), end=match.end(),
-            context=_context_words(text, match.start(), match.end()),
+            context=_context_words(masked, match.start(), match.end()),
+            anchors=_anchors(masked, tokens, match.start(), match.end()),
+            counted=counted,
         ))
     return facts
 
 
+def _share_anchor(fact: Fact, other: Fact) -> bool:
+    if not fact.anchors or not other.anchors:
+        return False
+    stems = {stem for stem, _, _ in fact.anchors}
+    other_stems = {stem for stem, _, _ in other.anchors}
+    return fact.anchors[0][0] in other_stems or other.anchors[0][0] in stems
+
+
+def _counted_nouns_match(fact: Fact, other: Fact) -> bool:
+    """A counted noun ("12 Räume") must be the other fact's counted noun or
+    one of its anchors -- "12 Räume" vs. "40 Parkplätze" count different
+    things even when both are "im Gebäude"."""
+    for one, two in ((fact, other), (other, fact)):
+        if one.counted and one.counted != two.counted \
+                and one.counted not in {stem for stem, _, _ in two.anchors}:
+            return False
+    return True
+
+
+def _related(fact: Fact, other: Fact) -> bool:
+    if fact.kind == 'number':
+        return _share_anchor(fact, other) and _counted_nouns_match(fact, other)
+    if _share_anchor(fact, other):
+        return True
+    # the subject of one fact mentioned near the other ("Jobticket")
+    if (fact.anchors and fact.anchors[0][0] in other.context) \
+            or (other.anchors and other.anchors[0][0] in fact.context):
+        return True
+    return len(fact.context & other.context) >= _MIN_SHARED_CONTEXT_WORDS
+
+
 def conflicting_facts(facts: list[Fact], other_facts: list[Fact]) -> list[tuple[Fact, Fact]]:
     """Fact pairs that *may* contradict each other (module docstring, step
-    4). Empty when the two fact sets agree or share no context."""
+    6). Empty when the two fact sets agree or are about different things."""
     values = {(f.kind, f.unit, f.value) for f in facts}
     other_values = {(f.kind, f.unit, f.value) for f in other_facts}
     if values == other_values:
@@ -281,9 +537,42 @@ def conflicting_facts(facts: list[Fact], other_facts: list[Fact]) -> list[tuple[
                 continue
             if (other.kind, other.unit, other.value) in values:
                 continue
-            if fact.context & other.context:
+            if _related(fact, other):
                 pairs.append((fact, other))
     return pairs
+
+
+def conflict_label(text: str, fact: Fact, other: Fact) -> str | None:
+    """Surface form (in `text`, the chunk `fact` comes from) of the anchor
+    words `fact` shares with `other`, e.g. "Kündigungsfrist für
+    Mitarbeitende"; None when the pair only matched on context words."""
+    if not _share_anchor(fact, other):
+        return None
+    other_stems = {stem for stem, _, _ in other.anchors}
+    spans = [(start, end) for stem, start, end in fact.anchors if stem in other_stems]
+    if not spans:
+        return None
+    label = ' '.join(text[min(s for s, _ in spans):max(e for _, e in spans)].split())
+    return label[:_MAX_CONFLICT_CHARS] or None
+
+
+def _conflicts(text: str, pairs: list[tuple[Fact, Fact]]) -> list[dict]:
+    conflicts: list[dict] = []
+    seen: set[tuple] = set()
+    for fact, other in pairs:
+        entry = {
+            'label': conflict_label(text, fact, other),
+            'value': fact.text[:_MAX_CONFLICT_CHARS],
+            'other_value': other.text[:_MAX_CONFLICT_CHARS],
+        }
+        key = (entry['label'], entry['value'], entry['other_value'])
+        if key in seen:
+            continue
+        seen.add(key)
+        conflicts.append(entry)
+        if len(conflicts) >= _MAX_FACTS_PER_REPORT:
+            break
+    return conflicts
 
 
 # --- candidate search ----------------------------------------------------------
@@ -440,6 +729,7 @@ def find_candidates(db: Session, document: Document) -> list[dict]:
                 'other_excerpt': _excerpt(other.text, pairs[0][1]),
                 'facts': _unique_texts(fact for fact, _ in pairs),
                 'other_facts': _unique_texts(other_fact for _, other_fact in pairs),
+                'conflicts': _conflicts(chunk.text, pairs),
             }))
     # Ingest folds all reports of one document pair into a single review task
     # that keeps _MAX_REPORTS_PER_OTHER_DOCUMENT excerpt pairs, so a near-copy

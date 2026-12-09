@@ -147,6 +147,8 @@ class PortalDocumentDetail(PortalDocumentItem):
     markdown_sha256: str
     profile_id: str | None = None
     can_reprocess: bool = False
+    # 'Profile vergleichen': offered exactly where reprocessing is.
+    can_benchmark: bool = False
     quality: PortalQualityDetail | None = None
     quality_missing_reason: QualityMissingReason | None = None
     # The portal editor may change this document and release the change.

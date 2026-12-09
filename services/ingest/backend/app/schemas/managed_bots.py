@@ -35,8 +35,9 @@ AgentSubagent = SubagentConfig
 
 
 class BotConfigExtras(BaseModel):
-    """Guard fields of Runtime's `GuardConfig` that have no column of their
-    own (`ManagedBot.config_extras`): every one optional, an omitted key
+    """Runtime `BotConfig` settings that have no column of their own
+    (`ManagedBot.config_extras`): the clarify fields of `GuardConfig` and
+    the top-level `suggestions` switch. Every one optional, an omitted key
     means "Runtime default" and is not projected at all."""
 
     model_config = ConfigDict(extra='forbid')
@@ -45,6 +46,9 @@ class BotConfigExtras(BaseModel):
     clarify_question: str | None = Field(default=None, min_length=1, max_length=2000)
     clarify_ambiguous_margin: float | None = Field(default=None, ge=0, le=1)
     clarify_ambiguous_question: str | None = Field(default=None, min_length=1, max_length=2000)
+    # Follow-up questions and "Weitersuchen" after a sourced answer
+    # (Runtime's `BotConfig.suggestions`); None = Runtime's default (on).
+    suggestions: bool | None = None
 
 
 class BotGrantInput(BaseModel):
@@ -364,6 +368,7 @@ class ManagedBotInternalResponse(BaseModel):
     clarify_question: str | None = None
     clarify_ambiguous_margin: float | None = None
     clarify_ambiguous_question: str | None = None
+    suggestions: bool | None = None
     show_sources: bool = True
     memory: bool = True
     router_mode: Literal['rules', 'llm'] | None = None

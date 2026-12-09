@@ -268,6 +268,11 @@ for local evaluation only. In production:
   `__Secure-weave_sso_pkce`, `__Secure-weave_sso_conversation`. The Ingest
   UI's language cookie is now `weave_ingest_lang`. Existing sessions end with
   the rename; everybody signs in once more.
+- `WEAVE_API_PUBLIC_BASE_URL` must be the same for Weave-API and chat: each
+  derives the session cookie name from its own value, and a mismatch turns
+  every chat request after login into a 401. The Helm chart refuses to render
+  when `config.api.*` and `config.chat.*` (or any other shared setting listed
+  under `sharedConfig` in `values.generated.yaml`) differ.
 - The Helm ingress for the Ingest backend publishes only an allowlist of
   public `/api/v1` prefixes and refuses `paths` overrides that expose
   `/api/v1/internal` or `/api/v1/quality`; the Weave-API ingress publishes

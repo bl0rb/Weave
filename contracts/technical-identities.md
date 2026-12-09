@@ -41,6 +41,15 @@ Wie ApiToken/Session wird NIE der Rohwert gespeichert — nur `sha256(token)` in
 {"token": "wti_<raw-value-vom-aufrufer>"}
 ```
 
+Seit Migration 0075 (mTLS, additiv) optional mit Fingerabdruck des Client-Zertifikats, oder nur mit diesem:
+
+```json
+{"token": "wti_…", "client_cert_fingerprint": "<64 Hex-Zeichen, klein>"}
+{"client_cert_fingerprint": "<64 Hex-Zeichen, klein>"}
+```
+
+Mindestens eines der beiden Felder ist Pflicht (sonst `422`), ebenso das Format `^[0-9a-f]{64}$` (SHA-256 über das DER des Zertifikats). Den Fingerabdruck berechnet Weave-Tools selbst aus dem Zertifikat, das der TLS-terminierende Rand-Proxy geprüft und weitergereicht hat (siehe „mTLS“ unten) — nie ein Wert des MCP-Aufrufers.
+
 **Response** — nicht-enumerierend, spiegelt Weave-APIs eigenen `/internal/tokens/introspect`-Vertrag exakt: unbekannt, widerrufen, deaktiviert und abgelaufen ergeben alle dieselbe Antwort, niemals unterscheidbar:
 
 ```json
@@ -55,11 +64,44 @@ oder, für eine aktive Identität:
   "identity_id": "…",
   "name": "n8n-integration",
   "allowed_collections": ["handbuch", "faq"],
-  "expires_at": null
+  "expires_at": null,
+  "auth_mode": "bearer"
 }
 ```
 
+`auth_mode` (seit 0075, additiv; bei `active: false` `null`) ist `bearer`, `mtls` oder `bearer_mtls`. Weave-Tools prüft damit zusätzlich, dass die Antwort zu dem passt, was es vorgelegt hat; fehlt das Feld (älteres Ingest), gilt `bearer`.
+
 `last_used_at` wird dabei höchstens einmal pro Minute aktualisiert (dieselbe Schranke wie bei Personal-API-Tokens). Ein abgelehnter Versuch (gefunden, aber widerrufen/deaktiviert/abgelaufen) erzeugt eine Audit-Zeile (`event: introspected_denied`); eine unbekannte Token-Zeichenkette nicht (es gibt keine `identity_id`, an die sich diese Zeile hängen ließe).
+
+## mTLS (Authentifizierung pro Anbindung, Migration 0075)
+
+Jede technische Identität (= externe MCP-Anbindung) hat `auth_mode`:
+
+| `auth_mode` | Anmeldung am MCP-Server | Token allein | Zertifikat allein |
+|---|---|---|---|
+| `bearer` (Vorgabe, alle Bestandsanbindungen) | `Authorization: Bearer wti_…` | ja | nein |
+| `mtls` | ausgewähltes Client-Zertifikat | nein | ja |
+| `bearer_mtls` | Token **und** ausgewähltes Client-Zertifikat | nein | nein |
+
+Regeln der Introspektion, jede Ablehnung ist dasselbe `{"active": false}`:
+
+- **Mit Token:** das Token bestimmt die Identität (widerrufen, deaktiviert, abgelaufen → inaktiv wie bisher). `bearer` ignoriert einen Fingerabdruck. `bearer_mtls` verlangt den Fingerabdruck des ausgewählten Zertifikats. `mtls` lehnt das Token ab — es darf das Zertifikat nicht ersetzen.
+- **Nur Fingerabdruck:** gesucht wird die eine nicht widerrufene Identität mit `auth_mode = 'mtls'`, deren Zertifikat diesen Fingerabdruck hat. Mehr als eine Treffer (nur durch Eingriffe an der Admin-API vorbei möglich) → inaktiv und eine Warnung im Log.
+- In beiden mTLS-Modi muss das Zertifikat in seinem Gültigkeitszeitraum (`not_before`/`not_after`) liegen.
+- Abgelehnte Versuche bekannter Identitäten werden als `introspected_denied` auditiert, mit `auth_mode_mismatch`, `certificate_mismatch`, `certificate_expired` in den Details.
+
+**Zertifikatsspeicher** (`client_certificates`): nur öffentliche Zertifikate, nie ein privater Schlüssel. Verwaltung nur per Admin-Browsersitzung (`require_session_admin` + `origin_guard`), UI unter Administration › Betrieb › Client-Zertifikate:
+
+```
+GET    /api/v1/auth/admin/client-certificates          Liste inkl. in_use_by
+POST   /api/v1/auth/admin/client-certificates          {name, description?, certificate_pem}
+PUT    /api/v1/auth/admin/client-certificates/{id}     {name?, description?} (Zertifikat unveränderlich)
+DELETE /api/v1/auth/admin/client-certificates/{id}     409, solange eine Anbindung es auswählt
+```
+
+`POST` lehnt mit `422` ab: einen PEM-Block mit privatem Schlüssel, mehr als ein Zertifikat, kein lesbares Zertifikat, ein bereits abgelaufenes Zertifikat; mit `409` einen schon hinterlegten Fingerabdruck. Anlegen und Löschen landen in `technical_identity_audit` mit `identity_id = NULL` (`certificate_created`/`certificate_deleted`). Eine Anbindung wählt das Zertifikat über `auth_mode` und `client_certificate_id` in `POST`/`PUT /api/v1/auth/admin/technical-identities` (beide Felder optional; ohne sie entsteht wie bisher eine Bearer-Anbindung). Pro Zertifikat höchstens eine nicht widerrufene `mtls`-Anbindung (`409`), damit die Suche per Fingerabdruck eindeutig bleibt; `bearer_mtls`-Anbindungen dürfen ein Zertifikat teilen.
+
+**Weave-Tools:** TLS endet am Rand-Proxy (ingress-nginx, Traefik, Caddy, eigener nginx). Er fordert das Client-Zertifikat an und reicht es im Header `MCP_CLIENT_CERT_HEADER` weiter (Vorgabe `ssl-client-cert`, URL-kodiertes PEM; base64-DER wird ebenso verstanden). `app/mcp_client_cert.py` übernimmt den Header nur, wenn der unmittelbare TCP-Peer in `MCP_CLIENT_CERT_TRUSTED_PROXIES` liegt und — falls gesetzt — `X-Weave-Proxy-Secret` gleich `MCP_CLIENT_CERT_PROXY_SECRET` ist; sonst wird er verworfen. Leere Liste (Vorgabe) = nie: mTLS-Anbindungen scheitern, Bearer-Anbindungen bleiben unberührt. Der MCP-Prozess läuft mit `--no-proxy-headers`. Ohne `Authorization`-Header, aber mit Zertifikat geht ein Aufruf in den Zertifikat-Zweig; ein `wti_`-Token wird zusammen mit dem Fingerabdruck introspektiert; alle anderen Token-Arten ignorieren das Zertifikat. Die REST-Spiegelung liest nie ein Zertifikat: `mtls`- und `bearer_mtls`-Anbindungen scheitern dort (fail closed).
 
 ## Scope-Auflösung in Weave-Tools
 
@@ -87,13 +129,13 @@ Personal- und Delegations-Token tragen `team`/`teams` Weave-Ingest-Team-IDs
 - `kind == 'technical'`: `search_for_scope` sendet `allowed_teams=None` an Weave-Retrieval (kein Team-Filter, weil eine technische Identität keine Team-Dimension hat); einzige Grenze bleibt `allowed_collections`. Das setzt die Invariante voraus, dass `allowed_collections` einer technischen Identität nie den Sentinel `__none__` (Dokumente ohne Collection) enthält: Weave-Ingest vergibt nur Slugs existierender Wissensbereiche (`_validate_collections` in `app/api/technical_identities.py`), sodass Altdokumente ohne Collection — die einzigen, auf die `allowed_teams` wirkt — unerreichbar bleiben.
 - `kind == 'delegated'`: `list_collections_for_scope` fragt Weave-Retrieval mit `include_chat_only=true` (ein Chat-Delegations-Token darf „Nur im Chat“-Bereiche tragen); die Liste wird danach trotzdem auf `allowed_collections` geschnitten.
 
-**Die eine dokumentierte Ausnahme von "nie cachen":** dieser Pfad hält einen In-Prozess-Cache mit TTL `TECHNICAL_IDENTITY_CACHE_SECONDS` (Default 45s, Bereich 30–60s), keyed auf `sha256(token)`. Ein widerrufenes/geändertes technisches Identität kann dadurch bis zu dieser TTL nachwirken — ein bewusster, begründeter Kompromiss (siehe `scope.py`s Modul-Docstring), NICHT auf Personal- oder Delegations-Token übertragen, wo Widerruf weiterhin sofort wirkt.
+**Die eine dokumentierte Ausnahme von "nie cachen":** dieser Pfad hält einen In-Prozess-Cache mit TTL `TECHNICAL_IDENTITY_CACHE_SECONDS` (Default 45s, Bereich 30–60s), keyed auf `sha256(token)` bzw. — mit Client-Zertifikat — auf das Paar aus Token und Fingerabdruck (nur Zertifikat: `fp:<fingerabdruck>`); ein gecachter Erfolg für (Token, Zertifikat A) beantwortet also nie einen Aufruf nur mit dem Token oder mit Zertifikat B. Der Negativ-Cache ist genauso geschlüsselt. Ein widerrufenes/geändertes technisches Identität kann dadurch bis zu dieser TTL nachwirken — ein bewusster, begründeter Kompromiss (siehe `scope.py`s Modul-Docstring), NICHT auf Personal- oder Delegations-Token übertragen, wo Widerruf weiterhin sofort wirkt.
 
 ## Audit-Log
 
 Zwei getrennte, sich ergänzende Audit-Spuren:
 
-- **Weave-Ingest** (`technical_identity_audit`-Tabelle): eine Zeile pro Verwaltungsaktion (`created`, `rotated`, `revoked`, `updated`) mit Akteur (Admin-Username) und Details (nie das Token selbst), sowie pro abgelehntem Introspektions-Versuch (`introspected_denied`). Einsehbar im Admin-Tab „Technische Identitäten" pro Identität.
+- **Weave-Ingest** (`technical_identity_audit`-Tabelle): eine Zeile pro Verwaltungsaktion (`created`, `rotated`, `revoked`, `updated`; für den Zertifikatsspeicher `certificate_created`/`certificate_deleted` ohne `identity_id`) mit Akteur (Admin-Username) und Details (nie das Token selbst), sowie pro abgelehntem Introspektions-Versuch (`introspected_denied`). Einsehbar im Admin-Tab „Technische Identitäten" pro Identität.
 - **Weave-Tools** (strukturierte Log-Zeile, `app/services/tools.py`s `_audit`): eine Zeile pro Werkzeugaufruf (`list_collections`/`search`) mit `kind`, `caller` (identity_id/user_id), angefragter Collection und Trefferzahl oder `denied=True` — nie das Bearer-Token, nie Dokumenttext.
 
 ## Verwendung über MCP und REST
@@ -134,7 +176,7 @@ werden nicht mehr angenommen (harter Schnitt).
 
 | Aufrufer → Ziel | Routen | `weave.yaml` | Env beim Aufrufer | Env beim Ziel |
 |---|---|---|---|---|
-| Runtime → Ingest | `/api/v1/internal/chat-provider`, `…/chat-provider/endpoints`, `/api/v1/internal/bots` | `CHAT_CONFIG_SERVICE_TOKEN` | `CHAT_CONFIG_SERVICE_TOKEN` | `CHAT_CONFIG_SERVICE_TOKEN` |
+| Runtime → Ingest | `/api/v1/internal/chat-provider`, `…/chat-provider/endpoints`, `/api/v1/internal/bots`, `/api/v1/internal/glossary` | `CHAT_CONFIG_SERVICE_TOKEN` | `CHAT_CONFIG_SERVICE_TOKEN` | `CHAT_CONFIG_SERVICE_TOKEN` |
 | Knowledge → Ingest | Registry, Release-Download, `POST /quality/contradictions`, `/internal/chat-provider`, `/internal/retrieval-provider`, `/internal/knowledge-memory` | `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | `WEAVE_INGEST_API_TOKEN` | `KNOWLEDGE_INGEST_API_TOKEN` |
 | API → Ingest | Release-Artefakte (Bilder), `POST /quality/signals` | `WEAVE_API_INGEST_TOKEN` | `INGEST_SERVICE_TOKEN` | `API_INGEST_TOKEN` |
 | Retrieval → Ingest | `/internal/retrieval-provider` | `WEAVE_RETRIEVAL_INGEST_TOKEN` | `INGEST_API_TOKEN` | `RETRIEVAL_INGEST_TOKEN` |

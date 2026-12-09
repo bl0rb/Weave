@@ -294,11 +294,10 @@ class Job(Base):
     import_run_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey('import_runs.id', ondelete='SET NULL'), nullable=True, index=True
     )
-    # Set on jobs created by POST /benchmarks (one Job per requested variant:
-    # VL connections + optional OCR profile) -- see app/api/benchmarks.py.
-    # These children bypass the duplicate-409/version-chain logic in
-    # create_job_from_upload entirely (document_version is always 1,
-    # previous_job_id always None) and are excluded from every normal job
+    # Set on the variant jobs of a profile comparison (one Job per compared
+    # profile) -- see app/api/portal_benchmark.py. These children bypass the
+    # duplicate-409/version-chain logic entirely (document_version is always
+    # 1, previous_job_id always None) and are excluded from every normal job
     # surface by construction -- GET /jobs, GET /search,
     # _find_predecessor_job, and the _apply_visible_filter-based
     # /stats, /folders/* and collection queries -- but
@@ -908,6 +907,10 @@ class User(Base):
     # level validation (UserResponse / PATCH /auth/me), not a DB enum -- see
     # 0033_user_locale's docstring.
     locale: Mapped[str | None] = mapped_column(String(2), nullable=True)
+    # Personal "Enable Advanced Options": the portal lists every processing
+    # profile the server offers instead of the curated regular ones. A UI
+    # preference only -- it grants nothing (0072_user_advanced_options).
+    advanced_options_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default='0')
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
@@ -926,7 +929,9 @@ class User(Base):
     owned_jobs: Mapped[list[Job]] = relationship(back_populates='owner', foreign_keys='Job.owner_id')
     import_sources: Mapped[list['ImportSource']] = relationship(back_populates='owner', cascade='all, delete-orphan')
     import_runs: Mapped[list['ImportRun']] = relationship(back_populates='owner')
-    benchmark_runs: Mapped[list['BenchmarkRun']] = relationship(back_populates='owner')
+    benchmark_runs: Mapped[list['BenchmarkRun']] = relationship(
+        back_populates='owner', foreign_keys='BenchmarkRun.owner_id'
+    )
     api_tokens: Mapped[list['ApiToken']] = relationship(back_populates='user', cascade='all, delete-orphan')
     mail_messages: Mapped[list['MailMessage']] = relationship(back_populates='owner')
     webhook_connections: Mapped[list['WebhookConnection']] = relationship(back_populates='owner')
@@ -1502,18 +1507,19 @@ class SourceCatalogEntry(Base):
 
 
 class BenchmarkRun(Base):
-    """One multi-variant document-conversion comparison: a single uploaded
-    file processed by 2-7 variants (VL connections and/or one OCR profile),
-    each as its own Job row linked via Job.benchmark_run_id.
+    """One profile comparison ('Profile vergleichen') of a document: the
+    document's stored upload processed by three profiles, each variant as its
+    own Job row linked via Job.benchmark_run_id (app/api/portal_benchmark.py).
+    The user adopts one variant into the document; the other two are deleted.
 
-    Legacy: the benchmark feature (API + UI) has been removed; no new runs
-    are created. The table and Job.benchmark_run_id stay so existing child
-    jobs remain excluded from job lists, search and stats.
+    Rows of the removed upload-based benchmark have no source_job_id; they
+    stay so their child jobs remain excluded from job lists, search and stats.
 
-    Child jobs bypass the normal duplicate-409/version-chain path entirely
-    (always document_version=1, previous_job_id=None) and are excluded from
-    GET /jobs and GET /search by construction -- see
-    app/api/routes.py's _apply_job_filters and _find_predecessor_job.
+    Variant jobs bypass the version chain entirely (document_version=1, no
+    previous_job_id/lineage_id, no collection_id/webhook_connection_id in
+    their settings) and are excluded from GET /jobs, search and the portal --
+    see app/api/routes.py's _apply_job_filters and _reject_benchmark_child_job
+    and app/api/portal.py's _load_visible_job.
     """
 
     __tablename__ = 'benchmark_runs'
@@ -1537,10 +1543,24 @@ class BenchmarkRun(Base):
         nullable=False,
     )
 
-    owner: Mapped[User | None] = relationship(back_populates='benchmark_runs')
+    # The compared document. Deliberately no FK: jobs.benchmark_run_id
+    # already points here, and a reverse FK would form a jobs <->
+    # benchmark_runs cycle the backup ordering cannot resolve. Deleting the
+    # document deletes its runs explicitly (app/services/benchmark_runs.py).
+    source_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # Canonical snapshot hash of the document when the run started.
+    source_markdown_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The adopted variant (kept; the other variants are deleted on adoption).
+    adopted_job_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    adopted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    adopted_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True
+    )
+
+    owner: Mapped[User | None] = relationship(back_populates='benchmark_runs', foreign_keys=[owner_id])
     # No cascade -- ondelete=SET NULL at the DB level, same pattern as
-    # ImportRun.jobs. DELETE /benchmarks/{id} explicitly deletes each child
-    # Job itself before deleting the run (see app/api/benchmarks.py).
+    # ImportRun.jobs. Deleting a run explicitly deletes each variant Job
+    # first (app/services/benchmark_runs.py), so no variant is orphaned.
     jobs: Mapped[list[Job]] = relationship(back_populates='benchmark_run')
 
 
@@ -1902,6 +1922,11 @@ class DocumentRelease(Base):
     subscribers_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+# Accepted credentials of a technical identity on the MCP surface, see
+# TechnicalIdentity.auth_mode.
+TECHNICAL_IDENTITY_AUTH_MODES = ('bearer', 'mtls', 'bearer_mtls')
+
+
 class TechnicalIdentity(Base):
     """A standalone integration's (or external MCP agent's) own credential
     -- Step 5's "technische Identitaet": granted EXACTLY the collections
@@ -1924,9 +1949,24 @@ class TechnicalIdentity(Base):
     day-to-day use (e.g. temporarily pausing an integration without losing
     its token/grants). Both are checked wherever a credential is verified:
     a revoked OR disabled OR expired identity must introspect as inactive.
+
+    `auth_mode` (migration 0075) says what the caller must present on the
+    MCP surface: 'bearer' (the token alone, the behaviour before 0075 and
+    the default for every existing row), 'mtls' (only the client
+    certificate in `client_certificate_id`; the token is still minted but
+    never accepted) or 'bearer_mtls' (both). Weave-Tools forwards the
+    fingerprint of the certificate an edge proxy verified; the matching
+    happens in the introspection endpoint.
     """
 
     __tablename__ = 'technical_identities'
+    __table_args__ = (
+        _one_of('technical_identities', 'auth_mode', TECHNICAL_IDENTITY_AUTH_MODES),
+        CheckConstraint(
+            "auth_mode = 'bearer' OR client_certificate_id IS NOT NULL",
+            name='ck_technical_identities_client_certificate',
+        ),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     name: Mapped[str] = mapped_column(String(100), nullable=False)
@@ -1946,6 +1986,54 @@ class TechnicalIdentity(Base):
     # Touched at most once/60s by the introspection endpoint, same bound as
     # ApiToken.last_used_at.
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    auth_mode: Mapped[str] = mapped_column(String(16), default='bearer', server_default='bearer', nullable=False)
+    # RESTRICT: a certificate still selected by a connection cannot be
+    # deleted (the admin API answers 409 first).
+    client_certificate_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey('client_certificates.id', ondelete='RESTRICT', name='fk_technical_identities_client_certificate_id'),
+        nullable=True,
+        index=True,
+    )
+    created_by: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    client_certificate: Mapped['ClientCertificate | None'] = relationship(lazy='joined')
+
+
+class ClientCertificate(Base):
+    """Centrally managed client certificate for mTLS on the MCP surface
+    (migration 0075). Only the PUBLIC certificate is stored -- the private
+    key stays with the external client; the admin API rejects any PEM that
+    contains one. `fingerprint_sha256` (lowercase hex SHA-256 over the DER)
+    is what Weave-Tools computes from the certificate an edge proxy
+    verified, and what the introspection endpoint matches against. The
+    certificate itself is immutable; replacing it means a new entry.
+    """
+
+    __tablename__ = 'client_certificates'
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    certificate_pem: Mapped[str] = mapped_column(Text, nullable=False)
+    fingerprint_sha256: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    subject: Mapped[str] = mapped_column(String(1024), nullable=False)
+    issuer: Mapped[str] = mapped_column(String(1024), nullable=False)
+    serial_number: Mapped[str] = mapped_column(String(64), nullable=False)
+    not_before: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    not_after: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_by: Mapped[str | None] = mapped_column(
         String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
     )
@@ -1983,6 +2071,7 @@ class TechnicalIdentityAudit(Base):
         String(36), ForeignKey('technical_identities.id', ondelete='SET NULL'), nullable=True, index=True
     )
     # 'created' | 'rotated' | 'revoked' | 'updated' | 'introspected_denied'
+    # | 'certificate_created' | 'certificate_deleted' (identity_id NULL)
     event: Mapped[str] = mapped_column(String(32), nullable=False)
     actor: Mapped[str | None] = mapped_column(String(255), nullable=True)
     details: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
@@ -2365,6 +2454,96 @@ class ChangeNotification(Base):
 
     subscription: Mapped[TopicSubscription] = relationship(foreign_keys=[subscription_id])
     collection: Mapped[Collection] = relationship(foreign_keys=[collection_id])
+
+
+class GlossaryEntryStatus(str, enum.Enum):
+    PROPOSED = 'proposed'
+    APPROVED = 'approved'
+    REJECTED = 'rejected'
+
+
+class GlossaryEntry(Base):
+    """One abbreviation of the customer glossary in the source catalog
+    (Wissensbereiche › Quellenkatalog › Glossar). The installation is the
+    customer, so the glossary is installation-wide. Any portal user may
+    propose an entry; admins (the people responsible for the source catalog)
+    review, edit and delete. Only `approved` entries are listed for everyone,
+    selectable by a knowledge space and sent to the bot.
+
+    `term` has no unique constraint: one abbreviation may carry several
+    approved meanings. app/api/glossary.py blocks exact duplicates (same term
+    case-insensitively and same meaning) among non-rejected entries."""
+
+    __tablename__ = 'glossary_entries'
+    __table_args__ = (
+        _one_of('glossary_entries', 'status', [member.value for member in GlossaryEntryStatus]),
+        Index('ix_glossary_entries_status', 'status'),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    term: Mapped[str] = mapped_column(String(64), nullable=False)
+    meaning: Mapped[str] = mapped_column(Text, nullable=False)
+    note: Mapped[str] = mapped_column(Text, default='', server_default='', nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(16), default=GlossaryEntryStatus.PROPOSED.value, server_default='proposed', nullable=False
+    )
+    proposed_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
+    )
+    reviewed_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True
+    )
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    proposed_by: Mapped[User | None] = relationship(foreign_keys=[proposed_by_id])
+
+
+class CollectionGlossarySelection(Base):
+    """A glossary entry a knowledge space (collection) uses, chosen by the
+    space's owner. `override_meaning` NULL means the catalog meaning applies;
+    a value is the space's own meaning and takes precedence for this space.
+    Deleting the entry or the space removes the selection (CASCADE); a
+    rejected entry is deselected by app/api/glossary.py, and only approved
+    entries are ever effective."""
+
+    __tablename__ = 'collection_glossary_selections'
+    __table_args__ = (
+        UniqueConstraint('collection_id', 'entry_id', name='uq_collection_glossary_selections_collection_entry'),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    collection_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('collections.id', ondelete='CASCADE'), nullable=False
+    )
+    entry_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('glossary_entries.id', ondelete='CASCADE'), nullable=False, index=True
+    )
+    override_meaning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+    entry: Mapped[GlossaryEntry] = relationship(foreign_keys=[entry_id])
 
 
 OFFLOADED_TEXT.update({

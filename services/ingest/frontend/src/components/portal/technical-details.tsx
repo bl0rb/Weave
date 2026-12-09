@@ -4,8 +4,9 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Mail, Settings2, Webhook, Wrench } from 'lucide-react';
 
-import { ErrorNotice, Field, inputClass, LoadingState, Modal, saveResponseAsFile } from '@/components/admin/admin-shared';
+import { ErrorNotice, LoadingState, Modal, saveResponseAsFile } from '@/components/admin/admin-shared';
 import { QualityGradeLegend } from '@/components/portal/shared';
+import { ProfileChoices } from '@/components/ui/profile-choices';
 import { Button, buttonVariants } from '@/components/ui/button';
 import type { PaddleCapabilities } from '@/components/dashboard/shared';
 import { WebhookSendDialog } from '@/components/webhook-send-dialog';
@@ -401,7 +402,6 @@ export function RestartWithProfileDialog({ jobId, jobLabel, onClose, onRestarted
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const selectedDescription = capabilities?.profiles.find((option) => option.value === profileId)?.description;
 
   const handleStart = async () => {
     setStarting(true);
@@ -427,18 +427,8 @@ export function RestartWithProfileDialog({ jobId, jobLabel, onClose, onRestarted
       <div className="space-y-4">
         {loading && <LoadingState label={t('portal.jobs.browser.dialog.loadingProfiles')} />}
         {!loading && capabilities && capabilities.profiles.length > 0 && (
-          <Field label={t('portal.jobs.browser.dialog.profileLabel')}>
-            <select className={inputClass} value={profileId} onChange={(event) => setProfileId(event.target.value)}>
-              {capabilities.profiles.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </select>
-            {selectedDescription && (
-              <span className="mt-1 block text-xs font-normal text-slate-400">{selectedDescription}</span>
-            )}
-          </Field>
+          <ProfileChoices name="rerun-profile" profiles={capabilities.profiles} selected={[profileId]} onToggle={setProfileId}
+            label={t('portal.jobs.browser.dialog.profileLabel')} />
         )}
         {!loading && (!capabilities || capabilities.profiles.length === 0) && (
           <p className="text-sm text-slate-600">{t('portal.jobs.browser.dialog.noProfiles')}</p>

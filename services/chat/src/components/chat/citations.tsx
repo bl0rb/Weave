@@ -9,10 +9,14 @@ import type { Source } from '@/types/weave-api';
 
 // --- shared hover state ------------------------------------------------------
 
-/** The source (by its `[N]`) a reader points at, within one answer. */
+/**
+ * The sources (by their `[N]`) a reader points at, within one answer: one
+ * for a marker or source card, all of a passage's markers for its text, all
+ * of a knowledge space's citations for its legend entry.
+ */
 export interface CitationHighlight {
   messageId: string;
-  ref: number;
+  refs: readonly number[];
 }
 
 interface CitationHighlightState {
@@ -41,16 +45,28 @@ export function useCitationHighlight(): CitationHighlightState {
   return useContext(HighlightContext) ?? { highlight: null, setHighlight: () => {}, spaceNames: NO_NAMES };
 }
 
-/** Hover/focus handlers that mark one source's passages in its answer. */
-export function highlightHandlers(state: CitationHighlightState, messageId: string | undefined, ref: number | null | undefined) {
-  if (!messageId || typeof ref !== 'number') return {};
-  const on = () => state.setHighlight({ messageId, ref });
+/** Hover/focus handlers that mark these sources' passages in their answer. */
+export function highlightHandlers(
+  state: CitationHighlightState,
+  messageId: string | undefined,
+  ref: number | readonly number[] | null | undefined
+) {
+  const refs = typeof ref === 'number' ? [ref] : (ref ?? []);
+  if (!messageId || refs.length === 0) return {};
+  const on = () => state.setHighlight({ messageId, refs });
   const off = () => state.setHighlight(null);
   return { onMouseEnter: on, onMouseLeave: off, onFocus: on, onBlur: off };
 }
 
-export function isHighlighted(state: CitationHighlightState, messageId: string | undefined, ref: number | null | undefined): boolean {
-  return !!messageId && state.highlight?.messageId === messageId && state.highlight.ref === ref;
+/** Whether any of these sources is pointed at in this answer. */
+export function isHighlighted(
+  state: CitationHighlightState,
+  messageId: string | undefined,
+  ref: number | readonly number[] | null | undefined
+): boolean {
+  if (!messageId || state.highlight?.messageId !== messageId) return false;
+  const refs = typeof ref === 'number' ? [ref] : (ref ?? []);
+  return refs.some((one) => state.highlight!.refs.includes(one));
 }
 
 /** `--space` for an element coloured by its knowledge space (globals.css). */
@@ -288,14 +304,19 @@ export function CitationSpan(props: HTMLAttributes<HTMLSpanElement> & { node?: u
     );
   }
   const refs = passageRefs ?? [];
-  const active = state.highlight?.messageId === answer.messageId && refs.includes(state.highlight.ref);
+  // Pointing at the text itself lights up its sources and their knowledge
+  // spaces (AnswerSpacesFooter) — several, when its markers span spaces.
+  // Hover only: a passage is no control, so it takes no focus.
+  const { onMouseEnter, onMouseLeave } = highlightHandlers(state, answer.messageId, refs);
   return (
     <span
       {...rest}
       className="cite-passage"
       data-mixed={answer.mixed}
-      data-active={active}
+      data-active={isHighlighted(state, answer.messageId, refs)}
       style={spaceStyle(answer.colorByRef.get(refs[0]))}
+      onMouseEnter={onMouseEnter}
+      onMouseLeave={onMouseLeave}
     />
   );
 }
@@ -303,26 +324,39 @@ export function CitationSpan(props: HTMLAttributes<HTMLSpanElement> & { node?: u
 // --- end of the answer: knowledge spaces and their notices -------------------
 
 /**
- * Below the answer: for an answer mixing knowledge spaces, which colour is
- * which space; then the spaces' notices (e.g. "Nur intern"), each with its
- * space's colour when mixed. Shown even when the bot hides its sources.
+ * Below the answer: the knowledge spaces it draws on — for an answer mixing
+ * spaces with the colour of each — then the spaces' notices (e.g. "Nur
+ * intern"), each with its space's colour when mixed. Shown even when the bot
+ * hides its sources. A space lights up while the reader points at a passage,
+ * marker or source card it backs; pointing at the space marks its passages.
  */
-export function AnswerSpacesFooter({ spaces }: { spaces: AnswerSpace[] }) {
+export function AnswerSpacesFooter({ spaces, messageId }: { spaces: AnswerSpace[]; messageId?: string }) {
   const { t } = useI18n();
   const state = useCitationHighlight();
   const mixed = spaces.length > 1;
+  // A single space is named too, so pointing at the text has something to
+  // light up — unless it is only the legacy "no collection" bucket.
+  const listed = mixed || (spaces.length === 1 && spaces[0].collection !== null && spaces[0].refs.length > 0);
   const notices = new Map<string, AnswerSpace[]>();
   for (const space of spaces) {
     if (space.notice) notices.set(space.notice, [...(notices.get(space.notice) ?? []), space]);
   }
-  if (!mixed && notices.size === 0) return null;
+  if (!listed && notices.size === 0) return null;
   return (
     <div className="mt-3 flex flex-col gap-2">
-      {mixed ? (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-[var(--muted)]" data-testid="answer-spaces">
-          <span className="font-semibold uppercase tracking-wide">{t('chat.messageBubble.spacesLabel')}</span>
+      {listed ? (
+        <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-[var(--muted)]" data-testid="answer-spaces">
+          <span className="mr-1 text-[11px] font-semibold uppercase tracking-wide">
+            {t(mixed ? 'chat.messageBubble.spacesLabel' : 'chat.messageBubble.spaceLabel')}
+          </span>
           {spaces.map((space) => (
-            <span key={space.collection ?? ''} className="inline-flex items-center gap-1.5" style={spaceStyle(space.color)}>
+            <span
+              key={space.collection ?? ''}
+              className="space-chip"
+              data-active={isHighlighted(state, messageId, space.refs)}
+              style={spaceStyle(mixed ? space.color : undefined)}
+              {...highlightHandlers(state, messageId, space.refs)}
+            >
               <span className="space-dot" aria-hidden="true" />
               {spaceName(state, space.collection, t('chat.sources.noCollection'))}
             </span>

@@ -21,13 +21,56 @@ import {
   inputClass,
   LoadingState,
   SectionCard,
+  Toggle,
 } from '@/components/admin/admin-shared';
 import { useI18n } from '@/i18n/provider';
+import { useAuth } from '@/lib/auth-context';
 
 const TOKENS_PATH = '/api/v1/auth/tokens';
 
 function formatDate(value: string | null): string {
   return value ? new Date(value).toLocaleString() : '—';
+}
+
+/** Personal preferences stored on the account (PATCH /api/v1/auth/me). */
+function PreferencesCard() {
+  const { t } = useI18n();
+  const { user, refresh } = useAuth();
+  // Optimistic value while a save is in flight; null = show the account's value.
+  const [pending, setPending] = useState<boolean | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const enabled = pending ?? Boolean(user?.advanced_options_enabled);
+
+  const setAdvanced = async (next: boolean) => {
+    setPending(next);
+    setError(null);
+    try {
+      await apiJson('/api/v1/auth/me', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ advanced_options_enabled: next }),
+      });
+      // Profile selectors read the flag from the auth context.
+      await refresh();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setPending(null);
+    }
+  };
+
+  return (
+    <SectionCard title={t('portal.settingsPage.preferencesTitle')} description={t('portal.settingsPage.preferencesDescription')}>
+      <ErrorNotice message={error} />
+      <Toggle
+        checked={enabled}
+        disabled={!user || pending !== null}
+        onChange={(next) => void setAdvanced(next)}
+        label={t('portal.settingsPage.advancedOptionsLabel')}
+      />
+      <p className="mt-2 text-xs text-[var(--muted)]">{t('portal.settingsPage.advancedOptionsHint')}</p>
+    </SectionCard>
+  );
 }
 
 export default function SettingsPage() {
@@ -138,6 +181,7 @@ export default function SettingsPage() {
 
   return (
     <PortalPage title={t('portal.settingsPage.title')} description={t('portal.settingsPage.subtitle')}>
+        <PreferencesCard />
         <SectionCard
           title={t('portal.settingsPage.cardTitle')}
           description={t('portal.settingsPage.cardDescription')}

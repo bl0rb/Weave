@@ -1761,6 +1761,104 @@ def test_patch_me_requires_authentication(client: TestClient) -> None:
     assert resp.status_code == 401
 
 
+# --- per-user "Enable Advanced Options" preference -------------------------------
+
+def test_get_me_returns_advanced_options_disabled_by_default(client: TestClient) -> None:
+    _create_user(username='advdefault', email='advdefault@example.com')
+    _login(client, 'advdefault', 'CorrectHorse1')
+
+    resp = client.get('/api/v1/auth/me')
+
+    assert resp.status_code == 200
+    assert resp.json()['advanced_options_enabled'] is False
+
+
+def test_patch_me_toggles_advanced_options(client: TestClient) -> None:
+    user = _create_user(username='advtoggle', email='advtoggle@example.com')
+    _login(client, 'advtoggle', 'CorrectHorse1')
+
+    resp = client.patch('/api/v1/auth/me', json={'advanced_options_enabled': True})
+    assert resp.status_code == 200
+    assert resp.json()['advanced_options_enabled'] is True
+    # Persisted on the account, so it survives into every later session.
+    client.cookies.clear()
+    _login(client, 'advtoggle', 'CorrectHorse1')
+    assert client.get('/api/v1/auth/me').json()['advanced_options_enabled'] is True
+    with _db() as db:
+        assert db.get(User, user.id).advanced_options_enabled is True
+
+    resp = client.patch('/api/v1/auth/me', json={'advanced_options_enabled': False})
+    assert resp.status_code == 200
+    assert resp.json()['advanced_options_enabled'] is False
+    assert client.get('/api/v1/auth/me').json()['advanced_options_enabled'] is False
+
+
+def test_patch_me_partial_update_keeps_the_other_field(client: TestClient) -> None:
+    _create_user(username='advpartial', email='advpartial@example.com')
+    _login(client, 'advpartial', 'CorrectHorse1')
+    assert client.patch('/api/v1/auth/me', json={'locale': 'de'}).status_code == 200
+
+    resp = client.patch('/api/v1/auth/me', json={'advanced_options_enabled': True})
+    assert resp.status_code == 200
+    assert resp.json()['locale'] == 'de'
+
+    resp = client.patch('/api/v1/auth/me', json={'locale': None})
+    assert resp.status_code == 200
+    assert resp.json()['locale'] is None
+    assert resp.json()['advanced_options_enabled'] is True
+
+
+def test_patch_me_rejects_null_advanced_options(client: TestClient) -> None:
+    _create_user(username='advnull', email='advnull@example.com')
+    _login(client, 'advnull', 'CorrectHorse1')
+
+    resp = client.patch('/api/v1/auth/me', json={'advanced_options_enabled': None})
+
+    assert resp.status_code == 422
+
+
+def test_patch_me_rejects_an_empty_body(client: TestClient) -> None:
+    _create_user(username='advempty', email='advempty@example.com')
+    _login(client, 'advempty', 'CorrectHorse1')
+
+    resp = client.patch('/api/v1/auth/me', json={})
+
+    assert resp.status_code == 422
+
+
+def test_patch_me_advanced_options_needs_a_browser_session(client: TestClient) -> None:
+    user = _create_user(username='advtoken', email='advtoken@example.com')
+    _login(client, 'advtoken', 'CorrectHorse1')
+    grant_knowledge_access(user.id, slug='access-advtoken')
+    raw_token = client.post('/api/v1/auth/tokens', json={'name': 'script'}).json()['token']
+    bare = TestClient(app, headers={**BROWSER_HEADERS, 'Authorization': f'Bearer {raw_token}'})
+
+    resp = bare.patch('/api/v1/auth/me', json={'advanced_options_enabled': True})
+
+    assert resp.status_code == 403
+    with _db() as db:
+        assert db.get(User, user.id).advanced_options_enabled is False
+    # The locale preference stays reachable with a token, as before.
+    assert bare.patch('/api/v1/auth/me', json={'locale': 'en'}).status_code == 200
+
+
+def test_handoff_locale_put_ignores_advanced_options(client: TestClient, monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'handoff_secret', 'identity-service-secret')
+    user = _create_user(username='advhandoff', email='advhandoff@example.com')
+
+    resp = client.put(
+        f'/api/v1/auth/handoff/identity/{user.id}/locale',
+        json={'locale': 'de', 'advanced_options_enabled': True},
+        headers={'X-Weave-Handoff-Secret': 'identity-service-secret'},
+    )
+
+    assert resp.status_code == 204
+    with _db() as db:
+        refreshed = db.get(User, user.id)
+        assert refreshed.locale == 'de'
+        assert refreshed.advanced_options_enabled is False
+
+
 def test_handoff_identity_includes_locale(client: TestClient, monkeypatch) -> None:
     monkeypatch.setattr(settings, 'handoff_secret', 'identity-service-secret')
     user = _create_user(username='localehandoff', email='localehandoff@example.com')

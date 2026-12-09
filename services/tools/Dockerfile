@@ -36,6 +36,9 @@ EXPOSE 8000
 # second container/replica from this same image) by overriding CMD:
 #
 #   docker run ... weave-tools \
-#     uvicorn app.mcp_server:mcp_app --host 0.0.0.0 --port 8000
+#     uvicorn app.mcp_server:mcp_app --host 0.0.0.0 --port 8000 --no-proxy-headers
+#
+# (--no-proxy-headers keeps scope['client'] the real TCP peer, which the
+# mTLS client-certificate check in app/mcp_client_cert.py relies on.)
 #
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]

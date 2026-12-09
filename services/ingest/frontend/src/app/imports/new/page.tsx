@@ -30,6 +30,7 @@ import { loadWritableSpaces, type KnowledgeSpace } from '@/lib/portal';
 import { listWebhookConnections, type WebhookConnection } from '@/lib/webhooks';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
+import { ProfileChoices } from '@/components/ui/profile-choices';
 
 function wizardSteps(t: (key: MessageKey) => string) {
   return [
@@ -928,24 +929,8 @@ function NewImportPageInner() {
                     {t('portal.importWizard.ocrAttachments')}
                   </label>
                   {includeAttachments && ocrAttachments && (
-                    <label className="block text-sm text-slate-600">
-                      {t('portal.importWizard.ocrProfileLabel')}
-                      <select
-                        value={selectedProfileId}
-                        onChange={(event) => setSelectedProfileId(event.target.value)}
-                        className="mt-1 w-full rounded border border-slate-200 bg-slate-50 px-3 py-2 text-slate-950"
-                      >
-                        {capabilities.profiles.map((option) => (
-                          <option key={option.value} value={option.value}>
-                            {option.label}
-                          </option>
-                        ))}
-                      </select>
-                      <p className="mt-1 text-xs text-slate-500">
-                        {capabilities.profiles.find((option) => option.value === selectedProfileId)?.description ??
-                          t('portal.importWizard.ocrProfileFallback')}
-                      </p>
-                    </label>
+                    <ProfileChoices name="ocr-profile" profiles={capabilities.profiles} selected={[selectedProfileId]}
+                      onToggle={setSelectedProfileId} label={t('portal.importWizard.ocrProfileLabel')} />
                   )}
                   <div>
                     <Toggle checked={pathTags} onChange={setPathTags} label={t('portal.importWizard.hierarchyTagsLabel')} />

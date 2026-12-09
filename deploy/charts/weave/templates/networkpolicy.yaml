@@ -18,6 +18,13 @@ Wirkung setzt ein CNI voraus, das NetworkPolicies durchsetzt (Calico,
 Cilium, ...). Ausgehender Verkehr wird nicht beschraenkt: LLM-Anbieter, S3,
 IdP und n8n liegen ausserhalb und sind standortabhaengig.
 
+Ausnahme tools-mcp: mit ingress.toolsMcp.clientCertificates (mTLS) nimmt
+tools-mcp den Client-Zertifikat-Header von Adressen aus
+MCP_CLIENT_CERT_TRUSTED_PROXIES an. Damit kein anderer Pod aus dieser
+Pod-CIDR ihn setzen kann, oeffnet die Policy unten tools-mcp dann nur fuer
+den Namespace des Ingress-Controllers, ingest-backend (Systemstatus) und
+die Eintraege aus clientCertificates.additionalFrom.
+
 Nicht abgedeckt: die CNPG-Pods (der Operator und die Replikation brauchen
 eigene Regeln, die zum Standort gehoeren) und ein externer Server.
 networkPolicy.enabled=false schaltet alles ab -- etwa, wenn ein
@@ -78,5 +85,35 @@ spec:
         - port: {{ $p.port }}
           protocol: TCP
 {{- end }}
+{{- end }}
+{{- $mtls := $v.ingress.toolsMcp.clientCertificates | default dict }}
+{{- if and $mtls.enabled $v.toolsBackend.enabled $v.toolsBackend.mcp.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "weave.componentName" (dict "ctx" $ "component" "tools-mcp") }}
+  labels:
+    {{- include "weave.labels" (dict "ctx" $ "component" "tools-mcp") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "weave.selectorLabels" (dict "ctx" $ "component" "tools-mcp") | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ required "ingress.toolsMcp.clientCertificates.controllerNamespace darf nicht leer sein" $mtls.controllerNamespace | quote }}
+        - podSelector:
+            matchLabels:
+              {{- include "weave.selectorLabels" (dict "ctx" $ "component" "ingest-backend") | nindent 14 }}
+        {{- with $mtls.additionalFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      ports:
+        - port: http
+          protocol: TCP
 {{- end }}
 {{- end }}
