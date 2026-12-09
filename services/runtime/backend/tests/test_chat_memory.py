@@ -13,6 +13,9 @@ from tests.test_chat_e2e import _FakeResponse, _chunk, _readable_collections_res
 
 OVERVIEW_QUESTION = 'Was ist im Wissensbereich Vertraege?'
 BODY = {'bot_id': 'legal-support', 'message': OVERVIEW_QUESTION, 'user': {'id': 'u-1', 'team': 'PLATZHALTER-team-id-legal'}}
+# The same kind of question without naming a space: with the memory off it
+# still takes the knowledge turn (a named space gets its document list).
+UNNAMED_BODY = {**BODY, 'message': 'Was ist im Wissensbereich?'}
 
 MEMORY = {
     'collections': [{
@@ -167,7 +170,7 @@ def test_an_unknown_mode_keeps_the_memory_off(monkeypatch, mode):
     monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
     monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
     calls = _retrieval(monkeypatch, _FakeResponse(200, MEMORY))
-    assert client.post('/internal/chat', json=BODY, headers=AUTH_HEADERS).json()['trace']['intent'] == 'knowledge'
+    assert client.post('/internal/chat', json=UNNAMED_BODY, headers=AUTH_HEADERS).json()['trace']['intent'] == 'knowledge'
     assert [name for name, _ in calls] == ['search']
 
 
@@ -183,9 +186,59 @@ def test_memory_off_leaves_routing_and_retrieval_unchanged(monkeypatch):
     monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
     monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
     calls = _retrieval(monkeypatch, _FakeResponse(200, MEMORY))
-    body = client.post('/internal/chat', json=BODY, headers=AUTH_HEADERS).json()
+    body = client.post('/internal/chat', json=UNNAMED_BODY, headers=AUTH_HEADERS).json()
     assert [name for name, _ in calls] == ['search']
     assert body['trace']['intent'] == 'knowledge'
+
+
+SPACE_LIST = {
+    'collections': [{
+        'collection': 'vertraege', 'name': 'Vertraege', 'description': 'Arbeitsverträge', 'summary': None,
+        'topics': [], 'stale': False, 'document_count': 1,
+        'documents': [{'document_id': 'doc-1', 'title': 'arbeitsvertrag.docx', 'document_type': None}],
+    }],
+    'documents': [],
+}
+
+
+@pytest.mark.parametrize('message', [
+    'Was ist im Wissensbereich Vertraege?',
+    'Gibt es spezifische Dokumente zu Vertraege, auf die du zugreifen kannst?',
+])
+def test_memory_off_still_lists_the_documents_of_a_named_space(monkeypatch, message):
+    """A chunk search cannot tell which documents a space holds and ended in
+    the guard ("Keine passende Quelle"); the named space's document list
+    (no summaries needed) answers it instead."""
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    calls = _retrieval(monkeypatch, _FakeResponse(200, SPACE_LIST))
+    body = client.post('/internal/chat', json={**BODY, 'message': message}, headers=AUTH_HEADERS).json()
+    assert body['trace']['intent'] == 'overview'
+    assert [name for name, _ in calls] == ['memory']
+    assert 'include_chunks' not in calls[0][1] or calls[0][1]['include_chunks'] is False
+    assert [source['original_filename'] for source in body['sources']] == ['Übersicht: Vertraege']
+    assert not (body['trace'].get('guard') or {}).get('triggered')
+    assert 'Keine' not in body['answer']
+
+
+def test_memory_off_named_space_with_nothing_listed_falls_back_to_the_knowledge_turn(monkeypatch):
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    calls = _retrieval(monkeypatch, _FakeResponse(200, {'collections': [], 'documents': []}))
+    client.post('/internal/chat', json=BODY, headers=AUTH_HEADERS)
+    assert [name for name, _ in calls] == ['memory', 'search']
+
+
+def test_a_bot_without_the_memory_never_gets_the_space_list(monkeypatch):
+    def _bot_without_memory(bot_id):
+        bot = _bot_without_filters(bot_id)
+        return bot.model_copy(update={'retrieval': bot.retrieval.model_copy(update={'memory': False})})
+
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_memory)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    calls = _retrieval(monkeypatch, _FakeResponse(200, SPACE_LIST))
+    assert client.post('/internal/chat', json=BODY, headers=AUTH_HEADERS).json()['trace']['intent'] == 'knowledge'
+    assert [name for name, _ in calls] == ['search']
 
 
 # --- knowledge turn: orientation before the chunk search (ADR-0009 §10a) ----
@@ -363,7 +416,7 @@ def test_mode_saved_in_ingest_wins_over_the_environment(monkeypatch):
         'app.services.chat.fetch_chat_provider',
         lambda endpoint: ChatProviderSnapshot(enabled=False, knowledge_memory_mode='off'),
     )
-    assert client.post('/internal/chat', json=BODY, headers=AUTH_HEADERS).json()['trace']['intent'] == 'knowledge'
+    assert client.post('/internal/chat', json=UNNAMED_BODY, headers=AUTH_HEADERS).json()['trace']['intent'] == 'knowledge'
 
 
 # --- per-bot switches ---------------------------------------------------------
@@ -413,3 +466,64 @@ def test_a_bot_router_mode_overrides_the_runtime_wide_one(memory_on, monkeypatch
     _retrieval(monkeypatch, _FakeResponse(200, MEMORY))
     body = client.post('/internal/chat', json=BODY, headers=AUTH_HEADERS).json()
     assert body['trace']['router_mode'] == 'llm'
+
+
+def _capture_prompts(monkeypatch):
+    from app.services.llm import FakeLLM
+
+    prompts: list[str] = []
+    original = FakeLLM.chat
+
+    def _chat(self, messages, model=None, temperature=None):
+        prompts.append('\n'.join(message['content'] for message in messages))
+        return original(self, messages, model=model, temperature=temperature)
+
+    monkeypatch.setattr(FakeLLM, 'chat', _chat)
+    return prompts
+
+
+def test_memory_off_space_list_never_serves_leftover_summaries(monkeypatch):
+    """Switched off, the memory's old rows stay in the database: the space
+    question gets the document list only, never a summary built before."""
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    calls = _retrieval(monkeypatch, _FakeResponse(200, MEMORY))
+    prompts = _capture_prompts(monkeypatch)
+    body = client.post('/internal/chat', json={**BODY, 'message': 'Gibt es Dokumente zu Vertraege?'},
+                       headers=AUTH_HEADERS).json()
+    assert [name for name, _ in calls] == ['memory'] and body['trace']['intent'] == 'overview'
+    assert 'Arbeitsvertrag' in prompts[0]
+    assert 'Summary:' not in prompts[0] and 'Main topics:' not in prompts[0]
+    assert all(source.get('memory_kind') != 'document' for source in body['sources'])
+
+
+def test_memory_on_space_question_gets_the_memory_overview(memory_on, monkeypatch):
+    calls = _retrieval(monkeypatch, _FakeResponse(200, MEMORY))
+    prompts = _capture_prompts(monkeypatch)
+    body = client.post('/internal/chat', json={**BODY, 'message': 'Gibt es Dokumente zu Vertraege?'},
+                       headers=AUTH_HEADERS).json()
+    assert body['trace']['intent'] == 'overview' and [name for name, _ in calls] == ['memory']
+    assert 'Summary: Muster und Regeln für Arbeitsverträge.' in prompts[0]
+
+
+def test_a_space_question_the_llm_router_calls_conversational_still_gets_the_list(monkeypatch):
+    from app.services import router as router_service
+
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    monkeypatch.setattr('app.services.bot_graph.router_service.route', lambda message, bot, *a, **k: router_service.RouterDecision(
+        intent='conversational', confidence=0.9, needs_retrieval=False, needs_tool=False,
+    ))
+    calls = _retrieval(monkeypatch, _FakeResponse(200, SPACE_LIST))
+    body = client.post('/internal/chat', json={**BODY, 'message': 'Gibt es Dokumente zu Vertraege?'},
+                       headers=AUTH_HEADERS).json()
+    assert body['trace']['intent'] == 'overview' and [name for name, _ in calls] == ['memory']
+
+
+def test_a_space_name_inside_another_word_is_not_a_space_question(monkeypatch):
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    calls = _retrieval(monkeypatch, _FakeResponse(200, SPACE_LIST))
+    client.post('/internal/chat', json={**BODY, 'message': 'Gibt es Dokumente zu Arbeitsvertraegen?'},
+                headers=AUTH_HEADERS)
+    assert [name for name, _ in calls] == ['search']

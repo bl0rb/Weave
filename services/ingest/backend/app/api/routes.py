@@ -1980,6 +1980,71 @@ def restart_pending_jobs(request: Request, db: Session = Depends(get_db), user: 
     }
 
 
+def _prepare_requeue(
+    db: Session, job: Job, requested_profile_id: str | None, detail: str = 'Job was manually restarted from the jobs list.'
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Resets ``job`` for another processing run (outputs deleted, PENDING,
+    error cleared) without committing. Returns the ``(profile_id, mode,
+    email, department)`` to hand to :func:`_enqueue_requeued` once the
+    caller has committed. ``requested_profile_id`` must already be
+    validated; None keeps the job's current profile."""
+    info = job.processing_info if isinstance(job.processing_info, dict) else {}
+    settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
+
+    current_profile = settings_info.get('profile_id') if isinstance(settings_info.get('profile_id'), str) else None
+    profile_id = requested_profile_id or current_profile
+    mode = settings_info.get('mode') if isinstance(settings_info.get('mode'), str) else None
+    email = settings_info.get('email') if isinstance(settings_info.get('email'), str) else None
+    department = settings_info.get('department') if isinstance(settings_info.get('department'), str) else None
+
+    _delete_job_outputs(job)
+    info = job.processing_info if isinstance(job.processing_info, dict) else {}
+    settings_payload = info.get('settings') if isinstance(info.get('settings'), dict) else {}
+    execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
+    if requested_profile_id:
+        # Validated by the caller (known_profile_ids), so this never raises
+        # here -- just resolves the vl_connection_id/variant_label fields
+        # ({} for a static profile).
+        resolved = resolve_profile_selection(db, requested_profile_id)
+        next_settings = dict(settings_payload)
+        # Clear any stale vl_connection_id/variant_label from a previous
+        # selection before applying the new one, so a vl: -> static switch
+        # never leaves orphaned VL fields behind, and a vl: -> different
+        # vl: switch never mixes fields from two connections.
+        next_settings.pop('vl_connection_id', None)
+        next_settings.pop('variant_label', None)
+        next_settings['previous_profile_id'] = current_profile
+        next_settings['requested_profile_id'] = requested_profile_id
+        next_settings['profile_id'] = requested_profile_id
+        next_settings.update(resolved)
+        job.processing_info = {
+            **info,
+            'settings': next_settings,
+            'execution': {
+                **execution,
+                'status': 'requeued',
+                'detail': f'Job was manually restarted with profile {requested_profile_id} (previous: {current_profile}).',
+            },
+        }
+    else:
+        job.processing_info = {
+            **info,
+            'execution': {
+                **execution,
+                'status': 'requeued',
+                'detail': detail,
+            },
+        }
+    job.status = JobStatus.PENDING
+    job.claim_token = None  # fences out a presumed-lost attempt
+    job.error_message = None
+    return profile_id, mode, email, department
+
+
+def _enqueue_requeued(job_id: str, profile_id: str | None, mode: str | None, email: str | None, department: str | None) -> None:
+    process_job.delay(job_id, effective_pipeline_profile_id(profile_id), mode, email, department)
+
+
 @router.post('/jobs/{job_id}/restart')
 def restart_job(
     job_id: str,
@@ -2019,59 +2084,10 @@ def restart_job(
                 detail=f"Unknown profile '{requested_profile_id}'",
             )
 
-    info = job.processing_info if isinstance(job.processing_info, dict) else {}
-    settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
-
-    current_profile = settings_info.get('profile_id') if isinstance(settings_info.get('profile_id'), str) else None
-    profile_id = requested_profile_id or current_profile
-    mode = settings_info.get('mode') if isinstance(settings_info.get('mode'), str) else None
-    email = settings_info.get('email') if isinstance(settings_info.get('email'), str) else None
-    department = settings_info.get('department') if isinstance(settings_info.get('department'), str) else None
-
-    _delete_job_outputs(job)
-    info = job.processing_info if isinstance(job.processing_info, dict) else {}
-    settings_payload = info.get('settings') if isinstance(info.get('settings'), dict) else {}
-    execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
-    if requested_profile_id:
-        # Already validated above (known_profile_ids), so this never raises
-        # here -- just resolves the vl_connection_id/variant_label fields
-        # ({} for a static profile).
-        resolved = resolve_profile_selection(db, requested_profile_id)
-        next_settings = dict(settings_payload)
-        # Clear any stale vl_connection_id/variant_label from a previous
-        # selection before applying the new one, so a vl: -> static switch
-        # never leaves orphaned VL fields behind, and a vl: -> different
-        # vl: switch never mixes fields from two connections.
-        next_settings.pop('vl_connection_id', None)
-        next_settings.pop('variant_label', None)
-        next_settings['previous_profile_id'] = current_profile
-        next_settings['requested_profile_id'] = requested_profile_id
-        next_settings['profile_id'] = requested_profile_id
-        next_settings.update(resolved)
-        job.processing_info = {
-            **info,
-            'settings': next_settings,
-            'execution': {
-                **execution,
-                'status': 'requeued',
-                'detail': f'Job was manually restarted with profile {requested_profile_id} (previous: {current_profile}).',
-            },
-        }
-    else:
-        job.processing_info = {
-            **info,
-            'execution': {
-                **execution,
-                'status': 'requeued',
-                'detail': 'Job was manually restarted from the jobs list.',
-            },
-        }
-    job.status = JobStatus.PENDING
-    job.claim_token = None  # fences out a presumed-lost attempt
-    job.error_message = None
+    profile_id, mode, email, department = _prepare_requeue(db, job, requested_profile_id)
     db.commit()
 
-    process_job.delay(job.id, effective_pipeline_profile_id(profile_id), mode, email, department)
+    _enqueue_requeued(job.id, profile_id, mode, email, department)
 
     return {
         'job_id': job.id,

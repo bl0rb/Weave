@@ -335,3 +335,75 @@ def test_classifier_prompt_is_unchanged_without_blocked_topics():
     seen = []
     route('Urlaub?', _bot(retrieval_enabled=True), mode='llm', llm_call=lambda m, model: seen.append(m) or '{"intent": "knowledge", "confidence": 0.8}')
     assert 'blocked' not in seen[0][0]['content']
+
+
+def test_space_and_access_questions_are_overview_questions():
+    # "Bereiche" is what the chat calls knowledge spaces ("Alle Bereiche").
+    for message in (
+        'Auf welche Bereiche hast du Zugriff?',
+        'Welche Bereiche kennst du?',
+        'Welche Collections hast du?',
+        'Zu welchen Bereichen hast du Informationen?',
+        'Worauf hast du Zugriff?',
+        'Auf was kannst du zugreifen?',
+        'Which spaces do you have?',
+    ):
+        assert route(message, _bot(retrieval_enabled=True)).intent == 'conversational', message
+        assert route(message, _bot(retrieval_enabled=True), memory=True).intent == 'overview', message
+    for message in (
+        'Welche Bereiche der Police gibt es?',
+        'Welche Bereiche gibt es in der Beihilfe?',
+        'Worauf hast du Zugriff bei der Beihilfe?',
+    ):
+        assert route(message, _bot(retrieval_enabled=True), memory=True).intent == 'knowledge', message
+
+
+def test_whether_documents_exist_is_a_space_contents_question_but_not_routed_on_its_own():
+    from app.services.router import asks_about_space_contents
+
+    for message in (
+        'Gibt es spezifische Dokumente zur Tierversicherung, auf die du zugreifen kannst?',
+        'Gibt es Dokumente zur Tierversicherung?',
+        'Hast du Unterlagen zum Umzug?',
+        'Are there any documents on pets?',
+    ):
+        assert asks_about_space_contents(message), message
+        # Only together with a named readable space (bot_graph._route).
+        for memory in (False, True):
+            assert route(message, _bot(retrieval_enabled=True), memory=memory).intent == 'knowledge', message
+    for message in (
+        'Hast du die Dokumente gelesen?',
+        'Kennst du meine Dokumente?',
+        'Gibt es in der Police eine Klausel?',
+        'Welche Dokumente sind für den Antrag nötig?',
+        'Was steht in den Unterlagen zur Kündigung?',
+        'Gibt es Unterlagen, die die Kündigungsfrist regeln?',
+        'Gibt es Dokumente, in denen steht, dass Katzen versichert sind?',
+        'Are there any documents I need to submit for a claim?',
+    ):
+        assert not asks_about_space_contents(message), message
+        assert route(message, _bot(retrieval_enabled=True), memory=True).intent == 'knowledge', message
+
+
+def test_space_questions_with_a_topic_behind_filler_words_stay_knowledge():
+    for message in (
+        'Welche Bereichsleiter gibt es?',
+        'Welche Bereiche gibt es denn in der Police?',
+        'Welche Bereiche gibt es eigentlich bei der Hausratversicherung?',
+        'Worauf hast du Zugriff bezüglich Kfz?',
+    ):
+        for memory in (False, True):
+            assert route(message, _bot(retrieval_enabled=True), memory=memory).intent == 'knowledge', message
+    assert route('Welche Bereiche stehen mir zur Verfügung?', _bot(retrieval_enabled=True)).intent == 'conversational'
+
+
+def test_new_patterns_stay_linear_on_long_input():
+    import time
+
+    from app.services.router import asks_about_space_contents
+
+    for message in ('gibt es ' + 'x ' * 20_000, 'dokumente ' * 5_000, 'welche bereiche ' + 'denn ' * 20_000 + '?'):
+        start = time.perf_counter()
+        route(message, _bot(retrieval_enabled=True), memory=True)
+        asks_about_space_contents(message)
+        assert time.perf_counter() - start < 1.0

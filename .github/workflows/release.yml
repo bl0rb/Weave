@@ -179,6 +179,11 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}
+          # Without tags here the generated version label would be the git ref
+          # ("v1.2.3", or the branch name on a manual run); pin it to the
+          # release number instead. Tags are set by the manifests job only.
+          labels: |
+            org.opencontainers.image.version=${{ needs.version.outputs.value }}
 
       - name: Build and push by digest
         id: build
@@ -188,6 +193,10 @@ jobs:
           file: ${{ matrix.dockerfile }}
           platforms: linux/${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
+          # Every service reports this at runtime (WEAVE_VERSION); Weave-Ingest's
+          # status page compares them to flag a deployment running mixed versions.
+          build-args: |
+            WEAVE_VERSION=${{ needs.version.outputs.value }}
           outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
           provenance: false
 

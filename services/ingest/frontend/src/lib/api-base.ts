@@ -11,6 +11,8 @@ declare global {
       apiUrl?: string | null;
       /** Pre-validated WEAVE_CHAT_PUBLIC_URL — see resolveChatUrl in lib/chat-url.ts. */
       chatUrl?: string | null;
+      /** WEAVE_VERSION baked into this frontend's image (release number, "dev" for local builds). */
+      version?: string | null;
     };
   }
 }
@@ -19,6 +21,12 @@ declare global {
 export function resolveChatPublicUrl(): string | null {
   if (typeof window === 'undefined') return null;
   return window.__WEAVE_INGEST_ENV__?.chatUrl ?? null;
+}
+
+/** This frontend's own version (WEAVE_VERSION via runtime-env.js); null when unknown or server-side. */
+export function resolveFrontendVersion(): string | null {
+  if (typeof window === 'undefined') return null;
+  return window.__WEAVE_INGEST_ENV__?.version?.trim() || null;
 }
 
 function trimTrailingSlash(value: string): string {

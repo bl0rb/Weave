@@ -127,7 +127,12 @@
         "mail-eml",
         "pypdf-fallback",
         "spreadsheet-fallback",
-        "openai_vision"
+        "openai_vision",
+        "text-md",
+        "text-xml",
+        "text-vtt",
+        "docx-native",
+        "pptx-native"
       ],
       "description": "OCR/Konvertierungs-Engine, die verwendet wurde"
     },

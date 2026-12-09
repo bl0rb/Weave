@@ -108,8 +108,10 @@ def test_convert_to_markdown_falls_back_to_pypdf_when_paddle_missing(monkeypatch
 
 
 def test_non_pdf_uses_paddle_profile(monkeypatch, tmp_path):
-    source = tmp_path / 'sample.docx'
+    # Images are the non-PDF input PaddleX takes (.docx/.pptx are read natively).
+    source = tmp_path / 'sample.png'
     source.write_bytes(b'test')
+    monkeypatch.setattr(paddle_service, '_check_image_budget', lambda _source: None)
 
     monkeypatch.setattr(paddle_service, 'get_paddle_settings', lambda: {
         'default_profile': 'ppocrv6_tiny',
@@ -842,6 +844,110 @@ def test_vtt_upload_is_rendered_as_a_meeting_transcript(tmp_path, monkeypatch):
     assert '**Anna** [00:00:04]: Einverstanden.' in body
     assert details['engine'] == 'text-vtt'
     assert details['page_count'] == 1
+
+
+def test_docx_upload_is_read_natively_without_ocr(tmp_path, monkeypatch):
+    # PaddleX accepts only PDF and images: a .docx through OCR always failed
+    # ("PP-StructureV3 produced no results"), even with PaddleOCR installed.
+    import zipfile
+
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+    monkeypatch.setattr(
+        paddle_service, '_paddleocr_to_structure',
+        lambda *_args: pytest.fail('a .docx must not go through OCR'),
+    )
+    docx = tmp_path / 'upload-uuid.docx'
+    w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+    with zipfile.ZipFile(docx, 'w') as archive:
+        archive.writestr('word/document.xml', (
+            f'<w:document xmlns:w="{w}"><w:body>'
+            '<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Reisekosten</w:t></w:r></w:p>'
+            '<w:p><w:r><w:t>Gilt ab 2026.</w:t></w:r></w:p>'
+            '</w:body></w:document>'
+        ))
+        archive.writestr('word/styles.xml', (
+            f'<w:styles xmlns:w="{w}"><w:style w:type="paragraph" w:styleId="Heading1">'
+            '<w:name w:val="heading 1"/></w:style></w:styles>'
+        ))
+
+    markdown, details = paddle_service.convert_to_markdown_with_details(str(docx), profile_id='ppocrv6_tiny')
+
+    assert 'engine: docx-native' in markdown
+    assert markdown.split('---\n', 2)[2].strip() == '# Reisekosten\n\nGilt ab 2026.'
+    assert details['engine'] == 'docx-native'
+    assert details['page_count'] == 1
+
+
+def _minimal_docx(path, paragraphs: list[str]) -> None:
+    import zipfile
+    from xml.sax.saxutils import escape
+
+    w = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
+    body = ''.join(f'<w:p><w:r><w:t>{escape(text)}</w:t></w:r></w:p>' for text in paragraphs)
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('word/document.xml', f'<w:document xmlns:w="{w}"><w:body>{body}</w:body></w:document>')
+
+
+def test_long_native_prose_is_not_graded_down_by_ocr_noise_heuristics(tmp_path, monkeypatch):
+    # The repeated-token share grows with length: a 5k-word Word document
+    # was graded C (review required, never auto-released) although nothing
+    # was recognised -- the text is the author's own.
+    _no_paddle(monkeypatch)
+    sentence = 'Die Reisekosten werden nach der Richtlinie der Abteilung erstattet, sofern der Antrag vorliegt.'
+    docx = tmp_path / 'long.docx'
+    _minimal_docx(docx, [f'{n}. {sentence}' for n in range(400)])
+
+    markdown, details = paddle_service.convert_to_markdown_with_details(str(docx), profile_id='ppocrv6_tiny')
+
+    assert evaluate_document_quality(markdown)['grade'] == 'C'  # what the OCR heuristics alone say
+    assert details['quality_gate']['grade'] == 'A'
+    assert details['quality_gate']['signals']['native_text'] is True
+
+
+def test_attachment_page_markers_do_not_leak_into_the_mail(tmp_path, monkeypatch):
+    import zipfile
+    from email.mime.application import MIMEApplication
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    _no_paddle(monkeypatch)
+    p = 'http://schemas.openxmlformats.org/presentationml/2006/main'
+    a = 'http://schemas.openxmlformats.org/drawingml/2006/main'
+    r = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+    deck = tmp_path / 'deck.pptx'
+    with zipfile.ZipFile(deck, 'w') as archive:
+        archive.writestr('ppt/presentation.xml', (
+            f'<p:presentation xmlns:p="{p}" xmlns:r="{r}"><p:sldIdLst>'
+            '<p:sldId id="256" r:id="rId1"/><p:sldId id="257" r:id="rId2"/></p:sldIdLst></p:presentation>'
+        ))
+        archive.writestr('ppt/_rels/presentation.xml.rels', (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            f'<Relationship Id="rId1" Type="{r}/slide" Target="slides/slide1.xml"/>'
+            f'<Relationship Id="rId2" Type="{r}/slide" Target="slides/slide2.xml"/></Relationships>'
+        ))
+        for number in (1, 2):
+            archive.writestr(f'ppt/slides/slide{number}.xml', (
+                f'<p:sld xmlns:p="{p}" xmlns:a="{a}"><p:cSld><p:spTree><p:sp><p:nvSpPr><p:nvPr/></p:nvSpPr>'
+                f'<p:txBody><a:p><a:r><a:t>Folieninhalt {number}</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>'
+            ))
+    contract = tmp_path / 'vertrag.docx'
+    _minimal_docx(contract, ['Vertragstext'])
+    msg = MIMEMultipart()
+    msg['Subject'] = 'Unterlagen'
+    msg.attach(MIMEText('Anbei die Folien und der Vertrag.', 'plain'))
+    for path, subtype in ((deck, 'vnd.openxmlformats-officedocument.presentationml.presentation'),
+                          (contract, 'vnd.openxmlformats-officedocument.wordprocessingml.document')):
+        part = MIMEApplication(path.read_bytes(), _subtype=subtype)
+        part.add_header('Content-Disposition', 'attachment', filename=path.name)
+        msg.attach(part)
+    eml = tmp_path / 'mail.eml'
+    eml.write_bytes(msg.as_bytes())
+
+    markdown, details = paddle_service.convert_to_markdown_with_details(str(eml), profile_id='ppocrv6_tiny')
+
+    assert 'Folieninhalt 1' in markdown and 'Folieninhalt 2' in markdown and 'Vertragstext' in markdown
+    assert '<!-- page:' not in markdown
+    assert details['page_count'] == 3  # two slides plus the contract
 
 
 def test_vtt_upload_applies_transcript_instructions_through_the_refiner(tmp_path, monkeypatch):

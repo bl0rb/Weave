@@ -70,12 +70,11 @@ _FRONTMATTER_MINIMUM = {'pages': 1, 'document_version': 1, 'depth': 0}
 _FRONTMATTER_ENUMS: dict[str, tuple[str, ...]] = {
     'mode': ('single', 'collection', 'import'),
     'source_kind': ('upload', 'confluence', 'website', 'api', 'mail'),
-    # The contract's engines plus the text engines Ingest itself writes for
-    # .md/.xml/.vtt (paddle_service._TEXT_DOCUMENT_ENGINES), which the
-    # contract enum does not list yet.
+    # The contract's engines, including the text engines Ingest writes for
+    # .md/.xml/.vtt/.docx/.pptx (paddle_service._TEXT_DOCUMENT_ENGINES).
     'engine': (
         'paddleocr', 'mail-eml', 'pypdf-fallback', 'spreadsheet-fallback', 'openai_vision',
-        'text-md', 'text-xml', 'text-vtt',
+        'text-md', 'text-xml', 'text-vtt', 'docx-native', 'pptx-native',
     ),
 }
 

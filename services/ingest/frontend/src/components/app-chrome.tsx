@@ -7,10 +7,13 @@ import { Button } from '@/components/ui/button';
 import { AuthProvider, useAuth } from '@/lib/auth-context';
 import { SidebarNav } from '@/components/sidebar-nav';
 import { Topbar } from '@/components/topbar';
+import { OwnJoinRequests } from '@/components/auth/own-join-requests';
+import { VersionMismatchBanner } from '@/components/version-mismatch-banner';
 import { useNavigationRecorder } from '@/lib/navigation-history';
 import { useI18n } from '@/i18n/provider';
 
-const AUTH_PAGES = ['/login'];
+// /join: accepting an invitation link, reachable before any access exists.
+const AUTH_PAGES = ['/login', '/join'];
 
 function isAuthPage(pathname: string): boolean {
   return AUTH_PAGES.some((p) => pathname === p || pathname.startsWith(`${p}/`));
@@ -51,6 +54,8 @@ function ProtectedShell({ children }: { children: React.ReactNode }) {
           <Lock className="mx-auto h-8 w-8 text-[var(--muted)]" aria-hidden="true" />
           <h1 className="mt-4 text-lg font-semibold text-[var(--ink)]">{t('portal.chrome.noAccess.title')}</h1>
           <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">{t('portal.chrome.noAccess.text')}</p>
+          {/* Requests made through an invitation link wait here for an owner. */}
+          <OwnJoinRequests />
           <Button type="button" variant="outline" className="mt-6" onClick={() => void logout()}>
             <LogOut className="h-4 w-4" aria-hidden="true" />
             {t('portal.chrome.noAccess.logout')}
@@ -66,6 +71,8 @@ function ProtectedShell({ children }: { children: React.ReactNode }) {
       <SidebarNav open={navOpen} onOpenChange={setNavOpen} />
       <div className="lg:pl-64">
         <Topbar onMenuClick={() => setNavOpen(true)} />
+        {/* Admins only: the endpoint behind it answers 403 for everyone else. */}
+        {user?.role === 'admin' && <VersionMismatchBanner />}
         {children}
       </div>
     </>

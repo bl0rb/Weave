@@ -284,7 +284,15 @@ def evaluate_document_quality(
     raw_outputs: list[dict[str, Any]] | None = None,
     block_stats: dict[str, Any] | None = None,
     field_validation: dict[str, Any] | None = None,
+    native_text: bool = False,
 ) -> dict[str, Any]:
+    """Grade a conversion. ``native_text``: the text was read from the
+    document itself (.docx, .pptx, .md, .xml, .vtt), not recognised, so
+    there is no extraction error for the noise heuristics to detect -- on
+    their own they grade long, repetitive prose down to C (the share of
+    repeated tokens grows with length). Such a document counts as
+    extracted perfectly (weight 0.8); text_quality still contributes, and
+    field_validation and findings are reported as for any document."""
     ocr_confidence, confidence_sample_size = _confidence_stats(raw_outputs)
     structure_quality = structure_quality_score(page_structures, block_stats)
     noise_penalty = text_noise_penalty(markdown)
@@ -300,6 +308,8 @@ def evaluate_document_quality(
     # weight across whichever signals are actually present.
     if ocr_confidence is not None:
         score_components.append(('ocr_confidence', ocr_confidence, 0.5))
+    if native_text:
+        score_components.append(('native_text', 1.0, 0.8))
     if page_structures:
         score_components.append(('structure_quality', structure_quality, 0.3))
     if markdown.strip():
@@ -350,6 +360,7 @@ def evaluate_document_quality(
             'noise_penalty': round(noise_penalty, 4),
             'text_quality': round(text_quality, 4),
             'field_validation': field_counts,
+            'native_text': native_text,
         },
         'thresholds': {
             'A': _QUALITY_THRESHOLD_A,

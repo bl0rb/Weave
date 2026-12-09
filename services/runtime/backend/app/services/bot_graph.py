@@ -105,6 +105,9 @@ class TurnContext:
     # ChatRequest.continue_search: a "Weitersuchen" turn (see `_route` and
     # chat.py's `_run_knowledge_turn(clarify=...)`).
     continue_search: bool = False
+    # Slug -> name of the spaces this turn may search (rights scope narrowed
+    # by the request's filter); empty when unknown (Retrieval outage, n8n).
+    space_names: dict[str, str] = field(default_factory=dict)
     # `perf_counter()` of the first answer `delta` written to the client
     # (`_write_delta`), on whichever path wrote it -- a mutable holder
     # because the n8n and multi-agent nodes write deltas long before they
@@ -235,6 +238,21 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     )
     decision = router_service.route(state['message'], bot, router_mode, llm_call, memory=ctx.memory)
     branch = _choose_branch(bot, decision, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
+    if (
+        branch in ('knowledge', 'conversational')
+        and bot.retrieval.enabled
+        and bot.retrieval.memory
+        and router_service.asks_about_space_contents(state['message'])
+        and chat_service.named_spaces(state['message'], ctx.space_names)
+    ):
+        # "Gibt es Dokumente zur Tierversicherung?": a chunk search cannot
+        # tell which documents a space holds and ends in the guard, and the
+        # system prompt's space list (an LLM router's 'conversational')
+        # names no documents. The overview turn asks Retrieval for the named
+        # space (with the memory off: its document list only) and falls
+        # back to the knowledge turn when it gets nothing.
+        decision = replace(decision, intent='overview', needs_retrieval=True)
+        branch = 'overview'
     if ctx.continue_search and branch in _CONTINUE_SEARCH_FORCED_BRANCHES:
         # "Weitersuchen" exists to search: an open question the router would
         # answer without retrieval is routed like a knowledge question --
@@ -371,6 +389,7 @@ def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         memory_start = time.perf_counter()
         overview = chat_service._run_overview_turn(
             bot, ctx.user, state['message'], messages, ctx.requested_collections, ctx.readable_slugs,
+            listing_only=not ctx.memory,
         )
         timings = _timing(state, 'memory_ms', memory_start)
     if overview is not None:
@@ -792,6 +811,10 @@ def _suggest(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         or (guard is not None and guard.triggered)
         or not state.get('sources')
         or not chat_service.suggestions_enabled(ctx.bot)
+        # An answer that cites none of its numbered sources did not use
+        # them (e.g. it listed the spaces from the system prompt): follow-
+        # ups built from those unrelated sources only lead astray.
+        or all(source.uncited for source in state['sources'])
     ):
         return {}
     answer = state.get('answer') or state.get('final_answer') or ''

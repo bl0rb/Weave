@@ -28,6 +28,13 @@ RUN groupadd --gid 1000 weave-reranker \
 	&& mkdir -p /data/model-cache \
 	&& chown -R weave-reranker:weave-reranker /app /home/weave-reranker /data
 
+# Release version, passed in by release.yml ("dev" for local builds). The
+# service reports it so Weave-Ingest's status page can flag a deployment
+# running mixed versions. Declared after the last RUN so a new version does
+# not invalidate the cached install layers.
+ARG WEAVE_VERSION=dev
+ENV WEAVE_VERSION=$WEAVE_VERSION
+
 USER weave-reranker
 
 EXPOSE 8000

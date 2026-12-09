@@ -330,13 +330,23 @@ export function CitationSpan(props: HTMLAttributes<HTMLSpanElement> & { node?: u
  * hides its sources. A space lights up while the reader points at a passage,
  * marker or source card it backs; pointing at the space marks its passages.
  */
-export function AnswerSpacesFooter({ spaces, messageId }: { spaces: AnswerSpace[]; messageId?: string }) {
+export function AnswerSpacesFooter({
+  spaces,
+  messageId,
+  uncited = false,
+}: {
+  spaces: AnswerSpace[];
+  messageId?: string;
+  /** The answer cites none of its sources: their spaces are not what it
+   * draws on, so they are not named (their notices still show). */
+  uncited?: boolean;
+}) {
   const { t } = useI18n();
   const state = useCitationHighlight();
   const mixed = spaces.length > 1;
   // A single space is named too, so pointing at the text has something to
   // light up — unless it is only the legacy "no collection" bucket.
-  const listed = mixed || (spaces.length === 1 && spaces[0].collection !== null && spaces[0].refs.length > 0);
+  const listed = !uncited && (mixed || (spaces.length === 1 && spaces[0].collection !== null && spaces[0].refs.length > 0));
   const notices = new Map<string, AnswerSpace[]>();
   for (const space of spaces) {
     if (space.notice) notices.set(space.notice, [...(notices.get(space.notice) ?? []), space]);

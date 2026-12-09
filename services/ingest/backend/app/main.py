@@ -16,6 +16,9 @@ from app.api.auth import bootstrap_admin
 from app.api.auth import router_authenticated as auth_authenticated_router
 from app.api.auth import router_public as auth_public_router
 from app.api.backup import router as backup_admin_router
+from app.api.collection_invites import router as collection_invites_router
+from app.api.collection_invites import router_authenticated as collection_invites_authenticated_router
+from app.api.collection_invites import router_public as collection_invites_public_router
 from app.api.branding import router_admin as branding_admin_router
 from app.api.branding import router_public as branding_public_router
 from app.api.runtime_config import router as runtime_config_admin_router
@@ -258,6 +261,11 @@ app.include_router(branding_public_router)
 app.include_router(auth_public_router)
 app.include_router(auth_authenticated_router)
 app.include_router(auth_admin_router)
+# Invitation links, invitee side (app/api/collection_invites.py): inspect and
+# register need no session, join and the own request list a plain one --
+# the invitee holds no knowledge-space grant yet.
+app.include_router(collection_invites_public_router)
+app.include_router(collection_invites_authenticated_router)
 app.include_router(auth_bot_admin_router)
 app.include_router(chat_provider_admin_router)
 app.include_router(chat_provider_bot_admin_router)
@@ -336,3 +344,6 @@ app.include_router(document_freshness_router, dependencies=[Depends(require_know
 # Sidebar badges + activity in one request (app/api/sidebar_summary.py):
 # same gates as the routers whose counts it reuses.
 app.include_router(sidebar_summary_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])
+# Invitation links and join requests, owner side: owner checks per space
+# inside the module (app/api/collection_invites.py).
+app.include_router(collection_invites_router, dependencies=[Depends(require_knowledge_access), Depends(origin_guard)])

@@ -865,3 +865,15 @@ def test_answer_metadata_only_for_flagged_or_mixed_answers():
             {'collection': 'hr', 'refs': [], 'notice': None},
         ],
     }
+
+
+def test_uncited_sources_name_no_knowledge_space_but_keep_their_notice():
+    from app.services.notices import answer_metadata
+
+    # The answer cites none of them (Weave-Runtime's `Source.uncited`): it
+    # does not draw on their spaces, while a space's notice still applies.
+    uncited = [
+        {'collection': 'claude-wissen', 'uncited': True},
+        {'collection': 'tierversicherung', 'uncited': True, 'notice': 'Nur intern'},
+    ]
+    assert answer_metadata(uncited) == {'notices': ['Nur intern'], 'knowledge_spaces': []}

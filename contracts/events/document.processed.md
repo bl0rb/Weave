@@ -138,7 +138,7 @@ Wichtigste Felder (siehe `contracts/frontmatter.schema.json` für die vollständ
 - `team` (string, optional): **Weave-Ingest-Team-ID** (`teams.id`) des primären Teams des Uploaders, kein Teamname (seit der Umstellung auf Team-IDs; vorher der Name)
 - `tags` (array[string], optional): Job-Tags (z.B. hierarchische Breadcrumbs aus Confluence)
 - `processed_at` (string ISO-8601, Format `YYYY-MM-DDTHH:MM:SSZ`): Verarbeitungsabschlusszeit (UTC) -- identisch mit dem Event-Top-Level-Feld `processed_at` (siehe unten)
-- `engine` (string, enum `paddleocr` | `mail-eml` | `pypdf-fallback` | `spreadsheet-fallback` | `openai_vision`): Verarbeitungs-Engine -- identisch mit dem Event-Top-Level-Feld `engine`
+- `engine` (string, enum `paddleocr` | `mail-eml` | `pypdf-fallback` | `spreadsheet-fallback` | `openai_vision` | `text-md` | `text-xml` | `text-vtt` | `docx-native` | `pptx-native`): Verarbeitungs-Engine -- identisch mit dem Event-Top-Level-Feld `engine`
 - `used_fallback` (boolean, optional): nur vorhanden und `true`, falls eine Fallback-Engine verwendet wurde (nie `false`)
 
 ### `quality` (object, erforderlich)
@@ -180,13 +180,14 @@ Rohsignale für die Qualitätsbewertung -- exakt `evaluate_document_quality()['s
 - `structure_quality` (number 0–1): Struktur-Präzision aus Seitenabdeckung, Block-Reihenfolge, Tabellen- und Formel-Anteil (`0` ohne erkannte Seitenstruktur, z.B. bei Fallback-Engines)
 - `noise_penalty` (number 0–1): Anteil an Wiederholung/Symbolen/Kauderwelsch im gerenderten Markdown-Text (höher = schlechter)
 - `text_quality` (number 0–1): `1 - noise_penalty`
+- `native_text` (boolean): `true`, wenn der Text direkt aus der Datei gelesen statt erkannt wurde (`docx-native`, `pptx-native`, `text-md`, `text-xml`, `text-vtt`); die Note bewertet dann keine Erkennungsfehler, `noise_penalty`/`text_quality` fließen nur noch mit geringem Gewicht ein
 - `field_validation` (object): Zählungen je Feldvalidierungs-Kategorie aus `app/services/field_validation.py` (IBAN/Datum/ICD-Plausibilität, verwaiste Labels, ...); leeres Objekt wenn keine Feldvalidierung anschlug
 - Weitere Engine-spezifische Signale möglich
 
 **Abweichung von einer früheren Fassung dieser Spezifikation:** Ein früherer Entwurf beschrieb `text_extraction_confidence`/`layout_preservation`/`language_detection` als Signale -- diese Feldnamen existieren im echten Quality-Gate nicht und werden nie emittiert. Die obige Liste ist die tatsächliche Signal-Menge.
 
 ### `engine` (string, erforderlich)
-Name der Verarbeitungs-Engine -- identisch mit dem Event-Top-Level-Feld und dem gleichnamigen Frontmatter-Feld (siehe `contracts/frontmatter.schema.json`): `paddleocr` | `mail-eml` | `pypdf-fallback` | `spreadsheet-fallback` | `openai_vision`. Ermöglicht Konsumenten und Betreibern, Verarbeitung nach Engine zu filtern/debuggen.
+Name der Verarbeitungs-Engine -- identisch mit dem Event-Top-Level-Feld und dem gleichnamigen Frontmatter-Feld (siehe `contracts/frontmatter.schema.json`): `paddleocr` | `mail-eml` | `pypdf-fallback` | `spreadsheet-fallback` | `openai_vision` | `text-md` | `text-xml` | `text-vtt` | `docx-native` | `pptx-native` (die letzten fünf: Text ohne OCR direkt aus .md/.xml/.vtt/.docx/.pptx gelesen). Ermöglicht Konsumenten und Betreibern, Verarbeitung nach Engine zu filtern/debuggen.
 
 ### `processed_at` (string ISO-8601, erforderlich)
 UTC-Zeitstempel des Verarbeitungsabschlusses, identisch mit dem gleichnamigen Frontmatter-Feld. Format: `YYYY-MM-DDTHH:MM:SSZ` (Sekundengenauigkeit). Unterscheidet sich von `timestamp` (Enqueuing-Zeitpunkt des Events, Mikrosekunden-Offset-Format) dadurch, wofür er steht, nicht dadurch, dass er "genauer" wäre -- beide sind praktisch zeitgleich.

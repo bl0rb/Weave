@@ -26,7 +26,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 function onAuthPage(): boolean {
   if (typeof window === 'undefined') return true;
   const { pathname } = window.location;
-  return ['/login'].some((p) => pathname === p || pathname.startsWith(`${p}/`));
+  return ['/login', '/join'].some((p) => pathname === p || pathname.startsWith(`${p}/`));
 }
 
 async function fetchMe(): Promise<AuthUser | null> {

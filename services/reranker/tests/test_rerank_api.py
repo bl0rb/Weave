@@ -28,7 +28,32 @@ from tests.conftest import AUTH_HEADERS
 def test_health_reports_expected_fields(client):
     response = client.get('/health')
     assert response.status_code == 200
-    assert set(response.json().keys()) == {'status', 'model', 'threads', 'warm', 'max_documents'}
+    assert set(response.json().keys()) == {'status', 'model', 'threads', 'warm', 'max_documents', 'version'}
+
+
+def test_health_and_ready_report_the_image_version(client, monkeypatch):
+    # Weave-Ingest's admin system status compares this across components.
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
+    assert client.get('/health').json()['version'] is None
+    assert client.get('/ready').json() == {'status': 'ready', 'version': None}
+
+    monkeypatch.setenv('WEAVE_VERSION', '0.7.39')
+    assert client.get('/health').json()['version'] == '0.7.39'
+    assert client.get('/ready').json() == {'status': 'ready', 'version': '0.7.39'}
+
+
+def test_ready_reports_the_image_version_while_loading(monkeypatch):
+    monkeypatch.setenv('WEAVE_VERSION', '0.7.39')
+    monkeypatch.setattr(reranker_model, 'load_error', None)
+    was_warm = reranker_model.warm
+    reranker_model._ready.clear()
+    try:
+        response = TestClient(app).get('/ready')
+    finally:
+        if was_warm:
+            reranker_model._ready.set()
+    assert response.status_code == 503
+    assert response.json() == {'status': 'starting', 'version': '0.7.39'}
 
 
 def test_health_does_not_require_auth(client):
@@ -216,6 +241,7 @@ def test_failed_model_load_reports_error_and_is_never_ready(monkeypatch):
 
     monkeypatch.setattr(reranker_model, 'load_error', None)
     monkeypatch.setattr(reranker_model, 'load', broken_load)
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
     was_warm = reranker_model.warm
     reranker_model._ready.clear()
     try:
@@ -229,7 +255,7 @@ def test_failed_model_load_reports_error_and_is_never_ready(monkeypatch):
 
     assert reranker_model.load_error == 'weights download failed'
     assert health.status_code == 200 and health.json()['status'] == 'error'
-    assert ready.status_code == 503 and ready.json() == {'status': 'error'}
+    assert ready.status_code == 503 and ready.json() == {'status': 'error', 'version': None}
 
 
 def test_ready_is_503_while_loading_and_200_once_warm():

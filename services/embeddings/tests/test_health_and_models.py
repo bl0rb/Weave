@@ -41,6 +41,26 @@ def test_ready_is_200_once_warm():
     assert resp.json()['status'] == 'ready'
 
 
+def test_health_and_ready_report_no_version_without_env(monkeypatch):
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
+    assert client.get('/health').json()['version'] is None
+    assert client.get('/ready').json() == {'status': 'starting', 'version': None}
+
+
+def test_health_and_ready_report_the_image_version(monkeypatch):
+    # Weave-Ingest's admin system status probes /ready and compares this
+    # across components -- both the 503 and the 200 body carry it.
+    monkeypatch.setenv('WEAVE_VERSION', '0.7.39')
+    assert client.get('/health').json()['version'] == '0.7.39'
+    cold = client.get('/ready')
+    assert cold.status_code == 503 and cold.json() == {'status': 'starting', 'version': '0.7.39'}
+
+    install_fake_embedder(dimension=384, threads=4)
+    assert client.get('/health').json()['version'] == '0.7.39'
+    warm = client.get('/ready')
+    assert warm.status_code == 200 and warm.json() == {'status': 'ready', 'version': '0.7.39'}
+
+
 def test_models_endpoint_requires_auth():
     resp = client.get('/v1/models')
     assert resp.status_code == 401

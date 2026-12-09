@@ -22,6 +22,7 @@ Weave-Ingest stößt die Benachrichtigung nach einem erfolgreichen Commit an:
 - `POST /api/v1/collections`
 - `PATCH /api/v1/collections/{id}`
 - `DELETE /api/v1/collections/{id}`
+- `POST /api/v1/collections/{id}/join-requests/{request_id}/approve`: die bestätigte Beitrittsanfrage über einen Einladungslink fügt eine Personenfreigabe hinzu oder hebt sie an
 - `DELETE /api/v1/auth/admin/users/{user_id}`: je ein Hinweis für jede Collection, in der der gelöschte Benutzer eine Personenfreigabe hatte
 - `DELETE /api/v1/auth/admin/teams/{team_id}`: je ein Hinweis für jede Collection, in der das gelöschte Team freigegeben war
 - `POST /api/v1/admin/knowledge/rebuild` und die Wiederherstellung einer Sicherung: je ein Hinweis für jede Collection mit einer erneut eingereihten Freigabe

@@ -13,6 +13,63 @@ import { OpenPassageButton } from '@/components/chat/passage-dialog';
 
 type Translator = (key: MessageKey, vars?: MessageVars) => string;
 
+/** True when the answer cites none of its numbered sources (Weave-Runtime
+ * marks each one `uncited`): they were searched, not used — e.g. an answer
+ * listing the knowledge spaces from the bot's own configuration. */
+export function sourcesUncited(sources: Source[] | null | undefined): boolean {
+  return !!sources && sources.length > 0 && sources.every((source) => source.uncited === true);
+}
+
+/** The sources as cards: an uncited answer's once per document (several
+ * passages of one document would read as duplicates, and none of them is
+ * cited), cited ones unchanged — each keeps the `[N]` the text uses. */
+export function displaySources(sources: Source[]): Source[] {
+  if (!sourcesUncited(sources)) return sources;
+  const seen = new Set<string>();
+  return sources.filter((source) => {
+    const key = `${source.document_id}\u0000${source.document_version ?? ''}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Proxied image URLs of the sources that back the answer — none of an
+ * uncited answer's: they would illustrate something the answer never used. */
+export function evidenceImages(sources: Source[] | null | undefined): string[] {
+  if (!sources || sourcesUncited(sources)) return [];
+  return proxiedImageUrls(sources.flatMap((source) => source.images ?? []));
+}
+
+/** The "Bilder aus den Quellen" strip. An image the proxy cannot deliver
+ * (an outdated release, no access any more) is dropped instead of showing
+ * the browser's broken-image icon; without any image left the strip goes. */
+export function SourceImages({ images, className, wrapperClassName }: { images: string[]; className: string; wrapperClassName?: string }) {
+  const { t } = useI18n();
+  const [failed, setFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const shown = images.filter((image) => !failed.has(image));
+  if (shown.length === 0) return null;
+  return (
+    <div className={wrapperClassName}>
+      <p className="mb-1.5 text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
+        {t('chat.sources.imagesLabel')}
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {shown.map((image) => (
+          // eslint-disable-next-line @next/next/no-img-element -- same-origin proxied release artifact, not a static asset
+          <img
+            key={image}
+            src={image}
+            alt=""
+            onError={() => setFailed((current) => new Set(current).add(image))}
+            className={className}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
 // Exported so sources-panel.tsx's own richer per-source layout can reuse
 // the exact same formatting rather than re-deriving it — the right-hand
 // sources panel and this component's inline collapsible list render the
@@ -138,31 +195,22 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
   const highlight = useCitationHighlight();
   const [expanded, setExpanded] = useState(false);
   if (sources.length === 0) return null;
+  const uncited = sourcesUncited(sources);
+  const cards = displaySources(sources);
   // An answer mixing knowledge spaces colours each source by its space.
-  const spaces = answerSpaces(sources);
+  const spaces = answerSpaces(cards);
   const mixed = spaces.length > 1;
 
-  const images = proxiedImageUrls(sources.flatMap((source) => source.images ?? []));
+  const images = evidenceImages(sources);
 
   return (
     <div className="mt-3">
       {images.length > 0 ? (
-        <div className="mb-2">
-          <p className="mb-1 text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-            {t('chat.sources.imagesLabel')}
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {images.map((image) => (
-              // eslint-disable-next-line @next/next/no-img-element -- same-origin proxied release artifact, not a static asset
-              <img
-                key={image}
-                src={image}
-                alt=""
-                className="h-20 w-20 rounded-[var(--radius-control)] border border-[var(--line)] object-cover"
-              />
-            ))}
-          </div>
-        </div>
+        <SourceImages
+          images={images}
+          wrapperClassName="mb-2"
+          className="h-20 w-20 rounded-[var(--radius-control)] border border-[var(--line)] object-cover"
+        />
       ) : null}
       <button
         type="button"
@@ -171,11 +219,12 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
         className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-[var(--muted)] hover:text-[var(--ink)]"
       >
         <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-        {t('chat.sourceCards.toggle', { count: sources.length })}
+        {uncited ? t('chat.sourceCards.toggleUncited', { count: cards.length }) : t('chat.sourceCards.toggle', { count: cards.length })}
         <ChevronDown className={`h-3.5 w-3.5 transition-transform ${expanded ? 'rotate-180' : ''}`} aria-hidden="true" />
       </button>
+      {expanded && uncited ? <p className="mb-1.5 text-xs text-[var(--muted)]">{t('chat.sources.uncitedHint')}</p> : null}
       {expanded ? <ul className="flex flex-col gap-1.5">
-        {sources.map((source) => {
+        {cards.map((source) => {
           const scoreText = formatScore(source, t);
           return (
             <li

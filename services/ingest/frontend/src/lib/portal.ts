@@ -56,7 +56,7 @@ export type ReviewStateFilter = 'review' | 'all' | 'skipped' | 'parked' | 'faile
 export type DocumentSourceFilter = '' | 'upload' | 'confluence' | 'mail';
 /** Server-side filters of GET /api/v1/portal/documents beyond space, review state and grade. */
 export type DocumentFilters = { q?: string; source?: DocumentSourceFilter; releasedByMe?: boolean };
-export type BulkAction = 'release' | 'skip' | 'park' | 'unskip' | 'delete';
+export type BulkAction = 'release' | 'skip' | 'park' | 'unskip' | 'delete' | 'retry';
 export type BulkActionResult = { done: number; errors: { job_id: string; reason: string }[] };
 export type QualityGradeFilter = '' | 'A' | 'B' | 'C' | 'none';
 export type QualitySignals = {

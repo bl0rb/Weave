@@ -6578,6 +6578,217 @@
         "title": "IntrospectionRequest",
         "type": "object"
       },
+      "InviteCreateRequest": {
+        "properties": {
+          "expires_in_days": {
+            "anyOf": [
+              {
+                "maximum": 365.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires In Days"
+          },
+          "role": {
+            "enum": [
+              "member",
+              "reader"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "title": "InviteCreateRequest",
+        "type": "object"
+      },
+      "InviteCreateResponse": {
+        "properties": {
+          "invite": {
+            "$ref": "#/components/schemas/InviteResponse"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "invite",
+          "token"
+        ],
+        "title": "InviteCreateResponse",
+        "type": "object"
+      },
+      "InviteListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InviteResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "InviteListResponse",
+        "type": "object"
+      },
+      "InvitePreviewResponse": {
+        "description": "What the holder of a valid link is joining.",
+        "properties": {
+          "collection_description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Collection Description"
+          },
+          "collection_name": {
+            "title": "Collection Name",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "role": {
+            "$ref": "#/components/schemas/CollectionRole"
+          }
+        },
+        "required": [
+          "collection_name",
+          "role"
+        ],
+        "title": "InvitePreviewResponse",
+        "type": "object"
+      },
+      "InviteRegisterRequest": {
+        "description": "No email address: nothing verifies one, and an unverified address\ntaken by a link holder would block the real owner's first SSO sign-in\n(users.email is unique). The account gets a reserved placeholder.",
+        "properties": {
+          "password": {
+            "maxLength": 200,
+            "minLength": 8,
+            "title": "Password",
+            "type": "string"
+          },
+          "token": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          },
+          "username": {
+            "maxLength": 64,
+            "minLength": 3,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "username",
+          "password"
+        ],
+        "title": "InviteRegisterRequest",
+        "type": "object"
+      },
+      "InviteResponse": {
+        "properties": {
+          "collection_id": {
+            "title": "Collection Id",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "expired": {
+            "default": false,
+            "title": "Expired",
+            "type": "boolean"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expires At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "pending_count": {
+            "default": 0,
+            "title": "Pending Count",
+            "type": "integer"
+          },
+          "role": {
+            "$ref": "#/components/schemas/CollectionRole"
+          }
+        },
+        "required": [
+          "id",
+          "collection_id",
+          "role",
+          "created_at"
+        ],
+        "title": "InviteResponse",
+        "type": "object"
+      },
+      "InviteTokenRequest": {
+        "properties": {
+          "token": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token"
+        ],
+        "title": "InviteTokenRequest",
+        "type": "object"
+      },
       "JobArtifactListResponse": {
         "properties": {
           "items": {
@@ -7003,6 +7214,173 @@
           "items"
         ],
         "title": "JobVersionsResponse",
+        "type": "object"
+      },
+      "JoinDecisionRequest": {
+        "description": "Approval names the role the owner saw: a pending request reopened\nthrough another link meanwhile is refused (409), never granted unseen.",
+        "properties": {
+          "role": {
+            "enum": [
+              "member",
+              "reader"
+            ],
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "role"
+        ],
+        "title": "JoinDecisionRequest",
+        "type": "object"
+      },
+      "JoinRequestListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/JoinRequestResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "JoinRequestListResponse",
+        "type": "object"
+      },
+      "JoinRequestResponse": {
+        "description": "A request as its space's owners see it. The person is named by\nusername and primary team only -- never email or any other personal\nfield, same discipline as the grants and directory endpoints.",
+        "properties": {
+          "account_type": {
+            "enum": [
+              "local",
+              "sso"
+            ],
+            "title": "Account Type",
+            "type": "string"
+          },
+          "collection_id": {
+            "title": "Collection Id",
+            "type": "string"
+          },
+          "collection_name": {
+            "title": "Collection Name",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "registered_via_invite": {
+            "title": "Registered Via Invite",
+            "type": "boolean"
+          },
+          "role": {
+            "$ref": "#/components/schemas/CollectionRole"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JoinRequestStatus"
+          },
+          "team": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Team"
+          },
+          "user_id": {
+            "title": "User Id",
+            "type": "string"
+          },
+          "username": {
+            "title": "Username",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "collection_id",
+          "collection_name",
+          "user_id",
+          "username",
+          "account_type",
+          "registered_via_invite",
+          "role",
+          "status",
+          "created_at"
+        ],
+        "title": "JoinRequestResponse",
+        "type": "object"
+      },
+      "JoinRequestStatus": {
+        "enum": [
+          "pending",
+          "approved",
+          "rejected"
+        ],
+        "title": "JoinRequestStatus",
+        "type": "string"
+      },
+      "JoinResult": {
+        "description": "Outcome of using a link. `pending`: waits for an owner; `active`:\nthe person already holds at least the link's role -- nothing changed.",
+        "properties": {
+          "request": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OwnJoinRequestResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "active"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "JoinResult",
         "type": "object"
       },
       "KnowledgeChunkStats": {
@@ -9563,6 +9941,67 @@
           "token_url"
         ],
         "title": "OAuth2ClientConfig",
+        "type": "object"
+      },
+      "OwnJoinRequestListResponse": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/OwnJoinRequestResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "OwnJoinRequestListResponse",
+        "type": "object"
+      },
+      "OwnJoinRequestResponse": {
+        "description": "A request as the person who made it sees it.",
+        "properties": {
+          "collection_name": {
+            "title": "Collection Name",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/CollectionRole"
+          },
+          "status": {
+            "$ref": "#/components/schemas/JoinRequestStatus"
+          }
+        },
+        "required": [
+          "id",
+          "collection_name",
+          "role",
+          "status",
+          "created_at"
+        ],
+        "title": "OwnJoinRequestResponse",
         "type": "object"
       },
       "OwnedItem": {
@@ -19908,6 +20347,154 @@
         ]
       }
     },
+    "/api/v1/auth/invites/inspect": {
+      "post": {
+        "description": "What a valid link offers, for the join page. Reveals nothing about\nan invalid one beyond the generic 404.",
+        "operationId": "inspect_invite_api_v1_auth_invites_inspect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InvitePreviewResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Inspect Invite",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/invites/join": {
+      "post": {
+        "description": "A signed-in person (local or SSO) asks to join through a valid link.\nSomeone who already holds at least the link's role through a grant gets\n`active` and nothing changes; anyone else gets a pending request.",
+        "operationId": "join_with_invite_api_v1_auth_invites_join_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Join With Invite",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/invites/register": {
+      "post": {
+        "description": "Create a local account (username and password; no email, see\nInviteRegisterRequest) through a valid link and record its pending\nrequest. The account is signed in but holds no grant, so every portal\nand chat route still turns it away (deps.require_knowledge_access) until\nan owner approves. Only possible with a valid link: there is no open\nself-registration.",
+        "operationId": "register_with_invite_api_v1_auth_invites_register_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteRegisterRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinResult"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Register With Invite",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/v1/auth/join-requests": {
+      "get": {
+        "description": "The caller's own requests, newest first -- what the \"waiting for\napproval\" screen shows.",
+        "operationId": "list_own_join_requests_api_v1_auth_join_requests_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnJoinRequestListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Own Join Requests",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/v1/auth/login": {
       "post": {
         "operationId": "login_api_v1_auth_login_post",
@@ -20989,6 +21576,310 @@
         "summary": "Update Collection Glossary",
         "tags": [
           "glossary"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/invites": {
+      "get": {
+        "operationId": "list_invites_api_v1_collections__collection_id__invites_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Invites",
+        "tags": [
+          "collection-invites"
+        ]
+      },
+      "post": {
+        "operationId": "create_invite_api_v1_collections__collection_id__invites_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InviteCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InviteCreateResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Invite",
+        "tags": [
+          "collection-invites"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/invites/{invite_id}": {
+      "delete": {
+        "operationId": "delete_invite_api_v1_collections__collection_id__invites__invite_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "invite_id",
+            "required": true,
+            "schema": {
+              "title": "Invite Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Invite",
+        "tags": [
+          "collection-invites"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/join-requests": {
+      "get": {
+        "operationId": "list_collection_join_requests_api_v1_collections__collection_id__join_requests_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "default": "pending",
+              "enum": [
+                "pending",
+                "all"
+              ],
+              "title": "Status",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinRequestListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Collection Join Requests",
+        "tags": [
+          "collection-invites"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/join-requests/{request_id}/approve": {
+      "post": {
+        "operationId": "approve_join_request_api_v1_collections__collection_id__join_requests__request_id__approve_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/JoinDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinRequestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Approve Join Request",
+        "tags": [
+          "collection-invites"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/join-requests/{request_id}/reject": {
+      "post": {
+        "operationId": "reject_join_request_api_v1_collections__collection_id__join_requests__request_id__reject_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "request_id",
+            "required": true,
+            "schema": {
+              "title": "Request Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinRequestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reject Join Request",
+        "tags": [
+          "collection-invites"
         ]
       }
     },
@@ -23550,6 +24441,28 @@
           }
         },
         "summary": "Get Job Versions"
+      }
+    },
+    "/api/v1/join-requests": {
+      "get": {
+        "description": "Every pending request on a space the caller owns (admins: all) --\nthe owners' overview of what waits for a decision.",
+        "operationId": "list_pending_join_requests_api_v1_join_requests_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JoinRequestListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Pending Join Requests",
+        "tags": [
+          "collection-invites"
+        ]
       }
     },
     "/api/v1/paddle/capabilities": {

@@ -70,10 +70,16 @@ def user_team_roles(db: Session, user: User) -> dict[str, CollectionRole]:
 
 
 def collection_role(
-    db: Session, collection: Collection, user: User, *, team_roles: dict[str, CollectionRole] | None = None
+    db: Session,
+    collection: Collection,
+    user: User,
+    *,
+    team_roles: dict[str, CollectionRole] | None = None,
+    include_public: bool = True,
 ) -> CollectionRole | None:
     """The caller's effective role on ``collection``; None means no access.
-    Pass ``team_roles`` when evaluating many collections for one user."""
+    Pass ``team_roles`` when evaluating many collections for one user;
+    ``include_public=False`` counts grants only, not `visibility=public`."""
     if user.role == UserRole.ADMIN:
         return CollectionRole.OWNER
     # "Nur im Chat": an API token (an integration, possibly an external
@@ -94,7 +100,7 @@ def collection_role(
             continue
         if best is None or _RANK[role] > _RANK[best]:
             best = role
-    if best is None and collection.visibility == CollectionVisibility.PUBLIC:
+    if best is None and include_public and collection.visibility == CollectionVisibility.PUBLIC:
         best = CollectionRole.READER
     return best
 

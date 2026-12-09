@@ -19,6 +19,13 @@ RUN groupadd --gid 1000 weave-tools \
 	&& useradd --uid 1000 --gid 1000 --home-dir /home/weave-tools --create-home weave-tools \
 	&& chown -R weave-tools:weave-tools /app /home/weave-tools
 
+# Release version, passed in by release.yml ("dev" for local builds). The
+# service reports it so Weave-Ingest's status page can flag a deployment
+# running mixed versions. Declared after the last RUN so a new version does
+# not invalidate the cached install layers.
+ARG WEAVE_VERSION=dev
+ENV WEAVE_VERSION=$WEAVE_VERSION
+
 USER weave-tools
 
 EXPOSE 8000

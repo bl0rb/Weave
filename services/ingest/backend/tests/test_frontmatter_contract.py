@@ -501,8 +501,7 @@ def test_review_due_is_an_optional_iso_date_in_the_contract():
 
 def test_release_check_table_equals_the_contract():
     """The container ships no contracts/, so publications keeps the field
-    shapes as a table: it must say exactly what the schema says (the
-    engine enum additionally lists Ingest's own text engines)."""
+    shapes as a table: it must say exactly what the schema says."""
     from app.services import publications
 
     shapes = {}
@@ -525,11 +524,20 @@ def test_release_check_table_equals_the_contract():
             minimums[key] = prop['minimum']
         if 'enum' in prop:
             enums[key] = set(prop['enum'])
-    enums['engine'] |= set(paddle_service._TEXT_DOCUMENT_ENGINES.values())
     assert publications._FRONTMATTER_FIELDS == shapes
     assert publications._FRONTMATTER_MINIMUM == minimums
     assert {key: set(values) for key, values in publications._FRONTMATTER_ENUMS.items()} == enums
 
+
+
+def test_every_engine_ingest_writes_is_in_both_contracts():
+    # _TEXT_DOCUMENT_ENGINES is read through a subscript, which the
+    # engine-literal scan above cannot see: docx-native/pptx-native were
+    # missing from the contracts without any test noticing.
+    event = json.loads((_repo_root() / 'contracts' / 'events' / 'document.processed.schema.json').read_text())
+    engines = set(paddle_service._TEXT_DOCUMENT_ENGINES.values()) | {'mail-eml', 'pypdf-fallback', 'spreadsheet-fallback'}
+    assert engines <= set(SCHEMA['properties']['engine']['enum'])
+    assert set(event['properties']['engine']['enum']) == set(SCHEMA['properties']['engine']['enum'])
 
 @pytest.mark.parametrize('field, value', [
     ('source', 1),  # crashed every Retrieval search hitting the document

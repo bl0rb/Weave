@@ -7,6 +7,8 @@ unchanged across the switch from chat.py's hand-rolled paths to this graph.
 import threading
 from dataclasses import replace
 
+import pytest
+
 from app.schemas.bot import BotConfig
 from app.schemas.chat import ChatUser, Source
 from app.services import bot_graph
@@ -191,10 +193,23 @@ def test_continue_search_routes_an_open_question_like_a_knowledge_question(monke
 
 
 def _suggest_state():
-    source = Source(document_id='d1', chunk_id=1, source='a.pdf')
+    # As `_cited` leaves it: the source the answer cites carries its number.
+    source = Source(document_id='d1', chunk_id=1, source='a.pdf', ref=1)
     return {
         'message': 'q', 'answer': 'a [1]', 'sources': [source], 'branch': 'knowledge', 'timings_ms': {},
     }
+
+
+def test_no_suggestions_for_an_answer_that_cites_none_of_its_sources(monkeypatch):
+    # The answer listed the spaces from the system prompt; the chunks the
+    # search returned were unrelated, and follow-ups built on them mislead.
+    monkeypatch.setattr(
+        bot_graph.chat_service, '_suggestions', lambda *a, **k: pytest.fail('no suggestions for an uncited answer'),
+    )
+    uncited = {**_suggest_state(), 'answer': 'Ich habe Zugriff auf Beihilfe.'}
+    uncited['sources'] = [source.model_copy(update={'ref': None, 'uncited': True}) for source in uncited['sources']]
+    for branch in ('knowledge', 'overview'):
+        assert bot_graph._suggest({**uncited, 'branch': branch}, _runtime([])) == {}
 
 
 def test_suggest_gives_up_at_its_deadline_or_a_cancelled_turn(monkeypatch):

@@ -23,7 +23,7 @@ export interface ApiFetchInit extends RequestInit {
 }
 
 /** Paths where a 401 must never trigger a redirect (would loop). */
-const AUTH_PAGES = ['/login'];
+const AUTH_PAGES = ['/login', '/join'];
 
 function onAuthPage(): boolean {
   if (typeof window === 'undefined') return false;

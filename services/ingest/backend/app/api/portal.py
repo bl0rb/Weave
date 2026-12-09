@@ -23,6 +23,8 @@ from app.api.routes import (
     _ARTIFACT_INLINE_CONTENT_TYPES,
     _active_process_job_ids,
     _apply_visible_filter,
+    _enqueue_requeued,
+    _prepare_requeue,
     _can_manage_collection,
     _collection_control_job_filter,
     _content_disposition,
@@ -1424,6 +1426,7 @@ def bulk_portal_documents(
     errors: list[PortalBulkErrorItem] = []
     releases: list[DocumentRelease] = []
     withdrawals: list[str] = []
+    requeued: list[tuple[str, tuple[str | None, str | None, str | None, str | None]]] = []
     for job_id in payload.job_ids:
         try:
             job = db.get(Job, job_id, with_for_update=True)
@@ -1431,6 +1434,28 @@ def bulk_portal_documents(
                 errors.append(PortalBulkErrorItem(job_id=job_id, reason='Dokument nicht gefunden'))
                 continue
             _require_visible(db, job, user)
+            if payload.action == 'retry':
+                # Same checks as POST /api/v1/jobs/{id}/restart, limited to
+                # failed documents: a finished one would lose its edited
+                # result. Runs before the collection lookup because a failed
+                # upload may never have been assigned to a knowledge space.
+                if job.status != JobStatus.FAILED:
+                    errors.append(PortalBulkErrorItem(job_id=job_id, reason='Nur fehlgeschlagene Dokumente können erneut verarbeitet werden'))
+                    continue
+                if job.password_hash:
+                    errors.append(PortalBulkErrorItem(job_id=job_id, reason='Passwortgeschützte Dokumente können nur einzeln neu verarbeitet werden'))
+                    continue
+                if _is_import_page_job(job):
+                    errors.append(PortalBulkErrorItem(job_id=job_id, reason='Importierte Seiten können nicht neu gestartet werden'))
+                    continue
+                if db.scalar(select(DocumentRelease.id).where(DocumentRelease.job_id == job.id)) is not None:
+                    errors.append(PortalBulkErrorItem(job_id=job_id, reason='Bereits freigegeben'))
+                    continue
+                requeued.append((job.id, _prepare_requeue(
+                    db, job, None, 'Job was manually restarted from the portal document list.'
+                )))
+                done += 1
+                continue
             collection = _collection_for_job(db, job)
             if collection is None:
                 errors.append(PortalBulkErrorItem(job_id=job_id, reason='Kein Wissensbereich zugeordnet'))
@@ -1510,6 +1535,15 @@ def bulk_portal_documents(
         except Exception:
             logger.exception('publication queue unavailable for release %s', release.id)
     dispatch_withdrawals(withdrawals)
+    for job_id, (profile_id, mode, email, department) in requeued:
+        try:
+            _enqueue_requeued(job_id, profile_id, mode, email, department)
+        except Exception:
+            # Committed as PENDING already: an admin requeues it with
+            # POST /api/v1/jobs/restart-pending once the broker is back.
+            logger.exception('processing queue unavailable for job %s', job_id)
+            done -= 1
+            errors.append(PortalBulkErrorItem(job_id=job_id, reason='Verarbeitungswarteschlange nicht erreichbar; das Dokument wartet'))
     return PortalBulkActionResponse(done=done, errors=errors)
 
 

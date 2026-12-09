@@ -31,7 +31,7 @@ Extrahiert aus Weave-Knowledges `backend/app/models/models.py` (`class Document`
 | `lineage_id` | `varchar(36)`, indexiert | nein | — | Linien-Identitaet aus `document.released` v2 (Job-ID der ersten Version). Je `(lineage_id, collection_slug)` ist hoechstens ein Dokument `INDEXED` (`uq_documents_live_lineage`). |
 | `original_filename` | `varchar(255)` | ja | `NULL` | Vom Nutzer hochgeladener Dateiname. |
 | `markdown_url` | `varchar(2048)` | ja | `NULL` | Weave-Ingest-Download-URL, aus der `markdown_body` befuellt wurde. Fuer Retrieval ohne Bedeutung (interne Ingest-Pipeline-Referenz). |
-| `engine` | `varchar(64)` | nein | — | Verarbeitungs-Engine, z.B. `paddleocr`, `mail-eml`, `pypdf-fallback`, `spreadsheet-fallback`, `openai_vision`. |
+| `engine` | `varchar(64)` | nein | — | Verarbeitungs-Engine, z.B. `paddleocr`, `mail-eml`, `pypdf-fallback`, `spreadsheet-fallback`, `openai_vision`, `docx-native`, `pptx-native` (alle Werte: `contracts/frontmatter.schema.json`). |
 | `quality_grade` | `varchar(8)` | ja | `NULL` | `A` \| `B` \| `C` \| `NULL` (wie `warn` behandeln). |
 | `quality_recommendation` | `varchar(16)` | ja | `NULL` | `allow` \| `warn` \| `block` \| `NULL`. |
 | `frontmatter` | `json` | nein | `{}` | Volles geparstes YAML-Frontmatter-Objekt, siehe Weave-Ingests `contracts/frontmatter.schema.json`. |

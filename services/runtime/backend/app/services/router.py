@@ -226,6 +226,12 @@ _ACTION_PATTERNS = _boundary_patterns('buche', 'sende', 'storniere') + (
 # guard run. Only a topic-free "Welche Themen hast du?" is an overview ask.
 _DE_TOPIC_PREPOSITION = r'(?:über|ueber|zu|zum|zur|im|in|von|vom|aus|für|fuer|bei|an|am)'
 _EN_TOPIC_PREPOSITION = r'(?:about|on|regarding|concerning|for|in|of|from)'
+# No topic after the cue, also behind filler words: "Welche Bereiche gibt
+# es denn in der Police?" asks about the policy, not about the spaces.
+_DE_NO_TOPIC_AFTER = (
+    r'(?!\s+(?:(?:denn|eigentlich|so|alles|mir|uns|da|hier|noch)\s+)*'
+    r'(?:' + _DE_TOPIC_PREPOSITION + r'|bezüglich|bezueglich|hinsichtlich|wegen|rund\s+um)\b)'
+)
 _KNOWLEDGE_OVERVIEW_PATTERNS = (
     re.compile(
         r'\b(?:welche[sn]?|was für)\b.{0,40}\b(?:wissen|wissensbereich\w*|wissensr[äa]e?um\w*|themen\w*|quellen|'
@@ -246,6 +252,23 @@ _KNOWLEDGE_OVERVIEW_PATTERNS = (
     ),
     re.compile(r'\bwhat\s+do\s+you\s+know[\s?]*$'),
     re.compile(r'\bwhat\s+can\s+you\s+help\b'),
+    # The chat calls knowledge spaces "Bereiche": "Auf welche Bereiche hast
+    # du Zugriff?", "Welche Collections kennst du?". The cue must follow
+    # the noun directly -- "Welche Bereiche der Police gibt es?" or
+    # "Welche Bereiche gibt es in der Beihilfe?" ask about content.
+    re.compile(
+        r'\bwelche[nsm]?\s+(?:wissens)?(?:bereich(?:e|en)?|collections?|wissensdatenbanken|wissensquellen)\s+'
+        r'(?:hast du|kennst du|kannst du|gibt es|stehen\s+(?:dir|mir|uns)(?:\s+zur\s+verf(?:ü|ue)gung)?)\b'
+        + _DE_NO_TOPIC_AFTER
+    ),
+    re.compile(
+        r'\b(?:auf\s+was|worauf)\s+(?:hast\s+du\s+(?:alles\s+|eigentlich\s+)?zugriff|kannst\s+du\s+(?:alles\s+)?zugreifen)\b'
+        + _DE_NO_TOPIC_AFTER
+    ),
+    re.compile(
+        r'\bwhich\s+(?:knowledge\s+)?(?:spaces|areas|collections)\s+(?:do you have|can you access|are available)\b'
+        r'(?!\s+' + _EN_TOPIC_PREPOSITION + r'\b)'
+    ),
 )
 
 # ADR-0009: overview questions the knowledge memory answers -- what a space
@@ -278,6 +301,37 @@ _MEMORY_OVERVIEW_PATTERNS = (
     ),
     re.compile(r'\bwhat\s+is\s+(?:the\s+)?(?:document|file)\b.{1,80}\babout\b'),
 )
+
+# Whether documents exist, without "welche": "Gibt es (spezifische)
+# Dokumente zur Tierversicherung?", "Hast du Unterlagen zum Umzug?",
+# "Dokumente zur X, auf die du zugreifen kannst". Never with an article
+# ("Hast du die Dokumente gelesen?" is about specific ones) and never
+# followed by a clause that asks what they say ("Gibt es Unterlagen, die
+# die Kündigungsfrist regeln?"). Too broad for routing on their own: only
+# `asks_about_space_contents` uses them, and bot_graph.py's `_route` acts
+# on that only when the question also names a readable space.
+_NO_CONTENT_CLAUSE = r'(?!\s*,?\s*(?:die|der|das|in\s+denen|in\s+dem|welche\w*|wo|wie|was|that|which|where|i|we)\b)'
+_SPACE_EXISTENCE_PATTERNS = (
+    re.compile(
+        r'\b(?:gibt\s+es|existieren|hast\s+du|kennst\s+du)\s+'
+        r'(?:(?!(?:die|der|den|das|dem|diese\w*|meine\w*|unsere\w*)\b)\w+\s+){0,2}(?:dokumente|unterlagen|dateien)\b'
+        + _NO_CONTENT_CLAUSE
+    ),
+    re.compile(r'\b(?:dokumente|unterlagen|dateien)\b.{0,80}\b(?:auf\s+die|worauf)\s+du\s+(?:\w+\s+)?zugreifen\b'),
+    re.compile(
+        r'\b(?:are\s+there|do\s+you\s+have)\s+(?:(?!the\b|these\b|my\b|our\b)\w+\s+){0,2}(?:documents|files)\b'
+        + _NO_CONTENT_CLAUSE
+    ),
+)
+
+
+def asks_about_space_contents(message: str) -> bool:
+    """True for a question about what a space or document holds -- the
+    memory overview patterns plus whether documents exist at all. Only
+    meaningful together with a readable space the question names
+    (bot_graph.py's `_route`): that space's document list answers it."""
+    lowered = message.lower()
+    return any(pattern.search(lowered) for pattern in (*_MEMORY_OVERVIEW_PATTERNS, *_SPACE_EXISTENCE_PATTERNS))
 
 
 def answered_from_bot_overview(message: str) -> bool:

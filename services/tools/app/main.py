@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from app.api.tools import router as tools_router
 from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import settings
+from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.services.scope import warn_if_delegation_secret_unconfigured
 
@@ -41,7 +42,7 @@ warn_if_delegation_secret_unconfigured()
 # reachable is a separate check for the deployment's own monitoring.
 @app.get('/health', response_model=HealthResponse)
 def healthcheck() -> HealthResponse:
-    return HealthResponse(status='healthy')
+    return HealthResponse(status='healthy', version=weave_version())
 
 
 app.include_router(tools_router)

@@ -174,6 +174,8 @@ checks both against the app's routes.
   pathType: Prefix
 - path: /api/v1/jobs
   pathType: Prefix
+- path: /api/v1/join-requests
+  pathType: Prefix
 - path: /api/v1/paddle
   pathType: Prefix
 - path: /api/v1/portal

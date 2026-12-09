@@ -101,6 +101,7 @@ export const chat = {
   // Shared by source-cards.tsx and sources-panel.tsx (same Source fields,
   // laid out differently — see source-cards.tsx's own docstring).
   'sources.imagesLabel': 'Bilder aus den Quellen',
+  'sources.uncitedHint': 'Die Antwort zitiert keine dieser Quellen, sie wurden nur durchsucht.',
   // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
   'image.external': 'Externes Bild: {host}',
   'sources.documentFallback': 'Dokument {id}',
@@ -127,6 +128,7 @@ export const chat = {
 
   // components/chat/source-cards.tsx
   'sourceCards.toggle': 'Belege ({count})',
+  'sourceCards.toggleUncited': 'Durchsuchte Quellen ({count})',
   'sourceCards.sourceLabel': 'Quelle: {value}',
 
   // components/chat/chat-app.tsx (start screen)
@@ -148,6 +150,7 @@ export const chat = {
   'messageBubble.viaFallback':
     'Nicht gestreamt — als Fallback über die nicht-streamende Schnittstelle beantwortet.',
   'messageBubble.sourcedBy': 'Belegt durch {count} Quelle|Belegt durch {count} Quellen',
+  'messageBubble.searchedNotCited': '{count} Quelle durchsucht, nicht zitiert|{count} Quellen durchsucht, nicht zitiert',
   'messageBubble.noMatchingSource': 'Keine passende Quelle',
   'messageBubble.showSources': 'Quellen anzeigen',
   'messageBubble.status.complete': 'fertig',

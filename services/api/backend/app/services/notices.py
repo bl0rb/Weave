@@ -23,12 +23,14 @@ def answer_knowledge_spaces(sources: object) -> list[dict]:
     `Source.ref` numbers the answer cites as `[N]` from that space (empty
     when the answer cites none). A client colours each space by its
     position in this list, so an answer mixing spaces shows which text comes
-    from where. `collection` is `None` for a pre-Collections legacy source."""
+    from where. `collection` is `None` for a pre-Collections legacy source.
+    A source marked `uncited` (searched, not used by the answer) names no
+    space: the answer does not draw on it."""
     spaces: dict[object, dict] = {}
     if not isinstance(sources, list):
         return []
     for source in sources:
-        if not isinstance(source, dict):
+        if not isinstance(source, dict) or source.get('uncited') is True:
             continue
         collection = source.get('collection')
         space = spaces.setdefault(collection, {'collection': collection, 'refs': [], 'notice': None})

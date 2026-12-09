@@ -487,6 +487,42 @@ def test_knowledge_overview_mentions_legacy_documents_and_the_requested_filter()
     assert 'limited the search to: Personal.' in block
 
 
+def test_knowledge_overview_keeps_the_legacy_note_out_of_the_listed_space_names():
+    # As a fenced list entry the model copied the English sentence verbatim
+    # into German answers ("4. Documents that are not assigned ...").
+    bot = _bot_with_collections([], include_uncollected=True)
+    lines = _knowledge_overview_block(bot, [_collection('vertraege')], None).splitlines()
+    first, second = (index for index, line in enumerate(lines) if line == '-----')
+    assert lines[first + 1:second] == ['- Vertraege']
+    note = next(line for line in lines[second + 1:] if 'not assigned to any knowledge space' in line)
+    assert 'never quote this sentence' in note and 'Dokumente ohne Wissensbereich' in note
+
+
+def test_named_spaces_matches_names_and_slugs_like_the_memory():
+    from app.services.chat import named_spaces
+
+    spaces = {'tierversicherung': 'Tierversicherung', 'claude-wissen': 'Claude Wissen', 'hr': 'HR'}
+    assert named_spaces('Gibt es spezifische Dokumente zur Tierversicherung?', spaces) == ['tierversicherung']
+    assert named_spaces('Was steht im Bereich claude_wissen?', spaces) == ['claude-wissen']
+    # Too short to be told apart from ordinary words.
+    assert named_spaces('Welche Dokumente hat HR?', spaces) == []
+    assert named_spaces('Wie hoch ist die Beihilfe?', spaces) == []
+    # Only where a word starts.
+    assert named_spaces('Wer ist berechtigt?', {'recht': 'Recht'}) == []
+    assert named_spaces('Dokumente der Rechtsabteilung?', {'recht': 'Recht'}) == ['recht']
+
+
+def test_memory_sources_say_when_a_named_space_holds_no_documents():
+    from app.services.chat import _memory_sources
+
+    sections, sources = _memory_sources({'collections': [{
+        'collection': 'tierversicherung', 'name': 'Tierversicherung', 'summary': None, 'topics': [],
+        'document_count': 0, 'documents': [],
+    }], 'documents': []})
+    assert 'Documents (0): this space holds no searchable documents' in sections[0]
+    assert [source.original_filename for source in sources] == ['Übersicht: Tierversicherung']
+
+
 def test_knowledge_overview_treats_names_and_descriptions_as_bounded_single_line_data():
     bot = _bot_with_collections([], include_uncollected=False)
     hostile = Collection(

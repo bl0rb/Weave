@@ -1,6 +1,8 @@
 from celery import Celery
+from celery.worker.control import inspect_command
 
 from app.core.config import settings
+from app.core.version import weave_version as _weave_version
 
 celery_app = Celery('weave_knowledge_worker', broker=settings.redis_url, backend=settings.redis_url)
 
@@ -31,3 +33,15 @@ celery_app.conf.update(
         'weave.knowledge.*': {'queue': _QUEUE_NAME},
     },
 )
+
+
+# Release version of this worker for Weave-Ingest's admin system status,
+# fetched by GET /workers (app/main.py) via
+# control.broadcast('weave_version', reply=True). Registered here because
+# every worker entry point (`celery -A app.workers.tasks`) imports this
+# module at startup. Workers predating this command answer with
+# {'error': "KeyError('weave_version')"} instead -- callers treat that as an
+# unknown version, not as a dead worker.
+@inspect_command(name='weave_version')
+def weave_version(state) -> dict:
+    return {'version': _weave_version()}

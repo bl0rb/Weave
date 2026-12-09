@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 from app.api.rerank import router as rerank_router
 from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import settings
+from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.services.model import reranker_model
 
@@ -73,6 +74,7 @@ def healthcheck() -> HealthResponse:
         threads=settings.reranker_threads,
         warm=reranker_model.warm,
         max_documents=settings.reranker_max_documents,
+        version=weave_version(),
     )
 
 
@@ -81,9 +83,9 @@ def healthcheck() -> HealthResponse:
 @app.get('/ready')
 def ready():
     if not reranker_model.warm:
-        body = {'status': 'error' if reranker_model.load_error is not None else 'starting'}
+        body = {'status': 'error' if reranker_model.load_error is not None else 'starting', 'version': weave_version()}
         return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content=body)
-    return JSONResponse(status_code=status.HTTP_200_OK, content={'status': 'ready'})
+    return JSONResponse(status_code=status.HTTP_200_OK, content={'status': 'ready', 'version': weave_version()})
 
 
 app.include_router(rerank_router)

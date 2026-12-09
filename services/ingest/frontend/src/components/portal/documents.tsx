@@ -144,6 +144,7 @@ export function PortalDocuments({ initial = {} }: { initial?: DocumentsInitialFi
   const autoView = useRef(!isView(initial.ansicht) && !hasInitialFilters);
   const [offset, setOffset] = useState(0);
   const [notice, setNotice] = useState('');
+  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [pageSize, setPageSize] = useState(20);
   const [rowDeleting, setRowDeleting] = useState<PortalDocument | null>(null);
   const ids = { space: useId(), search: useId(), stand: useId(), grade: useId(), source: useId(), pageSize: useId() };
@@ -244,6 +245,15 @@ export function PortalDocuments({ initial = {} }: { initial?: DocumentsInitialFi
     bulk.deselect(rowDeleting.id);
     load();
   }
+  async function retryRow(document: PortalDocument) {
+    if (retryingId) return;
+    setRetryingId(document.id); setNotice(''); setError('');
+    try {
+      const result = await bulkPortalAction([document.id], 'retry');
+      if (result.errors.length) setError(result.errors[0].reason);
+      else { setNotice(t('portal.documents.retryQueued', { filename: document.original_filename })); bulk.deselect(document.id); load(); }
+    } catch (err) { setError(portalError(err, locale)); } finally { setRetryingId(null); }
+  }
   const viewCount = (value: DocumentView) => counts?.[value];
 
   return (
@@ -332,7 +342,7 @@ export function PortalDocuments({ initial = {} }: { initial?: DocumentsInitialFi
                         <td><span aria-live="polite" className={`portal-badge portal-badge-${state.tone}`}>{state.label}</span>{state.hint && <span className="mt-1 block max-w-[280px] text-xs leading-5 text-[var(--muted)]">{state.hint}</span>}</td>
                         <td>{document.quality_grade ? document.quality_grade.toUpperCase() : <span className="text-[var(--muted)]" title={t('portal.documents.noGrade')}>–</span>}</td>
                         <td className="portal-date">{dateLabel(document.release?.created_at ?? document.created_at, locale)}</td>
-                        <td><div className="portal-row-actions">{actionFor(document, rowStand, t)}<button type="button" className="portal-open" onClick={() => setRowDeleting(document)} aria-label={t('portal.documents.deleteAria', { filename: document.original_filename })} title={t('common.delete')}><Trash2 size={16} aria-hidden="true" /></button></div></td>
+                        <td><div className="portal-row-actions">{/* Processing failed (not a failed delivery of a released version): another run with the same profile. */}{document.status === 'FAILED' ? <button type="button" className={buttonVariants({ size: 'sm', variant: 'outline' })} disabled={retryingId === document.id} onClick={() => void retryRow(document)} aria-label={t('portal.documents.retryAria', { filename: document.original_filename })}>{t('portal.documents.retry')}</button> : actionFor(document, rowStand, t)}<button type="button" className="portal-open" onClick={() => setRowDeleting(document)} aria-label={t('portal.documents.deleteAria', { filename: document.original_filename })} title={t('common.delete')}><Trash2 size={16} aria-hidden="true" /></button></div></td>
                       </tr>
                     );
                   })}

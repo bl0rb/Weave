@@ -7,14 +7,16 @@
 import type { Locale } from '../config';
 import { admin as deAdmin } from './de/admin';
 import { common as deCommon } from './de/common';
+import { invites as deInvites } from './de/invites';
 import { portal as dePortal } from './de/portal';
 import { admin as enAdmin } from './en/admin';
 import { common as enCommon } from './en/common';
+import { invites as enInvites } from './en/invites';
 import { portal as enPortal } from './en/portal';
 
 const catalogs = {
-  de: { common: deCommon, portal: dePortal, admin: deAdmin },
-  en: { common: enCommon, portal: enPortal, admin: enAdmin },
+  de: { common: deCommon, portal: dePortal, admin: deAdmin, invites: deInvites },
+  en: { common: enCommon, portal: enPortal, admin: enAdmin, invites: enInvites },
 } satisfies Record<Locale, unknown>;
 
 type Catalog = (typeof catalogs)['de'];
