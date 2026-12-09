@@ -54,6 +54,10 @@ COPY requirements-worker.txt /app/requirements-worker.txt
 RUN pip install --no-cache-dir --require-hashes -r /app/requirements-worker.txt
 
 COPY app /app/app
+# Migrations are applied by the ingest backend only; the worker ships them to
+# know the schema it needs (app/core/version.code_db_head) and to wait for
+# it instead of failing documents (app/workers/schema_guard.py).
+COPY alembic /app/alembic
 
 # Non-root runtime user. UID/GID 1000 and the home directory match the Helm
 # chart (podSecurityContext runAsUser/runAsGroup 1000, HOME=/home/weave-ingest),
@@ -63,6 +67,13 @@ RUN groupadd --gid 1000 weave-ingest \
 	&& useradd --uid 1000 --gid 1000 --home-dir /home/weave-ingest --create-home weave-ingest \
 	&& mkdir -p /app/backend/storage \
 	&& chown -R weave-ingest:weave-ingest /app /home/weave-ingest
+
+# Release version, passed in by release.yml ("dev" for local builds). The
+# service reports it so Weave-Ingest's status page can flag a deployment
+# running mixed versions. Declared after the last RUN so a new version does
+# not invalidate the cached install layers.
+ARG WEAVE_VERSION=dev
+ENV WEAVE_VERSION=$WEAVE_VERSION
 
 USER weave-ingest
 

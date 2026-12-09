@@ -1205,6 +1205,8 @@ services/ingest/charts/weave-ingest (weave-ingest.backendPublicPaths).
   pathType: Prefix
 - path: /api/v1/jobs
   pathType: Prefix
+- path: /api/v1/join-requests
+  pathType: Prefix
 - path: /api/v1/paddle
   pathType: Prefix
 - path: /api/v1/portal

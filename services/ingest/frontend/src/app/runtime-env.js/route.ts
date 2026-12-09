@@ -24,7 +24,11 @@ export async function GET() {
   // process.env directly) can link straight to the chat app in a new tab.
   const chatUrl = resolveChatUrl(process.env.WEAVE_CHAT_PUBLIC_URL);
 
-  const body = `window.__WEAVE_INGEST_ENV__ = ${JSON.stringify({ apiUrl, chatUrl })};`;
+  // Baked into the image at build time (ARG/ENV WEAVE_VERSION); the admin
+  // system status compares it with the backend's and the workers' versions.
+  const version = process.env.WEAVE_VERSION?.trim() || null;
+
+  const body = `window.__WEAVE_INGEST_ENV__ = ${JSON.stringify({ apiUrl, chatUrl, version })};`;
 
   return new Response(body, {
     status: 200,

@@ -11,6 +11,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.39] - 2026-12-09
+
+### Added
+- **Invitation links for knowledge spaces:** owners (and admins) create a link that grants either
+  `reader` or `member` (never `owner`, refused by the server and a database check), with an optional
+  expiry of 1–365 days, and can revoke it at any time. The token is random, stored only as a hash
+  and carried in the URL fragment (`/join#…`). Opening the link lets a new user register (no email
+  is taken over, the account gets a placeholder address) or a signed-in user ask to join. Either way
+  this only creates a pending join request: no access until an owner approves it with the role they
+  saw (an approval for a role that changed in the meantime is refused). Owners see pending requests on
+  the space page and across all their spaces under Wissensbereiche. New endpoints under
+  `/api/v1/collections/{id}/invites`, `/api/v1/collections/{id}/join-requests`, `/api/v1/join-requests`
+  and `/api/v1/auth/invites/inspect|register`, `/api/v1/auth/invites/join`; migration
+  `0076_collection_invites`.
+- **Version overview:** every service reports its release (`WEAVE_VERSION`, set at image build) in
+  its health response; the admin status page lists them per service and the portal shows a warning
+  when a deployment runs mixed versions.
+- **Retry failed documents:** the portal document list offers "Erneut verarbeiten" for failed
+  documents (bulk action `retry`), next to delete.
+- **Native Word and PowerPoint conversion:** `.docx` and `.pptx` are read from their Office Open XML
+  (headings, lists, tables, slides with notes) instead of going through OCR, which accepts only PDF
+  and images and failed every such upload ("PP-StructureV3 produced no results").
+
+### Fixed
+- **Workers running ahead of the schema:** in a rolling update the workers of a new release could
+  start before the backend had migrated, and every job failed on a missing column (0.7.38,
+  `users.advanced_options_enabled`). A worker now leaves the job pending and retries while the
+  database is behind the newest migration it ships.
+- **Chat sources and follow-ups:** questions about which knowledge spaces exist or what a named space
+  contains are answered from the space's indexed documents instead of a text search that ended in
+  "Keine passende Quelle". Sources an answer does not cite are shown as "durchsucht, nicht zitiert",
+  once per document, without images, space names or follow-up suggestions; images that fail to load
+  are hidden; an English helper line no longer leaks into German answers.
+
 ## [0.7.38] - 2026-12-08
 
 ### Added

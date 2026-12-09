@@ -1,6 +1,8 @@
 from celery import Celery
+from celery.worker.control import inspect_command
 
 from app.core.config import settings
+from app.core.version import app_version
 
 celery_app = Celery('paddle_web_pipeline_worker', broker=settings.redis_url, backend=settings.redis_url)
 
@@ -47,3 +49,15 @@ celery_app.conf.update(
 # before `celery -A app.workers.tasks worker` starts, which this module
 # always is (celery_app.py is imported first, at the top of tasks.py).
 import app.workers.log_capture  # noqa: E402,F401
+
+
+# Release version of this worker for the admin system status
+# (app/services/system_status.py), fetched via
+# control.broadcast('weave_version', reply=True). Registered here because the
+# worker entry point (`celery -A app.workers.tasks`) imports this module
+# first; in the API process the registration is an inert table entry.
+# Workers predating this command answer {'error': "KeyError('weave_version')"}
+# instead -- alive, version unknown.
+@inspect_command(name='weave_version')
+def weave_version(state) -> dict:
+    return {'version': app_version()}

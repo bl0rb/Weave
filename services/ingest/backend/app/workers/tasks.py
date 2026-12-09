@@ -25,7 +25,7 @@ from app.services.paddle_service import (
 # security.decrypt_import_credential, keeping the helper monkeypatchable in
 # tests.
 from app.services import object_store, reingest, security, transcript_refine
-from app.workers import webhook_tasks
+from app.workers import schema_guard, webhook_tasks
 from app.workers.celery_app import celery_app
 
 
@@ -445,11 +445,25 @@ def requeue_running_jobs_after_restart() -> int:
     return restarted_jobs + restarted_runs + len(stranded_pending_children)
 
 
+def _log_schema_lag() -> None:
+    db = SessionLocal()
+    try:
+        lag = schema_guard.schema_lag(db)
+    finally:
+        db.close()
+    if lag is not None:
+        logger.error(
+            'Database schema %s is behind this worker (expects %s): documents wait until the ingest backend '
+            'of the same release has started and migrated. Check its rollout.', lag[0], lag[1],
+        )
+
+
 @worker_ready.connect
 def _recover_jobs_on_worker_ready(sender=None, **kwargs) -> None:  # pragma: no cover
     lock_client: Redis | None = None
     lock_token: str | None = None
     try:
+        _log_schema_lag()
         lock_client, lock_token = _try_acquire_recovery_lock()
         if not lock_client:
             logger.info('Skipping startup recovery; another worker instance is handling it.')
@@ -508,6 +522,27 @@ def _recover_jobs_on_worker_ready(sender=None, **kwargs) -> None:  # pragma: no 
             logger.exception('Failed to kickstart the %s chain', tick_name)
 
 
+def _wait_for_schema(task, job_id: str) -> None:
+    """Leaves the job PENDING and retries later while the database lacks
+    this worker's newest migration (see app/workers/schema_guard.py) --
+    before the claim, so neither the job's status nor its recovery_count
+    changes. Raises celery's Retry in that case."""
+    db = SessionLocal()
+    try:
+        lag = schema_guard.schema_lag(db)
+        if lag is None:
+            return
+        schema_guard.note_waiting(db, job_id, *lag)
+    finally:
+        db.close()
+    applied, expected = lag
+    logger.warning(
+        'Job %s waits for database migration %s (database is at %s); retrying in %ss',
+        job_id, expected, applied, schema_guard.WAIT_SECONDS,
+    )
+    raise task.retry(countdown=schema_guard.WAIT_SECONDS, max_retries=None)
+
+
 @celery_app.task(name='process_job', bind=True, acks_late=True, reject_on_worker_lost=True)
 def process_job(
     self,
@@ -517,6 +552,7 @@ def process_job(
     email: str | None = None,
     department: str | None = None,
 ) -> None:
+    _wait_for_schema(self, job_id)
     db = SessionLocal()
     token: str | None = None
     heartbeat: _Heartbeat | None = None

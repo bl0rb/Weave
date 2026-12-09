@@ -20,6 +20,13 @@ RUN groupadd --gid 1000 weave-retrieval \
 	&& useradd --uid 1000 --gid 1000 --home-dir /home/weave-retrieval --create-home weave-retrieval \
 	&& chown -R weave-retrieval:weave-retrieval /app /home/weave-retrieval
 
+# Release version, passed in by release.yml ("dev" for local builds). The
+# service reports it so Weave-Ingest's status page can flag a deployment
+# running mixed versions. Declared after the last RUN so a new version does
+# not invalidate the cached install layers.
+ARG WEAVE_VERSION=dev
+ENV WEAVE_VERSION=$WEAVE_VERSION
+
 USER weave-retrieval
 
 EXPOSE 8000

@@ -1859,6 +1859,11 @@ class _EmlBudget:
 _eml_budget: ContextVar[_EmlBudget | None] = ContextVar('_eml_budget', default=None)
 
 
+# A page marker line as written by the converters (`<!-- page:N/M -->`), the
+# shape the knowledge chunker tracks pages by.
+_PAGE_MARKER_LINE_RE = re.compile(r'^<!--\s*page:\s*\d+(?:\s*/\s*\d+)?\s*-->[ \t]*(?:\n+|$)', re.MULTILINE)
+
+
 def _eml_to_markdown(
     source: Path,
     selected_profile_id: str,
@@ -1967,6 +1972,11 @@ def _eml_to_markdown(
                         attachment_body = parts[2].strip()
                     else:
                         attachment_body = attachment_md.strip()
+                    # Page markers count the attachment's own pages (a PDF's
+                    # pages, a deck's slides). In the mail they would carry
+                    # on into the next sections, and the knowledge chunker
+                    # would cite those with the attachment's last page.
+                    attachment_body = _PAGE_MARKER_LINE_RE.sub('', attachment_body).strip()
 
                     # Add as an attachment section
                     if attachment_body:
@@ -2048,9 +2058,14 @@ def _fallback_convert_with_frontmatter(
 
 
 
-# --- Plain-text documents (.md / .xml / .vtt): no OCR, no PaddleOCR dependency ---
+# --- Text documents (.md / .xml / .vtt / .docx / .pptx): no OCR, no PaddleOCR dependency ---
 
-_TEXT_DOCUMENT_ENGINES: dict[str, str] = {'.md': 'text-md', '.xml': 'text-xml', '.vtt': 'text-vtt'}
+# .docx and .pptx are here because PaddleX accepts only PDF and images:
+# through OCR a Word or PowerPoint upload always failed ("PP-StructureV3
+# produced no results").
+_TEXT_DOCUMENT_ENGINES: dict[str, str] = {
+    '.md': 'text-md', '.xml': 'text-xml', '.vtt': 'text-vtt', '.docx': 'docx-native', '.pptx': 'pptx-native',
+}
 
 
 def _decode_text_upload(data: bytes) -> str:
@@ -2085,7 +2100,12 @@ def _text_document_to_markdown(
     .vtt (WebVTT meeting transcript rendered as speaker turns, boilerplate
     removed -- see app/services/vtt_transcript.py) or .xml (an outline, or
     one article per embedded HTML body for content exports -- see
-    app/services/xml_document.py) upload."""
+    app/services/xml_document.py) upload; a .docx is read from its Office
+    Open XML (app/services/docx_document.py)."""
+    if suffix == '.docx':
+        from app.services.docx_document import docx_to_markdown
+
+        return docx_to_markdown(source)
     text = _decode_text_upload(source.read_bytes())
     if suffix == '.md':
         return _strip_markdown_frontmatter(text).strip() + '\n'
@@ -2194,19 +2214,28 @@ def convert_to_markdown_with_details(
         except Exception as exc:
             raise RuntimeError(f'Failed to convert .eml file: {exc}') from exc
 
-    # .md / .xml / .vtt are text already: pass through (md), render an
-    # outline (xml) or a speaker-turn transcript (vtt) and skip OCR
-    # entirely, same first-class handling as .eml above.
+    # .md / .xml / .vtt / .docx / .pptx are text already: pass through (md),
+    # render an outline (xml), a speaker-turn transcript (vtt), the Word body
+    # (docx) or the slides (pptx) and skip OCR entirely, same first-class
+    # handling as .eml above.
     if suffix in _TEXT_DOCUMENT_ENGINES:
         engine = _TEXT_DOCUMENT_ENGINES[suffix]
         original_filename = str((metadata or {}).get('original_filename') or '')
+        page_count = 1
         try:
-            body = _text_document_to_markdown(
-                source,
-                suffix,
-                original_title=Path(original_filename).stem if original_filename else None,
-                transcript_refinement=transcript_refinement if suffix == '.vtt' else None,
-            )
+            if suffix == '.pptx':
+                # One page per slide, with page markers for citations
+                # (app/services/pptx_document.py).
+                from app.services.pptx_document import pptx_to_markdown
+
+                body, page_count = pptx_to_markdown(source)
+            else:
+                body = _text_document_to_markdown(
+                    source,
+                    suffix,
+                    original_title=Path(original_filename).stem if original_filename else None,
+                    transcript_refinement=transcript_refinement if suffix == '.vtt' else None,
+                )
         except Exception as exc:
             raise RuntimeError(f'Failed to convert {suffix} file: {exc}') from exc
         frontmatter_metadata = {
@@ -2215,15 +2244,19 @@ def convert_to_markdown_with_details(
             'engine': engine,
             'used_fallback': False,
         }
-        frontmatter = _build_rag_frontmatter(source.name, 1, selected_profile['label'], metadata=frontmatter_metadata)
+        frontmatter = _build_rag_frontmatter(source.name, page_count, selected_profile['label'], metadata=frontmatter_metadata)
         markdown = _prepend_frontmatter(frontmatter, body)
-        quality_gate = evaluate_document_quality(markdown, field_validation=validate_document(markdown))
+        # Read from the file itself, not recognised: the OCR noise heuristics
+        # must not grade the author's own text down (native_text).
+        quality_gate = evaluate_document_quality(
+            markdown, field_validation=validate_document(markdown), native_text=True
+        )
         return markdown, {
             'engine': engine,
             'used_fallback': False,
             'profile_id': selected_profile_id,
             'profile_label': selected_profile['label'],
-            'page_count': 1,
+            'page_count': page_count,
             'quality_gate': quality_gate,
             **({'transcript_instructions_applied': True} if transcript_refinement is not None and suffix == '.vtt' else {}),
             **capability,

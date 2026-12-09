@@ -20,6 +20,7 @@ from app.api.stats import router as stats_router
 from app.core.auth import require_admin_token
 from app.core.config import settings
 from app.core.db import get_db
+from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.workers.celery_app import celery_app
 
@@ -109,7 +110,7 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name
 # dependency-aware endpoint for readiness.
 @app.get('/health', response_model=HealthResponse)
 def healthcheck() -> HealthResponse:
-    return HealthResponse(status='healthy')
+    return HealthResponse(status='healthy', version=weave_version())
 
 
 # AV-03: the actual DB round-trip Weave-Ingest's own /health never did --
@@ -122,18 +123,24 @@ def readiness(db: Session = Depends(get_db)) -> JSONResponse:
         db.execute(text('SELECT 1'))
     except SQLAlchemyError:
         logging.getLogger(__name__).warning('readiness: database unavailable', exc_info=True)
-        return JSONResponse(status_code=503, content={'status': 'unavailable', 'reason': 'database'})
-    return JSONResponse(status_code=200, content={'status': 'ready'})
+        return JSONResponse(status_code=503, content={'status': 'unavailable', 'reason': 'database', 'version': weave_version()})
+    return JSONResponse(status_code=200, content={'status': 'ready', 'version': weave_version()})
 
 
 
-# Worker liveness for Weave-Ingest's system status page: a Celery ping over
-# the broker. Deliberately NOT part of /ready -- a stopped worker must not
-# take this API out of rotation; the queue simply waits for it. Only Ingest
-# calls it, with its internal admin credential; the broadcast
-# result is shared for _WORKERS_CACHE_SECONDS so repeated calls cannot fan
-# out one blocking broker broadcast each. The lock is held while pinging on
-# purpose: concurrent callers wait for the one broadcast in flight.
+# Worker liveness for Weave-Ingest's system status page: one broadcast of
+# the `weave_version` control command (app/workers/celery_app.py) over the
+# broker. Deliberately NOT part of /ready -- a stopped worker must not take
+# this API out of rotation; the queue simply waits for it. Only Ingest calls
+# it, with its internal admin credential; the broadcast result is shared for
+# _WORKERS_CACHE_SECONDS so repeated calls cannot fan out one blocking broker
+# broadcast each. The lock is held while broadcasting on purpose: concurrent
+# callers wait for the one broadcast in flight.
+# One broadcast, not a ping plus a version broadcast: each waits out its full
+# timeout, and two in a row would exceed Ingest's 2 s probe timeout. Every
+# live worker answers it -- one predating the command with
+# {'error': "KeyError('weave_version')"}, which still proves it alive.
+# `versions` maps every answering worker to its release version, or null.
 _WORKERS_CACHE_SECONDS = 5.0
 _workers_lock = threading.Lock()
 _workers_cached: tuple[float, int, dict] | None = None
@@ -141,13 +148,25 @@ _workers_cached: tuple[float, int, dict] | None = None
 
 def _ping_workers() -> tuple[int, dict]:
     try:
-        replies = celery_app.control.ping(timeout=1.0) or []
+        replies = celery_app.control.broadcast('weave_version', reply=True, timeout=1.0) or []
     except Exception:
         logging.getLogger(__name__).warning('workers: broker unavailable', exc_info=True)
-        return 503, {'status': 'unavailable', 'workers': 0}
-    if not replies:
-        return 503, {'status': 'unavailable', 'workers': 0}
-    return 200, {'status': 'ok', 'workers': len(replies)}
+        return 503, {'status': 'unavailable', 'workers': 0, 'versions': {}}
+    versions = _worker_versions(replies)
+    if not versions:
+        return 503, {'status': 'unavailable', 'workers': 0, 'versions': {}}
+    return 200, {'status': 'ok', 'workers': len(versions), 'versions': versions}
+
+
+def _worker_versions(replies: list[dict]) -> dict[str, str | None]:
+    versions: dict[str, str | None] = {}
+    for reply in replies:
+        if not isinstance(reply, dict):
+            continue
+        for hostname, answer in reply.items():
+            version = answer.get('version') if isinstance(answer, dict) else None
+            versions[hostname] = version if isinstance(version, str) and version else None
+    return versions
 
 
 @app.get('/workers', dependencies=[Depends(require_admin_token)])

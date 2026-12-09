@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from app.api.internal import ingest_router as internal_ingest_router
 from app.api.internal import router as internal_router
 from app.core.config import settings
+from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.services.botconfig import BotConfigError, count_invalid_local_bots, list_local_bots
 from app.services.chat_config_client import ChatConfigUnavailable
@@ -35,18 +36,18 @@ def healthcheck() -> HealthResponse:
         bots = list_local_bots()
     except OSError:
         logger.exception('BOTS_DIR (%s) is not readable', settings.bots_dir)
-        return HealthResponse(status='degraded')
+        return HealthResponse(status='degraded', version=weave_version())
     except BotConfigError:
         logger.exception('invalid bot configuration')
         try:
             invalid = count_invalid_local_bots()
         except OSError:  # BOTS_DIR vanished between the two reads
             invalid = 0
-        return HealthResponse(status='degraded', invalid_bot_configs=invalid)
+        return HealthResponse(status='degraded', invalid_bot_configs=invalid, version=weave_version())
     except ChatConfigUnavailable:
         logger.exception('managed bot control plane unavailable')
-        return HealthResponse(status='degraded')
-    return HealthResponse(status='healthy', bots=len(bots))
+        return HealthResponse(status='degraded', version=weave_version())
+    return HealthResponse(status='healthy', bots=len(bots), version=weave_version())
 
 
 app.include_router(internal_router)

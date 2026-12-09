@@ -75,6 +75,16 @@ def _named_in(query: str, *names: str | None) -> bool:
     return any(len(name) >= _MIN_NAME_CHARS and name in query for name in map(_normalize, names))
 
 
+def _space_named_in(query: str, *names: str | None) -> bool:
+    """Like _named_in, but only where a word starts: the space "Recht" is
+    named in "Rechtsabteilung", never in "berechtigt" (Weave-Runtime's
+    `named_spaces` matches the same way)."""
+    return any(
+        len(name) >= _MIN_NAME_CHARS and re.search(r'(?<!\w)' + re.escape(name), query)
+        for name in map(_normalize, names)
+    )
+
+
 def _visible(stmt, request: MemoryRequest, *conditions):
     """`stmt` (selecting from knowledge_memory) restricted to the document
     summaries the caller may read -- apply_filters() is the boundary,
@@ -127,17 +137,51 @@ def _to_document(row: KnowledgeMemory, document: Document) -> MemoryDocument:
     )
 
 
-def _collections(db: Session, request: MemoryRequest, query: str) -> list[MemoryCollection]:
+def _indexed(stmt, request: MemoryRequest, *conditions):
+    """`stmt` (selecting from documents) restricted to the documents the
+    caller may read, each with its document summary when one is built --
+    apply_filters() is the boundary, exactly as for a chunk search with the
+    same request. Unlike _visible(), a document without a summary counts:
+    the space listing must not depend on the memory having been built."""
+    filters = SearchFilters(collection=request.collection) if request.collection else None
+    stmt = (
+        stmt.select_from(Document)
+        .outerjoin(
+            KnowledgeMemory,
+            (KnowledgeMemory.document_id == Document.id) & (KnowledgeMemory.kind == KIND_DOCUMENT),
+        )
+        .where(*conditions)
+    )
+    return apply_filters(stmt, filters, request.allowed_teams, request.allowed_collections)
+
+
+def _named_collections(db: Session, request: MemoryRequest, query: str) -> tuple[list[Collection], list[Collection]]:
+    """(readable registry rows, the ones `query` names) -- within
+    allowed_collections and the collection refinement only."""
     slugs = [slug for slug in request.allowed_collections if slug != NO_COLLECTION_SENTINEL]
     if request.collection is not None:
         slugs = [slug for slug in slugs if slug == request.collection]
     if not slugs:
-        return []
-    registry = db.scalars(select(Collection).where(Collection.slug.in_(slugs)).order_by(Collection.name)).all()
-    named = [collection for collection in registry if _named_in(query, collection.name, collection.slug)]
+        return [], []
+    registry = list(db.scalars(select(Collection).where(Collection.slug.in_(slugs)).order_by(Collection.name)).all())
+    return registry, [collection for collection in registry if _space_named_in(query, collection.name, collection.slug)]
+
+
+def _collections(
+    db: Session, request: MemoryRequest, registry: list[Collection], named: list[Collection],
+) -> list[MemoryCollection]:
+    """One entry per space the question names (else per readable space
+    with a built overview): its indexed documents -- count and the first
+    titles, summarized or not -- plus the built overview text while it is
+    fresh. A named space is listed without a built overview too, and with
+    a count of 0 when it holds no visible document, so "Welche Dokumente
+    gibt es in X?" can be answered instead of falling through to a chunk
+    search that cannot know. Unnamed and unbuilt, a space is left out as
+    before: Runtime then runs its regular knowledge turn."""
     chosen = {collection.slug: collection for collection in (named or registry)}
     if not chosen:
         return []
+    named_slugs = {collection.slug for collection in named}
     overviews = {
         row.collection_slug: row
         for row in db.scalars(
@@ -148,11 +192,9 @@ def _collections(db: Session, request: MemoryRequest, query: str) -> list[Memory
             )
         ).all()
     }
-    if not overviews:
-        return []
     counts = dict(db.execute(
-        _visible(select(Document.collection_slug, func.count()), request,
-                 Document.collection_slug.in_(list(overviews)))
+        _indexed(select(Document.collection_slug, func.count(Document.id)), request,
+                 Document.collection_slug.in_(list(chosen)))
         .group_by(Document.collection_slug)
     ).all())
 
@@ -160,36 +202,41 @@ def _collections(db: Session, request: MemoryRequest, query: str) -> list[Memory
     for slug, collection in chosen.items():
         if len(result) >= request.limit:
             break
+        count = counts.get(slug, 0)
         overview = overviews.get(slug)
-        if overview is None or not counts.get(slug):
+        if slug not in named_slugs and (overview is None or not count):
             continue
+        title = func.coalesce(KnowledgeMemory.title, Document.original_filename)
         listed = db.execute(
-            _visible(select(Document.id, KnowledgeMemory.title, KnowledgeMemory.document_type), request,
+            _indexed(select(Document.id, title, KnowledgeMemory.document_type), request,
                      Document.collection_slug == slug)
-            .order_by(KnowledgeMemory.title, Document.id).limit(_MAX_LISTED_DOCUMENTS)
-        ).all()
-        # Fresh only while every source document is still a live, visible
-        # summary in this collection.
-        sources = {str(value) for value in overview.source_document_ids or []}
-        live_sources = db.scalar(
-            _visible(select(func.count()), request,
-                     Document.collection_slug == slug, Document.id.in_(_document_uuids(sorted(sources))))
-        ) if sources else 0
-        stale = live_sources != len(sources)
+            .order_by(title, Document.id).limit(_MAX_LISTED_DOCUMENTS)
+        ).all() if count else []
+        stale = False
+        if overview is not None:
+            # Fresh only while every source document is still a live,
+            # visible summary in this collection.
+            sources = {str(value) for value in overview.source_document_ids or []}
+            live_sources = db.scalar(
+                _visible(select(func.count()), request,
+                         Document.collection_slug == slug, Document.id.in_(_document_uuids(sorted(sources))))
+            ) if sources else 0
+            stale = live_sources != len(sources)
+        fresh = overview is not None and not stale
         result.append(MemoryCollection(
             collection=slug,
             name=collection.name,
             description=collection.description,
-            summary=None if stale else overview.summary,
-            topics=[] if stale else (overview.topics or []),
+            summary=overview.summary if fresh else None,
+            topics=(overview.topics or []) if fresh else [],
             stale=stale,
-            document_count=counts[slug],
+            document_count=count,
             documents=[
-                MemoryDocumentRef(document_id=str(document_id), title=title, document_type=document_type)
-                for document_id, title, document_type in listed
+                MemoryDocumentRef(document_id=str(document_id), title=document_title, document_type=document_type)
+                for document_id, document_title, document_type in listed
             ],
-            generator=overview.generator,
-            built_at=overview.built_at,
+            generator=overview.generator if overview is not None else None,
+            built_at=overview.built_at if overview is not None else None,
         ))
     return result
 
@@ -227,6 +274,7 @@ def _ranked_document_ids(db: Session, request: MemoryRequest, query_vec: list[fl
 
 def _documents(
     db: Session, request: MemoryRequest, query: str, query_vec: list[float] | None = None,
+    *, rank_request: MemoryRequest | None = None,
 ) -> list[MemoryDocument]:
     # Name matching needs every visible summary, but only its id, title and
     # filename; the full rows are loaded for the returned ones alone.
@@ -243,7 +291,7 @@ def _documents(
         document_id for document_id, (title, filename) in names.items()
         if _named_in(query, title) or len(_stem(filename)) >= _MIN_NAME_CHARS and _stem(filename) in query
     ]
-    ordered = list(dict.fromkeys([*named, *_ranked_document_ids(db, request, query_vec)]))
+    ordered = list(dict.fromkeys([*named, *_ranked_document_ids(db, rank_request or request, query_vec)]))
     chosen = [document_id for document_id in ordered if document_id in names][:request.limit]
     if not chosen:
         return []
@@ -391,9 +439,18 @@ def _safe_cards(db: Session, request: MemoryRequest, query_vec: list[float]) -> 
 
 def memory_search(db: Session, request: MemoryRequest) -> MemoryResponse:
     query = _normalize(request.query)
-    collections = _collections(db, request, query)
+    registry, named = _named_collections(db, request, query)
+    collections = _collections(db, request, registry, named)
     if not (request.include_chunks or request.include_cards):
-        return MemoryResponse(collections=collections, documents=_documents(db, request, query))
+        # An overview question naming spaces is about them: summaries the
+        # chunk search ranks come from those spaces only. A document named
+        # by title is still found anywhere in scope, and the knowledge
+        # turn's focus (below) is never narrowed.
+        rank_request = (
+            request.model_copy(update={'allowed_collections': [collection.slug for collection in named]})
+            if named else request
+        )
+        return MemoryResponse(collections=collections, documents=_documents(db, request, query, rank_request=rank_request))
     try:
         query_vec = embed_query(request.query)  # once, for every search below
     except EmbeddingProviderError as exc:

@@ -522,3 +522,39 @@ describe('MessageBubble follow-ups and Weitersuchen', () => {
     expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
   });
 });
+
+describe('MessageBubble evidence badge', () => {
+  afterEach(() => cleanup());
+
+  function answer(sources: UiMessage['sources']): UiMessage {
+    return { ...makeMessage([]), content: 'Ich habe Zugriff auf Beihilfe und Tierversicherung.', streaming: false, sources };
+  }
+  const source = {
+    source: '', original_filename: 'aws-eks-faq.md', page_start: null, page_end: null, document_version: 2,
+    document_id: 'eks', chunk_id: 1, score: 0.4, collection: 'claude-wissen',
+  };
+
+  it('does not claim evidence for sources the answer cites none of', () => {
+    render(<MessageBubble message={answer([{ ...source, uncited: true }, { ...source, chunk_id: 2, uncited: true }])} />);
+    expect(screen.queryByText(/Belegt durch/)).toBeNull();
+    expect(screen.getByText('1 Quelle durchsucht, nicht zitiert')).toBeTruthy();
+  });
+
+  it('names no knowledge spaces for uncited sources but keeps their notice', () => {
+    render(
+      <MessageBubble
+        message={answer([
+          { ...source, uncited: true },
+          { ...source, document_id: 'tier', collection: 'tierversicherung', uncited: true, notice: 'Nur intern' },
+        ])}
+      />
+    );
+    expect(screen.queryByTestId('answer-spaces')).toBeNull();
+    expect(screen.getByText('Nur intern')).toBeTruthy();
+  });
+
+  it('still reads as backed by its sources when the answer cites them', () => {
+    render(<MessageBubble message={answer([{ ...source, ref: 1 }])} />);
+    expect(screen.getByText('Belegt durch 1 Quelle')).toBeTruthy();
+  });
+});

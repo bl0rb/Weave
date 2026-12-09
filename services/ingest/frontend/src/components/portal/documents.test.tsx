@@ -209,3 +209,52 @@ it('names the uploader under an uploaded document instead of a storage folder', 
   expect(await screen.findByText('Hochgeladen von anna')).toBeTruthy();
   expect(screen.queryByText(/inbox/)).toBeNull();
 });
+
+function mockDocuments(items: unknown[], bulk: unknown = { done: 1, errors: [] }) {
+  json.mockImplementation(async path => {
+    if (path === '/api/v1/portal/documents/bulk') return bulk;
+    if (typeof path === 'string' && path.startsWith('/api/v1/portal/documents')) return { items, total: items.length };
+    if (typeof path === 'string' && path.startsWith('/api/v1/portal/indexing-status')) return { items: [] };
+    return { items: [area] };
+  });
+}
+
+const failed = { ...document, id: 'f1', original_filename: 'TKV_2026_Premium.pdf', status: 'FAILED', quality_grade: null, error_message: 'column users.advanced_options_enabled does not exist' };
+
+it('processes a failed document again from its row instead of only offering delete', async () => {
+  mockDocuments([failed, document]);
+  render(<PortalDocuments initial={{ ansicht: 'all' }} />);
+  await screen.findByText('Handbuch.pdf');
+  expect(screen.queryByRole('button', { name: 'Handbuch.pdf erneut verarbeiten' })).toBeNull();
+
+  fireEvent.click(await screen.findByRole('button', { name: 'TKV_2026_Premium.pdf erneut verarbeiten' }));
+
+  await waitFor(() => {
+    const call = json.mock.calls.find(([path]) => path === '/api/v1/portal/documents/bulk');
+    expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({ job_ids: ['f1'], action: 'retry' });
+  });
+  expect(await screen.findByText('TKV_2026_Premium.pdf wird erneut verarbeitet.')).toBeTruthy();
+});
+
+it('shows why a failed document could not be processed again', async () => {
+  mockDocuments([failed], { done: 0, errors: [{ job_id: 'f1', reason: 'Passwortgeschützte Dokumente können nur einzeln neu verarbeitet werden' }] });
+  render(<PortalDocuments initial={{ ansicht: 'all' }} />);
+  fireEvent.click(await screen.findByRole('button', { name: 'TKV_2026_Premium.pdf erneut verarbeiten' }));
+  expect(await screen.findByText('Passwortgeschützte Dokumente können nur einzeln neu verarbeitet werden')).toBeTruthy();
+});
+
+it('processes only the failed documents of a selection again', async () => {
+  mockDocuments([failed, document], { done: 1, errors: [] });
+  render(<PortalDocuments initial={{ ansicht: 'all' }} />);
+  await screen.findByText('Handbuch.pdf');
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Handbuch.pdf auswählen' }));
+  expect(screen.queryByRole('button', { name: /fehlgeschlagen/ })).toBeNull();
+
+  fireEvent.click(screen.getByRole('checkbox', { name: 'TKV_2026_Premium.pdf auswählen' }));
+  fireEvent.click(screen.getByRole('button', { name: '1 fehlgeschlagenes erneut verarbeiten' }));
+
+  await waitFor(() => {
+    const call = json.mock.calls.find(([path]) => path === '/api/v1/portal/documents/bulk');
+    expect(JSON.parse(call?.[1]?.body as string)).toMatchObject({ job_ids: ['f1'], action: 'retry' });
+  });
+});

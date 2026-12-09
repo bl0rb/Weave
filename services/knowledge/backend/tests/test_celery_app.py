@@ -40,3 +40,18 @@ def test_collection_sync_tick_falls_under_the_weave_knowledge_queue_wildcard():
     'weave.knowledge.*' route (asserted above) already matches, so it lands
     on this service's one named queue without any routing change."""
     assert collection_sync_tick.name.startswith('weave.knowledge.')
+
+
+def test_weave_version_control_command_is_registered(monkeypatch):
+    """GET /workers broadcasts 'weave_version'; the worker (which imports
+    celery_app via app.workers.tasks) must answer it with its image version."""
+    from celery.worker.control import Panel
+
+    from app.workers.celery_app import weave_version
+
+    assert Panel.data['weave_version'] is weave_version
+    assert Panel.meta['weave_version'].type == 'inspect'
+    monkeypatch.setenv('WEAVE_VERSION', '0.7.39')
+    assert weave_version(None) == {'version': '0.7.39'}
+    monkeypatch.delenv('WEAVE_VERSION')
+    assert weave_version(None) == {'version': None}

@@ -1145,6 +1145,102 @@ class CollectionGrant(Base):
     team: Mapped[Team | None] = relationship(lazy='joined')
 
 
+# Roles an invitation link may hand out. Never `owner`: owner rights are only
+# ever given by hand, by an owner (app/api/collection_invites.py).
+INVITE_ROLES = (CollectionRole.MEMBER, CollectionRole.READER)
+
+
+def _collection_role_column(name: str) -> Enum:
+    return Enum(
+        CollectionRole, name=name, native_enum=False, validate_strings=True,
+        values_callable=lambda members: [member.value for member in members],
+    )
+
+
+class CollectionInvite(Base):
+    """A reusable invitation link to a knowledge space ("Einladungslink",
+    migration 0076). Whoever holds the link may ask to join with `role`;
+    access needs an owner's explicit approval of that request
+    (`CollectionJoinRequest`). Only sha256(token) is stored, like a session
+    or API token: the link is shown once, at creation. Deleting the row
+    revokes the link."""
+
+    __tablename__ = 'collection_invites'
+    __table_args__ = (_one_of('collection_invites', 'role', [role.value for role in INVITE_ROLES]),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    collection_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('collections.id', ondelete='CASCADE'), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    role: Mapped[CollectionRole] = mapped_column(_collection_role_column('collection_invite_role'), nullable=False)
+    created_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    # NULL = valid until revoked.
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    collection: Mapped[Collection] = relationship()
+    created_by: Mapped[User | None] = relationship(foreign_keys=[created_by_id])
+
+
+class JoinRequestStatus(str, enum.Enum):
+    PENDING = 'pending'
+    APPROVED = 'approved'
+    REJECTED = 'rejected'
+
+
+class CollectionJoinRequest(Base):
+    """A person's request to join a knowledge space through an invitation
+    link (migration 0076). Grants nothing while `pending`: only an owner's
+    approval adds the `CollectionGrant`. One row per person and space; a
+    new request through a valid link reopens it."""
+
+    __tablename__ = 'collection_join_requests'
+    __table_args__ = (
+        UniqueConstraint('collection_id', 'user_id', name='uq_collection_join_requests_user'),
+        _one_of('collection_join_requests', 'role', [role.value for role in INVITE_ROLES]),
+        _one_of('collection_join_requests', 'status', [member.value for member in JoinRequestStatus]),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    collection_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('collections.id', ondelete='CASCADE'), nullable=False, index=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True
+    )
+    # The link it came through; NULL once that link is revoked.
+    invite_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('collection_invites.id', ondelete='SET NULL'), nullable=True, index=True
+    )
+    role: Mapped[CollectionRole] = mapped_column(_collection_role_column('collection_join_request_role'), nullable=False)
+    status: Mapped[JoinRequestStatus] = mapped_column(
+        Enum(
+            JoinRequestStatus, name='collection_join_request_status', native_enum=False, validate_strings=True,
+            values_callable=lambda members: [member.value for member in members],
+        ),
+        default=JoinRequestStatus.PENDING,
+        nullable=False,
+    )
+    # The account was created through the link itself -- a hint for the
+    # owner deciding, since such an account is not vouched for by anyone.
+    registered_via_invite: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decided_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True
+    )
+
+    collection: Mapped[Collection] = relationship()
+    user: Mapped[User] = relationship(foreign_keys=[user_id])
+
+
 class CollectionSlugTombstone(Base):
     """Slug of a deleted knowledge space, never handed out again.
 

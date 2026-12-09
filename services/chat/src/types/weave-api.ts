@@ -129,6 +129,10 @@ export interface Source {
   /** The `[N]` number the answer cites this source by, set when the runtime
    * kept only the cited sources; absent/null = its 1-based position. */
   ref?: number | null;
+  /** The answer cites none of its numbered sources: they were searched,
+   * not used (Weave-Runtime's `cited_sources` fallback). Shown as "nicht
+   * zitiert", never as evidence. Absent on older answers and agent/n8n turns. */
+  uncited?: boolean;
   /** Weave-Ingest job behind the document (Weave-Runtime's Source, v1
    * additive); absent on older answers and n8n sources. */
   source_job_id?: string | null;

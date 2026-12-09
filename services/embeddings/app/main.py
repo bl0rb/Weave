@@ -37,6 +37,7 @@ from starlette.concurrency import run_in_threadpool
 from app.core.auth import require_api_token
 from app.core.body_limit import BodySizeLimitMiddleware
 from app.core.config import settings
+from app.core.version import weave_version
 from app.schemas.embeddings import (
     EmbeddingItem,
     EmbeddingsRequest,
@@ -117,6 +118,7 @@ def health() -> HealthResponse:
         dimension=embedder.dimension if embedder is not None else None,
         threads=embedder.threads if embedder is not None else encoder_module.resolve_thread_count(settings.embeddings_threads),
         warm=encoder_state.warm,
+        version=weave_version(),
     )
 
 
@@ -126,8 +128,8 @@ def health() -> HealthResponse:
 @app.get('/ready')
 def ready():
     if not encoder_state.warm:
-        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={'status': 'starting'})
-    return JSONResponse(status_code=status.HTTP_200_OK, content={'status': 'ready'})
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, content={'status': 'starting', 'version': weave_version()})
+    return JSONResponse(status_code=status.HTTP_200_OK, content={'status': 'ready', 'version': weave_version()})
 
 
 @app.get('/v1/models', response_model=ModelsResponse, dependencies=[Depends(require_api_token)])

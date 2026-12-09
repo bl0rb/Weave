@@ -388,6 +388,7 @@ def test_knowledge_turn_reports_only_the_cited_sources_with_their_number(monkeyp
 
     assert resp.status_code == 200
     assert [(source['document_id'], source['ref']) for source in sources] == [('doc-2', 2)]
+    assert sources[0]['uncited'] is False
 
 
 def test_knowledge_turn_keeps_every_source_when_the_answer_cites_none(monkeypatch):
@@ -396,6 +397,8 @@ def test_knowledge_turn_keeps_every_source_when_the_answer_cites_none(monkeypatc
     sources = client.post('/internal/chat', json=_LEGAL_BODY, headers=AUTH_HEADERS).json()['sources']
 
     assert [(source['document_id'], source['ref']) for source in sources] == [('doc-1', None), ('doc-2', None)]
+    # Kept, but not presented as backing the answer.
+    assert all(source['uncited'] is True for source in sources)
 
 
 @pytest.mark.parametrize(('answer', 'expected'), [
@@ -413,7 +416,9 @@ def test_cited_sources_parses_the_numbered_markers(answer, expected):
 
     sources = [Source(source='', document_id=f'doc-{n}', chunk_id=n) for n in (1, 2, 3)]
 
-    assert [source.ref for source in cited_sources(answer, sources)] == expected
+    cited = cited_sources(answer, sources)
+    assert [source.ref for source in cited] == expected
+    assert all(source.uncited is (expected[0] is None) for source in cited)
 
 
 # --- guard flow: retrieval finds nothing -------------------------------------

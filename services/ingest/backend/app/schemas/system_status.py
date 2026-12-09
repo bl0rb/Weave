@@ -31,5 +31,30 @@ class ComponentStatusResponse(BaseModel):
     target: str | None
 
 
+class ComponentVersionResponse(BaseModel):
+    key: str
+    # Worker hostname; None for single-instance components.
+    instance: str | None
+    version: str | None
+    state: Literal['ok', 'outdated', 'dev', 'unknown']
+
+
+class DatabaseVersionResponse(BaseModel):
+    # Applied Alembic revision vs. the newest one the backend's code ships.
+    revision: str | None
+    head: str | None
+    state: Literal['ok', 'pending', 'ahead', 'unknown']
+
+
+class VersionReportResponse(BaseModel):
+    """Release versions of all components; ``mismatch`` flags a half-finished update."""
+
+    expected: str | None
+    mismatch: bool
+    components: list[ComponentVersionResponse]
+    database: DatabaseVersionResponse
+
+
 class AdminSystemStatusResponse(SystemStatusResponse):
     components: list[ComponentStatusResponse]
+    versions: VersionReportResponse

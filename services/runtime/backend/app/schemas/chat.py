@@ -177,6 +177,12 @@ class Source(BaseModel):
     # uncited sources were dropped, so the kept ones keep the numbers used
     # in the text. None otherwise: the 1-based position is its number.
     ref: int | None = None
+    # True when the turn numbered its sources but the answer cites none of
+    # them (`cited_sources`' fallback): the sources were searched, not used
+    # -- e.g. an answer from the system prompt's space list. A client shows
+    # them as "nicht zitiert", never as evidence. False otherwise, also for
+    # agent and n8n turns, which do not number their sources.
+    uncited: bool = False
     # Stable document identity and chunk position, echoed from Weave-
     # Retrieval's SearchResult (app/services/retrieval_client.py's
     # `RetrievedChunk`) by chat_common.py's `_to_source`: `source_job_id` is

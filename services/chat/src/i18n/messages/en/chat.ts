@@ -99,6 +99,7 @@ export const chat: Record<keyof typeof de, string> = {
 
   // Shared by source-cards.tsx and sources-panel.tsx
   'sources.imagesLabel': 'Images from the sources',
+  'sources.uncitedHint': 'The answer cites none of these sources; they were only searched.',
   // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
   'image.external': 'External image: {host}',
   'sources.documentFallback': 'Document {id}',
@@ -125,6 +126,7 @@ export const chat: Record<keyof typeof de, string> = {
 
   // components/chat/source-cards.tsx
   'sourceCards.toggle': 'Sources ({count})',
+  'sourceCards.toggleUncited': 'Searched sources ({count})',
   'sourceCards.sourceLabel': 'Source: {value}',
 
   // components/chat/chat-app.tsx (start screen)
@@ -145,6 +147,7 @@ export const chat: Record<keyof typeof de, string> = {
   'messageBubble.spaceLabel': 'Knowledge space',
   'messageBubble.viaFallback': 'Not streamed — answered as a fallback through the non-streaming interface.',
   'messageBubble.sourcedBy': 'Backed by {count} source|Backed by {count} sources',
+  'messageBubble.searchedNotCited': '{count} source searched, not cited|{count} sources searched, not cited',
   'messageBubble.noMatchingSource': 'No matching source',
   'messageBubble.showSources': 'Show sources',
   'messageBubble.status.complete': 'done',

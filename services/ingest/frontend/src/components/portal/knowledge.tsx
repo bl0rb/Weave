@@ -19,6 +19,7 @@ import { EmptyState, Notice, PortalPage, RequiredMark } from './shared';
 import { ImportSyncSummary } from './import-sync';
 import { KnowledgeTabs } from './page-tabs';
 import { SpaceGlossary } from './glossary';
+import { PendingJoinRequests, SpaceInvites } from './space-invites';
 
 /** Bounds the "Im Chat verfügbar" counts and state chips below to the most recent N documents visible to the user. */
 const SPACE_STATS_SCAN_LIMIT = 200;
@@ -70,6 +71,8 @@ export function KnowledgeSpaces() {
     <KnowledgeTabs />
     {notice && <Notice>{notice}</Notice>}
     {error && <Notice error action={load}>{error}</Notice>}
+    {/* Owners only: the list is empty for everyone else, and the panel then renders nothing. */}
+    <PendingJoinRequests onAccessChanged={() => void load()} />
     {spaces === null && !error ? <Notice>{t('portal.spaces.loading')}</Notice> : spaces?.length ? <><label className="portal-search">{t('portal.spaces.searchLabel')}<input type="search" value={search} onChange={event => setSearch(event.target.value)} placeholder={t('portal.spaces.searchPlaceholder')} /></label><div className="portal-space-grid">
       {visible?.map(space => {
         const stats = statsFor(space.collection_id);
@@ -304,6 +307,7 @@ export function KnowledgeDetail({ id }: { id: string }) {
           <p className="text-xs text-[var(--muted)]">{t('portal.spaces.ownersLine', { owners: ownerSummary(space.grants, locale) })}{space.responsible_team && ` · ${t('portal.spaces.responsibleLine', { team: space.responsible_team.name })}`}</p>
         </div>
       </section>
+      {space.can_manage && <SpaceInvites collectionId={id} onAccessChanged={() => void load()} />}
       <section className="portal-panel" aria-labelledby="space-maintenance-title">
         <header className="portal-section-heading"><h2 id="space-maintenance-title">{t('portal.spaces.maintenanceTitle')}</h2></header>
         <div className="grid gap-4 px-5 pb-5 text-sm">

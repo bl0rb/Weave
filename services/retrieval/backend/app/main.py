@@ -11,6 +11,7 @@ from app.api.memory import router as memory_router
 from app.api.search import router as search_router
 from app.core.config import settings
 from app.core.db import get_db
+from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 
 # Largest accepted request body. Every route takes a small JSON body (a
@@ -92,7 +93,7 @@ def healthcheck(db: Session = Depends(get_db)) -> HealthResponse:
     # missing/unreachable weave_knowledge database (or a misconfigured
     # read-only role with no CONNECT grant), not just "the process is up".
     db.execute(text('SELECT 1'))
-    return HealthResponse(status='healthy')
+    return HealthResponse(status='healthy', version=weave_version())
 
 
 app.include_router(search_router)

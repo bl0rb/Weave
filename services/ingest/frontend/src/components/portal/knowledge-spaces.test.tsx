@@ -18,6 +18,8 @@ vi.mock('next/navigation', async importOriginal => ({
 }));
 // The space glossary section has its own requests and tests (glossary.test.tsx).
 vi.mock('./glossary', () => ({ SpaceGlossary: () => null }));
+// Invitation links and join requests too (space-invites.test.tsx).
+vi.mock('./space-invites', () => ({ SpaceInvites: () => null, PendingJoinRequests: () => null }));
 
 const json = vi.mocked(apiJson);
 const fetcher = vi.mocked(apiFetch);

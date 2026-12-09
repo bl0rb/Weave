@@ -82,7 +82,12 @@
         "mail-eml",
         "pypdf-fallback",
         "spreadsheet-fallback",
-        "openai_vision"
+        "openai_vision",
+        "text-md",
+        "text-xml",
+        "text-vtt",
+        "docx-native",
+        "pptx-native"
       ],
       "description": "Name der verwendeten Verarbeitungs-Engine -- identisch mit contracts/frontmatter.schema.json's 'engine'-Enum, da dieser Wert direkt aus dem geparsten Frontmatter übernommen wird (siehe frontmatter.engine)"
     },
@@ -181,6 +186,10 @@
           "minimum": 0,
           "maximum": 1,
           "description": "1 - noise_penalty"
+        },
+        "native_text": {
+          "type": "boolean",
+          "description": "true wenn der Text direkt aus der Datei gelesen statt erkannt wurde (docx-native, pptx-native, text-md, text-xml, text-vtt); die Note bewertet dann keine Erkennungsfehler"
         },
         "field_validation": {
           "type": "object",

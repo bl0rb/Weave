@@ -21,6 +21,7 @@ from app.api.search import router as search_router
 from app.api.sources import router as sources_router
 from app.core.config import insecure_secret_key_reason, settings
 from app.core.db import get_db
+from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 
 # Fail at startup, not at the first forged login state: SECRET_KEY signs
@@ -125,7 +126,7 @@ def healthcheck(db: Session = Depends(get_db)) -> HealthResponse:
     # Actually round-trips to the database -- a fresh SELECT 1 catches a
     # missing/unreachable weave_api database, not just "the process is up".
     db.execute(text('SELECT 1'))
-    return HealthResponse(status='healthy')
+    return HealthResponse(status='healthy', version=weave_version())
 
 
 app.include_router(auth_router)

@@ -1,8 +1,19 @@
 'use client';
 
 import { ExternalLink, PanelRightClose } from 'lucide-react';
-import { formatCollection, formatPages, formatScore, formatVersion, getSourceLink, MemoryBadge, SourceOrigin } from '@/components/chat/source-cards';
-import { proxiedImageUrls } from '@/lib/portal-artifact-url';
+import {
+  displaySources,
+  evidenceImages,
+  formatCollection,
+  formatPages,
+  formatScore,
+  formatVersion,
+  getSourceLink,
+  MemoryBadge,
+  SourceImages,
+  SourceOrigin,
+  sourcesUncited,
+} from '@/components/chat/source-cards';
 import { useI18n } from '@/i18n/provider';
 import { answerSpaces, spaceColor } from '@/lib/knowledge-spaces';
 import { highlightHandlers, isHighlighted, spaceName, spaceStyle, useCitationHighlight } from '@/components/chat/citations';
@@ -32,9 +43,11 @@ interface SourcesPanelProps {
 export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelProps) {
   const { t, locale } = useI18n();
   const highlight = useCitationHighlight();
-  const spaces = answerSpaces(sources);
+  const uncited = sourcesUncited(sources);
+  const cards = sources ? displaySources(sources) : null;
+  const spaces = answerSpaces(cards);
   const mixed = spaces.length > 1;
-  const images = proxiedImageUrls((sources ?? []).flatMap((source) => source.images ?? []));
+  const images = evidenceImages(sources);
 
   return (
     <aside
@@ -62,35 +75,28 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
       </header>
 
       {images.length > 0 ? (
-        <div>
-          <p className="mb-1.5 text-xs font-medium uppercase tracking-wide text-[var(--muted)]">
-            {t('chat.sources.imagesLabel')}
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {images.map((image) => (
-              // eslint-disable-next-line @next/next/no-img-element -- same-origin proxied release artifact, not a static asset
-              <img
-                key={image}
-                src={image}
-                alt=""
-                className="h-16 w-16 rounded-[var(--radius-control)] border border-[var(--line)] object-cover"
-              />
-            ))}
-          </div>
-        </div>
+        <SourceImages
+          // The panel follows the selected answer: a failed load is
+          // remembered for that answer only, the next one tries again.
+          key={messageId ?? ''}
+          images={images}
+          className="h-16 w-16 rounded-[var(--radius-control)] border border-[var(--line)] object-cover"
+        />
       ) : null}
 
-      {sources === null ? (
+      {uncited ? <p className="text-xs text-[var(--muted)]">{t('chat.sources.uncitedHint')}</p> : null}
+
+      {cards === null ? (
         <p className="rounded-[var(--radius-card)] border border-dashed border-[var(--line)] px-3 py-6 text-center text-xs text-[var(--muted)]">
           {t('chat.sourcesPanel.emptyUnknown')}
         </p>
-      ) : sources.length === 0 ? (
+      ) : cards.length === 0 ? (
         <p className="rounded-[var(--radius-card)] border border-dashed border-[var(--line)] px-3 py-6 text-center text-xs text-[var(--muted)]">
           {t('chat.sourcesPanel.emptyNone')}
         </p>
       ) : (
         <ol className="flex flex-col gap-2">
-          {sources.map((source) => {
+          {cards.map((source) => {
             const scoreText = formatScore(source, t);
             const link = getSourceLink(source, t);
             // The locator is what a reader needs to find the passage again:

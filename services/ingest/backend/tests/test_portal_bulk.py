@@ -2,7 +2,7 @@ import uuid
 
 import pytest
 
-from app.models.models import Job
+from app.models.models import Job, JobStatus
 from app.services.security import rate_limiter
 from app.workers import publication_tasks
 from tests.conftest import TestingSessionLocal, create_test_user, login_as
@@ -232,3 +232,107 @@ def test_bulk_park_sets_decision():
     assert response.status_code == 200, response.text
     assert response.json()['done'] == 1
     assert authed.get(f'/api/v1/portal/documents/{job.id}').json()['review_decision'] == 'parked'
+
+
+def _failed(job_id: str, *, error: str = '(psycopg.errors.UndefinedColumn) column users.advanced_options_enabled does not exist', **fields) -> None:
+    db = TestingSessionLocal()
+    try:
+        job = db.get(Job, job_id)
+        job.status = JobStatus.FAILED
+        job.error_message = error
+        info = dict(job.processing_info or {})
+        info['settings'] = {**info.get('settings', {}), 'profile_id': 'ppocrv6_tiny', 'mode': 'collection'}
+        info['execution'] = {'status': 'failed', 'error': error}
+        job.processing_info = info
+        for key, value in fields.items():
+            setattr(job, key, value)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_bulk_retry_requeues_failed_documents_with_their_profile(monkeypatch):
+    """Regression: a failed document offered only "delete" in the portal; the
+    bulk `retry` action requeues it with its previous profile and clears the
+    stored error."""
+    queued: list[tuple] = []
+    monkeypatch.setattr('app.api.routes.process_job.delay', lambda *args: queued.append(args))
+    user = create_test_user(username=f'retry-{uuid.uuid4().hex[:8]}', email=f'retry-{uuid.uuid4().hex[:8]}@example.com')
+    collection = _collection(user.id)
+    first, second = _job(user.id, collection), _job(user.id, collection)
+    _failed(first.id)
+    _failed(second.id)
+    authed = login_as(user.username)
+
+    response = authed.post('/api/v1/portal/documents/bulk', json={'job_ids': [first.id, second.id], 'action': 'retry'})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {'done': 2, 'errors': []}
+    assert [args[0] for args in queued] == [first.id, second.id]
+    assert all(args[2] == 'collection' for args in queued)
+    db = TestingSessionLocal()
+    try:
+        for job_id in (first.id, second.id):
+            job = db.get(Job, job_id)
+            assert job.status == JobStatus.PENDING
+            assert job.error_message is None
+            assert job.processing_info['execution']['status'] == 'requeued'
+            assert job.processing_info['settings']['profile_id'] == 'ppocrv6_tiny'
+    finally:
+        db.close()
+
+
+def test_bulk_retry_refuses_documents_that_did_not_fail(monkeypatch):
+    queued: list[tuple] = []
+    monkeypatch.setattr('app.api.routes.process_job.delay', lambda *args: queued.append(args))
+    user = create_test_user(username=f'retryok-{uuid.uuid4().hex[:8]}', email=f'retryok-{uuid.uuid4().hex[:8]}@example.com')
+    collection = _collection(user.id)
+    finished = _job(user.id, collection)
+    protected = _job(user.id, collection)
+    _failed(protected.id, password_hash='hash')
+    authed = login_as(user.username)
+
+    response = authed.post('/api/v1/portal/documents/bulk', json={'job_ids': [finished.id, protected.id], 'action': 'retry'})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['done'] == 0
+    assert [error['job_id'] for error in body['errors']] == [finished.id, protected.id]
+    assert queued == []
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Job, finished.id).status == JobStatus.FINISHED
+        assert db.get(Job, protected.id).status == JobStatus.FAILED
+    finally:
+        db.close()
+
+
+def test_bulk_retry_needs_visibility(monkeypatch):
+    queued: list[tuple] = []
+    monkeypatch.setattr('app.api.routes.process_job.delay', lambda *args: queued.append(args))
+    owner = create_test_user(username=f'retryown-{uuid.uuid4().hex[:8]}', email=f'retryown-{uuid.uuid4().hex[:8]}@example.com')
+    stranger = create_test_user(username=f'retryoth-{uuid.uuid4().hex[:8]}', email=f'retryoth-{uuid.uuid4().hex[:8]}@example.com')
+    job = _job(owner.id, _collection(owner.id))
+    _failed(job.id)
+
+    response = login_as(stranger.username).post('/api/v1/portal/documents/bulk', json={'job_ids': [job.id], 'action': 'retry'})
+
+    assert response.status_code == 200, response.text
+    assert response.json()['done'] == 0
+    assert queued == []
+
+
+def test_bulk_retry_reports_unreachable_queue(monkeypatch):
+    def _broker_down(*args):
+        raise ConnectionError('broker down')
+
+    monkeypatch.setattr('app.api.routes.process_job.delay', _broker_down)
+    user = create_test_user(username=f'retryq-{uuid.uuid4().hex[:8]}', email=f'retryq-{uuid.uuid4().hex[:8]}@example.com')
+    job = _job(user.id, _collection(user.id))
+    _failed(job.id)
+
+    response = login_as(user.username).post('/api/v1/portal/documents/bulk', json={'job_ids': [job.id], 'action': 'retry'})
+
+    assert response.status_code == 200, response.text
+    assert response.json()['done'] == 0
+    assert [error['job_id'] for error in response.json()['errors']] == [job.id]

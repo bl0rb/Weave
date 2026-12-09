@@ -57,6 +57,29 @@ describe('SourceCards', () => {
     expect(images[0].getAttribute('src')).toBe('/api/portal-artifacts/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/diagram.png');
   });
 
+  it('lists the sources of an answer that cites none of them as searched, once per document and without images', () => {
+    const imageUrl = '/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/diagram.png';
+    const { container } = render(
+      <SourceCards
+        sources={[
+          makeSource({ document_id: 'eks', original_filename: 'aws-eks-faq.md', chunk_id: 1, uncited: true, images: [imageUrl] }),
+          makeSource({ document_id: 'eks', original_filename: 'aws-eks-faq.md', chunk_id: 2, uncited: true }),
+        ]}
+      />
+    );
+    expect(container.querySelector('img')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Durchsuchte Quellen (1)' }));
+    expect(screen.getAllByText('aws-eks-faq.md')).toHaveLength(1);
+  });
+
+  it('leaves no empty strip behind when every image fails to load', () => {
+    const imageUrl = '/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/diagram.png';
+    const { container } = render(<SourceCards sources={[makeSource({ ref: 1, images: [imageUrl] })]} />);
+    fireEvent.error(container.querySelector('img')!);
+    expect(container.querySelector('img')).toBeNull();
+    expect(container.querySelector('.mb-2')).toBeNull();
+  });
+
   it('links a wiki source to its exact page and names the uploader of an upload', () => {
     render(<SourceCards sources={[
       makeSource({ chunk_id: 1, source_kind: 'confluence', source_url: 'https://wiki.example/pages/42' }),

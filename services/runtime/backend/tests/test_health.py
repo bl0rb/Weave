@@ -20,12 +20,13 @@ def test_health_is_healthy_and_reports_the_real_bot_roster():
 
 
 def test_health_is_degraded_when_bots_dir_is_missing(monkeypatch, tmp_path):
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
     monkeypatch.setattr(settings, 'bots_dir', str(tmp_path / 'does-not-exist'))
     resp = client.get('/health')
     assert resp.status_code == 200
     body = resp.json()
     assert body['status'] == 'degraded'
-    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 0}
+    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 0, 'version': None}
     assert 'does-not-exist' not in resp.text
 
 
@@ -35,25 +36,27 @@ def test_health_is_degraded_when_a_bot_yaml_is_malformed(monkeypatch, tmp_path):
     # of app/services/botconfig.py's _load_bot_file().
     (tmp_path / 'broken.yaml').write_text('name: [unclosed\n', encoding='utf-8')
     monkeypatch.setattr(settings, 'bots_dir', str(tmp_path))
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
 
     resp = client.get('/health')
     assert resp.status_code == 200
     body = resp.json()
     assert body['status'] == 'degraded'
-    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 1}
+    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 1, 'version': None}
 
 
 def test_health_is_degraded_when_a_bot_yaml_fails_schema_validation(monkeypatch, tmp_path):
     # Syntactically valid YAML, but missing every required BotConfig field.
     (tmp_path / 'incomplete.yaml').write_text('id: incomplete\n', encoding='utf-8')
     monkeypatch.setattr(settings, 'bots_dir', str(tmp_path))
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
 
     resp = client.get('/health')
     assert resp.status_code == 200
     body = resp.json()
     # Only the count -- never the validation error, which echoes the
     # file's own values.
-    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 1}
+    assert body == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 1, 'version': None}
     assert 'incomplete' not in resp.text
 
 
@@ -61,9 +64,10 @@ def test_health_counts_every_invalid_bot_config(monkeypatch, tmp_path):
     (tmp_path / 'broken.yaml').write_text('name: [unclosed\n', encoding='utf-8')
     (tmp_path / 'incomplete.yaml').write_text('id: secret-value\n', encoding='utf-8')
     monkeypatch.setattr(settings, 'bots_dir', str(tmp_path))
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
 
     resp = client.get('/health')
-    assert resp.json() == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 2}
+    assert resp.json() == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 2, 'version': None}
     assert 'secret-value' not in resp.text
 
 
@@ -83,6 +87,22 @@ def test_health_stays_healthy_when_managed_bot_control_plane_is_unavailable(monk
     assert resp.status_code == 200
     assert resp.json()['status'] == 'healthy'
     assert resp.json()['bots'] == 2
+
+
+def test_health_reports_the_weave_version(monkeypatch, tmp_path):
+    # Read per request (app/core/version.py), so Weave-Ingest's admin
+    # system status can compare it with the other components -- on the
+    # degraded body too, a broken bot file must not hide a stale release.
+    monkeypatch.delenv('WEAVE_VERSION', raising=False)
+    assert client.get('/health').json()['version'] is None
+
+    monkeypatch.setenv('WEAVE_VERSION', ' 0.7.39 ')
+    body = client.get('/health').json()
+    assert body['status'] == 'healthy'
+    assert body['version'] == '0.7.39'
+
+    monkeypatch.setattr(settings, 'bots_dir', str(tmp_path / 'does-not-exist'))
+    assert client.get('/health').json() == {'status': 'degraded', 'bots': 0, 'invalid_bot_configs': 0, 'version': '0.7.39'}
 
 
 def test_api_docs_are_not_served():

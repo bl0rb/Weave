@@ -5,7 +5,7 @@ import rehypeSanitize from 'rehype-sanitize';
 import { ChevronRight, PanelRight } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import type { UiAgentStatus, UiMessage } from '@/lib/chat-types';
-import { SourceCards } from '@/components/chat/source-cards';
+import { displaySources, SourceCards, sourcesUncited } from '@/components/chat/source-cards';
 import { WeaveLogo } from '@/components/weave-logo';
 import { TracePanel } from '@/components/chat/trace-panel';
 import { GuardBanner } from '@/components/chat/guard-banner';
@@ -95,6 +95,8 @@ export function MessageBubble({
   const followUps = onFollowUp ? (suggestions?.follow_ups ?? []) : [];
   const isUser = message.role === 'user';
   const sourceCount = message.sources?.length ?? 0;
+  // Searched but not cited: counted per document, never as evidence.
+  const uncitedCount = sourcesUncited(message.sources) ? displaySources(message.sources ?? []).length : 0;
   // The answer's knowledge spaces, in order of first appearance: their
   // notices go below the answer (shown even when the bot hides its sources:
   // the flag is the point), and an answer mixing spaces colours its `[N]`
@@ -137,6 +139,7 @@ export function MessageBubble({
             assistantName={assistantName ?? t('chat.messageBubble.defaultAssistantName')}
             working={message.streaming}
             sourceCount={sourceCount}
+            uncitedCount={uncitedCount}
             guardTriggered={message.trace?.guard?.triggered ?? false}
           />
         ) : null}
@@ -275,7 +278,7 @@ export function MessageBubble({
             ))}
           </div>
         ) : null}
-        {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} messageId={message.id} /> : null}
+        {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} messageId={message.id} uncited={uncitedCount > 0} /> : null}
         {/* Only on the ≥1180px layout that has a sources panel at all (see
             globals.css's `.chat-sources-panel-control`); below it the
             inline source cards right after carry their own toggle. */}
@@ -332,12 +335,15 @@ function AnswerHead({
   assistantName,
   working,
   sourceCount,
+  uncitedCount = 0,
   guardTriggered,
 }: {
   assistantName: string;
   /** Still streaming: the mark keeps weaving, like a "thinking" indicator. */
   working?: boolean;
   sourceCount: number;
+  /** Documents searched but not cited by the answer (0 = it cites its sources). */
+  uncitedCount?: number;
   guardTriggered: boolean;
 }) {
   const { t } = useI18n();
@@ -349,7 +355,11 @@ function AnswerHead({
     <div className="chat-answer-head mb-2 flex flex-wrap items-center gap-2">
       <WeaveLogo className="h-6 w-6 flex-none" animation={working ? 'loop' : live ? 'finite' : undefined} />
       <span className="text-[13px] font-semibold">{assistantName}</span>
-      {sourceCount > 0 ? (
+      {uncitedCount > 0 ? (
+        <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--muted)]">
+          {t('chat.messageBubble.searchedNotCited', { count: uncitedCount })}
+        </span>
+      ) : sourceCount > 0 ? (
         <span className="rounded-full bg-[var(--ok-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ok)]">
           {t('chat.messageBubble.sourcedBy', { count: sourceCount })}
         </span>

@@ -41,7 +41,7 @@ export function DocumentTable({ documents, onDownloadMarkdown, downloadingId, se
   })}</tbody></table></div>;
 }
 
-export function BulkActionBar({ count, onRelease, onPark, onSkip, onDelete, onClear, gradeCCount, acceptQualityWarnings, onAcceptQualityWarningsChange, releaseConfirmed, onReleaseConfirmedChange, busy }: {
+export function BulkActionBar({ count, onRelease, onPark, onSkip, onDelete, onClear, gradeCCount, acceptQualityWarnings, onAcceptQualityWarningsChange, releaseConfirmed, onReleaseConfirmedChange, busy, failedCount = 0, onRetry }: {
   count: number;
   onRelease: () => void;
   onPark?: () => void;
@@ -54,6 +54,9 @@ export function BulkActionBar({ count, onRelease, onPark, onSkip, onDelete, onCl
   releaseConfirmed: boolean;
   onReleaseConfirmedChange: (value: boolean) => void;
   busy: boolean;
+  /** Selected documents whose processing failed; only these can be processed again. */
+  failedCount?: number;
+  onRetry?: () => void;
 }) {
   const { t } = useI18n();
   if (count === 0) return null;
@@ -64,6 +67,7 @@ export function BulkActionBar({ count, onRelease, onPark, onSkip, onDelete, onCl
     <Button variant="outline" size="sm" disabled={busy || !releaseConfirmed} onClick={onRelease}>{t('portal.documents.bulk.release')}</Button>
     {onPark && <Button variant="outline" size="sm" disabled={busy} onClick={onPark}>{t('portal.documents.bulk.park')}</Button>}
     <Button variant="outline" size="sm" disabled={busy} onClick={onSkip}>{t('portal.documents.bulk.skip')}</Button>
+    {onRetry && failedCount > 0 && <Button variant="outline" size="sm" disabled={busy} onClick={onRetry}>{t('portal.documents.bulk.retry', { count: failedCount })}</Button>}
     <Button variant="danger" size="sm" disabled={busy} onClick={onDelete}>{t('common.delete')}</Button>
     <Button variant="ghost" size="sm" disabled={busy} onClick={onClear}>{t('portal.documents.bulk.clearSelection')}</Button>
   </div>;
@@ -92,16 +96,19 @@ export function useBulkSelection({ documents, acrossPages = false, onNotice, onE
   const selectedDocuments = documents.filter(document => selectedIds.has(document.id));
   const ids = acrossPages ? [...selectedIds] : selectedDocuments.map(document => document.id);
   const gradeCCount = selectedDocuments.filter(document => document.quality_grade?.toUpperCase() === 'C').length;
+  const failedIds = selectedDocuments.filter(document => document.status === 'FAILED').map(document => document.id);
   function clear() { setSelectedIds(new Set()); setAcceptQualityWarnings(false); setReleaseConfirmed(false); }
   function toggle(id: string) { setSelectedIds(previous => { const next = new Set(previous); if (next.has(id)) next.delete(id); else next.add(id); return next; }); }
   function deselect(id: string) { setSelectedIds(previous => { const next = new Set(previous); next.delete(id); return next; }); }
   function selectAll(allIds: string[], checked: boolean) { setSelectedIds(checked ? new Set(allIds) : new Set()); }
   function closeDelete() { setBulkDeleting(false); setWithdrawReleased(false); }
-  async function runBulk(action: 'release' | 'park' | 'skip' | 'delete') {
-    if (bulkBusy || ids.length === 0) return;
+  async function runBulk(action: 'release' | 'park' | 'skip' | 'delete' | 'retry') {
+    // Only failed documents can be processed again; the rest of the selection is left alone.
+    const targets = action === 'retry' ? failedIds : ids;
+    if (bulkBusy || targets.length === 0) return;
     setBulkBusy(true); onNotice('');
     try {
-      const result = await bulkPortalAction(ids, action, acceptQualityWarnings, action === 'delete' && withdrawReleased);
+      const result = await bulkPortalAction(targets, action, acceptQualityWarnings, action === 'delete' && withdrawReleased);
       onNotice(`${t('portal.spaces.bulkDoneNotice', { count: result.done })}${result.errors.length ? t('portal.spaces.bulkErrorSuffix', { count: result.errors.length }) : ''}.`);
       clear();
       await onDone();
@@ -115,6 +122,7 @@ export function useBulkSelection({ documents, acrossPages = false, onNotice, onE
       releaseConfirmed, onReleaseConfirmedChange: setReleaseConfirmed, busy: bulkBusy,
       onRelease: () => void runBulk('release'), onPark: () => void runBulk('park'), onSkip: () => void runBulk('skip'),
       onDelete: () => setBulkDeleting(true), onClear: clear,
+      failedCount: failedIds.length, onRetry: () => void runBulk('retry'),
     },
   };
 }

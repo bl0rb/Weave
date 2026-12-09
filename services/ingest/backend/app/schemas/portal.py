@@ -102,6 +102,7 @@ class PortalQualitySignals(BaseModel):
     noise_penalty: float = 0.0
     text_quality: float = 0.0
     field_validation: dict = Field(default_factory=dict)
+    native_text: bool = False
 
 
 class PortalQualityThresholds(BaseModel):
@@ -194,7 +195,8 @@ class PortalReprocessResponse(BaseModel):
 
 class PortalBulkActionRequest(BaseModel):
     job_ids: list[str] = Field(min_length=1, max_length=100)
-    action: Literal['release', 'skip', 'park', 'unskip', 'delete']
+    # `retry`: process failed documents again with their previous profile.
+    action: Literal['release', 'skip', 'park', 'unskip', 'delete', 'retry']
     accept_quality_warnings: bool = False
     # `delete` only: also delete released documents, withdrawing them from
     # Knowledge first (ADR 0008). Without it they are reported as errors.

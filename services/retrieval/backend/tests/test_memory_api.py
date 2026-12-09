@@ -494,3 +494,97 @@ def test_postgres_card_search_widens_the_hnsw_scan_inside_its_savepoint(monkeypa
     request = memory_service.MemoryRequest(query='x', allowed_collections=['a'], include_cards=True)
     assert memory_service._safe_cards(_Db(), request, [0.0]) == ['card']
     assert statements == [*memory_service._CARD_SCAN_SETTINGS, 'ROLLBACK SAVEPOINT']
+
+
+def test_spaces_are_listed_from_indexed_documents_without_a_built_memory():
+    """With the knowledge memory off nothing is summarized, yet "Gibt es
+    Dokumente zur Tierversicherung?" must still list that space's indexed
+    documents -- the overview used to be skipped without a built summary."""
+    with TestingSessionLocal() as db:
+        db.add_all([
+            make_collection(slug='tierversicherung', name='Tierversicherung', description='Policen'),
+            make_collection(slug='claude-wissen', name='Claude Wissen'),
+        ])
+        for filename in ('hundehaftpflicht.docx', 'katzen-op.pdf'):
+            db.add(make_document(original_filename=filename, collection_slug='tierversicherung',
+                                 status=DocumentStatus.INDEXED))
+        db.add(make_document(original_filename='alt.docx', collection_slug='tierversicherung',
+                             status=DocumentStatus.FAILED))
+        db.add(make_document(original_filename='aws-eks-faq.md', collection_slug='claude-wissen',
+                             status=DocumentStatus.INDEXED))
+        db.commit()
+    body = _memory(
+        query='Gibt es spezifische Dokumente zur Tierversicherung, auf die du zugreifen kannst?',
+        allowed_collections=['tierversicherung', 'claude-wissen'],
+    ).json()
+    assert [c['collection'] for c in body['collections']] == ['tierversicherung']
+    overview = body['collections'][0]
+    assert overview['document_count'] == 2 and overview['summary'] is None and overview['stale'] is False
+    assert [d['title'] for d in overview['documents']] == ['hundehaftpflicht.docx', 'katzen-op.pdf']
+    assert overview['built_at'] is None and body['documents'] == []
+
+
+def test_a_named_empty_space_is_reported_with_no_documents_and_unnamed_empty_ones_are_not():
+    with TestingSessionLocal() as db:
+        db.add_all([
+            make_collection(slug='tierversicherung', name='Tierversicherung'),
+            make_collection(slug='leer', name='Leerer Bereich'),
+            make_collection(slug='personal', name='Personal'),
+        ])
+        db.add(make_document(original_filename='urlaub.pdf', collection_slug='personal', status=DocumentStatus.INDEXED))
+        db.commit()
+    named = _memory(query='Welche Dokumente gibt es zur Tierversicherung?',
+                    allowed_collections=['tierversicherung', 'personal', 'leer']).json()['collections']
+    assert [(c['collection'], c['document_count'], c['documents']) for c in named] == [('tierversicherung', 0, [])]
+    # Unnamed and nothing built: empty, so Runtime runs its knowledge turn.
+    unnamed = _memory(query='Welche Dokumente gibt es?',
+                      allowed_collections=['tierversicherung', 'personal', 'leer']).json()['collections']
+    assert unnamed == []
+    # Naming a space the caller cannot read lists nothing of it.
+    hidden = _memory(query='Welche Dokumente gibt es zur Tierversicherung?', allowed_collections=['personal'])
+    assert hidden.json()['collections'] == []
+    # A space is named where a word starts, never inside another word.
+    inside = _memory(query='Wer ist dazu berechtigt, Personalakten zu sehen?',
+                     allowed_collections=['tierversicherung', 'personal', 'leer']).json()['collections']
+    assert [c['collection'] for c in inside] == ['personal']
+    with TestingSessionLocal() as db:
+        db.add(make_collection(slug='recht', name='Recht'))
+        db.commit()
+    assert _memory(query='Wer ist berechtigt?', allowed_collections=['recht']).json()['collections'] == []
+
+
+def test_a_named_space_scopes_the_document_summaries(corpus, monkeypatch):
+    """Summaries of other spaces ranked by the chunk search must not answer
+    a question about one named space."""
+    ranked = [str(corpus['geheim'].id), str(corpus['reise'].id)]
+    monkeypatch.setattr(memory_service, '_ranked_document_ids', lambda db, request, query_vec=None: [
+        document_id for document_id in ranked
+        if document_id != str(corpus['geheim'].id) or 'vorstand' in request.allowed_collections
+    ])
+    body = _memory(query='Welche Dokumente gibt es im Bereich Personal?',
+                   allowed_collections=['personal', 'vorstand']).json()
+    assert [c['collection'] for c in body['collections']] == ['personal']
+    assert [d['collection'] for d in body['documents']] == ['personal']
+
+
+def test_a_named_space_never_narrows_the_knowledge_turn_focus(corpus, monkeypatch):
+    """include_chunks is the knowledge turn's focus: a question that merely
+    mentions a space ("allgemein", "Personal...") must still focus on every
+    space in scope, as before."""
+    seen = []
+
+    def _ranked(db, request, query_vec=None):
+        seen.append(sorted(request.allowed_collections))
+        return []
+
+    monkeypatch.setattr(memory_service, '_ranked_document_ids', _ranked)
+    monkeypatch.setattr(memory_service, 'search', lambda *a, **k: ([], {}))
+    monkeypatch.setattr(memory_service, 'embed_query', lambda query: None)
+    _memory(query='Wie rechne ich Reisekosten im Bereich Personal ab?',
+            allowed_collections=['personal', 'vorstand'], include_chunks=True)
+    assert seen == [['personal', 'vorstand']]
+
+
+def test_a_document_named_by_title_is_found_outside_the_named_space(corpus):
+    body = _memory(query='Gehälter Vorstand und Personal', allowed_collections=['personal', 'vorstand']).json()
+    assert 'Gehälter Vorstand' in [d['title'] for d in body['documents']]

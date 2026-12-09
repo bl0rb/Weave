@@ -4,7 +4,7 @@
 // Confluence source, else the page number(s) — with the rest kept secondary.
 // See source-cards.test.tsx for why this file opts into jsdom per file.
 import { afterEach, describe, expect, it } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { SourcesPanel } from '@/components/chat/sources-panel';
 import type { Source } from '@/types/weave-api';
 
@@ -45,6 +45,44 @@ describe('SourcesPanel', () => {
     const { container } = render(<SourcesPanel sources={[makeSource({ images: ['https://attacker.example/pixel.gif'] })]} />);
     expect(container.querySelector('img')).toBeNull();
     expect(screen.queryByText('Bilder aus den Quellen')).toBeNull();
+  });
+
+  it('drops an image the proxy cannot deliver instead of showing a broken one', () => {
+    const image = '/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/a.png';
+    const { container } = render(<SourcesPanel sources={[makeSource({ ref: 1, images: [image] })]} />);
+    fireEvent.error(container.querySelector('img')!);
+    expect(container.querySelector('img')).toBeNull();
+    expect(screen.queryByText('Bilder aus den Quellen')).toBeNull();
+  });
+
+  it('shows the sources of an answer that cites none of them once per document, without images, as not cited', () => {
+    const image = '/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/a.png';
+    const { container } = render(
+      <SourcesPanel
+        sources={[
+          makeSource({ document_id: 'eks', original_filename: 'aws-eks-faq.md', chunk_id: 1, uncited: true, images: [image] }),
+          makeSource({ document_id: 'poc', original_filename: 'claude-desktop-poc.md', chunk_id: 2, uncited: true }),
+          makeSource({ document_id: 'eks', original_filename: 'aws-eks-faq.md', chunk_id: 7, uncited: true }),
+        ]}
+      />
+    );
+    expect(screen.getAllByText('aws-eks-faq.md')).toHaveLength(1);
+    expect(screen.getByText('claude-desktop-poc.md')).toBeTruthy();
+    expect(screen.getByText('Die Antwort zitiert keine dieser Quellen, sie wurden nur durchsucht.')).toBeTruthy();
+    expect(container.querySelector('img')).toBeNull();
+  });
+
+  it('keeps two cited passages of one document apart, each with its number', () => {
+    render(
+      <SourcesPanel
+        sources={[
+          makeSource({ document_id: 'eks', original_filename: 'aws-eks-faq.md', chunk_id: 1, ref: 1 }),
+          makeSource({ document_id: 'eks', original_filename: 'aws-eks-faq.md', chunk_id: 7, ref: 3 }),
+        ]}
+      />
+    );
+    expect(screen.getAllByText('aws-eks-faq.md')).toHaveLength(2);
+    expect(screen.queryByText('Die Antwort zitiert keine dieser Quellen, sie wurden nur durchsucht.')).toBeNull();
   });
 
   it('numbers only the sources the answer cites', () => {
