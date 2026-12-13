@@ -11,12 +11,12 @@
 # purpose (ADR-0004 / task): Weave-API has no background worker queue --
 # every request it serves is synchronous (auth/ratelimit lookup, DB read,
 # or a live proxy call to Weave-Runtime).
-fastapi==0.165.2
-uvicorn[standard]==0.55.0
+fastapi==0.166.0
+uvicorn[standard]==0.56.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 sqlalchemy==2.1.10
-psycopg[binary]==3.3.9
+psycopg[binary]==3.3.10
 alembic==1.20.1
 httpx==0.29.0
 pytest==9.2.0
