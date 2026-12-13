@@ -448,10 +448,12 @@ Begründung und Details in
 Nein. Jeder laufende Auftrag meldet sich alle 30 Sekunden in der Datenbank.
 Bleibt das Lebenszeichen zwei Minuten aus, stellt Weave den Auftrag beim
 nächsten Publication-Tick (alle 30 Sekunden) von selbst neu ein — nach einem
-Absturz also nach etwa zwei Minuten. Wurde der Worker beim Herunterskalieren
-oder einem Update beendet, kommt im Cluster dessen Abschaltfrist dazu
-(OCR-Pool 120 Sekunden, in denen der Auftrag weiter Lebenszeichen sendet);
-dann dauert es etwa dreieinhalb bis viereinhalb Minuten. Der Auftrag beginnt
+Absturz also nach etwa zwei Minuten. Beim Herunterskalieren oder einem
+Update darf ein laufender OCR-Auftrag im Cluster ab Werk zu Ende laufen
+(Abschaltfrist 1830 Sekunden). Nur mit Modell-Cache auf ReadWriteOnce
+(Recreate) beträgt die Frist 120 Sekunden, in denen der Auftrag weiter
+Lebenszeichen sendet; dann dauert es etwa dreieinhalb bis viereinhalb
+Minuten. Der Auftrag beginnt
 dabei von vorn. Erst wenn derselbe Auftrag mehr als dreimal
 hintereinander verloren geht, steht er auf „Fehlgeschlagen“ — auf den schweren
 Profilen `ppocrv6_medium…` und `ppocrv6_small…` schon beim zweiten Verlust,

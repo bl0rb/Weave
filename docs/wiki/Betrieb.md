@@ -112,10 +112,14 @@ Originale, Ergebnisse und Bilder in seiner PostgreSQL-Datenbank ab statt auf
 einem gemeinsamen Dateivolume; Backend- und Worker-Pods teilen sich keine
 Dateien mehr, jeder hat nur ein flüchtiges Arbeitsverzeichnis. Damit lässt sich
 jeder Dienst im Helm-Chart auf mehrere Repliken stellen, per HPA nach CPU oder
-— für den OCR-Pool, als Schalter — per KEDA nach wartenden und laufenden
-OCR-Aufträgen. Ab Werk ist jedes Autoscaling aus. Jeder Pod hat ab Werk
-CPU- und Speicher-Requests, an denen eine CPU-HPA misst; Startwerte und ihre
-Summe stehen in `docs/betrieb.md` §13.
+— für den OCR-Pool, als Schalter — per KEDA (ab 2.14) nach der Summe aus
+wartenden und laufenden OCR-Aufträgen. Ab Werk ist jedes Autoscaling aus.
+Eingeschaltet baut es langsam ab: Worker höchstens einen Pod alle zwei
+Minuten nach zehn Minuten niedriger Last, Webdienste einen Pod je Minute nach
+fünf Minuten. Die OCR-HPA nach CPU verlangt ein CPU-Limit
+(`ingestWorker.resources.limits.cpu`). Jeder Pod hat ab Werk CPU- und
+Speicher-Requests, an denen eine CPU-HPA misst; Startwerte und ihre Summe
+stehen in `docs/betrieb.md` §13.
 
 Drei Dinge, die man dazu wissen sollte:
 
@@ -130,9 +134,11 @@ Drei Dinge, die man dazu wissen sollte:
   meldet sich alle 30 Sekunden in der Datenbank. Bleibt das Lebenszeichen zwei
   Minuten aus, stellt der Reaper den Auftrag beim nächsten Publication-Tick
   (alle 30 Sekunden) neu ein — nach einem Absturz also nach etwa zwei Minuten.
-  Beim Herunterskalieren oder Update kommt die Abschaltfrist des OCR-Pools
-  (120 Sekunden) dazu, in der der Auftrag weiter Lebenszeichen sendet; dann
-  sind es etwa dreieinhalb bis viereinhalb Minuten. Der Auftrag beginnt von
+  Beim Herunterskalieren oder Update darf ein laufender OCR-Auftrag im
+  Helm-Pfad ab Werk zu Ende laufen (Abschaltfrist 1830 Sekunden). Mit
+  Modell-Cache auf ReadWriteOnce (Recreate) sind es nur 120 Sekunden, in
+  denen der Auftrag weiter Lebenszeichen sendet; dann kommt er nach etwa
+  dreieinhalb bis viereinhalb Minuten wieder. Der Auftrag beginnt von
   vorn, mit demselben Profil, auch über eine VL-Verbindung. Geht derselbe
   Auftrag mehr als dreimal hintereinander verloren, gilt er als
   fehlgeschlagen; auf den schweren Profilen (`ppocrv6_medium…`,

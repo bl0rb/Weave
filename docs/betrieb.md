@@ -2609,6 +2609,23 @@ eine Anzeige. Verlaufseinträge, deren Ersteller eine Wiederherstellung nicht
 mehr enthält, zeigen keinen Ersteller mehr (statt des importierenden
 Administrators).
 
+**Helm mit `autoscaling.ingestBackend.enabled`:** Sicherung und
+Wiederherstellung laufen im ingest-backend-Pod, der sie angenommen hat. Baut
+die HPA diesen Pod währenddessen ab, endet der Lauf. Die HPA darum für die
+Dauer des Laufs fixieren und danach zurücksetzen. Ein `helm upgrade` des
+Release oder ein GitOps-Sync setzt den Wert ebenfalls zurück: beides bis zum
+Ende des Laufs unterlassen bzw. Auto-Sync anhalten. Der HPA-Name weicht bei
+einem Release-Namen, der `weave` enthält, oder mit `fullnameOverride` ab;
+`kubectl -n "$NS" get hpa` zeigt ihn.
+
+```bash
+NS=<namespace>; HPA=<release>-weave-ingest-backend
+kubectl -n "$NS" get hpa "$HPA"          # REPLICAS = aktuelle Zahl
+kubectl -n "$NS" patch hpa "$HPA" --type merge -p '{"spec":{"minReplicas":<aktuelle Zahl>}}'
+# ... Sicherung oder Wiederherstellung ...
+kubectl -n "$NS" patch hpa "$HPA" --type merge -p '{"spec":{"minReplicas":<Wert aus values.yaml>}}'
+```
+
 Über die Oberfläche lassen sich Archive bis `BACKUP_MAX_UPLOAD_BYTES`
 (Standard 2 GiB) wiederherstellen. Größere Archive — typisch beim Umzug
 zwischen Installationen — direkt im Backend-Container importieren:
@@ -2825,9 +2842,12 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 | `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
 | `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
 | `global.requireResources` | `true`: das Rendern bricht ab, sobald ein ausgerollter Pod (auch MCP, gebündelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar `postgresql.cnpg.barmanCloudPlugin.sidecarResources`, `db-bootstrap`) kein `requests.cpu`, `requests.memory` oder `limits.memory` hat, und nennt den Pfad in `values.yaml`. Ab Werk `false`; mit den Vorgaben schlägt die Prüfung bei `ingestWorker.resources.limits.memory` an, weil das OCR-Speicherlimit erst nach einer Messung festgelegt wird. |
-| `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Die HPA misst gegen `resources.requests.cpu`; ab Werk ist der Wert überall gesetzt. Fehlt er bei eingeschalteter HPA, bricht das Rendern ab und nennt das Feld (bei `toolsMcp`: `toolsBackend.mcp.resources.requests.cpu`); KEDA braucht ihn nicht. OCR-Pool mit `engine: hpa`: ohne `ingestWorker.resources.limits.cpu` nutzt ein Auftrag mehrere Kerne, und die HPA skaliert schon für einen einzigen Auftrag mehrere Repliken hoch — `limits.cpu` setzen oder KEDA nehmen. |
-| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach wartenden (Redis) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, maßgeblich ist der größere Wert. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator voraus; ohne ihn bricht das Rendern ab. |
+| `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Die HPA misst gegen `resources.requests.cpu`; ab Werk ist der Wert überall gesetzt. Fehlt er bei eingeschalteter HPA, bricht das Rendern ab und nennt das Feld (bei `toolsMcp`: `toolsBackend.mcp.resources.requests.cpu`); KEDA braucht ihn nicht. OCR-Pool mit `engine: hpa`: `ingestWorker.resources.limits.cpu` ist Pflicht, sonst bricht das Rendern ab — ohne Limit nutzt ein Auftrag mehrere Kerne, und die HPA skaliert schon für einen einzigen Auftrag mehrere Repliken hoch. Mit `limits.cpu` gleich `requests.cpu` hält ein Auftrag höchstens 2 Repliken. Empfohlen ist die OCR-HPA nach CPU erst, wenn die Modelle im initContainer laden (P3-23); bis dahin zählt sie das Laden beim Start als Last. |
+| `autoscaling.<workload>.behavior` | Wie schnell HPA bzw. KEDA auf- und abbauen. Vorgaben: Worker (`ingestWorker`, `ingestWorkerIo`, `knowledgeWorker`) bauen erst nach 600 s niedriger Last ab, höchstens 1 Pod je 120 s — ein abgebauter Pod läuft noch bis zu seiner Grace-Frist aus. HTTP-Dienste nach 300 s, 1 Pod je 60 s. Aufbau überall höchstens 4 Pods je 30 s. Einzelne Schlüssel wie `stabilizationWindowSeconds` überschreiben die Vorgabe; `policies` ist eine Liste und wird als Ganzes ersetzt, jeder Eintrag braucht dann `type`, `value` und `periodSeconds`. `null` entfernt den Block (dann gelten die Kubernetes-Vorgaben: Abbau bis 100 % je 15 s nach 300 s). Das KEDA-`ScaledObject` übernimmt denselben Block; der alte Schlüssel `autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds` (Vorgabe jetzt `null`) überschreibt nur noch das Abbaufenster, wenn er gesetzt ist. |
+| Welcher Pool wie skaliert | HTTP-Dienste (`ingestBackend`, `ingestFrontend`, `knowledge`, `retrieval`, `runtime`, `api`, `toolsBackend`, `toolsMcp`, `chat`): HPA nach CPU. `ingestBackend`: ein Abbau beendet laufende Sicherungen und Wiederherstellungen im Pod, siehe §„Regelmäßige Sicherung“. OCR-Pool: `engine: keda` oder feste Repliken; `engine: hpa` nur mit `limits.cpu` und erst nach P3-23. `ingestWorkerIo` und `knowledgeWorker`: feste Repliken — ihre Aufträge warten überwiegend auf Netz und Datenbank, die CPU zeigt die Warteschlange kaum; eine HPA ist möglich, skaliert aber spät. |
+| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach der Summe aus wartenden (Redis) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, je `keda.jobsPerReplica` eine Replik (`scalingModifiers`, Formel `waiting + running`). Beispiel: 2 laufende und 3 wartende Aufträge ergeben 5 Repliken, begrenzt durch `maxReplicas`. Ist Redis oder die Datenbank nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator ab 2.14 voraus; ohne die API bricht das Rendern ab. 2.12 und 2.13 zählen eine ausgefallene Quelle als 0 und bauen dann unter laufenden Aufträgen ab. Vor 2.12 bricht Helm 4 mit `unknown field "spec.advanced.scalingModifiers"` ab, Helm 3 verwirft das Feld mit einer Warnung, und KEDA nimmt den größeren der beiden Werte. |
 | `autoscaling.toolsMcp` | HPA für den MCP-Server; er läuft zustandslos, jede Replik beantwortet jeden Aufruf. |
+| `replicas` bei Autoscaling | Solange eine HPA (oder KEDA) einen Workload skaliert, steht `replicas` nicht im Deployment; `<workload>.replicas` gilt nur ohne Autoscaling. Sonst setzte jedes `helm upgrade` bzw. jeder GitOps-Sync die Zahl der HPA zurück. Beim ersten Anlegen startet Kubernetes mit 1 Replik, die HPA hebt auf `minReplicas`. **Einmal auf 1 Replik:** Entfernt Helm das Feld aus einem laufenden Deployment, fällt es auf 1 Replik, bis die HPA nachzieht (nächster Abgleich etwa 15 s auf `minReplicas`, darüber nach Messung) — mit Helm 3 bzw. einem mit Helm 3 installierten Release immer, mit Helm 4 (serverseitiges Apply) nur, solange die HPA das Feld noch nicht übernommen hat. Das passiert beim Einschalten von `autoscaling.<workload>.enabled` für einen laufenden Dienst mit mehreren Repliken und, seit P2-09, beim ersten Upgrade für api, chat, runtime, tools-backend und tools-mcp (die bis dahin `minReplicas` als Startwert schrieben; mit Helm 3 setzte das jedes Upgrade die Zahl der HPA zurück, mit Helm 4 brach das Upgrade mit einem Konflikt auf `.spec.replicas` ab). In einer lastarmen Zeit ausrollen; `minReplicas` in Höhe der aktuellen Zahl verkürzt den Einbruch nur. |
 | `<workload>.dbPool` | Verbindungen je Prozess. |
 | `ingestWorker`, `ingestWorkerIo` | Beide Pools sind Pflicht, solange `ingestBackend` läuft; das Rendern bricht sonst ab (die Queue des fehlenden Pools hätte keinen Konsumenten). |
 | Geteilte Volumes | `embeddings.persistence`, `reranker.persistence`, `runtime.botsPersistence` und `ingestWorker.modelCache.persistence` hängen alle Repliken an dasselbe PVC. Ist mehr als eine Replik möglich (`replicas` > 1, mit Autoscaling `maxReplicas` > 1), müssen ihre `accessModes` `ReadWriteMany` nennen, sonst bricht das Rendern ab. `ReadOnlyMany` zählt nur mit `existingClaim` (ein vorbefüllter Claim: die Dienste schreiben sonst in ihr Volume). Bei `existingClaim` beschreiben die `accessModes` den fremden Claim; das Chart prüft, was dort steht. Ausweg für einen Knoten (Einzelknoten, Affinity): `<pfad>.sameNodeReplicas: true`. Ein vom Chart angelegtes PVC lässt seine `accessModes` nicht ändern (Kubernetes lehnt das ab): für `ReadWriteMany` ein neues PVC anlegen und als `existingClaim` eintragen (Bots vorher umkopieren) oder das alte löschen, damit das Chart es neu anlegt (Modelle werden neu geladen). Ohne `ReadWriteMany` laufen diese Deployments mit `strategy: Recreate`; bei `runtime` heißt das einen kurzen Chat-Ausfall je Upgrade. |
@@ -2902,9 +2922,11 @@ rechnet das Chart deshalb zusätzlich:
 
 - bei RollingUpdate: alle Repliken noch einmal (alte und neue Pods laufen
   nebeneinander),
-- bei Recreate mit Autoscaling: ebenfalls alle Repliken (die HPA kann ohne
-  eigenes Scale-down-Verhalten alle Pods über `minReplicas` auf einmal
-  abbauen und innerhalb der Frist wieder aufbauen),
+- bei Recreate mit Autoscaling: ebenfalls alle Repliken. Die HPA baut ab
+  Werk zwar nur 1 Pod je 120 s ab, bei einer Frist über 120 s drainen aber
+  trotzdem mehrere Pods gleichzeitig, und mit eigenem `behavior` (oder
+  `behavior: null`: bis zu 100 % je 15 s) kann sie alle Pods über
+  `minReplicas` auf einmal abbauen und innerhalb der Frist wieder aufbauen,
 - bei Recreate ohne Autoscaling: nichts.
 
 Nicht gezählt werden Knotenabbau und Eviction: Der Ersatz-Pod startet dort

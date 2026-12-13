@@ -209,12 +209,20 @@ autoscaling:
     engine: hpa                           # hpa | keda (umgesetzt unter autoscaling.ingestWorker)
     minReplicas: 1
     maxReplicas: 4                        # Verbindungsbudget E6 (seit P2-06; vorher 10)
-    targetCPUUtilizationPercentage: 75    # nur engine=hpa
+    targetCPUUtilizationPercentage: 75    # nur engine=hpa; verlangt ingestWorker.resources.limits.cpu (P2-08)
+    behavior:                             # HPA und ScaledObject (seit P2-08)
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies: [{type: Pods, value: 1, periodSeconds: 120}]
+      scaleUp:
+        policies: [{type: Pods, value: 4, periodSeconds: 30}]
     keda:
       jobsPerReplica: 1                   # = Concurrency des OCR-Workers
       pollingInterval: 30
-      scaleDownStabilizationSeconds: 600
+      scaleDownStabilizationSeconds: null # veraltet; gesetzt überschreibt es behavior.scaleDown (vorher 600)
 ```
+
+Seit P2-08 hat jede HPA einen `behavior`-Block: Worker bauen nach 600 s niedriger Last höchstens 1 Pod je 120 s ab, HTTP-Dienste nach 300 s 1 Pod je 60 s, aufgebaut werden höchstens 4 Pods je 30 s. Die OCR-HPA nach CPU verlangt `ingestWorker.resources.limits.cpu` und wird erst empfohlen, wenn die Modelle im initContainer laden (P3-23); bis dahin KEDA oder feste Repliken. Die Entscheidungstabelle je Pool steht in `templates/hpa.yaml` und `docs/betrieb.md` §13.
 
 Template-Regeln (`templates/hpa.yaml`, neu `templates/keda-scaledobject.yaml`):
 
@@ -222,10 +230,11 @@ Template-Regeln (`templates/hpa.yaml`, neu `templates/keda-scaledobject.yaml`):
   - `engine: hpa` erzeugt die HorizontalPodAutoscaler wie heute.
   - `engine: keda` erzeugt stattdessen `ScaledObject` und `TriggerAuthentication`. KEDA legt seine eigene HPA an; zwei Autoscaler auf einem Deployment würden sich gegenseitig überschreiben.
 - **Fehlender Operator:** Fehlt im Cluster die API `keda.sh/v1alpha1` (`.Capabilities.APIVersions.Has`), bricht `helm install/upgrade` mit klarer Meldung ab, statt ein wirkungsloses Objekt anzulegen.
-- **Startwert:** `replicas` des Deployments startet wie heute mit `minReplicas`.
-- **Zwei Trigger, KEDA nimmt den größeren Wert:**
-  - `redis`: wartende Nachrichten in der Liste `weave.ingest.ocr`.
-  - `postgresql`: laufende Aufträge, `SELECT count(*) FROM jobs WHERE status = 'RUNNING'`.
+- **Startwert:** `replicas` des Deployments startet wie heute mit `minReplicas`. (Umgesetzt anders: Bei aktivem Autoscaling lässt jedes Deployment `replicas` weg, seit P2-09 auch api, chat, runtime, tools-backend und tools-mcp; sonst setzte jedes `helm upgrade` die Zahl der HPA zurück.)
+- **Zwei Trigger, KEDA summiert sie (seit P2-07; vorher der größere Wert):**
+  - `waiting` (`redis`): wartende Nachrichten in der Liste `weave.ingest.ocr`.
+  - `running` (`postgresql`): laufende Aufträge, `SELECT count(*) FROM jobs WHERE status = 'RUNNING'`.
+  - `advanced.scalingModifiers` mit Formel `waiting + running`, Ziel `jobsPerReplica`, `metricType: AverageValue`. Bei `jobsPerReplica: 1` ergeben 2 laufende und 3 wartende Aufträge 5 Repliken. Ist eine der beiden Quellen nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Setzt KEDA ab 2.14 voraus: `scalingModifiers` gibt es seit 2.12, aber 2.12 und 2.13 zählen eine ausgefallene Quelle als 0. Vor 2.12 bricht Helm 4 am unbekannten Feld ab, Helm 3 verwirft es mit einer Warnung (dann wieder der größere Wert).
 
   Die Redis-Liste allein enthält nur wartende Nachrichten; ohne den zweiten Trigger würde KEDA Worker abbauen, die gerade OCR machen. PENDING-Jobs zählen bewusst nicht: manche warten auf einen manuellen Start (Uploads in eine Collection) und haben noch keine Nachricht in der Queue. KEDA belegt dabei kurz 1 Verbindung pro Abfrage aus der Reserve in E6.
 - **Zugangsdaten:** über `TriggerAuthentication` aus dem vorhandenen Chart-Secret (`POSTGRES_PASSWORD`), also kein Passwort im Manifest. Später eine eigene Lese-Rolle (6.2).
@@ -297,7 +306,7 @@ Umgesetzt im Chart (`deploy/charts/weave`), in `deploy/docker-compose.weave.yml`
 - Verbindungen: `<workload>.dbPool` je Dienst, Log-Spiegelung 1 + 0 (`WORKER_LOG_DB_POOL_SIZE`/`WORKER_LOG_DB_MAX_OVERFLOW`), der Celery-Hauptprozess gibt seine Verbindung nach der Startwiederherstellung zurück. `weave.requireDbBudget` bricht das Rendern bei Überschreitung mit einer Aufstellung ab. Die Pool-Werte der Tabelle in E6 gelten nur im Helm-Chart; ohne Chart (etwa in Compose, das `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` nicht setzt) gelten die Code-Vorgaben 10 + 10 je Prozess.
 - `postgresql.maxConnections` (200) und `postgresql.reservedConnections` (15).
 - HPA für `tools-mcp` (nutzbar, seit der MCP-Server mit 4.1 zustandslos läuft).
-- Stand 2026-12-12: Alle Autoscaler sind ab Werk aus (`autoscaling.*.enabled: false`), und alle `resources` sind leer (`{}`; seit P2-02 haben alle Pods Requests ab Werk, siehe `docs/betrieb.md` §13). Eine eingeschaltete CPU-HPA ohne `resources.requests.cpu` meldet „missing request for cpu“ und skaliert nie. `ingestWorkerIo` hat eine Stop-Frist von 60 s statt 120 s. Nach der Frist stellen Reaper bzw. Lease OCR-Jobs, Importe, Freigaben und Nutzer-Webhooks wieder her (Webhooks per Lease und Abgleich im Publikations-Tick).
+- Stand 2026-12-12: Alle Autoscaler sind ab Werk aus (`autoscaling.*.enabled: false`), und alle `resources` sind leer (`{}`; seit P2-02 haben alle Pods Requests ab Werk, siehe `docs/betrieb.md` §13). Eine eingeschaltete CPU-HPA ohne `resources.requests.cpu` meldet „missing request for cpu“ und skaliert nie. `ingestWorkerIo` hat eine Stop-Frist von 60 s statt 120 s (seit P2-05: 360 s). Nach der Frist stellen Reaper bzw. Lease OCR-Jobs, Importe, Freigaben und Nutzer-Webhooks wieder her (Webhooks per Lease und Abgleich im Publikations-Tick).
 - Admin-Backup-Archive liegen im Helm-Pfad auf dem flüchtigen `/scratch` des Backends (bis 4.5), in Compose auf dem Volume `backups`.
 - Die eigenständigen Compose-Dateien unter `services/ingest/` (Entwicklung) behalten ihr `storage`-Volume; es schadet nicht, wird aber nur noch für Backups genutzt.
 - `scripts/check_chart_env.py` kennt die neuen Chart-Variablen; Render-Tests in `scripts/tests/test_chart_render.py`.

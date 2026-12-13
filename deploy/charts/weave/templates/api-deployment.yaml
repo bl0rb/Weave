@@ -32,11 +32,16 @@ metadata:
     {{- . | nindent 4 }}
   {{- end }}
 spec:
-  # Bei eingeschalteter HPA nur der Startwert. Zu autoscaling.api gehoert
-  # der Hinweis aus values.yaml: dieser Dienst migriert beim Start, mehrere
-  # gleichzeitig hochfahrende Repliken warten dabei nacheinander auf die
-  # Advisory-Sperre in alembic/env.py.
-  replicas: {{ ternary $auto.minReplicas $c.replicas $auto.enabled }}
+  # Zu autoscaling.api gehoert der Hinweis aus values.yaml: dieser Dienst
+  # migriert beim Start, mehrere gleichzeitig hochfahrende Repliken warten
+  # dabei nacheinander auf die Advisory-Sperre in alembic/env.py.
+  {{- if $auto.enabled }}
+  # Mit eingeschalteter HPA fehlt replicas bewusst: sonst setzt jedes
+  # helm upgrade bzw. jeder GitOps-Sync die Zahl der HPA zurueck
+  # (Begruendung in ingest-backend-deployment.yaml).
+  {{- else }}
+  replicas: {{ $c.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weave.selectorLabels" (dict "ctx" $ "component" "api") | nindent 6 }}

@@ -305,7 +305,8 @@ ingestWorker:
   scratch:
     sizeLimit: 2Gi
   # Kein Speicherlimit, bis P5-03 den Bedarf gemessen hat (Modelle plus
-  # Parallelitaet); kein CPU-Limit, ausser die HPA nach CPU ist an (P2-08).
+  # Parallelitaet); kein CPU-Limit ab Werk. Pflicht ist limits.cpu nur mit
+  # autoscaling.ingestWorker.engine hpa (siehe autoscaling unten).
   resources:
     requests:
       cpu: "1"
@@ -1498,11 +1499,25 @@ redis:
 # for cpu", Metrik <unknown>, keine Skalierung). Eigene resources-Werte
 # verschmilzt Helm mit den Vorgaben -- einen Schluessel entfernt nur null.
 #
-# Achtung ingestWorker mit engine hpa: ohne ingestWorker.resources.limits.cpu
-# nutzt ein OCR-Auftrag mehrere Kerne, liegt also weit ueber seinem Request
-# von 1 CPU, und die HPA skaliert fuer einen einzigen Auftrag mehrere
-# Repliken hoch. Bis das Chart das prueft (P2-08): limits.cpu setzen oder
-# engine keda nehmen.
+# ingestWorker mit engine hpa braucht ingestWorker.resources.limits.cpu,
+# sonst bricht das Rendern ab: ohne Limit nutzt ein OCR-Auftrag mehrere
+# Kerne, liegt also weit ueber seinem Request von 1 CPU, und die HPA skaliert
+# fuer einen einzigen Auftrag mehrere Repliken hoch. Mit limits.cpu gleich
+# requests.cpu haelt ein Auftrag hoechstens 2 Repliken (100 % gegen Ziel
+# 75 %). Empfohlen ist die CPU-HPA fuer OCR trotzdem erst, wenn die Modelle
+# im initContainer laden (P3-23): bis dahin zaehlt die HPA das Laden beim
+# Start als Last. Bis dahin feste Repliken oder engine keda.
+#
+# `behavior` je Block: wie schnell die HPA (bzw. das ScaledObject) auf- und
+# abbaut. Vorgaben: Worker (ingestWorker, ingestWorkerIo, knowledgeWorker)
+# bauen erst nach 600 s niedriger Last ab, hoechstens 1 Pod je 120 s -- ein
+# abgebauter Pod laeuft noch bis zu seiner Grace-Frist aus. HTTP-Dienste
+# nach 300 s, 1 Pod je 60 s. Aufbau ueberall hoechstens 4 Pods je 30 s.
+# Einzelne Schluessel wie stabilizationWindowSeconds verschmilzt Helm mit
+# der Vorgabe; policies ist eine Liste und wird als Ganzes ersetzt -- wer
+# sie aendert, gibt jeden Eintrag mit type, value und periodSeconds an.
+# null entfernt den Block (dann gelten die Kubernetes-Vorgaben: Abbau bis
+# 100 % je 15 s nach 300 s). Welcher Pool wie skaliert werden sollte: templates/hpa.yaml.
 #
 # maxReplicas zaehlt fuer die Verbindungsbudget-Pruefung (siehe
 # postgresql.maxConnections), samt Ueberlappung drainender Worker-Pods: die
@@ -1521,19 +1536,33 @@ autoscaling:
     minReplicas: 1
     maxReplicas: 4
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   # Der OCR-Pool. engine waehlt, wer skaliert:
   #   hpa   die eingebaute HorizontalPodAutoscaler nach CPU (Vorgabe).
   #   keda  ein KEDA-ScaledObject (templates/keda-scaledobject.yaml) nach
   #         Arbeit statt CPU: wartende Nachrichten in der Redis-Queue
-  #         weave.ingest.ocr bzw. laufende Auftraege in der Datenbank (KEDA
-  #         nimmt den groesseren der beiden Werte, nicht die Summe). Die
-  #         laufenden zaehlen mit, damit KEDA die Replikenzahl nicht unter
-  #         den Bedarf der laufenden Auftraege senkt; welcher Pod beim Abbau
-  #         endet, waehlt Kubernetes aber selbst -- auch einer mitten in
-  #         einer OCR. SETZT VORAUS, dass KEDA im Cluster
-  #         installiert ist (CRD keda.sh/v1alpha1); sonst bricht das
-  #         Rendern ab.
+  #         weave.ingest.ocr plus laufende Auftraege in der Datenbank
+  #         (Summe ueber scalingModifiers, je jobsPerReplica eine Replik).
+  #         Die laufenden zaehlen mit, damit KEDA die Replikenzahl nicht
+  #         unter den Bedarf der laufenden Auftraege senkt; welcher Pod beim
+  #         Abbau endet, waehlt Kubernetes aber selbst -- auch einer mitten
+  #         in einer OCR. SETZT VORAUS, dass KEDA ab 2.14 im Cluster
+  #         installiert ist (CRD keda.sh/v1alpha1; sonst bricht das Rendern
+  #         ab). 2.12 und 2.13 zaehlen eine ausgefallene Quelle als 0 und
+  #         bauen dann ab; vor 2.12 kennt KEDA scalingModifiers nicht
+  #         (Einzelheiten in templates/keda-scaledobject.yaml).
   ingestWorker:
     enabled: false
     engine: hpa
@@ -1544,30 +1573,81 @@ autoscaling:
     # erhoehen (8 je weiterer Replik), Recreate (RWO-Cache) oder Pooler.
     maxReplicas: 4
     targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
     keda:
       # Auftraege je Replik -- passend zur Concurrency des OCR-Pools.
+      # Positive ganze Zahl; Ziel der Summe aus wartenden und laufenden.
       jobsPerReplica: 1
       pollingInterval: 30
-      # So lange muss die Last unten bleiben, bevor KEDA abbaut.
-      scaleDownStabilizationSeconds: 600
+      # Veraltet: frueher das Abbaufenster des ScaledObject. Gesetzt
+      # ueberschreibt es behavior.scaleDown.stabilizationWindowSeconds oben;
+      # null (Vorgabe) nimmt behavior unveraendert, wie bei der HPA.
+      scaleDownStabilizationSeconds: null
   ingestWorkerIo:
     enabled: false
     minReplicas: 1
     maxReplicas: 2
     targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   ingestFrontend:
     enabled: false
     minReplicas: 1
     maxReplicas: 3
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   knowledge:
     enabled: false
     minReplicas: 1
     maxReplicas: 2
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   knowledgeWorker:
     enabled: false
@@ -1576,30 +1656,90 @@ autoscaling:
     # im Verbindungsbudget samt Scale-in-Ueberlappung.
     maxReplicas: 2
     targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   retrieval:
     enabled: false
     minReplicas: 1
     maxReplicas: 4
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   runtime:
     enabled: false
     minReplicas: 1
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   api:
     enabled: false
     minReplicas: 1
     maxReplicas: 3
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   toolsBackend:
     enabled: false
     minReplicas: 1
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   # Der MCP-Server (toolsBackend.mcp). Er laeuft zustandslos (stateless_http
   # in services/tools/app/mcp_server.py): keine Sitzung im Speicher, jede
@@ -1609,12 +1749,36 @@ autoscaling:
     minReplicas: 1
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   chat:
     enabled: false
     minReplicas: 1
     maxReplicas: 3
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
 
 # ---------------------------------------------------------------------------

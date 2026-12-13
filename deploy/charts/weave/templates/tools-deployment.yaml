@@ -64,9 +64,13 @@ metadata:
     {{- . | nindent 4 }}
   {{- end }}
 spec:
-  # Bei eingeschalteter HPA nur der Startwert; danach gehoert die
-  # Replikenzahl der HPA.
-  replicas: {{ ternary $auto.minReplicas $c.replicas $auto.enabled }}
+  {{- if $auto.enabled }}
+  # Mit eingeschalteter HPA fehlt replicas bewusst: sonst setzt jedes
+  # helm upgrade bzw. jeder GitOps-Sync die Zahl der HPA zurueck
+  # (Begruendung in ingest-backend-deployment.yaml).
+  {{- else }}
+  replicas: {{ $c.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weave.selectorLabels" (dict "ctx" $ "component" "tools-backend") | nindent 6 }}
@@ -202,9 +206,13 @@ metadata:
     {{- . | nindent 4 }}
   {{- end }}
 spec:
-  # Startwert minReplicas, wenn autoscaling.toolsMcp eingeschaltet ist --
-  # dieselbe Regel wie beim REST-Deployment oben.
-  replicas: {{ ternary $.Values.autoscaling.toolsMcp.minReplicas $c.mcp.replicas $.Values.autoscaling.toolsMcp.enabled }}
+  {{- if $.Values.autoscaling.toolsMcp.enabled }}
+  # Mit eingeschalteter HPA fehlt replicas bewusst: sonst setzt jedes
+  # helm upgrade bzw. jeder GitOps-Sync die Zahl der HPA zurueck
+  # (Begruendung in ingest-backend-deployment.yaml).
+  {{- else }}
+  replicas: {{ $c.mcp.replicas }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weave.selectorLabels" (dict "ctx" $ "component" "tools-mcp") | nindent 6 }}

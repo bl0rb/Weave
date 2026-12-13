@@ -80,6 +80,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **Helm: autoscaled deployments no longer reset the HPA's replica count.** `api`, `chat`,
+  `runtime`, `tools-backend` and `tools-mcp` wrote `minReplicas` as `replicas` while their HPA was
+  on. With Helm 3 (and client-side GitOps syncs) every upgrade set them back to `minReplicas` and
+  undid the HPA's scale-up; with Helm 4 server-side apply the upgrade failed with a conflict on
+  `.spec.replicas` once the HPA had scaled. Like the other deployments, they now leave `replicas`
+  out while autoscaling is on; `<workload>.replicas` applies only without autoscaling.
+  **Upgrade:** when Helm removes the field from a running deployment (this first upgrade for these
+  five, or turning on `autoscaling.<workload>.enabled` for any workload), it drops to 1 replica
+  until the HPA scales it back (next sync, about 15 s, to `minReplicas`): always with Helm 3, with
+  Helm 4 only while the HPA does not own the field yet. Roll it out at a quiet time.
+- **Helm: every autoscaler scales down slowly; the OCR CPU HPA needs a CPU limit.** Without a
+  `behavior` block an HPA could remove up to all pods in 15 s once 5 minutes of low load had passed,
+  while each removed worker pod still drains for its grace period. `autoscaling.<workload>.behavior`
+  now defaults to: workers (`ingestWorker`, `ingestWorkerIo`, `knowledgeWorker`) scale down after
+  600 s, at most 1 pod per 120 s; HTTP services after 300 s, 1 pod per 60 s; every HPA scales up by
+  at most 4 pods per 30 s. Single keys override the default; `null` drops the block. The KEDA
+  `ScaledObject` takes the same block. `autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds`
+  now defaults to `null` and, when set, only overrides the scale-down window. With
+  `autoscaling.ingestWorker.engine: hpa`, rendering now fails without
+  `ingestWorker.resources.limits.cpu`: without a limit one OCR job uses several cores and the HPA
+  scaled up several replicas for a single job. `templates/hpa.yaml` and `docs/betrieb.md` §13 say
+  which pool should scale how; with an `ingestBackend` HPA, pin it during a backup or restore (a
+  scale-in ends the run). **Upgrade:** an OCR HPA without `limits.cpu` must set it (best equal to
+  `requests.cpu`) or switch to `engine: keda`. Scaling down now takes longer and costs accordingly.
+- **Helm: KEDA scales the OCR pool on waiting plus running jobs.** With
+  `autoscaling.ingestWorker.engine: keda`, KEDA used the larger of its two triggers, so 2 running and
+  3 waiting OCR jobs gave 3 replicas: one waiting job started, the other two queued behind the
+  running ones. The
+  triggers are now named `waiting` (Redis queue) and `running` (`RUNNING` jobs), and
+  `advanced.scalingModifiers` adds them up (`waiting + running`, target `keda.jobsPerReplica`): the
+  same case gives 5 replicas, still capped by `maxReplicas`. `keda.jobsPerReplica` must be a
+  positive integer, otherwise rendering fails. If Redis or the database cannot be reached, KEDA
+  keeps the current replica count instead of scaling on the other source. **Upgrade:** needs KEDA
+  2.14 or newer. 2.12 and 2.13 count a failing source as 0 and scale down under running jobs.
+  Before 2.12 the CRD lacks the field: Helm 4 fails with `unknown field
+  "spec.advanced.scalingModifiers"`, Helm 3 drops it with a warning and KEDA keeps using the larger
+  value.
 - **Helm: the connection budget counts draining worker pods.** A pod in `Terminating` keeps its DB
   connections until its grace ends but no longer counts as a replica, so long graces (OCR 1830 s, IO
   360 s, knowledge worker 300 s) could push a rollout past `postgresql.maxConnections` while the

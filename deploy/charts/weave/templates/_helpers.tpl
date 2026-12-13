@@ -1724,9 +1724,10 @@ Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") 
        haelt seine Verbindungen bis zum Ende der Grace-Frist, zaehlt aber
        nicht mehr zu den Repliken seines Deployments. Bei RollingUpdate
        koennen alle Pods zugleich drainen, waehrend ihre Nachfolger schon
-       laufen. Bei Recreate mit Autoscaling ebenso: die HPA (ohne eigenes
-       behavior: bis zu 100 % je 15 s) kann alle ueber minReplicas auf
-       einmal abbauen und innerhalb der Frist wieder aufbauen. Nur Recreate
+       laufen. Bei Recreate mit Autoscaling ebenso: die HPA baut ab Werk 1
+       Pod je 120 s ab, bei langer Frist drainen aber trotzdem mehrere
+       zugleich, und behavior ist ueberschreibbar (null: bis zu 100 % je
+       15 s, also alle ueber minReplicas auf einmal). Nur Recreate
        ohne Autoscaling laesst alte und neue Pods nie nebeneinander laufen.
        Fristen bis 120 s zaehlen nicht (das deckt die Reserve). Nicht
        gezaehlt: Knotenabbau und Eviction (der Ersatz startet sofort). */ -}}

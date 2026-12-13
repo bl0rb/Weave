@@ -319,7 +319,8 @@ FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
 kleineres Profil. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
 (Helm und Compose). Im Helm-Pfad gibt es zwei Worker-Pools
 (`ingestWorker` für OCR, `ingestWorkerIo` für alles andere; der OCR-Pool
-optional mit KEDA, `autoscaling.ingestWorker.engine: keda`); in Compose
+optional mit KEDA ab 2.14, `autoscaling.ingestWorker.engine: keda`,
+das wartende und laufende Aufträge summiert); in Compose
 konsumiert `weave-ingest-worker` beide Queues. Reserve plus maximale
 Repliken × Verbindungen je Pod müssen in `postgresql.maxConnections`
 passen, sonst bricht `helm template` ab.
@@ -334,10 +335,22 @@ Speicherlimit für jeden ausgerollten Pod zur Pflicht. Wer bisher nur
 Vorgaben über dem Limit, bricht das Rendern mit dem Pfad ab. Werte, Summe
 und das Verschmelzen eigener `resources` (Schlüssel entfernen nur mit
 `null`): `docs/betrieb.md` §13. Ebenso bricht das Rendern ab bei einer HPA
-ohne CPU-Request, bei `ingestBackend` ohne einen der beiden Worker-Pools und
-bei einem geteilten Volume (Modell-Caches, Bot-Roster) mit mehreren
-Repliken ohne `ReadWriteMany` (Ausweg `sameNodeReplicas`; ein vorhandenes
-PVC ändert seine `accessModes` nicht, siehe §13).
+ohne CPU-Request, bei einer OCR-HPA nach CPU ohne
+`ingestWorker.resources.limits.cpu`, bei `ingestBackend` ohne einen der
+beiden Worker-Pools und bei einem geteilten Volume (Modell-Caches,
+Bot-Roster) mit mehreren Repliken ohne `ReadWriteMany` (Ausweg
+`sameNodeReplicas`; ein vorhandenes PVC ändert seine `accessModes` nicht,
+siehe §13).
+
+Solange eine HPA einen Dienst skaliert, steht `replicas` nicht im
+Deployment, damit `helm upgrade` die Zahl der HPA nicht zurücksetzt (Helm
+3) bzw. nicht an einem Konflikt auf `.spec.replicas` scheitert (Helm 4).
+Seit P2-09 gilt das auch für api, chat, runtime, tools-backend und
+tools-mcp. Entfernt Helm das Feld aus einem laufenden Deployment — beim
+ersten Upgrade danach oder beim Einschalten des Autoscalings —, fällt es
+auf 1 Replik (Helm 3 immer, Helm 4 nur, solange die HPA das Feld noch nicht
+übernommen hat), bis die HPA nachzieht. In einer lastarmen Zeit ausrollen;
+Einzelheiten in `docs/betrieb.md` §13.
 
 **AV-02 Migrationswarnung (existierende Redis-Instanz):** Auf einem bereits
 laufenden Redis mit befülltem Volume (bisher nur RDB, `--save 60 1`, nie

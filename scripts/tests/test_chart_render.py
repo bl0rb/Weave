@@ -23,7 +23,7 @@ ALL_AUTOSCALING = [
         "ingestBackend", "ingestWorker", "ingestWorkerIo", "knowledge",
         "knowledgeWorker", "retrieval", "api", "toolsMcp",
     )
-]
+] + ["ingestWorker.resources.limits.cpu=1"]  # OCR-HPA nach CPU braucht ein CPU-Limit (P2-08)
 
 pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="helm nicht im PATH")
 
@@ -124,6 +124,164 @@ def test_keda_uses_the_external_database_ssl_mode() -> None:
         scaled = next(doc for doc in docs if doc["kind"] == "ScaledObject")
         (trigger,) = [t for t in scaled["spec"]["triggers"] if t["type"] == "postgresql"]
         assert trigger["metadata"]["sslmode"] == mode
+
+
+def _scaled_object(*sets: str) -> dict:
+    docs = _docs(
+        "autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda", *sets,
+        api_versions=(KEDA_API,),
+    )
+    return next(doc for doc in docs if doc["kind"] == "ScaledObject")
+
+
+def test_keda_sums_waiting_and_running_jobs() -> None:
+    """KEDA adds waiting and running jobs instead of taking the larger of
+    the two: 2 running plus 3 waiting need 5 replicas, not 3."""
+    scaled = _scaled_object()
+    names = {trigger["type"]: trigger.get("name") for trigger in scaled["spec"]["triggers"]}
+    assert names == {"redis": "waiting", "postgresql": "running"}
+    modifiers = scaled["spec"]["advanced"]["scalingModifiers"]
+    assert modifiers == {"formula": "waiting + running", "target": "1", "metricType": "AverageValue"}
+    # Every trigger counts: the formula names each trigger exactly once.
+    terms = [term.strip() for term in modifiers["formula"].split("+")]
+    assert sorted(terms) == sorted(names.values())
+    # The scale-down window stays next to the formula.
+    assert scaled["spec"]["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
+    # jobsPerReplica is the target of the summed metric, as a string.
+    assert _scaled_object("autoscaling.ingestWorker.keda.jobsPerReplica=2")[
+        "spec"]["advanced"]["scalingModifiers"]["target"] == "2"
+
+
+# --- HPA-Verhalten (P2-08) -------------------------------------------------
+
+HPA_KEYS = {
+    "ingestBackend": "ingest-backend", "ingestWorker": "ingest-worker", "ingestWorkerIo": "ingest-worker-io",
+    "ingestFrontend": "ingest-frontend", "knowledge": "knowledge", "knowledgeWorker": "knowledge-worker",
+    "retrieval": "retrieval", "runtime": "runtime", "api": "api", "toolsBackend": "tools-backend",
+    "toolsMcp": "tools-mcp", "chat": "chat",
+}
+WORKER_HPAS = {"ingest-worker", "ingest-worker-io", "knowledge-worker"}
+SCALE_UP = {"policies": [{"type": "Pods", "value": 4, "periodSeconds": 30}]}
+
+
+def _hpas(*sets: str) -> dict[str, dict]:
+    docs = _docs(*(f"autoscaling.{key}.enabled=true" for key in HPA_KEYS),
+                 "ingestWorker.resources.limits.cpu=1", *sets)
+    return {doc["metadata"]["name"].removeprefix("t-weave-"): doc for doc in docs
+            if doc["kind"] == "HorizontalPodAutoscaler"}
+
+
+def test_worker_hpas_scale_down_one_pod_at_a_time() -> None:
+    """Workers lose at most one pod per 120 s after 10 min of low load (a
+    pod in scale-in may be draining a long task); HTTP services one per 60 s
+    after 5 min. Every HPA scales up by at most 4 pods per 30 s."""
+    hpas = _hpas()
+    assert set(hpas) == set(HPA_KEYS.values())
+    for name, hpa in hpas.items():
+        behavior = hpa["spec"]["behavior"]
+        if name in WORKER_HPAS:
+            expected = {"stabilizationWindowSeconds": 600,
+                        "policies": [{"type": "Pods", "value": 1, "periodSeconds": 120}]}
+        else:
+            expected = {"stabilizationWindowSeconds": 300,
+                        "policies": [{"type": "Pods", "value": 1, "periodSeconds": 60}]}
+        assert behavior == {"scaleDown": expected, "scaleUp": SCALE_UP}, name
+
+
+def test_hpa_behavior_can_be_overridden_per_workload() -> None:
+    hpas = _hpas("autoscaling.api.behavior.scaleDown.stabilizationWindowSeconds=120",
+                 "autoscaling.chat.behavior=null")
+    # A single key is merged into the default; the rest stays.
+    assert hpas["api"]["spec"]["behavior"]["scaleDown"] == {
+        "stabilizationWindowSeconds": 120, "policies": [{"type": "Pods", "value": 1, "periodSeconds": 60}]}
+    assert hpas["api"]["spec"]["behavior"]["scaleUp"] == SCALE_UP
+    # null drops the block: Kubernetes defaults apply.
+    assert "behavior" not in hpas["chat"]["spec"]
+
+
+def test_autoscaled_deployments_leave_replicas_to_the_hpa() -> None:
+    """While an HPA (or KEDA) scales a Deployment, the manifest carries no
+    replicas: otherwise every helm upgrade or GitOps sync resets the count
+    the autoscaler has set."""
+    docs = _docs(*(f"autoscaling.{key}.enabled=true" for key in HPA_KEYS),
+                 "ingestWorker.resources.limits.cpu=1")
+    deployments = {doc["metadata"]["name"]: doc for doc in docs if doc["kind"] == "Deployment"}
+    targets = [doc["spec"]["scaleTargetRef"]["name"] for doc in docs if doc["kind"] == "HorizontalPodAutoscaler"]
+    assert len(targets) == len(HPA_KEYS)
+    for name in targets:
+        assert "replicas" not in deployments[name]["spec"], name
+    scaled = _scaled_object()
+    keda_target = _deployment(_docs("autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda",
+                                    api_versions=(KEDA_API,)), scaled["spec"]["scaleTargetRef"]["name"])
+    assert "replicas" not in keda_target["spec"]
+    # Without autoscaling the configured count is written as before.
+    fixed = _docs("api.replicas=2", "chat.replicas=2", "runtime.replicas=2", "toolsBackend.replicas=2",
+                  "toolsBackend.mcp.replicas=2")
+    for name in ("t-weave-api", "t-weave-chat", "t-weave-runtime", "t-weave-tools-backend", "t-weave-tools-mcp"):
+        assert _deployment(fixed, name)["spec"]["replicas"] == 2, name
+    # Each deployment follows its own switch (tools-mcp: autoscaling.toolsMcp, not toolsBackend).
+    own = {"api": "t-weave-api", "chat": "t-weave-chat", "runtime": "t-weave-runtime",
+           "toolsBackend": "t-weave-tools-backend", "toolsMcp": "t-weave-tools-mcp"}
+    for key, target in own.items():
+        docs = _docs(f"autoscaling.{key}.enabled=true")
+        for name in own.values():
+            assert ("replicas" in _deployment(docs, name)["spec"]) is (name != target), (key, name)
+
+
+def test_ocr_cpu_hpa_requires_cpu_limit() -> None:
+    """Without a CPU limit one OCR job uses several cores, far above its
+    request of 1 CPU, and the HPA scales up several replicas for one job."""
+    proc = _render("autoscaling.ingestWorker.enabled=true")
+    assert proc.returncode != 0
+    assert "ingestWorker.resources.limits.cpu" in proc.stderr
+    assert _render("autoscaling.ingestWorker.enabled=true", "ingestWorker.resources.limits.cpu=1").returncode == 0
+    # KEDA scales on jobs, not CPU: no limit needed.
+    proc = _render("autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda",
+                   api_versions=(KEDA_API,))
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_keda_keeps_legacy_scale_down_stabilization() -> None:
+    """The ScaledObject takes autoscaling.ingestWorker.behavior like the HPA;
+    the old keda.scaleDownStabilizationSeconds only wins when it is set."""
+    advanced = _scaled_object()["spec"]["advanced"]
+    assert advanced["horizontalPodAutoscalerConfig"]["behavior"] == {
+        "scaleDown": {"stabilizationWindowSeconds": 600,
+                      "policies": [{"type": "Pods", "value": 1, "periodSeconds": 120}]},
+        "scaleUp": SCALE_UP,
+    }
+    legacy = _scaled_object("autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds=900")
+    scale_down = legacy["spec"]["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]["scaleDown"]
+    assert scale_down == {"stabilizationWindowSeconds": 900,
+                          "policies": [{"type": "Pods", "value": 1, "periodSeconds": 120}]}
+    # 0 is a valid window; a quoted number stays a number (the CRD field is an integer).
+    zero = _scaled_object("autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds=0")
+    assert zero["spec"]["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]["scaleDown"][
+        "stabilizationWindowSeconds"] == 0
+    proc = subprocess.run(
+        ["helm", "template", "t", str(CHART), "--set", "secrets.existingSecret=s",
+         "--set", "autoscaling.ingestWorker.enabled=true", "--set", "autoscaling.ingestWorker.engine=keda",
+         "--set-string", "autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds=900",
+         "--api-versions", KEDA_API],
+        capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    quoted = next(doc for doc in yaml.safe_load_all(proc.stdout) if doc and doc["kind"] == "ScaledObject")
+    assert quoted["spec"]["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]["scaleDown"][
+        "stabilizationWindowSeconds"] == 900
+    proc = _render("autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda",
+                   "autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds=10m", api_versions=(KEDA_API,))
+    assert proc.returncode != 0
+    assert "scaleDownStabilizationSeconds" in proc.stderr
+
+
+def test_keda_jobs_per_replica_must_be_a_positive_integer() -> None:
+    base = ("autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda")
+    for bad in ("0", "-1", "1.5", "null"):
+        proc = _render(*base, f"autoscaling.ingestWorker.keda.jobsPerReplica={bad}",
+                       api_versions=(KEDA_API,))
+        assert proc.returncode != 0, bad
+        assert "jobsPerReplica" in proc.stderr, bad
 
 
 def test_tools_mcp_ingress_is_off_by_default_and_targets_the_mcp_service() -> None:

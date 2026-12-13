@@ -57,10 +57,13 @@ metadata:
     {{- . | nindent 4 }}
   {{- end }}
 spec:
-  # Bei eingeschalteter HPA ist das nur der Startwert; danach gehoert die
-  # Replikenzahl der HPA. Gleiche Bauart wie im Vorbild-Chart
-  # services/ingest/charts/weave-ingest.
-  replicas: {{ ternary $auto.minReplicas $c.replicas $auto.enabled }}
+  {{- if $auto.enabled }}
+  # Mit eingeschalteter HPA fehlt replicas bewusst: sonst setzt jedes
+  # helm upgrade bzw. jeder GitOps-Sync die Zahl der HPA zurueck
+  # (Begruendung in ingest-backend-deployment.yaml).
+  {{- else }}
+  replicas: {{ $c.replicas }}
+  {{- end }}
   {{- if and $c.botsPersistence.enabled (not (has "ReadWriteMany" $c.botsPersistence.accessModes)) }}
   strategy:
     # Recreate, gleiche Begruendung wie bei embeddings: alle Pods haengen
