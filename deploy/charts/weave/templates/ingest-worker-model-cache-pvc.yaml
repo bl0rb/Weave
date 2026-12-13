@@ -10,8 +10,10 @@ ausgehende Netzverkehr eingeschraenkt ist, schlaegt der Download fehl und
 die Verarbeitung faellt still auf den Pfad ohne OCR zurueck.
 
 Nur ein Volume fuer diesen einen Workload -- deshalb reicht hier
-ReadWriteOnce, solange es bei einer Replik bleibt. Mehr Repliken brauchen
-ReadWriteMany, sonst startet die zweite auf einem anderen Knoten nie.
+ReadWriteOnce, solange es bei einer Replik bleibt. Mehr Repliken (auch
+autoscaling.ingestWorker.maxReplicas > 1) brauchen ReadWriteMany, sonst
+startet die zweite auf einem anderen Knoten nie -- das Rendern bricht dann
+ab, ausser persistence.sameNodeReplicas=true.
 */}}
 {{- if and .Values.ingestWorker.enabled .Values.ingestWorker.modelCache.enabled .Values.ingestWorker.modelCache.persistence.enabled (not .Values.ingestWorker.modelCache.persistence.existingClaim) }}
 {{- $p := .Values.ingestWorker.modelCache.persistence }}

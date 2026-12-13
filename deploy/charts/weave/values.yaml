@@ -57,6 +57,15 @@ global:
   # podAnnotations/podLabels.
   podAnnotations: {}
   podLabels: {}
+  # true: das Rendern bricht ab, sobald ein ausgerollter Pod (auch mcp,
+  # gebuendelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar und
+  # db-bootstrap) kein resources.requests.cpu, requests.memory oder
+  # limits.memory hat. Unabhaengig davon bricht es immer ab, wenn ein
+  # Request ueber seinem Limit liegt (der API-Server lehnte den Pod ab). Fuer
+  # Produktion gedacht. Ab Werk fehlen ingestWorker.resources.limits.memory
+  # (offen bis zur Messung), ingestWorkerIo, retrieval und Postgres ebenso
+  # ein Speicherlimit -- wer einschaltet, setzt sie bewusst.
+  requireResources: false
 
 serviceAccount:
   create: true
@@ -208,7 +217,12 @@ ingestBackend:
   # fluechtigen Speicher je Pod haben.
   scratch:
     sizeLimit: 6Gi
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -277,7 +291,12 @@ ingestWorker:
   # 1 GiB.
   scratch:
     sizeLimit: 2Gi
-  resources: {}
+  # Kein Speicherlimit, bis P5-03 den Bedarf gemessen hat (Modelle plus
+  # Parallelitaet); kein CPU-Limit, ausser die HPA nach CPU ist an (P2-08).
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -316,13 +335,20 @@ ingestWorker:
     sizeLimit: ""
     persistence:
       enabled: false
-      # Bei mehr als einer Replik muss hier ReadWriteMany stehen, sonst
-      # starten Repliken auf anderen Knoten nie.
+      # Bei mehr als einer Replik (auch autoscaling.ingestWorker.maxReplicas
+      # > 1) muss hier ReadWriteMany stehen (ReadOnlyMany nur fuer einen
+      # vorbefuellten existingClaim), sonst starten
+      # Repliken auf anderen Knoten nie -- das Rendern bricht dann ab. Bei
+      # existingClaim beschreiben accessModes den Claim: das Chart kennt ihn
+      # nicht und prueft, was hier steht.
       accessModes:
         - ReadWriteOnce
       size: 10Gi
       storageClassName: ""
       existingClaim: ""
+      # true: alle Repliken laufen sicher auf einem Knoten (Einzelknoten,
+      # Affinity) -- dann genuegt ReadWriteOnce, und die Pruefung schweigt.
+      sameNodeReplicas: false
 
 ingestWorkerIo:
   enabled: true
@@ -342,7 +368,10 @@ ingestWorkerIo:
     maxOverflow: 0
   scratch:
     sizeLimit: 1Gi
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -371,7 +400,12 @@ ingestFrontend:
   service:
     type: ClusterIP
     port: 3000
-  resources: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -421,7 +455,12 @@ knowledge:
   dbPool:
     size: 3
     maxOverflow: 2
-  resources: {}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -480,7 +519,12 @@ knowledgeWorker:
   dbPool:
     size: 2
     maxOverflow: 0
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 768Mi
+    limits:
+      memory: 1536Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -527,7 +571,10 @@ retrieval:
   dbPool:
     size: 3
     maxOverflow: 3
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -569,7 +616,12 @@ runtime:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -606,7 +658,11 @@ runtime:
   # von der Platte gelesen. enabled: false laesst es beim Inhalt des Images
   # (die zwei mitgelieferten Beispiel-Bots); enabled: true macht ihn
   # beschreibbar und ueberlebt einen Neustart. Bei mehr als einer Replik
-  # muessen die accessModes ReadWriteMany enthalten.
+  # (auch autoscaling.runtime.maxReplicas > 1) muessen die accessModes
+  # ReadWriteMany enthalten (ReadOnlyMany nur mit existingClaim), sonst
+  # bricht das Rendern ab;
+  # bei existingClaim beschreiben sie den Claim. Ohne ReadWriteMany laeuft
+  # runtime mit strategy Recreate: jedes Upgrade ist ein kurzer Chat-Ausfall.
   botsPersistence:
     enabled: false
     accessModes:
@@ -614,6 +670,9 @@ runtime:
     size: 1Gi
     storageClassName: ""
     existingClaim: ""
+    # true: alle Repliken laufen sicher auf einem Knoten -- dann genuegt
+    # ReadWriteOnce.
+    sameNodeReplicas: false
 
 api:
   enabled: true
@@ -631,7 +690,12 @@ api:
   dbPool:
     size: 3
     maxOverflow: 2
-  resources: {}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -673,7 +737,12 @@ toolsBackend:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -724,7 +793,12 @@ toolsBackend:
     service:
       type: ClusterIP
       port: 8000
-    resources: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
     podAnnotations: {}
 
 chat:
@@ -740,7 +814,12 @@ chat:
   service:
     type: ClusterIP
     port: 3000
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -793,7 +872,15 @@ embeddings:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  # Threads auf den CPU-Request setzen: config.embeddings.EMBEDDINGS_THREADS: 1.
+  # Die Vorgabe aus weave.yaml ist 0 = os.cpu_count(), und das zaehlt im Pod
+  # die CPUs des Knotens, nicht die angeforderten.
+  resources:
+    requests:
+      cpu: "1"
+      memory: 1Gi
+    limits:
+      memory: 2560Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -835,6 +922,11 @@ embeddings:
       failureThreshold: 30
   # ~448 MiB ONNX-Gewichte, zur Laufzeit von HuggingFace nachgeladen nach
   # /models. Ohne Persistenz laedt jeder Pod-Neustart sie erneut.
+  # Mit replicas > 1 muessen accessModes ReadWriteMany nennen (ReadOnlyMany
+  # nur fuer einen vorbefuellten existingClaim; bei existingClaim: den
+  # Modus des Claims), sonst bricht das
+  # Rendern ab; sameNodeReplicas: true, wenn alle Repliken auf einem Knoten
+  # laufen.
   persistence:
     enabled: true
     accessModes:
@@ -842,6 +934,7 @@ embeddings:
     size: 5Gi
     storageClassName: ""
     existingClaim: ""
+    sameNodeReplicas: false
 
 reranker:
   # Per Vorgabe AUS, gleiche Begruendung wie embeddings: gebraucht erst mit
@@ -862,7 +955,15 @@ reranker:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  # Threads auf den CPU-Request setzen: config.reranker.RERANKER_THREADS: 2.
+  # Die Vorgabe aus weave.yaml ist 4; mehr Threads als angeforderte CPUs
+  # konkurrieren nur (0 hiesse hier ein Thread, nicht automatisch).
+  resources:
+    requests:
+      cpu: "2"
+      memory: 1536Mi
+    limits:
+      memory: 2560Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -899,6 +1000,8 @@ reranker:
       periodSeconds: 10
       timeoutSeconds: 5
       failureThreshold: 60
+  # Wie embeddings.persistence: mit replicas > 1 ReadWriteMany (ReadOnlyMany
+  # nur mit existingClaim) oder sameNodeReplicas: true.
   persistence:
     enabled: true
     accessModes:
@@ -906,6 +1009,7 @@ reranker:
     size: 15Gi
     storageClassName: ""
     existingClaim: ""
+    sameNodeReplicas: false
 
 # Kein gemeinsames Dateivolume: Originale, Ergebnisse und Bilder liegen
 # ausschliesslich in PostgreSQL (docs/plan-skalierung-datenbank.md). Jeder
@@ -1069,7 +1173,13 @@ postgresql:
     # Job in diesem Modus nichts anlegen.
     superuserSecret:
       name: ""
-    resources: {}
+    # Konservativ; fuer den Betrieb >= 4 vCPU/8 GiB einplanen. CNPG empfiehlt
+    # limits gleich requests (QoS Guaranteed) -- das bleibt eine Entscheidung
+    # am Cluster.
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
     monitoring:
       # Braucht den Prometheus-Operator im Cluster; deshalb per Vorgabe aus.
       enablePodMonitor: false
@@ -1177,7 +1287,11 @@ postgresql:
       repository: pgvector/pgvector
       tag: pg16
       pullPolicy: ""
-    resources: {}
+    # Konservativ; ein produktiver Postgres braucht eher >= 4 vCPU/8 GiB.
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
     podAnnotations: {}
     podLabels: {}
     nodeSelector: {}
@@ -1224,7 +1338,12 @@ dbBootstrap:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-  resources: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 999
@@ -1289,7 +1408,12 @@ redis:
       repository: redis
       tag: "7"
       pullPolicy: ""
-    resources: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
     podAnnotations: {}
     podLabels: {}
     nodeSelector: {}
@@ -1323,10 +1447,16 @@ redis:
 # warten dabei auf die Advisory-Sperre in alembic/env.py.
 #
 # targetCPUUtilizationPercentage bezieht sich auf resources.requests.cpu des
-# jeweiligen Workloads. Der ist per Vorgabe nicht gesetzt (resources: {}) --
-# ohne ihn hat die HPA keinen Bezugswert, meldet "missing request for cpu"
-# und skaliert nie. Wer hier einschaltet, setzt also auch
-# <workload>.resources.requests.cpu.
+# jeweiligen Workloads. Ab Werk ist der Wert bei jedem Workload gesetzt;
+# wer ihn mit null entfernt, nimmt der HPA den Bezugswert ("missing request
+# for cpu", Metrik <unknown>, keine Skalierung). Eigene resources-Werte
+# verschmilzt Helm mit den Vorgaben -- einen Schluessel entfernt nur null.
+#
+# Achtung ingestWorker mit engine hpa: ohne ingestWorker.resources.limits.cpu
+# nutzt ein OCR-Auftrag mehrere Kerne, liegt also weit ueber seinem Request
+# von 1 CPU, und die HPA skaliert fuer einen einzigen Auftrag mehrere
+# Repliken hoch. Bis das Chart das prueft (P2-08): limits.cpu setzen oder
+# engine keda nehmen.
 #
 # maxReplicas zaehlt fuer die Verbindungsbudget-Pruefung (siehe
 # postgresql.maxConnections): die Vorgaben unten passen zusammen in 200

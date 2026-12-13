@@ -189,7 +189,7 @@ Versteckter Verbraucher: Die Log-Spiegelung der Ingest-Worker hat eine eigene En
   - Richtwert: mindestens 4 vCPU und 8 GiB RAM **(A)**.
   - `work_mem` bleibt beim Standard (4 MB), weil der Wert je Sortierung × aktive Verbindungen gilt.
 - **Umsetzung je Betriebsart** (eine Änderung erfordert einen Neustart des DB-Servers):
-  - `bundled`: Das Chart setzt `-c max_connections=200`; heute gibt es keinen Parameter, es gilt also der Postgres-Standard 100. Außerdem `resources` setzen, die heute leer sind (`values.yaml:944`).
+  - `bundled`: Das Chart setzt `-c max_connections=200`; heute gibt es keinen Parameter, es gilt also der Postgres-Standard 100. Außerdem `resources` setzen, die heute leer sind (`values.yaml:944`). (Erledigt mit P2-02: Requests ab Werk, siehe `docs/betrieb.md` §13.)
   - `cnpg`: `spec.postgresql.parameters.max_connections`. Das Template rendert diesen Block heute nur zusammen mit `pg_hba` (`templates/postgres-cnpg-cluster.yaml:64-67`).
   - `external`/RDS: in der Parametergruppe des Kunden. Der RDS-Standard hängt vom Instanzspeicher ab (bei 4 GiB etwa 400); dort reicht der vorhandene Wert eventuell schon. Prüfen mit `SHOW max_connections;`.
 - Für noch mehr Replikas einen Pooler (6.2) einsetzen, statt weiter zu erhöhen.
@@ -294,7 +294,7 @@ Umgesetzt im Chart (`deploy/charts/weave`), in `deploy/docker-compose.weave.yml`
 - Verbindungen: `<workload>.dbPool` je Dienst, Log-Spiegelung 1 + 0 (`WORKER_LOG_DB_POOL_SIZE`/`WORKER_LOG_DB_MAX_OVERFLOW`), der Celery-Hauptprozess gibt seine Verbindung nach der Startwiederherstellung zurück. `weave.requireDbBudget` bricht das Rendern bei Überschreitung mit einer Aufstellung ab. Die Pool-Werte der Tabelle in E6 gelten nur im Helm-Chart; ohne Chart (etwa in Compose, das `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` nicht setzt) gelten die Code-Vorgaben 10 + 10 je Prozess.
 - `postgresql.maxConnections` (200) und `postgresql.reservedConnections` (15).
 - HPA für `tools-mcp` (nutzbar, seit der MCP-Server mit 4.1 zustandslos läuft).
-- Stand 2026-12-12: Alle Autoscaler sind ab Werk aus (`autoscaling.*.enabled: false`), und alle `resources` sind leer (`{}`). Eine eingeschaltete CPU-HPA ohne `resources.requests.cpu` meldet „missing request for cpu“ und skaliert nie. `ingestWorkerIo` hat eine Stop-Frist von 60 s statt 120 s. Nach der Frist stellen Reaper bzw. Lease OCR-Jobs, Importe, Freigaben und Nutzer-Webhooks wieder her (Webhooks per Lease und Abgleich im Publikations-Tick).
+- Stand 2026-12-12: Alle Autoscaler sind ab Werk aus (`autoscaling.*.enabled: false`), und alle `resources` sind leer (`{}`; seit P2-02 haben alle Pods Requests ab Werk, siehe `docs/betrieb.md` §13). Eine eingeschaltete CPU-HPA ohne `resources.requests.cpu` meldet „missing request for cpu“ und skaliert nie. `ingestWorkerIo` hat eine Stop-Frist von 60 s statt 120 s. Nach der Frist stellen Reaper bzw. Lease OCR-Jobs, Importe, Freigaben und Nutzer-Webhooks wieder her (Webhooks per Lease und Abgleich im Publikations-Tick).
 - Admin-Backup-Archive liegen im Helm-Pfad auf dem flüchtigen `/scratch` des Backends (bis 4.5), in Compose auf dem Volume `backups`.
 - Die eigenständigen Compose-Dateien unter `services/ingest/` (Entwicklung) behalten ihr `storage`-Volume; es schadet nicht, wird aber nur noch für Backups genutzt.
 - `scripts/check_chart_env.py` kennt die neuen Chart-Variablen; Render-Tests in `scripts/tests/test_chart_render.py`.

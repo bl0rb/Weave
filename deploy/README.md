@@ -319,6 +319,21 @@ konsumiert `weave-ingest-worker` beide Queues. Reserve plus maximale
 Repliken × Verbindungen je Pod müssen in `postgresql.maxConnections`
 passen, sonst bricht `helm template` ab.
 
+Im Helm-Pfad hat jeder Pod ab Werk CPU- und Speicher-Requests (zusammen
+3,45 CPU und 7,25 GiB bei je einer Replik, mit Embeddings und Reranker 6,45
+CPU und 9,75 GiB); ein CPU-Limit setzt das Chart nie, das OCR-Speicherlimit
+bleibt bis zu einer Messung offen. Ein knapper Cluster lässt Pods sonst auf
+`Pending` stehen. `global.requireResources=true` macht Requests und
+Speicherlimit für jeden ausgerollten Pod zur Pflicht. Wer bisher nur
+`limits` gesetzt hat, setzt beim Upgrade auch `requests`: Liegen die
+Vorgaben über dem Limit, bricht das Rendern mit dem Pfad ab. Werte, Summe
+und das Verschmelzen eigener `resources` (Schlüssel entfernen nur mit
+`null`): `docs/betrieb.md` §13. Ebenso bricht das Rendern ab bei einer HPA
+ohne CPU-Request, bei `ingestBackend` ohne einen der beiden Worker-Pools und
+bei einem geteilten Volume (Modell-Caches, Bot-Roster) mit mehreren
+Repliken ohne `ReadWriteMany` (Ausweg `sameNodeReplicas`; ein vorhandenes
+PVC ändert seine `accessModes` nicht, siehe §13).
+
 **AV-02 Migrationswarnung (existierende Redis-Instanz):** Auf einem bereits
 laufenden Redis mit befülltem Volume (bisher nur RDB, `--save 60 1`, nie
 `appendonly yes`) verliert ein einfacher Neustart auf das neue Compose-

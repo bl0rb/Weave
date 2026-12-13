@@ -73,6 +73,13 @@ auf oberster Ebene; daher der Eintrag "values" in der Liste unten.
 {{- if gt (int $auto.minReplicas) (int $auto.maxReplicas) }}
 {{- fail (printf "autoscaling.%s: minReplicas ist groesser als maxReplicas." $w.key) }}
 {{- end }}
+{{/* Die HPA misst in Prozent von requests.cpu. Ohne Request meldet sie
+     "missing request for cpu", zeigt <unknown> und skaliert nie -- auch
+     das nur in ihrem status. KEDA (engine=keda) braucht ihn nicht. */}}
+{{- if not (dig "requests" "cpu" "" ($c.resources | default dict)) }}
+{{- $path := ternary "toolsBackend.mcp" $w.key (eq $w.key "toolsMcp") }}
+{{- fail (printf "autoscaling.%s.enabled=true braucht %s.resources.requests.cpu. Ohne Request meldet die HPA 'missing request for cpu' und skaliert nie." $w.key $path) }}
+{{- end }}
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" $w.component) }}
 ---
 apiVersion: autoscaling/v2
@@ -101,8 +108,9 @@ spec:
           type: Utilization
           # Prozent der REQUESTS, nicht der Limits. Ein Workload ohne
           # resources.requests.cpu hat keinen Bezugswert: die HPA meldet
-          # dann "missing request for cpu" und skaliert nie. Wer hier
-          # einschaltet, setzt also auch <workload>.resources.
+          # dann "missing request for cpu" und skaliert nie. Ab Werk ist
+          # der Wert ueberall gesetzt (values.yaml); fehlt er, bricht das
+          # Rendern oben ab.
           averageUtilization: {{ $auto.targetCPUUtilizationPercentage }}
 {{- end }}
 {{- end }}

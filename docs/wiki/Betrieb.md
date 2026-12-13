@@ -113,9 +113,9 @@ einem gemeinsamen Dateivolume; Backend- und Worker-Pods teilen sich keine
 Dateien mehr, jeder hat nur ein flüchtiges Arbeitsverzeichnis. Damit lässt sich
 jeder Dienst im Helm-Chart auf mehrere Repliken stellen, per HPA nach CPU oder
 — für den OCR-Pool, als Schalter — per KEDA nach wartenden und laufenden
-OCR-Aufträgen. Ab Werk ist jedes Autoscaling aus, und eine CPU-HPA skaliert
-erst, wenn der Dienst `resources.requests.cpu` gesetzt hat (Vorgabe
-`resources: {}`).
+OCR-Aufträgen. Ab Werk ist jedes Autoscaling aus. Jeder Pod hat ab Werk
+CPU- und Speicher-Requests, an denen eine CPU-HPA misst; Startwerte und ihre
+Summe stehen in `docs/betrieb.md` §13.
 
 Drei Dinge, die man dazu wissen sollte:
 

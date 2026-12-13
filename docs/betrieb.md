@@ -2821,11 +2821,64 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 |---|---|
 | `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. |
 | `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 60. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min); ein Import-Chunk (bis `IMPORT_CHUNK_PAGES`, Standard 25 Seiten) belegt seinen Platz, bis er fertig ist. |
-| `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Braucht `resources.requests.cpu` — `resources` ist ab Werk bei allen Workloads leer (`{}`), ohne gesetzte Requests skaliert die HPA nicht. |
+| `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
+| `global.requireResources` | `true`: das Rendern bricht ab, sobald ein ausgerollter Pod (auch MCP, gebündelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar `postgresql.cnpg.barmanCloudPlugin.sidecarResources`, `db-bootstrap`) kein `requests.cpu`, `requests.memory` oder `limits.memory` hat, und nennt den Pfad in `values.yaml`. Ab Werk `false`; mit den Vorgaben schlägt die Prüfung bei `ingestWorker.resources.limits.memory` an, weil das OCR-Speicherlimit erst nach einer Messung festgelegt wird. |
+| `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Die HPA misst gegen `resources.requests.cpu`; ab Werk ist der Wert überall gesetzt. Fehlt er bei eingeschalteter HPA, bricht das Rendern ab und nennt das Feld (bei `toolsMcp`: `toolsBackend.mcp.resources.requests.cpu`); KEDA braucht ihn nicht. OCR-Pool mit `engine: hpa`: ohne `ingestWorker.resources.limits.cpu` nutzt ein Auftrag mehrere Kerne, und die HPA skaliert schon für einen einzigen Auftrag mehrere Repliken hoch — `limits.cpu` setzen oder KEDA nehmen. |
 | `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach wartenden (Redis) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, maßgeblich ist der größere Wert. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator voraus; ohne ihn bricht das Rendern ab. |
 | `autoscaling.toolsMcp` | HPA für den MCP-Server; er läuft zustandslos, jede Replik beantwortet jeden Aufruf. |
 | `<workload>.dbPool` | Verbindungen je Prozess. |
+| `ingestWorker`, `ingestWorkerIo` | Beide Pools sind Pflicht, solange `ingestBackend` läuft; das Rendern bricht sonst ab (die Queue des fehlenden Pools hätte keinen Konsumenten). |
+| Geteilte Volumes | `embeddings.persistence`, `reranker.persistence`, `runtime.botsPersistence` und `ingestWorker.modelCache.persistence` hängen alle Repliken an dasselbe PVC. Ist mehr als eine Replik möglich (`replicas` > 1, mit Autoscaling `maxReplicas` > 1), müssen ihre `accessModes` `ReadWriteMany` nennen, sonst bricht das Rendern ab. `ReadOnlyMany` zählt nur mit `existingClaim` (ein vorbefüllter Claim: die Dienste schreiben sonst in ihr Volume). Bei `existingClaim` beschreiben die `accessModes` den fremden Claim; das Chart prüft, was dort steht. Ausweg für einen Knoten (Einzelknoten, Affinity): `<pfad>.sameNodeReplicas: true`. Ein vom Chart angelegtes PVC lässt seine `accessModes` nicht ändern (Kubernetes lehnt das ab): für `ReadWriteMany` ein neues PVC anlegen und als `existingClaim` eintragen (Bots vorher umkopieren) oder das alte löschen, damit das Chart es neu anlegt (Modelle werden neu geladen). Ohne `ReadWriteMany` laufen diese Deployments mit `strategy: Recreate`; bei `runtime` heißt das einen kurzen Chat-Ausfall je Upgrade. |
 | `postgresql.maxConnections` | Standard 200; im Modus `bundled`/`cnpg` am Server gesetzt, bei `external` nur geprüft. |
+
+**Ressourcen ab Werk.** Die Werte sind Startwerte, keine Messung; sie
+werden nach einer Woche Betrieb anhand von p95-CPU und Speicher-Maximum je
+Container nachgezogen.
+
+| Workload | Requests CPU / Speicher | Speicherlimit |
+|---|---|---|
+| `ingestBackend` | 250m / 512Mi | 2Gi |
+| `ingestWorker` (OCR) | 1 / 2Gi | offen bis zur Messung |
+| `ingestWorkerIo` | 100m / 512Mi | — |
+| `ingestFrontend` | 50m / 128Mi | 256Mi |
+| `knowledge` | 200m / 384Mi | 1Gi |
+| `knowledgeWorker` | 250m / 768Mi | 1536Mi |
+| `retrieval` | 250m / 256Mi | — |
+| `runtime` | 250m / 384Mi | 1Gi |
+| `api` | 200m / 384Mi | 1Gi |
+| `toolsBackend`, `toolsBackend.mcp`, `chat` | je 100m / 256Mi | 512Mi |
+| `embeddings` | 1 / 1Gi | 2560Mi |
+| `reranker` | 2 / 1536Mi | 2560Mi |
+| `redis.bundled` | 100m / 256Mi | 1Gi |
+| `postgresql.bundled`, `postgresql.cnpg` | 500m / 1Gi (konservativ; produktiv ≥ 4 vCPU / 8 GiB einplanen) | — |
+| `dbBootstrap` (Job) | 50m / 64Mi | 256Mi |
+
+Summe der Requests mit den Vorgaben (je eine Replik, gebündelter Postgres
+und Redis, ohne den kurzlebigen `db-bootstrap`): **3,45 CPU und 7,25 GiB**;
+mit `embeddings` und `reranker` 6,45 CPU und 9,75 GiB. Jede weitere Replik
+kommt mit ihren Requests hinzu. Ein Knoten, der das nicht frei hat, lässt
+Pods auf `Pending` stehen. Ein Speicherlimit beendet den Container beim
+Überschreiten (`OOMKilled`); `ingestBackend` braucht beim Restore aus einer
+Sicherung mehr als im Normalbetrieb.
+
+Die Threads der Modelldienste gehören im Cluster auf den CPU-Request; die
+Vorgaben aus `weave.yaml` tun das nicht. `config.embeddings.EMBEDDINGS_THREADS: 1`
+(Vorgabe 0 = `os.cpu_count()`, im Pod die CPUs des Knotens) und
+`config.reranker.RERANKER_THREADS: 2` (Vorgabe 4; 0 hieße dort ein Thread)
+setzen.
+
+Eigene Werte überschreiben die Vorgaben nicht ganz: Helm **verschmilzt**
+Maps. Wer z. B. nur `api.resources.requests.cpu: 500m` setzt, behält
+`requests.memory` und `limits.memory` der Vorgabe. Einen Schlüssel entfernt
+nur `null`, etwa `api.resources.limits.memory: null` oder
+`ingestBackend.resources: null` für den ganzen Block.
+
+**Beim Upgrade:** Wer bisher nur `limits` gesetzt hat (Kubernetes übernahm
+sie dann als Requests), bekommt jetzt die Vorgabe-Requests dazu. Liegen sie
+über dem eigenen Limit, lehnt der API-Server den Pod ab. Das Chart prüft das
+schon beim Rendern und nennt den Pfad, etwa
+`reranker.resources.requests.cpu ist groesser als reranker.resources.limits.cpu`.
+Abhilfe: eigene `requests` setzen oder `<pfad>.requests.<cpu|memory>: null`.
 
 Beim Rendern rechnet das Chart das **Verbindungsbudget** nach: Summe über
 alle Datenbank-Workloads aus maximaler Replikenzahl × Verbindungen je Pod

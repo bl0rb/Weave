@@ -157,7 +157,7 @@ Siehe `.env.example` fuer alle Variablen mit Begruendung. Kurzfassung:
 | `RERANKER_ONNX_FILE` | `onnx/model_int8.onnx` | ONNX-Datei im Repo, siehe Modellwahl |
 | `RERANKER_API_TOKEN` | *(leer)* | **Pflicht** -- fail-closed, siehe oben |
 | `RERANKER_BATCH_SIZE` | `16` | Paare pro onnxruntime-Durchlauf |
-| `RERANKER_THREADS` | `4` | onnxruntime `intra_op_num_threads` |
+| `RERANKER_THREADS` | `4` | onnxruntime `intra_op_num_threads`. Im Cluster auf den CPU-Request setzen (`config.reranker.RERANKER_THREADS: 2` zur Helm-Vorgabe `reranker.resources.requests.cpu: 2`); `0` heißt ein Thread; mehr Threads als angeforderte CPUs konkurrieren nur |
 | `RERANKER_CACHE_DIR` | `./.cache` | HF-Hub-Cache-Verzeichnis fuer die Modellgewichte |
 | `RERANKER_MAX_DOCUMENTS` | `50` | Harte Obergrenze, siehe Betriebsempfehlung oben |
 

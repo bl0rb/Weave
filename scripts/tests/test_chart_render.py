@@ -524,3 +524,321 @@ def test_shared_value_names_every_diverging_service() -> None:
 def test_shared_value_check_ignores_what_does_not_reach_a_container(sets: tuple[str, ...]) -> None:
     proc = _render(*sets)
     assert proc.returncode == 0, proc.stderr
+
+
+# --- Ressourcen: Requests ab Werk, optionale Pflichtpruefung ------------------
+
+# Jeder resources-Block, den das Chart in einen Pod schreibt (P2-02).
+RESOURCE_PATHS = (
+    "ingestBackend", "ingestWorker", "ingestWorkerIo", "ingestFrontend",
+    "knowledge", "knowledgeWorker", "retrieval", "runtime", "api",
+    "toolsBackend", "toolsBackend.mcp", "chat", "embeddings", "reranker",
+    "redis.bundled", "postgresql.bundled", "dbBootstrap",
+)
+# Die beiden per Vorgabe abgeschalteten Modelldienste, damit jeder Block rendert.
+MODEL_SERVICES_ON = ("embeddings.enabled=true", "reranker.enabled=true")
+FULLY_SIZED = tuple(
+    f"{path}.resources.{field}={value}"
+    for path in RESOURCE_PATHS
+    for field, value in (
+        ("requests.cpu", "100m"), ("requests.memory", "128Mi"), ("limits.memory", "256Mi"),
+    )
+)
+
+
+def _pod_specs(docs: list[dict]) -> dict[str, dict]:
+    return {
+        doc["metadata"]["name"]: doc["spec"]["template"]["spec"]
+        for doc in docs if doc["kind"] in ("Deployment", "Job")
+    }
+
+
+def test_every_workload_has_requests_by_default() -> None:
+    specs = _pod_specs(_docs(*MODEL_SERVICES_ON))
+    # Jede Komponente, auch mcp, redis, postgres und der Bootstrap-Job.
+    assert {"t-weave-tools-mcp", "t-weave-redis", "t-weave-postgres", "t-weave-db-bootstrap",
+            "t-weave-embeddings", "t-weave-reranker"} <= set(specs)
+    for name, spec in specs.items():
+        for container in spec["containers"]:
+            resources = container.get("resources") or {}
+            requests = resources.get("requests") or {}
+            # Ohne Requests ist der Pod BestEffort: zuerst verdraengt, und
+            # eine HPA auf ihn meldet "missing request for cpu".
+            assert requests.get("cpu") and requests.get("memory"), (name, container["name"], resources)
+            # Ein CPU-Limit drosselt; ab Werk gibt es keins (P2-08 regelt den OCR-Pool).
+            assert "cpu" not in (resources.get("limits") or {}), (name, container["name"])
+    # Das OCR-Speicherlimit bleibt bis zur Messung offen (P5-03).
+    ocr = specs["t-weave-ingest-worker"]["containers"][0]["resources"]
+    assert (str(ocr["requests"]["cpu"]), ocr["requests"]["memory"]) == ("1", "2Gi")
+    assert "limits" not in ocr
+    io = specs["t-weave-ingest-worker-io"]["containers"][0]["resources"]
+    assert io["requests"] == {"cpu": "100m", "memory": "512Mi"}
+
+
+def test_cnpg_cluster_has_requests_by_default() -> None:
+    cluster = next(
+        doc for doc in _docs("postgresql.mode=cnpg", "dbBootstrap.enabled=false") if doc["kind"] == "Cluster"
+    )
+    requests = cluster["spec"]["resources"]["requests"]
+    assert requests["cpu"] and requests["memory"]
+    assert "cpu" not in (cluster["spec"]["resources"].get("limits") or {})
+
+
+def test_latency_critical_pods_request_cpu_and_memory() -> None:
+    specs = _pod_specs(_docs(*MODEL_SERVICES_ON))
+    expected = {
+        # Startwerte (C11.10, C7.9); P5-03 kalibriert sie nach Messung.
+        "t-weave-api": ("200m", "384Mi", "1Gi"),
+        "t-weave-runtime": ("250m", "384Mi", "1Gi"),
+        "t-weave-retrieval": ("250m", "256Mi", None),
+        "t-weave-knowledge": ("200m", "384Mi", "1Gi"),
+        "t-weave-chat": ("100m", "256Mi", "512Mi"),
+        "t-weave-tools-backend": ("100m", "256Mi", "512Mi"),
+        "t-weave-tools-mcp": ("100m", "256Mi", "512Mi"),
+        "t-weave-embeddings": ("1", "1Gi", "2560Mi"),
+        "t-weave-reranker": ("2", "1536Mi", "2560Mi"),
+    }
+    for name, (cpu, memory, limit) in expected.items():
+        resources = specs[name]["containers"][0]["resources"]
+        assert str(resources["requests"]["cpu"]) == cpu, name
+        assert resources["requests"]["memory"] == memory, name
+        assert (resources.get("limits") or {}).get("memory") == limit, name
+
+
+def test_require_resources_is_off_by_default_and_passes_when_everything_is_sized() -> None:
+    assert _render().returncode == 0
+    proc = _render("global.requireResources=true", *MODEL_SERVICES_ON, *FULLY_SIZED)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_require_resources_flags_the_open_ocr_memory_limit_of_the_defaults() -> None:
+    # Ab Werk fehlt das OCR-Speicherlimit absichtlich (P5-03): wer die
+    # Pruefung einschaltet, muss es selbst setzen.
+    proc = _render("global.requireResources=true")
+    assert proc.returncode != 0
+    assert "ingestWorker.resources.limits.memory" in proc.stderr
+
+
+@pytest.mark.parametrize("path", RESOURCE_PATHS)
+@pytest.mark.parametrize("field", ["requests.cpu", "requests.memory", "limits.memory"])
+def test_require_resources_names_the_workload(path: str, field: str) -> None:
+    proc = _render(
+        "global.requireResources=true", *MODEL_SERVICES_ON, *FULLY_SIZED,
+        f"{path}.resources.{field}=null",
+    )
+    assert proc.returncode != 0
+    assert f"{path}.resources.{field}" in proc.stderr
+
+
+def test_require_resources_checks_the_cnpg_cluster() -> None:
+    sized = [s for s in FULLY_SIZED if not s.startswith("postgresql.bundled.")]
+    base = ("global.requireResources=true", "postgresql.mode=cnpg", "dbBootstrap.enabled=false")
+    proc = _render(*base, *sized)
+    assert proc.returncode != 0
+    assert "postgresql.cnpg.resources.limits.memory" in proc.stderr
+    cnpg = (
+        "postgresql.cnpg.resources.requests.cpu=1", "postgresql.cnpg.resources.requests.memory=1Gi",
+        "postgresql.cnpg.resources.limits.memory=2Gi",
+    )
+    assert _render(*base, *sized, *cnpg).returncode == 0
+
+
+@pytest.mark.parametrize("sets", [
+    # Abgeschaltete Workloads, externer Redis, externer Postgres und der
+    # Bootstrap-Job ohne dbBootstrap.enabled zaehlen nicht.
+    ("embeddings.enabled=false", "embeddings.resources=null"),
+    ("toolsBackend.mcp.enabled=false", "toolsBackend.mcp.resources=null"),
+    ("redis.mode=external", "redis.external.host=redis.example", "redis.bundled.resources=null"),
+    ("dbBootstrap.enabled=false", "dbBootstrap.resources=null"),
+    ("postgresql.mode=external", "postgresql.external.host=db.example.org", "postgresql.bundled.resources=null"),
+])
+def test_require_resources_ignores_what_is_not_rolled_out(sets: tuple[str, ...]) -> None:
+    proc = _render("global.requireResources=true", "reranker.enabled=true", "embeddings.enabled=true",
+                   *FULLY_SIZED, *sets)
+    assert proc.returncode == 0, proc.stderr
+
+
+_CNPG_BARMAN = (
+    "postgresql.mode=cnpg", "postgresql.cnpg.superuserSecret.name=su",
+    "postgresql.cnpg.barmanCloudPlugin.enabled=true", "postgresql.cnpg.barmanCloudPlugin.destinationPath=s3://b/",
+    "postgresql.cnpg.resources.limits.memory=2Gi",
+)
+_CNPG_APIS = ("postgresql.cnpg.io/v1/Cluster", "barmancloud.cnpg.io/v1/ObjectStore")
+
+
+def test_require_resources_checks_the_barman_cloud_sidecar() -> None:
+    # Der Sidecar laeuft im Postgres-Pod; ohne Speicherlimit wird er beim
+    # Basis-Backup oft von einer LimitRange-Vorgabe OOM-gekillt.
+    sized = [s for s in FULLY_SIZED if not s.startswith("postgresql.bundled.")]
+    base = ("global.requireResources=true", *_CNPG_BARMAN, *sized)
+    proc = _render(*base, api_versions=_CNPG_APIS)
+    assert proc.returncode != 0
+    assert "postgresql.cnpg.barmanCloudPlugin.sidecarResources.requests.cpu" in proc.stderr
+    sidecar = tuple(
+        f"postgresql.cnpg.barmanCloudPlugin.sidecarResources.{field}"
+        for field in ("requests.cpu=100m", "requests.memory=256Mi", "limits.memory=1Gi")
+    )
+    proc = _render(*base, *sidecar, api_versions=_CNPG_APIS)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(("sets", "field"), [
+    # Frueher galt "nur limits": Kubernetes uebernahm sie als Requests. Jetzt
+    # kommen die Vorgaben dazu und liegen ueber dem Limit.
+    (("reranker.enabled=true", "reranker.resources.limits.cpu=1"), "reranker.resources.requests.cpu"),
+    (("ingestWorker.resources.limits.memory=1536Mi",), "ingestWorker.resources.requests.memory"),
+    (("api.resources.limits.cpu=100m",), "api.resources.requests.cpu"),
+    (("toolsBackend.mcp.resources.limits.memory=128Mi",), "toolsBackend.mcp.resources.requests.memory"),
+    # Dezimale Einheit: 2G sind weniger als 2Gi.
+    (("ingestWorker.resources.limits.memory=2G",), "ingestWorker.resources.requests.memory"),
+    (("api.resources.limits.cpu=0.1",), "api.resources.requests.cpu"),
+    # Ganze Bytes als Zahl (--set liefert int64): 1 GiB unter dem Request von 2Gi.
+    (("ingestWorker.resources.limits.memory=1073741824",), "ingestWorker.resources.requests.memory"),
+])
+def test_requests_above_limits_fail_naming_the_field(sets: tuple[str, ...], field: str) -> None:
+    proc = _render(*sets)
+    assert proc.returncode != 0
+    assert field in proc.stderr
+
+
+@pytest.mark.parametrize("sets", [
+    ("ingestWorker.resources.limits.memory=2048Mi", "ingestWorker.resources.limits.cpu=1"),
+    ("ingestWorker.resources.limits.memory=2147483648",),
+    ("ingestWorker.resources.limits.memory=2.5Gi", "api.resources.limits.cpu=1"),
+    # Eigene Requests unter dem Limit ersetzen die Vorgabe.
+    ("reranker.enabled=true", "reranker.resources.limits.cpu=1", "reranker.resources.requests.cpu=500m"),
+    # Ein abgeschalteter Workload wird nicht ausgerollt und nicht geprueft.
+    ("embeddings.resources.limits.cpu=100m",),
+])
+def test_requests_within_limits_render(sets: tuple[str, ...]) -> None:
+    proc = _render(*sets)
+    assert proc.returncode == 0, proc.stderr
+
+
+# --- HPA-Bezugswert, Ingest-Pools, replikasichere Volumes (P2-03) ------------
+
+@pytest.mark.parametrize(("key", "path"), [
+    ("ingestBackend", "ingestBackend"),
+    ("ingestWorker", "ingestWorker"),
+    ("api", "api"),
+    ("toolsMcp", "toolsBackend.mcp"),
+])
+def test_hpa_without_cpu_request_fails(key: str, path: str) -> None:
+    proc = _render(f"autoscaling.{key}.enabled=true", f"{path}.resources.requests.cpu=null")
+    assert proc.returncode != 0
+    assert f"{path}.resources.requests.cpu" in proc.stderr
+
+
+def test_keda_does_not_need_a_cpu_request() -> None:
+    # KEDA skaliert nach Auftraegen, nicht nach CPU.
+    proc = _render(
+        "autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda",
+        "ingestWorker.resources.requests.cpu=null", api_versions=(KEDA_API,),
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("pool", ["ingestWorker", "ingestWorkerIo"])
+def test_ingest_without_io_pool_fails(pool: str) -> None:
+    # Ohne OCR-Pool bleibt jeder Upload liegen, ohne IO-Pool laufen weder
+    # Importe noch Webhooks, Freigaben, Ticks oder der Reaper.
+    proc = _render(f"{pool}.enabled=false")
+    assert proc.returncode != 0
+    assert f"{pool}.enabled" in proc.stderr
+
+
+def test_ingest_switched_off_entirely_renders() -> None:
+    proc = _render("ingestBackend.enabled=false", "ingestWorker.enabled=false", "ingestWorkerIo.enabled=false")
+    assert proc.returncode == 0, proc.stderr
+
+
+# Je Volume: (Pfad des persistence-Blocks, Schalter zum Einschalten, Replikenschluessel, autoscaling-Schluessel)
+_VOLUMES = {
+    "embeddings": ("embeddings.persistence", ("embeddings.enabled=true",), "embeddings.replicas", None),
+    "reranker": ("reranker.persistence", ("reranker.enabled=true",), "reranker.replicas", None),
+    "runtimeBots": ("runtime.botsPersistence", ("runtime.botsPersistence.enabled=true",), "runtime.replicas", "runtime"),
+    "ocrCache": ("ingestWorker.modelCache.persistence", ("ingestWorker.modelCache.persistence.enabled=true",),
+                 "ingestWorker.replicas", "ingestWorker"),
+}
+
+
+def _several_replicas_cases() -> list:
+    cases = []
+    for name, (path, on, replicas, auto) in _VOLUMES.items():
+        cases.append(pytest.param(path, replicas, (*on, f"{replicas}=2"), id=f"{name}-replicas"))
+        cases.append(pytest.param(path, replicas, (*on, f"{path}.existingClaim=claim", f"{replicas}=2"),
+                                  id=f"{name}-existingClaim"))
+        # Ein vom Chart angelegtes ReadOnlyMany-PVC waere leer und nicht beschreibbar.
+        cases.append(pytest.param(path, replicas, (*on, f"{path}.accessModes={{ReadOnlyMany}}", f"{replicas}=2"),
+                                  id=f"{name}-rox-without-claim"))
+        if auto:
+            cases.append(pytest.param(path, f"autoscaling.{auto}.maxReplicas",
+                                      (*on, f"autoscaling.{auto}.enabled=true", f"autoscaling.{auto}.maxReplicas=3"),
+                                      id=f"{name}-autoscaling"))
+    return cases
+
+
+@pytest.mark.parametrize(("path", "field", "sets"), _several_replicas_cases())
+def test_rwo_volume_with_several_replicas_fails(path: str, field: str, sets: tuple[str, ...]) -> None:
+    proc = _render(*sets)
+    assert proc.returncode != 0
+    # Nur Feldnamen: der Replikenschluessel, der gerade zaehlt, accessModes
+    # (auch bei existingClaim) und der Ausweg.
+    assert proc.stderr.split("Error: ")[-1].split(": ", 1)[-1].startswith(f"{field} ist groesser als 1"), proc.stderr
+    assert f"{path}.accessModes" in proc.stderr
+    assert f"{path}.existingClaim" in proc.stderr
+    assert f"{path}.sameNodeReplicas" in proc.stderr
+
+
+@pytest.mark.parametrize("sets", [
+    # Abgeschaltete Dienste bzw. ein abgeschalteter Cache zaehlen nicht.
+    ("embeddings.replicas=2",),
+    ("reranker.replicas=2",),
+    ("runtime.enabled=false", "runtime.botsPersistence.enabled=true", "runtime.replicas=2"),
+    ("ingestWorker.modelCache.enabled=false", "ingestWorker.modelCache.persistence.enabled=true",
+     "ingestWorker.replicas=2"),
+])
+def test_rwo_check_ignores_what_is_not_mounted(sets: tuple[str, ...]) -> None:
+    proc = _render(*sets)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("name", list(_VOLUMES))
+def test_rwo_with_same_node_replicas_renders(name: str) -> None:
+    path, on, replicas, _ = _VOLUMES[name]
+    proc = _render(*on, f"{replicas}=2", f"{path}.sameNodeReplicas=true")
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("name", list(_VOLUMES))
+@pytest.mark.parametrize("mode", ["ReadWriteMany", "ReadOnlyMany"])
+def test_shared_access_mode_with_several_replicas_renders(name: str, mode: str) -> None:
+    # ReadOnlyMany mit einem vorbefuellten fremden Claim.
+    path, on, replicas, _ = _VOLUMES[name]
+    proc = _render(*on, f"{replicas}=2", f"{path}.existingClaim=claim", f"{path}.accessModes={{{mode}}}")
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("sets", [
+    # KEDA bis null herunter, hoechstens eine Replik: RWO genuegt.
+    # replicas zaehlt unter Autoscaling nicht, auch wenn es noch auf 2 steht.
+    ("ingestWorker.modelCache.persistence.enabled=true", "autoscaling.ingestWorker.enabled=true",
+     "autoscaling.ingestWorker.engine=keda", "autoscaling.ingestWorker.minReplicas=0",
+     "autoscaling.ingestWorker.maxReplicas=1", "ingestWorker.replicas=2"),
+    ("runtime.botsPersistence.enabled=true", "autoscaling.runtime.enabled=true",
+     "autoscaling.runtime.minReplicas=1", "autoscaling.runtime.maxReplicas=1", "runtime.replicas=2"),
+])
+def test_rwo_single_replica_autoscaling_max1_renders(sets: tuple[str, ...]) -> None:
+    proc = _render(*sets, api_versions=(KEDA_API,))
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_runtime_rwo_bots_use_recreate() -> None:
+    runtime = _deployment(_docs("runtime.botsPersistence.enabled=true"), "t-weave-runtime")
+    assert runtime["spec"]["strategy"] == {"type": "Recreate"}
+    shared = _deployment(
+        _docs("runtime.botsPersistence.enabled=true", "runtime.botsPersistence.accessModes={ReadWriteMany}"),
+        "t-weave-runtime",
+    )
+    assert "strategy" not in shared["spec"]
+    assert "strategy" not in _deployment(_docs(), "t-weave-runtime")["spec"]

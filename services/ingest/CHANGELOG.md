@@ -80,6 +80,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **Helm chart: render checks for autoscaling, the ingest pools and shared volumes.** Three
+  configurations used to render and then fail quietly in the cluster; they now fail `helm template` /
+  `helm upgrade` with the field name (never a value). (1) An enabled HPA (engine `hpa`) without
+  `<workload>.resources.requests.cpu` (`toolsBackend.mcp.resources.requests.cpu` for `toolsMcp`): the
+  HPA showed `<unknown>` and never scaled. (2) `ingestBackend` without `ingestWorker` or
+  `ingestWorkerIo`: that pool's queue had no consumer. (3) `embeddings.persistence`,
+  `reranker.persistence`, `runtime.botsPersistence` or `ingestWorker.modelCache.persistence` with more
+  than one possible replica (`replicas` > 1, or `maxReplicas` > 1 with autoscaling) and `accessModes`
+  without `ReadWriteMany` (`ReadOnlyMany` counts only with a pre-filled `existingClaim`): replicas on
+  other nodes stayed `Pending`. **Upgrade:** if all replicas run on one node, set
+  `<path>.sameNodeReplicas: true`; with an `existingClaim`, set `accessModes` to the claim's real
+  mode. A PVC the chart created cannot change its `accessModes`: for `ReadWriteMany`, create a new
+  claim and set it as `existingClaim` (copy the bots first), or delete the old one so the chart
+  recreates it (models are downloaded again). `runtime` with RWO bot storage now uses
+  `strategy: Recreate`, so each upgrade briefly takes the chat down; prefer `ReadWriteMany`.
+- **Helm chart: every pod requests CPU and memory by default.** All `resources` blocks were empty, so
+  every pod ran as BestEffort (evicted first) and an enabled HPA showed `<unknown>` and never scaled.
+  Each workload, including the MCP server, bundled Redis/Postgres, the CNPG cluster and `db-bootstrap`,
+  now has start values for requests; non-OCR services except `ingestWorkerIo`, `retrieval` and Postgres
+  also get a memory limit. There is no CPU limit, and the OCR memory limit stays open until measured.
+  The defaults request 3.45 CPU and 7.25 GiB in total (6.45 CPU and 9.75 GiB with embeddings and
+  reranker): a tight cluster can leave pods `Pending`. Your own `resources` values are merged with the
+  defaults; set a key to `null` to remove it. **Upgrade:** if you set only `limits` before (Kubernetes
+  then used them as requests), the default requests now come on top; where they exceed your limit,
+  the render fails naming the field (e.g. `reranker.resources.requests.cpu`) instead of the API
+  server rejecting the pod. Set your own `requests` or null them. New `global.requireResources=true`
+  fails the render when an active pod (including the CNPG Barman Cloud sidecar) lacks
+  `requests.cpu`, `requests.memory` or `limits.memory`, naming the field. Set
+  `config.embeddings.EMBEDDINGS_THREADS: 1` and `config.reranker.RERANKER_THREADS: 2` to match the
+  CPU requests. See `docs/betrieb.md` §13.
 - **Follow-up questions are off by default and come from the sources:** suggested follow-up
   questions under chat answers often asked for things the knowledge base does not hold. They are now
   off unless a bot opts in (bot editor, "Wissen" step; the switch now shows off for bots that never

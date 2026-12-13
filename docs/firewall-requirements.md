@@ -103,7 +103,17 @@ Cloud-metadata addresses stay blocked unconditionally and cannot be allowlisted.
 - If worker egress to the model hosts is blocked, either allow the hosts above,
   route through a proxy (`worker.extraEnv`: `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`),
   switch the source (`PADDLE_PDX_MODEL_SOURCE`), and/or persist the cache
-  (`worker.modelCache.persistence`) so the download happens once.
+  (`worker.modelCache.persistence`) so the download happens once. These keys
+  belong to the standalone chart `services/ingest/charts/weave-ingest`. In the
+  platform chart `deploy/charts/weave` the cache is
+  `ingestWorker.modelCache.persistence` (OCR pool only), and proxy and model
+  source go through `config.ingest.HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY` and
+  `config.ingest.PADDLE_PDX_MODEL_SOURCE`. These reach every ingest pod
+  (backend and both worker pools), so `NO_PROXY` must cover the in-cluster
+  service names. With more than one OCR replica (`ingestWorker.replicas` or
+  `autoscaling.ingestWorker.maxReplicas` > 1) the cache's `accessModes` must
+  name `ReadWriteMany` (or `ReadOnlyMany` for a pre-filled `existingClaim`),
+  or the render fails (see `docs/betrieb.md` §13).
 - Cluster nodes additionally need registry access to pull images
   (`ghcr.io` + `pkg-containers.githubusercontent.com`, 443) — usually covered
   by cluster-level infrastructure rules.

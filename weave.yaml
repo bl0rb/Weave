@@ -1699,7 +1699,7 @@ services:
         value: 0
         type: int
         required: false
-        comment: "0 = automatic (os.cpu_count() at load time)."
+        comment: "0 = automatic (os.cpu_count() at load time). In Kubernetes os.cpu_count() counts the node's CPUs, not the pod's: set this to the CPU request (Helm: config.embeddings.EMBEDDINGS_THREADS: 1 for the default embeddings.resources.requests.cpu: 1)."
       EMBEDDINGS_MAX_INPUTS:
         secret: false
         value: 256
@@ -1767,6 +1767,7 @@ services:
         value: 4
         type: int
         required: false
+        comment: "onnxruntime intra-op threads. In Kubernetes set this to the CPU request (Helm: config.reranker.RERANKER_THREADS: 2 for the default reranker.resources.requests.cpu: 2); more threads than requested CPUs only contend. 0 means one thread."
       RERANKER_MAX_DOCUMENTS:
         secret: false
         value: 50

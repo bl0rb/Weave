@@ -117,7 +117,7 @@ Siehe `.env.example` fuer alle Variablen mit ausfuehrlicher Begruendung. Kurzfas
 | `EMBEDDINGS_MODEL_REVISION` | *(leer)* | HF-Revision (Commit-SHA) beider Modelldateien. Leer: fuer das Default-Modell der in `app/core/config.py` gepinnte SHA, fuer jedes andere Modell `main` |
 | `EMBEDDINGS_API_TOKEN` | *(leer -> 503)* | Bearer-Token fuer `/v1/embeddings` und `/v1/models` |
 | `EMBEDDINGS_BATCH_SIZE` | `32` | Interne onnxruntime-Batchgroesse pro Request |
-| `EMBEDDINGS_THREADS` | `0` (= automatisch) | onnxruntime Intra-Op-Threads |
+| `EMBEDDINGS_THREADS` | `0` (= automatisch) | onnxruntime Intra-Op-Threads. Im Cluster auf den CPU-Request setzen (`config.embeddings.EMBEDDINGS_THREADS: 1` zur Helm-Vorgabe `embeddings.resources.requests.cpu: 1`): automatisch zaehlt die CPUs des Knotens, nicht des Pods |
 | `EMBEDDINGS_CACHE_DIR` | *(leer -> HF-Default)* | Wohin Modelldateien gecacht werden (im Image: `/models`) |
 | `EMBEDDINGS_MAX_INPUTS` | `256` | Max. Eintraege in `input`, sonst `413` |
 | `EMBEDDINGS_NORMALIZE` | `true` | Ob Vektoren L2-normalisiert zurueckgegeben werden |

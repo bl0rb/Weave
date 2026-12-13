@@ -61,6 +61,15 @@ spec:
   # Replikenzahl der HPA. Gleiche Bauart wie im Vorbild-Chart
   # services/ingest/charts/weave-ingest.
   replicas: {{ ternary $auto.minReplicas $c.replicas $auto.enabled }}
+  {{- if and $c.botsPersistence.enabled (not (has "ReadWriteMany" $c.botsPersistence.accessModes)) }}
+  strategy:
+    # Recreate, gleiche Begruendung wie bei embeddings: alle Pods haengen
+    # das Bot-PVC an, und ohne ReadWriteMany kann der neue Pod es nicht
+    # anhaengen, solange der alte laeuft. Preis: bei jedem Upgrade sind
+    # kurz alle runtime-Pods weg -- der Chat faellt aus. ReadWriteMany
+    # vermeidet das.
+    type: Recreate
+  {{- end }}
   selector:
     matchLabels:
       {{- include "weave.selectorLabels" (dict "ctx" $ "component" "runtime") | nindent 6 }}
