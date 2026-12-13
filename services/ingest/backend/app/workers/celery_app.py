@@ -14,10 +14,13 @@ _hard_time_limit = max(_soft_time_limit, int(settings.celery_task_time_limit_sec
 _visibility_timeout = max(_hard_time_limit, int(settings.celery_broker_visibility_timeout_seconds))
 
 # ADR-0001: named queues. OCR holds a worker slot for minutes, so it gets its
-# own queue and its own worker pool; everything else (Confluence import,
-# webhooks, release delivery, the tick chains) stays responsive on the
-# default queue. A worker picks its queues with -Q (CELERY_QUEUES in
-# worker.Dockerfile); a single worker consuming both keeps working as before.
+# own queue; everything else (imports, webhooks, release delivery, the tick
+# chains) runs on the default queue. Only a separate worker pool keeps that
+# work from waiting behind OCR: the Helm chart runs two (ingest-worker on
+# weave.ingest.ocr, ingest-worker-io on weave.ingest.default). A worker picks
+# its queues with -Q (CELERY_QUEUES in worker.Dockerfile, default: both); the
+# compose stack runs one worker consuming both, so there OCR and the rest
+# share its slots (INGEST_WORKER_CONCURRENCY, default 1).
 OCR_QUEUE = 'weave.ingest.ocr'
 DEFAULT_QUEUE = 'weave.ingest.default'
 

@@ -31,6 +31,12 @@ SECRET_PLACEHOLDER = '${WEAVE_SECRET}'
 # matches on this field, never the filename itself).
 _SLUG_PATTERN = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
 
+# Range of `BotConfig.answer_max_words`; Weave-Ingest's BotConfigExtras and
+# bot-document schema mirror it. Below ~30 words a sourced answer cannot
+# carry its point; above 2000 the guidance no longer shortens anything.
+ANSWER_MAX_WORDS_MIN = 30
+ANSWER_MAX_WORDS_MAX = 2000
+
 
 class ModelConfig(BaseModel):
     model_config = ConfigDict(extra='forbid')
@@ -626,11 +632,17 @@ class BotConfig(BaseModel):
     # None (the default): no intake question -- see IntakeConfig. Not valid
     # for an n8n-provider bot (its flow never sees this pipeline's prompt).
     intake: IntakeConfig | None = None
-    # Follow-up questions and unanswered parts after a sourced answer
-    # (ChatTrace.suggestions, one extra LLM call per such answer). `None`
-    # (the default) defers to the runtime-wide CHAT_SUGGESTIONS_DEFAULT
-    # (app/core/config.py), on by default. Never applies to n8n bots.
+    # Follow-up questions after a sourced answer, grounded in that turn's
+    # retrieved passages (ChatTrace.suggestions, one extra LLM call per such
+    # answer). `None` (the default) defers to the runtime-wide
+    # CHAT_SUGGESTIONS_DEFAULT (app/core/config.py), off by default. Never
+    # applies to n8n bots.
     suggestions: bool | None = None
+    # Guidance for the answering LLM, not a hard cut: "Halte die Antwort bei
+    # höchstens etwa N Wörtern" in the system prompt (app/services/chat.py's
+    # `_answer_format_block`), added even when CHAT_ANSWER_FORMAT_DEFAULT is
+    # off. None (the default): no length guidance. Never applies to n8n bots.
+    answer_max_words: int | None = Field(default=None, ge=ANSWER_MAX_WORDS_MIN, le=ANSWER_MAX_WORDS_MAX)
 
     @field_validator('id')
     @classmethod

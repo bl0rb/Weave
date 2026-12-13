@@ -242,13 +242,15 @@ def _visible_job_filter(user: User, db: Session | None = None):
 
 
 def _apply_visible_filter(query, user: User, *, db: Session | None = None):
-    # Benchmark-variant children (see app/api/benchmarks.py) are excluded
+    # Benchmark-variant children (portal profile comparison, see
+    # app/api/portal_benchmark.py) are excluded
     # here for the same reason `_apply_job_filters` excludes them: every
     # browse/aggregate surface built on this helper (/stats,
     # /folders/* download-restart-delete, collections)
     # must never treat them as normal documents -- they bypass the
     # duplicate-409/version-chain logic and are surfaced only via GET
-    # /benchmarks/*, though each stays individually fetchable by id.
+    # /portal/documents/{id}/benchmark, though each stays individually
+    # fetchable by id.
     query = query.where(Job.benchmark_run_id.is_(None))
     visible_filter = _visible_job_filter(user, db)
     if visible_filter is not None:
@@ -545,12 +547,13 @@ def _apply_job_filters(
     status_filter: JobStatus | None = None,
     visible_filter=None,
 ):
-    # Benchmark-variant children (see app/api/benchmarks.py) are excluded
+    # Benchmark-variant children (portal profile comparison, see
+    # app/api/portal_benchmark.py) are excluded
     # from every normal job listing by construction -- both GET /jobs
     # (_job_query) and GET /search's total (_job_count) go through this
     # helper. They remain individually fetchable by id (GET /jobs/{id},
     # /preview, /download, /export.json) and are surfaced instead via
-    # GET /benchmarks/{id}.
+    # GET /portal/documents/{id}/benchmark.
     query = query.where(Job.benchmark_run_id.is_(None))
 
     if q:
@@ -666,14 +669,17 @@ def _is_import_page_job(job: Job) -> bool:
 
 
 def _reject_benchmark_child_job(job: Job) -> None:
-    """Benchmark-variant children (Job.benchmark_run_id set, see
-    app/api/benchmarks.py) may only be deleted/restarted through the owning
-    benchmark run's own control surface (DELETE /benchmarks/{id}), which
-    gates on run-owner-or-admin via _require_benchmark_control. The general
+    """Benchmark-variant children (Job.benchmark_run_id set: the hidden
+    variant jobs of a portal profile comparison, app/api/portal_benchmark.py)
+    are only replaced or removed through the comparison itself -- starting a
+    new comparison deletes the unadopted run and adopting deletes the other
+    variants (both behind portal_benchmark.py's _require_control); deleting
+    the document deletes its runs (app/services/benchmark_runs.py). There is
+    no per-variant cancel or restart. The general
     job endpoints below instead apply ordinary owner/teammate *visibility*
-    (see _require_visible) -- without this guard, any teammate who can only
-    *see* someone else's benchmark run (read != control, same distinction
-    benchmarks.py draws) could delete or restart one of its variant jobs out
+    (see _require_visible) -- without this guard, anyone who can only
+    *see* the compared document (read != control, same distinction
+    portal_benchmark.py draws) could delete or restart one of its variant jobs out
     from under the run owner via the pre-existing single-job endpoints,
     silently corrupting a run they don't control. Applies regardless of
     caller, including the run owner/admin themselves -- they still go
@@ -950,11 +956,13 @@ def create_job_from_upload(
     commit; the caller commits once it's done with any other work for the
     same request (e.g. tracking the job against a collection).
 
+    `upload_object_id` and `benchmark_run_id` are passed by no caller
+    today: they served the removed upload-based benchmark, and portal
+    comparison variants are created directly in app/api/portal_benchmark.py.
     `upload_object_id` reuses an object stored by an earlier call for the
-    same file (benchmark variants) instead of storing the bytes again.
+    same file instead of storing the bytes again.
 
-    `benchmark_run_id` (set only by POST /benchmarks, see app/api/
-    benchmarks.py) makes this a benchmark-variant child: the predecessor
+    `benchmark_run_id` makes this a benchmark-variant child: the predecessor
     lookup and duplicate-409/version-chain logic are skipped entirely --
     uploading the same bytes twice as separate benchmark variants (or as a
     variant AND a normal upload) is expected, not an error -- and the job is
@@ -1881,8 +1889,8 @@ def list_jobs(
     owners = _load_job_owners(db, jobs)
     items = [_job_to_response(job, owner=owners.get(job.owner_id)) for job in jobs]
 
-    # UI normalization: if workers report active process_job IDs, treat any
-    # non-active RUNNING entries as queued/pending to avoid stale RUNNING noise.
+    # UI normalization: if any RUNNING job still heartbeats, show RUNNING
+    # entries without a fresh heartbeat as pending to avoid stale RUNNING noise.
     active_job_ids = _active_process_job_ids(db)
     if active_job_ids:
         for item in items:

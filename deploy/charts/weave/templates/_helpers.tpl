@@ -1354,8 +1354,208 @@ Usage: {{- include "weave.validate" . }}
 {{- include "weave.requirePostgresMode" . -}}
 {{- include "weave.requireRedisMode" . -}}
 {{- include "weave.requireRerankerLimits" . -}}
+{{- include "weave.requireWorkerStrategies" . -}}
 {{- include "weave.requireDbBudget" . -}}
 {{- include "weave.requireSharedConfig" . -}}
+{{- include "weave.requireRequestsWithinLimits" . -}}
+{{- include "weave.requireResources" . -}}
+{{- include "weave.requireIngestWorkerPools" . -}}
+{{- include "weave.requireReplicaSafeVolumes" . -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Ingest braucht beide Worker-Pools
+===========================================================================
+
+Das Chart setzt CELERY_QUEUES je Pool selbst (ingestWorker: weave.ingest.ocr,
+ingestWorkerIo: weave.ingest.default); einen Einzelpool-Betrieb gibt es hier
+nicht. Fehlt ein Pool, bleibt seine Queue ohne Konsument: ohne OCR-Pool
+bleibt jeder Upload liegen, ohne IO-Pool laufen weder Importe noch Webhooks,
+Freigaben, die Tick-Ketten oder der Reaper.
+*/}}
+{{- define "weave.requireIngestWorkerPools" -}}
+{{- if .Values.ingestBackend.enabled -}}
+{{- range $pool := list "ingestWorker" "ingestWorkerIo" -}}
+{{- if not (get $.Values $pool).enabled -}}
+{{- fail (printf "ingestBackend.enabled=true, aber %s.enabled=false. Die Queue dieses Pools haette dann keinen Konsumenten (ingestWorker: alle Uploads; ingestWorkerIo: Importe, Webhooks, Freigaben, Ticks und Reaper)." $pool) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Replikasichere Volumes
+===========================================================================
+
+Vier Volumes teilen sich ALLE Repliken ihres Deployments: embeddings und
+reranker (Modellgewichte), runtime.botsPersistence (Bot-Roster) und der
+OCR-Modell-Cache. ReadWriteOnce gilt pro Knoten: eine Replik auf einem
+anderen Knoten kann das Volume nicht anhaengen und bleibt Pending.
+
+Abbruch, wenn das Volume aktiv ist, mehr als eine Replik moeglich ist
+(replicas > 1, bzw. mit Autoscaling maxReplicas > 1 -- replicas zaehlt dann
+nicht) und accessModes kein ReadWriteMany nennt. ReadOnlyMany zaehlt nur
+mit existingClaim: alle vier Dienste schreiben in ihr Volume (Modelle beim
+ersten Start, Bots), ein vom Chart angelegtes ReadOnlyMany-PVC waere leer
+und nicht beschreibbar; ein vorbefuellter fremder Claim geht. Ausweg
+sameNodeReplicas=true fuer Installationen, deren Repliken sicher auf einem
+Knoten laufen (Einzelknoten, Affinity).
+
+Bei existingClaim kennt das Chart den Claim nicht: es zaehlt, was in
+accessModes steht. Die Meldung nennt nur Feldnamen.
+*/}}
+{{- /* Die Volumes, die alle Repliken eines Workloads gemeinsam anhaengen
+       (JSON-Liste; "key" ist der Workload, "shared" sagt, ob mehrere
+       Knoten es zugleich nutzen koennen). Genutzt von
+       weave.requireReplicaSafeVolumes und templates/pdb.yaml. */ -}}
+{{- define "weave.replicaVolumes" -}}
+{{- $v := .Values -}}
+{{- $volumes := list
+      (dict "key" "embeddings" "path" "embeddings.persistence" "on" (and $v.embeddings.enabled $v.embeddings.persistence.enabled) "p" $v.embeddings.persistence "replicas" "embeddings.replicas" "n" $v.embeddings.replicas "auto" "")
+      (dict "key" "reranker" "path" "reranker.persistence" "on" (and $v.reranker.enabled $v.reranker.persistence.enabled) "p" $v.reranker.persistence "replicas" "reranker.replicas" "n" $v.reranker.replicas "auto" "")
+      (dict "key" "runtime" "path" "runtime.botsPersistence" "on" (and $v.runtime.enabled $v.runtime.botsPersistence.enabled) "p" $v.runtime.botsPersistence "replicas" "runtime.replicas" "n" $v.runtime.replicas "auto" "runtime")
+      (dict "key" "ingestWorker" "path" "ingestWorker.modelCache.persistence" "on" (and $v.ingestWorker.enabled $v.ingestWorker.modelCache.enabled $v.ingestWorker.modelCache.persistence.enabled) "p" $v.ingestWorker.modelCache.persistence "replicas" "ingestWorker.replicas" "n" $v.ingestWorker.replicas "auto" "ingestWorker") -}}
+{{- range $vol := $volumes -}}
+{{- $modes := $vol.p.accessModes | default list -}}
+{{- $_ := set $vol "shared" (or (has "ReadWriteMany" $modes) (and (has "ReadOnlyMany" $modes) (not (empty $vol.p.existingClaim)))) -}}
+{{- end -}}
+{{- toJson $volumes -}}
+{{- end -}}
+
+{{- define "weave.requireReplicaSafeVolumes" -}}
+{{- $v := .Values -}}
+{{- $volumes := include "weave.replicaVolumes" . | fromJsonArray -}}
+{{- range $vol := $volumes -}}
+{{- if $vol.on -}}
+{{- $auto := dict -}}
+{{- if $vol.auto -}}{{- $auto = get $v.autoscaling $vol.auto -}}{{- end -}}
+{{- $several := false -}}
+{{- $field := $vol.replicas -}}
+{{- if $auto.enabled -}}
+{{- $several = gt (int $auto.maxReplicas) 1 -}}
+{{- $field = printf "autoscaling.%s.maxReplicas" $vol.auto -}}
+{{- else -}}
+{{- $several = gt (int $vol.n) 1 -}}
+{{- end -}}
+{{- if and $several (not $vol.shared) (not $vol.p.sameNodeReplicas) -}}
+{{- fail (printf "%s ist groesser als 1, aber %s.accessModes nennt weder ReadWriteMany noch (mit existingClaim) ReadOnlyMany. Alle Repliken haengen dasselbe Volume an; ReadWriteOnce bindet es an einen Knoten, Repliken auf anderen Knoten bleiben Pending. Auswege: %s.sameNodeReplicas=true, wenn alle Repliken sicher auf einem Knoten laufen; eine Replik; oder ReadWriteMany -- bei %s.existingClaim muessen die accessModes den Modus des Claims nennen, ein vom Chart angelegtes PVC laesst seine accessModes nicht aendern (neu anlegen, siehe docs/betrieb.md Abschnitt 13)." $field $vol.path $vol.path $vol.path) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Ressourcen der ausgerollten Pods
+===========================================================================
+
+Ab Werk haben alle Pods Requests (values.yaml). Ein eigenes resources-Map
+eines Wrappers verschmilzt Helm mit diesen Vorgaben; nur null entfernt
+einen Schluessel.
+
+weave.resourceChecks liefert (als JSON) jeden resources-Block, den dieses
+Release in einen Pod schreibt, mit seinem Pfad in values.yaml. Nicht
+ausgerollt und deshalb nicht dabei: abgeschaltete Workloads, Redis bei
+mode=external, Postgres bei mode=external (der jeweils andere
+Postgres-Modus ebenso), db-bootstrap bei dbBootstrap.enabled=false, der
+Barman-Cloud-Sidecar ohne barmanCloudPlugin.enabled.
+
+weave.requireRequestsWithinLimits (immer): ein Request ueber seinem Limit
+wird vom API-Server abgelehnt. Das trifft vor allem Installationen, die
+frueher nur limits gesetzt hatten -- Kubernetes uebernahm sie damals als
+Requests, jetzt kommen die Vorgaben dazu.
+
+weave.requireResources (global.requireResources=true): jeder Block braucht
+requests.cpu, requests.memory und limits.memory.
+
+Die Meldungen nennen Pfade in values.yaml, nie Werte.
+*/}}
+{{- define "weave.resourceChecks" -}}
+{{- $v := .Values -}}
+{{- $checks := list -}}
+{{- range $key := list "ingestBackend" "ingestWorker" "ingestWorkerIo" "ingestFrontend" "knowledge" "knowledgeWorker" "retrieval" "runtime" "api" "toolsBackend" "chat" "embeddings" "reranker" "dbBootstrap" -}}
+{{- $c := get $v $key -}}
+{{- if $c.enabled -}}
+{{- $checks = append $checks (dict "path" (printf "%s.resources" $key) "resources" $c.resources) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $v.toolsBackend.enabled $v.toolsBackend.mcp.enabled -}}
+{{- $checks = append $checks (dict "path" "toolsBackend.mcp.resources" "resources" $v.toolsBackend.mcp.resources) -}}
+{{- end -}}
+{{- if eq $v.redis.mode "bundled" -}}
+{{- $checks = append $checks (dict "path" "redis.bundled.resources" "resources" $v.redis.bundled.resources) -}}
+{{- end -}}
+{{- if eq $v.postgresql.mode "bundled" -}}
+{{- $checks = append $checks (dict "path" "postgresql.bundled.resources" "resources" $v.postgresql.bundled.resources) -}}
+{{- else if eq $v.postgresql.mode "cnpg" -}}
+{{- $checks = append $checks (dict "path" "postgresql.cnpg.resources" "resources" $v.postgresql.cnpg.resources) -}}
+{{- if $v.postgresql.cnpg.barmanCloudPlugin.enabled -}}
+{{- $checks = append $checks (dict "path" "postgresql.cnpg.barmanCloudPlugin.sidecarResources" "resources" $v.postgresql.cnpg.barmanCloudPlugin.sidecarResources) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $checks -}}
+{{- end -}}
+
+{{/*
+Eine Kubernetes-Quantity als Zahl (CPU in Milli-Kernen, Speicher in Bytes),
+oder "" fuer eine Schreibweise, die diese Pruefung nicht kennt -- dann wird
+nicht verglichen, statt falsch abzubrechen.
+Usage: {{ include "weave.quantity" (dict "value" "512Mi" "kind" "memory") }}
+*/}}
+{{- define "weave.quantity" -}}
+{{- $v := .value -}}
+{{- if not (kindIs "string" $v) -}}
+{{- if eq .kind "cpu" -}}{{- mulf (float64 $v) 1000.0 -}}{{- else -}}{{- float64 $v -}}{{- end -}}
+{{- else -}}
+{{- $num := regexFind "^[0-9]+(\\.[0-9]+)?" $v -}}
+{{- $suffix := trimPrefix $num $v -}}
+{{- if $num -}}
+{{- if eq .kind "cpu" -}}
+{{- if eq $suffix "" -}}{{- mulf (float64 $num) 1000.0 -}}{{- else if eq $suffix "m" -}}{{- float64 $num -}}{{- end -}}
+{{- else -}}
+{{- $units := dict "" 1.0 "k" 1e3 "M" 1e6 "G" 1e9 "T" 1e12 "P" 1e15 "E" 1e18 "Ki" 1024.0 "Mi" 1048576.0 "Gi" 1073741824.0 "Ti" 1099511627776.0 "Pi" 1125899906842624.0 "Ei" 1152921504606846976.0 -}}
+{{- if hasKey $units $suffix -}}{{- mulf (float64 $num) (get $units $suffix) -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "weave.requireRequestsWithinLimits" -}}
+{{- range $c := include "weave.resourceChecks" . | fromJsonArray -}}
+{{- $r := $c.resources | default dict -}}
+{{- $requests := get $r "requests" | default dict -}}
+{{- $limits := get $r "limits" | default dict -}}
+{{- range $kind := list "cpu" "memory" -}}
+{{- $req := get $requests $kind -}}
+{{- $lim := get $limits $kind -}}
+{{- if and $req $lim -}}
+{{- $reqN := include "weave.quantity" (dict "value" $req "kind" $kind) -}}
+{{- $limN := include "weave.quantity" (dict "value" $lim "kind" $kind) -}}
+{{- if and $reqN $limN -}}
+{{- if gt (float64 $reqN) (float64 $limN) -}}
+{{- fail (printf "%s.requests.%s ist groesser als %s.limits.%s; der API-Server lehnt den Pod ab. Seit dieser Chart-Version hat jeder Workload Requests ab Werk, und Helm verschmilzt sie mit eigenen resources: wer nur limits gesetzt hat, setzt jetzt auch requests (oder %s.requests.%s=null). Siehe docs/betrieb.md Abschnitt 13." $c.path $kind $c.path $kind $c.path $kind) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "weave.requireResources" -}}
+{{- if .Values.global.requireResources -}}
+{{- range $c := include "weave.resourceChecks" . | fromJsonArray -}}
+{{- $r := $c.resources | default dict -}}
+{{- $requests := get $r "requests" | default dict -}}
+{{- $limits := get $r "limits" | default dict -}}
+{{- range $field := list (list "requests.cpu" (get $requests "cpu")) (list "requests.memory" (get $requests "memory")) (list "limits.memory" (get $limits "memory")) -}}
+{{- if not (index $field 1) -}}
+{{- fail (printf "global.requireResources=true, aber %s.%s ist nicht gesetzt. Ohne Requests plant Kubernetes den Pod blind ein (BestEffort, zuerst verdraengt) und eine HPA hat keinen Bezugswert; ohne Speicherlimit kann ein Pod den Knoten so weit fuellen, dass der Kernel andere Pods beendet. Startwerte und Summe: docs/betrieb.md Abschnitt 13." $c.path (index $field 0)) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -1457,6 +1657,51 @@ Verbindungen je Pod:
 Ohne Pooler ist das die harte Grenze; mit PgBouncer & Co. zaehlt der
 Pooler, dann postgresql.maxConnections auf dessen Client-Limit setzen.
 */}}
+{{/*
+Recreate-Entscheidung eines Ingest-Worker-Pools: OCR-Pool bei einem
+Modell-Cache auf einem Volume ohne ReadWriteMany (sonst bliebe der neue Pod
+Pending), IO-Pool nach ingestWorkerIo.strategyType. Liefert "true" oder "".
+Usage: {{ include "weave.ingestWorkerRecreate" (dict "ctx" $ "key" "ingestWorker") }}
+*/}}
+{{- define "weave.ingestWorkerRecreate" -}}
+{{- $w := get .ctx.Values .key -}}
+{{- if eq .key "ingestWorker" -}}
+{{- $cache := $w.modelCache -}}
+{{- if and $cache.enabled $cache.persistence.enabled (not (has "ReadWriteMany" $cache.persistence.accessModes)) -}}true{{- end -}}
+{{- else if eq ($w.strategyType | default "Recreate") "Recreate" -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Grace-Frist eines Ingest-Worker-Pools in Sekunden: der gesetzte Wert, sonst
+automatisch -- bei Recreate 120 s, bei RollingUpdate das wirksame
+Celery-Hard-Limit plus 30 s. Wirksam ist wie in app/workers/celery_app.py
+max(Soft-Limit, Hard-Limit), Vorgaben 1500 und 1800 s.
+Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") }}
+*/}}
+{{- define "weave.ingestWorkerGrace" -}}
+{{- $w := get .ctx.Values .key -}}
+{{- with $w.terminationGracePeriodSeconds -}}
+{{- if not (regexMatch "^[0-9]+$" (toString .)) -}}
+{{- fail (printf "%s.terminationGracePeriodSeconds muss eine ganze Zahl Sekunden sein (oder leer fuer automatisch)." $.key) -}}
+{{- end -}}
+{{- end -}}
+{{- $ingestCfg := get (include "weave.mergedConfig" .ctx | fromYaml) "ingest" | default dict -}}
+{{- $softLimit := ternary (int (get $ingestCfg "CELERY_TASK_SOFT_TIME_LIMIT_SECONDS")) 1500 (hasKey $ingestCfg "CELERY_TASK_SOFT_TIME_LIMIT_SECONDS") -}}
+{{- $hardSet := ternary (int (get $ingestCfg "CELERY_TASK_TIME_LIMIT_SECONDS")) 1800 (hasKey $ingestCfg "CELERY_TASK_TIME_LIMIT_SECONDS") -}}
+{{- $hardLimit := max (max 1 $softLimit) $hardSet -}}
+{{- $recreate := eq (include "weave.ingestWorkerRecreate" .) "true" -}}
+{{- $w.terminationGracePeriodSeconds | default (ternary 120 (add $hardLimit 30) $recreate) | int -}}
+{{- end -}}
+
+{{- define "weave.requireWorkerStrategies" -}}
+{{- range $key := list "ingestWorkerIo" "knowledgeWorker" -}}
+{{- $w := get $.Values $key -}}
+{{- if not (has $w.strategyType (list "Recreate" "RollingUpdate")) -}}
+{{- fail (printf "%s.strategyType muss Recreate oder RollingUpdate sein." $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "weave.requireDbBudget" -}}
 {{- $v := .Values -}}
 {{- $cfg := include "weave.mergedConfig" . | fromYaml -}}
@@ -1467,27 +1712,59 @@ Pooler, dann postgresql.maxConnections auf dessen Client-Limit setzen.
 {{- $logPool := 1 -}}
 {{- $rows := list
       (dict "key" "ingestBackend"   "perPod" (add $v.ingestBackend.dbPool.size $v.ingestBackend.dbPool.maxOverflow))
-      (dict "key" "ingestWorker"    "perPod" (add (mul $ocrConcurrency (add $v.ingestWorker.dbPool.size $v.ingestWorker.dbPool.maxOverflow $logPool)) $logPool))
-      (dict "key" "ingestWorkerIo"  "perPod" (add (mul (int $v.ingestWorkerIo.concurrency) (add $v.ingestWorkerIo.dbPool.size $v.ingestWorkerIo.dbPool.maxOverflow $logPool)) $logPool))
+      (dict "key" "ingestWorker"    "perPod" (add (mul $ocrConcurrency (add $v.ingestWorker.dbPool.size $v.ingestWorker.dbPool.maxOverflow $logPool)) $logPool)
+            "grace" (include "weave.ingestWorkerGrace" (dict "ctx" . "key" "ingestWorker")) "recreate" (eq (include "weave.ingestWorkerRecreate" (dict "ctx" . "key" "ingestWorker")) "true"))
+      (dict "key" "ingestWorkerIo"  "perPod" (add (mul (int $v.ingestWorkerIo.concurrency) (add $v.ingestWorkerIo.dbPool.size $v.ingestWorkerIo.dbPool.maxOverflow $logPool)) $logPool)
+            "grace" (include "weave.ingestWorkerGrace" (dict "ctx" . "key" "ingestWorkerIo")) "recreate" (eq (include "weave.ingestWorkerRecreate" (dict "ctx" . "key" "ingestWorkerIo")) "true"))
       (dict "key" "knowledge"       "perPod" (add $v.knowledge.dbPool.size $v.knowledge.dbPool.maxOverflow))
-      (dict "key" "knowledgeWorker" "perPod" (add (mul $knowledgeConcurrency (add $v.knowledgeWorker.dbPool.size $v.knowledgeWorker.dbPool.maxOverflow)) 1))
+      (dict "key" "knowledgeWorker" "perPod" (add (mul $knowledgeConcurrency (add $v.knowledgeWorker.dbPool.size $v.knowledgeWorker.dbPool.maxOverflow)) 1)
+            "grace" (toString $v.knowledgeWorker.terminationGracePeriodSeconds) "recreate" (eq $v.knowledgeWorker.strategyType "Recreate"))
       (dict "key" "retrieval"       "perPod" (add $v.retrieval.dbPool.size $v.retrieval.dbPool.maxOverflow))
       (dict "key" "api"             "perPod" (add $v.api.dbPool.size $v.api.dbPool.maxOverflow)) -}}
 {{- $total := int $v.postgresql.reservedConnections -}}
 {{- $counted := list -}}
+{{- $overlapping := list -}}
 {{- range $row := $rows -}}
 {{- $w := get $v $row.key -}}
 {{- if $w.enabled -}}
-{{- $auto := get $v.autoscaling $row.key -}}
-{{- $replicas := ternary $auto.maxReplicas $w.replicas $auto.enabled | int -}}
+{{- $auto := get $v.autoscaling $row.key | default dict -}}
+{{- $replicas := ternary $auto.maxReplicas $w.replicas (default false $auto.enabled) | int -}}
 {{- $sum := mul $replicas $row.perPod -}}
 {{- $total = add $total $sum -}}
 {{- $counted = append $counted $row.key -}}
+{{- /* Ueberlappung drainender Worker-Pods: ein Pod im Zustand Terminating
+       haelt seine Verbindungen bis zum Ende der Grace-Frist, zaehlt aber
+       nicht mehr zu den Repliken seines Deployments. Bei RollingUpdate
+       koennen alle Pods zugleich drainen, waehrend ihre Nachfolger schon
+       laufen. Bei Recreate mit Autoscaling ebenso: die HPA baut ab Werk 1
+       Pod je 120 s ab, bei langer Frist drainen aber trotzdem mehrere
+       zugleich, und behavior ist ueberschreibbar (null: bis zu 100 % je
+       15 s, also alle ueber minReplicas auf einmal). Nur Recreate
+       ohne Autoscaling laesst alte und neue Pods nie nebeneinander laufen.
+       Fristen bis 120 s zaehlen nicht (das deckt die Reserve). Nicht
+       gezaehlt: Knotenabbau und Eviction (der Ersatz startet sofort). */ -}}
+{{- if $row.grace -}}
+{{- $grace := int $row.grace -}}
+{{- if gt $grace 120 -}}
+{{- $drain := 0 -}}
+{{- if or (not $row.recreate) $auto.enabled -}}
+{{- $drain = $replicas -}}
+{{- end -}}
+{{- if gt $drain 0 -}}
+{{- $total = add $total (mul $drain $row.perPod) -}}
+{{- $overlapping = append $overlapping $row.key -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if gt $total (int $v.postgresql.maxConnections) -}}
 {{- /* Nur feste Feldbezeichnungen, keine (abgeleiteten) Eingabewerte */ -}}
-{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl x Verbindungen je Pod von %s liegt ueber postgresql.maxConnections (Werte werden nicht ausgegeben; Rechnung in docs/betrieb.md). maxReplicas/replicas senken, dbPool verkleinern oder postgresql.maxConnections erhoehen (bzw. einen Pooler vorschalten)." (join ", " $counted)) -}}
+{{- $drainNote := "" -}}
+{{- if $overlapping -}}
+{{- $drainNote = printf " plus Ueberlappung drainender Pods von %s (lange Grace-Frist bei RollingUpdate oder Autoscaling)" (join ", " $overlapping) -}}
+{{- end -}}
+{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl x Verbindungen je Pod von %s%s liegt ueber postgresql.maxConnections (Werte werden nicht ausgegeben; Rechnung in docs/betrieb.md). maxReplicas/replicas senken, dbPool verkleinern, ingestWorkerIo bzw. knowledgeWorker ohne Autoscaling auf strategyType Recreate stellen, beim OCR-Pool eine kurze Grace-Frist oder einen Modell-Cache auf ReadWriteOnce (Recreate) waehlen, oder postgresql.maxConnections erhoehen (bzw. einen Pooler vorschalten)." (join ", " $counted) $drainNote) -}}
 {{- end -}}
 {{- end -}}
 
@@ -1521,4 +1798,50 @@ eingeschaltetem Dienst. internalUrls-Overrides gelten wie ueberall.
 {{- $out = append $out (printf "chat=http://%s:%v" (include "weave.componentName" (dict "ctx" $ctx "component" "chat")) $ctx.Values.chat.service.port) -}}
 {{- end -}}
 {{- toJson $out -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Abschalten der Dienste im Chat-Pfad (runtime, api, retrieval, chat)
+===========================================================================
+
+Auf SIGTERM nehmen uvicorn bzw. Next.js keine neuen Verbindungen mehr an
+und lassen laufende Antworten -- auch SSE-Streams eines Chat-Turns -- zu
+Ende laufen, hoechstens bis terminationGracePeriodSeconds. Davor haelt
+preStop den Pod preStopSleepSeconds lang erreichbar: so lange brauchen
+Endpoints, kube-proxy und Ingress, um ihn auszutragen; ohne die Pause
+liefen dort noch Anfragen auf einen Pod, der schon nichts mehr annimmt.
+Die Pause zaehlt in die Frist.
+
+weave.drainGrace prueft beide Werte (ganze Zahlen, hoechstens 9 Stellen)
+und gibt die Frist aus; weave.preStopSleep gibt den lifecycle-Block aus
+(leer bei 0; runtime mit Recreate laesst ihn weg).
+Usage: (dict "ctx" $ "key" "runtime")
+*/}}
+{{- define "weave.drainGrace" -}}
+{{- $c := get .ctx.Values .key -}}
+{{- $grace := $c.terminationGracePeriodSeconds -}}
+{{- if or (kindIs "invalid" $grace) (not (regexMatch "^[0-9]{1,9}$" (toString $grace))) -}}
+{{- fail (printf "%s.terminationGracePeriodSeconds muss eine ganze Zahl Sekunden sein (Frist fuer laufende Antworten nach SIGTERM)." .key) -}}
+{{- end -}}
+{{- $sleep := $c.preStopSleepSeconds -}}
+{{- if kindIs "invalid" $sleep -}}{{- $sleep = 0 -}}{{- end -}}
+{{- if not (regexMatch "^[0-9]{1,9}$" (toString $sleep)) -}}
+{{- fail (printf "%s.preStopSleepSeconds muss eine ganze Zahl Sekunden sein (0 schaltet die Pause ab)." .key) -}}
+{{- end -}}
+{{- if and (gt (int $sleep) 0) (ge (int $sleep) (int $grace)) -}}
+{{- fail (printf "%s.preStopSleepSeconds muss kleiner als %s.terminationGracePeriodSeconds sein: die Pause zaehlt in die Frist, danach bliebe keine Zeit fuer laufende Antworten." .key .key) -}}
+{{- end -}}
+{{- int $grace -}}
+{{- end -}}
+
+{{- define "weave.preStopSleep" -}}
+{{- $c := get .ctx.Values .key -}}
+{{- $sleep := int ($c.preStopSleepSeconds | default 0) -}}
+{{- if gt $sleep 0 -}}
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", "{{ $sleep }}"]
+{{- end -}}
 {{- end -}}

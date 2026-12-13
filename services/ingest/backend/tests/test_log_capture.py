@@ -125,3 +125,29 @@ def test_debug_capture_reaches_db_handler_while_console_stays_at_info(monkeypatc
 
     # And it must not have leaked out to the pinned console handler.
     assert console_handler.level == logging.INFO
+
+
+def test_db_handler_passes_the_soft_time_limit_on_to_the_task(monkeypatch):
+    """emit() swallows DB errors, but not Celery's soft time limit: it fires
+    once, wherever the task is, and must reach the task even mid-write."""
+    import pytest
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    handler = log_capture_module.WorkerLogDBHandler()
+
+    def slow_write(record):
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(handler, '_write', slow_write)
+    record = logging.LogRecord('x', logging.WARNING, __file__, 1, 'fallback', None, None)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        handler.emit(record)
+    assert getattr(log_capture_module._reentrant, 'active', False) is False
+
+    def broken_write(record):
+        raise RuntimeError('db down')
+
+    monkeypatch.setattr(handler, '_write', broken_write)
+    monkeypatch.setattr(handler, 'handleError', lambda record: None)
+    handler.emit(record)  # ordinary DB errors stay swallowed

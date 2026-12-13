@@ -25,7 +25,7 @@ wird, worauf es gebaut ist, und womit man sich bei ihm ausweist.
 
 | Dienst | Verwaltung | Technik | Ausweis am Dienst |
 |---|---|---|---|
-| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout, VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
+| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout (der Timeout wird derzeit nur am Auftrag vermerkt, nicht durchgesetzt; die Laufzeit eines Auftrags begrenzen die Celery-Zeitlimits, Vorgabe Soft 25 min, hart 30 min), VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
 | Weave-Knowledge | Keine Oberfläche, nur `deploy/.env`. Collections kommen per Registry-Sync aus Ingest, werden hier nie gepflegt | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 1) · pgvector | Zwei Eingänge, zwei Verfahren: der Webhook prüft HMAC-SHA256 über den **rohen** Rumpf (er nimmt Schreibzugriffe an — ein Bearer würde nichts darüber sagen, ob der Rumpf unterwegs verändert wurde), die Lese-Endpunkte verlangen `KNOWLEDGE_API_TOKEN` als Bearer. Ohne gesetzten Wert `503`. `/health` bleibt frei |
 | Weave-Retrieval | Keine Oberfläche, nur `deploy/.env` | FastAPI · SQLAlchemy auf einer reinen `SELECT`-Rolle · pgvector + tsvector · RRF · Cross-Encoder über HTTP | Dienst-Token `RETRIEVAL_API_TOKEN` als Bearer, konstante-Zeit-Vergleich, `503` wenn nicht gesetzt |
 | Weave-Runtime | **Zwei Quellen, eine Liste:** YAML-Dateien im Volume `runtime_bots`, bei jedem Aufruf frisch von der Platte gelesen, plus die in Ingest gepflegten n8n-Bots, bei jedem Aufruf frisch über `/api/v1/internal/bots` geholt. Gleiche `id` heißt: der zentrale Eintrag gewinnt. Eine Änderung wirkt auf beiden Wegen ohne Neustart. Eigene Oberfläche hat der Dienst keine; alles Übrige `deploy/.env` | FastAPI · httpx · SSE · PyYAML. Ohne Datenbank | `RUNTIME_API_TOKEN` als Bearer. Stellt seinerseits Delegations-Token aus: HMAC-SHA256, fünf Minuten, mit dem erlaubten Collection-Umfang darin |
@@ -87,7 +87,11 @@ docker compose -f docker-compose.weave.yml -f docker-compose.local.yml up -d --b
 ```
 
 Der OCR-Worker bringt PaddleOCR mit und ist mehrere GB groß; er hängt hinter
-einem Profil, damit der Rest in Minuten hochkommt:
+einem Profil, damit der Rest in Minuten hochkommt. In Compose ist er zugleich
+der einzige Ingest-Worker: Er bedient beide Queues (`weave.ingest.ocr` und
+`weave.ingest.default`) mit `INGEST_WORKER_CONCURRENCY` (Vorgabe 1) Plätzen.
+Ohne ihn laufen auch Importe, Freigaben an Knowledge und die Tick-Ketten
+nicht, und mit einem Platz wartet all das hinter einer laufenden OCR:
 
 ```bash
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
@@ -317,7 +321,7 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Dienst | Variable | Wofür |
 |---|---|---|
 | Ingest | `SECRET_KEY` | Verschlüsselt gespeicherte Zugangsdaten und signiert den OIDC-State. Immer Pflicht (mindestens 32 Zeichen, mindestens 8 verschiedene, kein Platzhalter), sonst startet Ingest nicht. Wechsel nur nach Abschnitt 12, „Schlüsselwechsel Ingest-SECRET_KEY“ |
-| Ingest | `REDIS_URL` | Celery-Broker für die OCR-Verarbeitung — logische DB `0` |
+| Ingest | `REDIS_URL` | Celery-Broker für alle Ingest-Hintergrundaufgaben (OCR, Importe, Freigaben, Webhooks, Tick-Ketten), dazu die Ratenbegrenzung — logische DB `0` |
 | Ingest | `CORS_ORIGINS` | Erlaubte Frontend-Herkunft, zugleich CSRF-Schutz |
 | Knowledge | `WEAVE_INGEST_BASE_URL` | Woher Markdown und Registry geholt werden |
 | Ingest | `KNOWLEDGE_INGEST_API_TOKEN` | Token von Knowledge: Registry, freigegebene Snapshots, Widerspruchsmeldungen, interne Steuerungsebene (Quelle `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
@@ -682,12 +686,13 @@ Die Migration bricht vor jeder Änderung ab und nennt die Zeilen.
 
 **Umstellung (ein Wartungsfenster, harter Schnitt, kein Parallelbetrieb):**
 
-1. Ingest-Worker und -Beat stoppen (keine Zustellung während des Fensters;
+1. Ingest-Worker stoppen (alle Pools; einen eigenen Beat-Prozess gibt es
+   nicht, die Tick-Ketten laufen im Worker — keine Zustellung während des Fensters;
    ein abgewiesenes Event wäre endgültig `failed`).
 2. Knowledge (API und Worker) aktualisieren. Die API braucht Redis
    (`REDIS_URL`, wie der Worker) für den Replay-Schutz; ohne Redis antwortet
    `/api/v1/events/ingest` mit `503`.
-3. Ingest (Backend, Worker, Beat) aktualisieren und starten.
+3. Ingest (Backend, Worker) aktualisieren und starten.
 4. Kontrolle: `SELECT lineage_id, coalesce(collection_slug,''), count(*) FROM
    documents WHERE status = 'INDEXED' GROUP BY 1, 2 HAVING count(*) > 1;`
    liefert keine Zeile. Wer S3 Vectors nutzt: `python -m app.cli s3vectors sync
@@ -881,8 +886,11 @@ Die Anzeige fragt alle 10 s nach, nur solange ein Lauf aktiv ist oder das
 Gedächtnis nachbaut (die Abfragen zählen gegen die gemeinsame Ratenbegrenzung
 von Ingest). Stirbt der Worker mitten im Lauf, gilt der Lauf nach
 `REINDEX_STALE_SECONDS` (Standard 300 s, für Knowledge-API und -Worker gleich
-setzen) ohne Herzschlag als verwaist: die erneut zugestellte Aufgabe übernimmt
-ihn dann von vorn, und die Anzeige erlaubt einen neuen Start.
+setzen) ohne Herzschlag als verwaist: die Anzeige erlaubt dann einen neuen
+Start, und die erneut zugestellte Aufgabe übernimmt ihn von vorn. Sofort
+erneut zugestellt wird sie nur, wenn allein ein Kindprozess starb. Endet der
+ganze Worker-Container, geschieht das erst nach dem Redis-`visibility_timeout`
+(Knowledge setzt keinen eigenen, es gilt die Kombu-Vorgabe von 3600 s).
 
 Knowledge-API und Knowledge-Worker dürfen in beliebiger Reihenfolge
 ausgerollt werden (Compose ersetzt erst die API, dann den Worker; Helm beide
@@ -934,7 +942,7 @@ läuft über einen anderen Unterbau:
 
 | Dienst | Modell | Unterbau (statt fastembed) | Dimension/Art | Gewichte | Grobe CPU-Laufzeit |
 |---|---|---|---|---|---|
-| weave-embeddings | `intfloat/multilingual-e5-small` | eigener ONNX-Export des Modells + `onnxruntime` | **384** | ~448 MiB (`onnx/model.onnx`) | ~1,3 ms/Satz (Batch 32) |
+| weave-embeddings | `intfloat/multilingual-e5-small` | eigener ONNX-Export des Modells + `onnxruntime` | **384** | ~448 MiB (`onnx/model.onnx`) | ~1,3 ms/Satz (Apple-Silicon-Laptop, 10 Threads, Batch 32 kurzer Sätze) |
 | weave-reranker | `Alibaba-NLP/gte-multilingual-reranker-base` (ONNX-Export `onnx-community/gte-multilingual-reranker-base`) | `onnxruntime` (CPU), wie weave-embeddings | Cross-Encoder | ~341 MB (`onnx/model_int8.onnx`) | ~43 ms/Dokument (4-vCPU-Sandbox, 20 Dokumente) |
 
 Volle Herleitung, Messmethode und die genaue Byte-Zahl in
@@ -1164,7 +1172,12 @@ ab:
   gleichzeitig kodieren: `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` (Vorgabe `1`)
   serialisiert Anfragen, `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` (Vorgabe `90`)
   begrenzt die Wartezeit auf einen freien Platz, danach `503` mit
-  `Retry-After`. Details: `services/embeddings/README.md`.
+  `Retry-After`. Suchanfragen von Weave-Retrieval konkurrieren um denselben
+  Platz wie die Passagen der Indizierung. Retrieval wartet aber höchstens
+  2,5 s, antwortet dann still nur aus dem Volltext (`trace.embedding_error`)
+  und fragt den Dienst 10 s lang nicht mehr an. Ein Indizierungs-Burst kann
+  die Vektorsuche so zeitweise abschalten. Details:
+  `services/embeddings/README.md`.
 - **`weave-knowledge`** begrenzt die Anzahl paralleler Celery-Worker-Prozesse
   über `CELERY_WORKER_CONCURRENCY` (Vorgabe `2`, siehe
   `docker-compose.weave.yml`/Helm-Chart) — bewusst ein anderer Variablenname
@@ -1937,7 +1950,8 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
      kubectl -n "$NS" annotate "$so" autoscaling.keda.sh/paused-replicas=0 --overwrite
    done
    kubectl -n "$NS" scale deploy -l "$APP" --replicas=0
-   kubectl -n "$NS" wait pod -l "$APP" --for=delete --timeout=10m
+   # Timeout >= längste Grace-Frist + 60 s: OCR-Pool bis 1830 s (RollingUpdate)
+   kubectl -n "$NS" wait pod -l "$APP" --for=delete --timeout=32m
    kubectl -n "$NS" get deploy,pods -l "app.kubernetes.io/instance=$REL"
    # Erwartet: jedes Deployment ausser postgres/redis mit 0/0, und
    # ausschliesslich postgres- und redis-Pods (bei CNPG: die Cluster-Pods des Operators)
@@ -1990,8 +2004,9 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    ```bash
    python3 scripts/weave_config.py check                                     # Compose: deploy/.env und diese Shell
    python3 scripts/weave_config.py check --keys-only --env-file <quelle.env>  # Quelle eines existingSecret, mit allen Einträgen
-   # Helm: dieselben effektiven Werte wie `helm upgrade --reuse-values -f <neue-werte.yaml>`
-   # (`helm template` kennt --reuse-values nicht). Ausgabe verworfen, sie enthaelt
+   # Helm: dieselben effektiven Werte wie `helm upgrade --reset-then-reuse-values -f <neue-werte.yaml>`
+   # (`helm template` kennt den Schalter nicht): die Vorgaben des neuen Charts, darueber die
+   # bisher gesetzten Werte und die neue Datei. Ausgabe verworfen, sie enthaelt
    # bei secrets.create die Schluessel. Exit 0 = alle Pruefungen des Charts bestanden.
    # Mit autoscaling.ingestWorker.engine=keda zusaetzlich
    # --api-versions keda.sh/v1alpha1/ScaledObject (helm template sieht den Cluster nicht).
@@ -2035,7 +2050,9 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    # Postgres und Redis laufen auf ihren bisherigen Volumes: Dokumente und Bots sind wieder da.
    # Helm: rendert ausschliesslich die neuen Werte. Jedes Deployment des Charts
    # setzt seine Replikatzahl selbst, der Upgrade hebt den Stopp aus Schritt 2 auf.
-   helm upgrade <release> deploy/charts/weave -n <namespace> --reuse-values -f <neue-werte.yaml>
+   # --reset-then-reuse-values (Helm ab 3.14) statt --reuse-values: --reuse-values nimmt die
+   # Vorgaben der ALTEN Chart-Version, neue Pflichtwerte fehlen dann und das Rendern bricht ab.
+   helm upgrade <release> deploy/charts/weave -n <namespace> --reset-then-reuse-values -f <neue-werte.yaml>
    for so in $(kubectl -n "$NS" get scaledobjects.keda.sh -l "app.kubernetes.io/instance=$REL" -o name 2>/dev/null); do
      kubectl -n "$NS" annotate "$so" autoscaling.keda.sh/paused-replicas-
    done
@@ -2136,7 +2153,7 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    docker compose -p "${PROJ:?}" --env-file deploy/.env up -d --no-deps
    weave-api weave-ingest-backend`; Helm: `kubectl -n <namespace> delete
    networkpolicy schluessel-cutover-sperre`, `ingress.toolsMcp.enabled` und
-   `networkPolicy.enabled` per `helm upgrade … --reuse-values` wieder
+   `networkPolicy.enabled` per `helm upgrade … --reset-then-reuse-values` wieder
    einschalten), Workflows aktivieren, mit einem
    Bot-Turn prüfen. Danach Schritt 6 noch einmal ausführen, weil der
    Autoscaler inzwischen Replikate ergänzt haben kann. Weicht etwas ab, sofort
@@ -2503,7 +2520,7 @@ gleichwertig per CLI
 (`python -m app.cli backup export|import`, siehe `app/cli.py`).
 
 **Nicht enthalten:** Chat-Unterhaltungen (Weave-API), lokale, dateibasierte
-Bot-YAMLs, Modell-Caches, Redis-Inhalte (Ratenbegrenzung, Sitzungscache) und
+Bot-YAMLs, Modell-Caches, Redis-Inhalte (wartende Queue-Nachrichten, Ratenbegrenzung, Sperren, Replay-Schutz) und
 der Wissensindex selbst. Nach einer Wiederherstellung werden alle
 Veröffentlichungen ohne bestätigte Auslieferung automatisch erneut über die
 bestehende Publikations-Outbox eingereiht — die eigentliche Neuindizierung
@@ -2594,6 +2611,23 @@ Ziel). Dieses Log ist der Prüfnachweis; der Verlauf in der Oberfläche ist nur
 eine Anzeige. Verlaufseinträge, deren Ersteller eine Wiederherstellung nicht
 mehr enthält, zeigen keinen Ersteller mehr (statt des importierenden
 Administrators).
+
+**Helm mit `autoscaling.ingestBackend.enabled`:** Sicherung und
+Wiederherstellung laufen im ingest-backend-Pod, der sie angenommen hat. Baut
+die HPA diesen Pod währenddessen ab, endet der Lauf. Die HPA darum für die
+Dauer des Laufs fixieren und danach zurücksetzen. Ein `helm upgrade` des
+Release oder ein GitOps-Sync setzt den Wert ebenfalls zurück: beides bis zum
+Ende des Laufs unterlassen bzw. Auto-Sync anhalten. Der HPA-Name weicht bei
+einem Release-Namen, der `weave` enthält, oder mit `fullnameOverride` ab;
+`kubectl -n "$NS" get hpa` zeigt ihn.
+
+```bash
+NS=<namespace>; HPA=<release>-weave-ingest-backend
+kubectl -n "$NS" get hpa "$HPA"          # REPLICAS = aktuelle Zahl
+kubectl -n "$NS" patch hpa "$HPA" --type merge -p '{"spec":{"minReplicas":<aktuelle Zahl>}}'
+# ... Sicherung oder Wiederherstellung ...
+kubectl -n "$NS" patch hpa "$HPA" --type merge -p '{"spec":{"minReplicas":<Wert aus values.yaml>}}'
+```
 
 Über die Oberfläche lassen sich Archive bis `BACKUP_MAX_UPLOAD_BYTES`
 (Standard 2 GiB) wiederherstellen. Größere Archive — typisch beim Umzug
@@ -2806,28 +2840,238 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 
 | Stellschraube | Wirkung |
 |---|---|
-| `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. |
-| `ingestWorkerIo` | Alles andere (Confluence-Import, Webhooks, Freigaben, Ticks) auf `weave.ingest.default`, `concurrency` 4. |
-| `autoscaling.<workload>` | HPA nach CPU (braucht `resources.requests.cpu`). |
-| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach wartenden (Redis) und laufenden (PostgreSQL) Aufträgen. Setzt den KEDA-Operator voraus; ohne ihn bricht das Rendern ab. |
+| `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
+| `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
+| `runtime`, `api`, `retrieval`, `chat`: `terminationGracePeriodSeconds`, `preStopSleepSeconds` | Abschalten im Chat-Pfad. Ab Werk runtime 210/10, api 240/10, retrieval 30/5, chat 240/10 (Frist/Pause in Sekunden). Vor SIGTERM hält `preStop` (`sleep`) den Pod erreichbar, bis Endpoints und Ingress ihn ausgetragen haben; danach nimmt uvicorn bzw. Next.js nichts Neues mehr an und lässt laufende Antworten samt Chat-Streams zu Ende laufen. Die Pause zählt in die Frist und muss kleiner sein (sonst bricht das Rendern ab); 0 schaltet sie ab. 210 s decken einen Agenten-Turn (Recherche bis 120 s, Endantwort, Vorschläge 12 s); die api wartet mindestens so lange wie die runtime, von der sie streamt. n8n-Bots mit längerem `timeout_seconds` werden beim Rollout weiter abgebrochen. Prüfen mit dem p99 von `trace.timings_ms.total_ms` der Assistenten-Antworten der letzten 14 Tage (Tabelle `messages` in `weave_api`, `role = 'ASSISTANT'`): p99 plus runtime-Pause muss unter der runtime-Frist liegen (ab Werk p99 unter 200 s), und p99 plus etwa 15 s für den Titel plus api-Pause unter der api-Frist; sonst die Fristen anheben. Mit `strategy: Recreate` bei der runtime (`botsPersistence` ohne `ReadWriteMany`) entfällt deren Pause, und ein Upgrade hält den Chat an, bis laufende Turns enden. Ob Next.js unter `npm run start` offene Streams bei SIGTERM sauber abwartet, ist noch nicht im Cluster geprüft. Compose: `stop_grace_period` runtime 210 s, api 240 s, retrieval 30 s (ohne Pause; das Chat-Frontend gibt es nur im Helm-Pfad). Rollouts und Scale-in dieser Dienste dauern entsprechend länger. |
+| `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
+| `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
+| `global.requireResources` | `true`: das Rendern bricht ab, sobald ein ausgerollter Pod (auch MCP, gebündelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar `postgresql.cnpg.barmanCloudPlugin.sidecarResources`, `db-bootstrap`) kein `requests.cpu`, `requests.memory` oder `limits.memory` hat, und nennt den Pfad in `values.yaml`. Ab Werk `false`; mit den Vorgaben schlägt die Prüfung bei `ingestWorker.resources.limits.memory` an, weil das OCR-Speicherlimit erst nach einer Messung festgelegt wird. |
+| `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Die HPA misst gegen `resources.requests.cpu`; ab Werk ist der Wert überall gesetzt. Fehlt er bei eingeschalteter HPA, bricht das Rendern ab und nennt das Feld (bei `toolsMcp`: `toolsBackend.mcp.resources.requests.cpu`); KEDA braucht ihn nicht. OCR-Pool mit `engine: hpa`: `ingestWorker.resources.limits.cpu` ist Pflicht, sonst bricht das Rendern ab — ohne Limit nutzt ein Auftrag mehrere Kerne, und die HPA skaliert schon für einen einzigen Auftrag mehrere Repliken hoch. Mit `limits.cpu` gleich `requests.cpu` hält ein Auftrag höchstens 2 Repliken. Empfohlen ist die OCR-HPA nach CPU erst, wenn die Modelle im initContainer laden (P3-23); bis dahin zählt sie das Laden beim Start als Last. |
+| `autoscaling.<workload>.behavior` | Wie schnell HPA bzw. KEDA auf- und abbauen. Vorgaben: Worker (`ingestWorker`, `ingestWorkerIo`, `knowledgeWorker`) bauen erst nach 600 s niedriger Last ab, höchstens 1 Pod je 120 s — ein abgebauter Pod läuft noch bis zu seiner Grace-Frist aus. HTTP-Dienste nach 300 s, 1 Pod je 60 s. Aufbau überall höchstens 4 Pods je 30 s. Einzelne Schlüssel wie `stabilizationWindowSeconds` überschreiben die Vorgabe; `policies` ist eine Liste und wird als Ganzes ersetzt, jeder Eintrag braucht dann `type`, `value` und `periodSeconds`. `null` entfernt den Block (dann gelten die Kubernetes-Vorgaben: Abbau bis 100 % je 15 s nach 300 s). Das KEDA-`ScaledObject` übernimmt denselben Block; der alte Schlüssel `autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds` (Vorgabe jetzt `null`) überschreibt nur noch das Abbaufenster, wenn er gesetzt ist. |
+| Welcher Pool wie skaliert | HTTP-Dienste (`ingestBackend`, `ingestFrontend`, `knowledge`, `retrieval`, `runtime`, `api`, `toolsBackend`, `toolsMcp`, `chat`): HPA nach CPU. `ingestBackend`: ein Abbau beendet laufende Sicherungen und Wiederherstellungen im Pod, siehe §„Regelmäßige Sicherung“. OCR-Pool: `engine: keda` oder feste Repliken; `engine: hpa` nur mit `limits.cpu` und erst nach P3-23. `ingestWorkerIo` und `knowledgeWorker`: feste Repliken — ihre Aufträge warten überwiegend auf Netz und Datenbank, die CPU zeigt die Warteschlange kaum; eine HPA ist möglich, skaliert aber spät. |
+| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach der Summe aus wartenden (Redis) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, je `keda.jobsPerReplica` eine Replik (`scalingModifiers`, Formel `waiting + running`). Beispiel: 2 laufende und 3 wartende Aufträge ergeben 5 Repliken, begrenzt durch `maxReplicas`. Ist Redis oder die Datenbank nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator ab 2.14 voraus; ohne die API bricht das Rendern ab. 2.12 und 2.13 zählen eine ausgefallene Quelle als 0 und bauen dann unter laufenden Aufträgen ab. Vor 2.12 bricht Helm 4 mit `unknown field "spec.advanced.scalingModifiers"` ab, Helm 3 verwirft das Feld mit einer Warnung, und KEDA nimmt den größeren der beiden Werte. |
 | `autoscaling.toolsMcp` | HPA für den MCP-Server; er läuft zustandslos, jede Replik beantwortet jeden Aufruf. |
+| `replicas` bei Autoscaling | Solange eine HPA (oder KEDA) einen Workload skaliert, steht `replicas` nicht im Deployment; `<workload>.replicas` gilt nur ohne Autoscaling. Sonst setzte jedes `helm upgrade` bzw. jeder GitOps-Sync die Zahl der HPA zurück. Beim ersten Anlegen startet Kubernetes mit 1 Replik, die HPA hebt auf `minReplicas`. **Einmal auf 1 Replik:** Entfernt Helm das Feld aus einem laufenden Deployment, fällt es auf 1 Replik, bis die HPA nachzieht (nächster Abgleich etwa 15 s auf `minReplicas`, darüber nach Messung) — mit Helm 3 bzw. einem mit Helm 3 installierten Release immer, mit Helm 4 (serverseitiges Apply) nur, solange die HPA das Feld noch nicht übernommen hat. Das passiert beim Einschalten von `autoscaling.<workload>.enabled` für einen laufenden Dienst mit mehreren Repliken und, seit P2-09, beim ersten Upgrade für api, chat, runtime, tools-backend und tools-mcp (die bis dahin `minReplicas` als Startwert schrieben; mit Helm 3 setzte das jedes Upgrade die Zahl der HPA zurück, mit Helm 4 brach das Upgrade mit einem Konflikt auf `.spec.replicas` ab). In einer lastarmen Zeit ausrollen; `minReplicas` in Höhe der aktuellen Zahl verkürzt den Einbruch nur. |
 | `<workload>.dbPool` | Verbindungen je Prozess. |
-| `postgresql.maxConnections` | Standard 200; im Modus `bundled`/`cnpg` am Server gesetzt, bei `external` nur geprüft. |
+| `ingestWorker`, `ingestWorkerIo` | Beide Pools sind Pflicht, solange `ingestBackend` läuft; das Rendern bricht sonst ab (die Queue des fehlenden Pools hätte keinen Konsumenten). |
+| Geteilte Volumes | `embeddings.persistence`, `reranker.persistence`, `runtime.botsPersistence` und `ingestWorker.modelCache.persistence` hängen alle Repliken an dasselbe PVC. Ist mehr als eine Replik möglich (`replicas` > 1, mit Autoscaling `maxReplicas` > 1), müssen ihre `accessModes` `ReadWriteMany` nennen, sonst bricht das Rendern ab. `ReadOnlyMany` zählt nur mit `existingClaim` (ein vorbefüllter Claim: die Dienste schreiben sonst in ihr Volume). Bei `existingClaim` beschreiben die `accessModes` den fremden Claim; das Chart prüft, was dort steht. Ausweg für einen Knoten (Einzelknoten, Affinity): `<pfad>.sameNodeReplicas: true`. Ein vom Chart angelegtes PVC lässt seine `accessModes` nicht ändern (Kubernetes lehnt das ab): für `ReadWriteMany` ein neues PVC anlegen und als `existingClaim` eintragen (Bots vorher umkopieren) oder das alte löschen, damit das Chart es neu anlegt (Modelle werden neu geladen). Ohne `ReadWriteMany` laufen diese Deployments mit `strategy: Recreate`; bei `runtime` heißt das einen Chat-Ausfall je Upgrade, bis laufende Turns geendet haben (höchstens `runtime.terminationGracePeriodSeconds`, 210 s) und der neue Pod bereit ist (die runtime lässt dann die `preStop`-Pause weg). |
+| `postgresql.maxConnections` | Standard 270 (vorher 200); im Modus `bundled`/`cnpg` am Server gesetzt, bei `external` nur geprüft — dort muss `max_connections` am Server mindestens so hoch sein. Eine Änderung startet Postgres neu: `bundled` mit kurzem Ausfall, `cnpg` Instanz für Instanz, den Primary nach `primaryUpdateMethod` (Vorgabe `restart`, also ebenfalls kurz weg; `switchover` braucht `instances` > 1). |
+
+**Ressourcen ab Werk.** Die Werte sind Startwerte, keine Messung; sie
+werden nach einer Woche Betrieb anhand von p95-CPU und Speicher-Maximum je
+Container nachgezogen.
+
+| Workload | Requests CPU / Speicher | Speicherlimit |
+|---|---|---|
+| `ingestBackend` | 250m / 512Mi | 2Gi |
+| `ingestWorker` (OCR) | 1 / 2Gi | offen bis zur Messung |
+| `ingestWorkerIo` | 100m / 512Mi | — |
+| `ingestFrontend` | 50m / 128Mi | 256Mi |
+| `knowledge` | 200m / 384Mi | 1Gi |
+| `knowledgeWorker` | 250m / 768Mi | 1536Mi |
+| `retrieval` | 250m / 256Mi | — |
+| `runtime` | 250m / 384Mi | 1Gi |
+| `api` | 200m / 384Mi | 1Gi |
+| `toolsBackend`, `toolsBackend.mcp`, `chat` | je 100m / 256Mi | 512Mi |
+| `embeddings` | 1 / 1Gi | 2560Mi |
+| `reranker` | 2 / 1536Mi | 2560Mi |
+| `redis.bundled` | 100m / 256Mi | 1Gi |
+| `postgresql.bundled`, `postgresql.cnpg` | 500m / 1Gi (konservativ; produktiv ≥ 4 vCPU / 8 GiB einplanen) | — |
+| `dbBootstrap` (Job) | 50m / 64Mi | 256Mi |
+
+Summe der Requests mit den Vorgaben (je eine Replik, gebündelter Postgres
+und Redis, ohne den kurzlebigen `db-bootstrap`): **3,45 CPU und 7,25 GiB**;
+mit `embeddings` und `reranker` 6,45 CPU und 9,75 GiB. Jede weitere Replik
+kommt mit ihren Requests hinzu. Ein Knoten, der das nicht frei hat, lässt
+Pods auf `Pending` stehen. Ein Speicherlimit beendet den Container beim
+Überschreiten (`OOMKilled`); `ingestBackend` braucht beim Restore aus einer
+Sicherung mehr als im Normalbetrieb.
+
+Die Threads der Modelldienste gehören im Cluster auf den CPU-Request; die
+Vorgaben aus `weave.yaml` tun das nicht. `config.embeddings.EMBEDDINGS_THREADS: 1`
+(Vorgabe 0 = `os.cpu_count()`, im Pod die CPUs des Knotens) und
+`config.reranker.RERANKER_THREADS: 2` (Vorgabe 4; 0 hieße dort ein Thread)
+setzen.
+
+Eigene Werte überschreiben die Vorgaben nicht ganz: Helm **verschmilzt**
+Maps. Wer z. B. nur `api.resources.requests.cpu: 500m` setzt, behält
+`requests.memory` und `limits.memory` der Vorgabe. Einen Schlüssel entfernt
+nur `null`, etwa `api.resources.limits.memory: null` oder
+`ingestBackend.resources: null` für den ganzen Block.
+
+**Beim Upgrade:** Wer bisher nur `limits` gesetzt hat (Kubernetes übernahm
+sie dann als Requests), bekommt jetzt die Vorgabe-Requests dazu. Liegen sie
+über dem eigenen Limit, lehnt der API-Server den Pod ab. Das Chart prüft das
+schon beim Rendern und nennt den Pfad, etwa
+`reranker.resources.requests.cpu ist groesser als reranker.resources.limits.cpu`.
+Abhilfe: eigene `requests` setzen oder `<pfad>.requests.<cpu|memory>: null`.
+
+**Concurrency oder Repliken.** Mehr Durchsatz gibt es auf zwei Wegen; welcher passt, hängt am Pool:
+
+- **OCR-Pool (`ingestWorker`):** Concurrency 1 je Pod (`INGEST_WORKER_CONCURRENCY`). Jeder Kindprozess lädt seine eigenen Modelle und rechnet CPU-gebunden; ein zweites Kind verdoppelt den Speicher und teilt sich dieselben Kerne. Mehr Durchsatz kommt über Repliken (`replicas`, HPA oder KEDA). Kinder werden nach `CELERY_MAX_TASKS_PER_CHILD` (5) Aufträgen ersetzt, um Speicher aus den OCR-Bibliotheken freizugeben.
+- **IO-Pool (`ingestWorkerIo`):** I/O-gebunden, deshalb zuerst `concurrency` erhöhen (Standard 4), Repliken vor allem für Ausfallsicherheit. Die Ticks (Publikation, Reaper, Abgleich) laufen über eine Redis-Sperre genau einmal; mehr Repliken beschleunigen sie nicht und verdoppeln sie nicht. Kinder werden erst nach `ingestWorkerIo.maxTasksPerChild` (100) Aufträgen ersetzt; der Pool lädt keine Modelle, und mit dem OCR-Wert 5 hätte allein der 30-s-Tick jedes Kind alle paar Minuten samt DB-Pool neu aufgebaut. Im IO-Pool gewinnt dieser Schlüssel über `config.ingest.CELERY_MAX_TASKS_PER_CHILD`; mit `null` gilt dort wieder der gemeinsame Wert. Ab Werk hat der IO-Pool kein Speicherlimit, ein Leck wächst also, bis der Kindprozess ersetzt wird. Nachkontrolle nach einem Tag: wächst der Speicher je Pod um mehr als 20 %, den Wert auf 50 senken oder `ingestWorkerIo.resources.limits.memory` setzen.
+- **Beides kostet Verbindungen:** Je Pod öffnet ein Ingest-Worker Concurrency × (`dbPool.size` + `dbPool.maxOverflow` + 1) + 1 Verbindungen (siehe Verbindungsbudget unten). Concurrency 4 statt 2 Repliken mit 2 spart nur die eine Verbindung des Hauptprozesses.
 
 Beim Rendern rechnet das Chart das **Verbindungsbudget** nach: Summe über
 alle Datenbank-Workloads aus maximaler Replikenzahl × Verbindungen je Pod
 plus `postgresql.reservedConnections`. Liegt die Summe über
 `postgresql.maxConnections`, bricht `helm template`/`helm upgrade` ab und
-nennt die gezählten Workloads, aber keine Werte. Die Vorgaben passen in 200 Verbindungen; mehr
+nennt die gezählten Workloads, aber keine Werte.
+
+Dazu kommt die **Überlappung drainender Worker-Pods**: Ein Pod im Zustand
+`Terminating` hält seine Verbindungen bis zum Ende der Grace-Frist, zählt
+aber nicht mehr zu den Repliken seines Deployments. Für jeden Worker-Pool
+mit einer Frist über 120 s (OCR 1830 s, IO 360 s, knowledge-worker 300 s)
+rechnet das Chart deshalb zusätzlich:
+
+- bei RollingUpdate: alle Repliken noch einmal (alte und neue Pods laufen
+  nebeneinander),
+- bei Recreate mit Autoscaling: ebenfalls alle Repliken. Die HPA baut ab
+  Werk zwar nur 1 Pod je 120 s ab, bei einer Frist über 120 s drainen aber
+  trotzdem mehrere Pods gleichzeitig, und mit eigenem `behavior` (oder
+  `behavior: null`: bis zu 100 % je 15 s) kann sie alle Pods über
+  `minReplicas` auf einmal abbauen und innerhalb der Frist wieder aufbauen,
+- bei Recreate ohne Autoscaling: nichts.
+
+Nicht gezählt werden Knotenabbau und Eviction: Der Ersatz-Pod startet dort
+sofort, während der alte noch draint. Das muss die Reserve auffangen.
+
+Deshalb laufen `ingestWorkerIo` und `knowledgeWorker` ab Werk mit
+`strategyType: Recreate`, und die Vorgaben sind
+`autoscaling.ingestWorker.maxReplicas: 4` und
+`autoscaling.knowledgeWorker.maxReplicas: 2`. Ein Upgrade pausiert ihre
+Queues für das Drainen (bis zur Frist) plus den Start des neuen Pods samt
+Image-Pull; Ticks, Reaper und Zustellungen ruhen so lange, und
+`helm upgrade --wait` wartet entsprechend (`--timeout` mindestens 10 min).
+Mit allen Autoscalern an zählt die Prüfung 196 von 270 Verbindungen. Mehr
 Repliken erfordern ein höheres `maxConnections` (etwa 5–10 MB RAM je
-Verbindung am Datenbankserver) oder einen Pooler.
+Verbindung am Datenbankserver), beim OCR-Pool eine Frist bis 120 s oder
+Recreate über einen Modell-Cache auf ReadWriteOnce, oder einen Pooler. Jede
+weitere OCR-Replik kostet 8 (4 je Pod, doppelt wegen der Überlappung). Ist
+nur das OCR-Autoscaling an, passen bis zu 26 OCR-Repliken in 270.
+
+Nicht im Budget: Die Surge-Pods der HTTP-Dienste (Backend, Knowledge,
+Retrieval, API; RollingUpdate mit 25 % `maxSurge`) bei einem Upgrade. Sind
+alle Autoscaler gleichzeitig am Maximum, braucht ein Upgrade dafür etwa 25
+Verbindungen mehr, als die 4 übrigen. Ebenfalls nicht gezählt: drainende
+api-Pods. Seit P2-11 läuft ein alter api-Pod nach dem Austausch bis zu
+240 s weiter, damit Chat-Turns enden; bei einem Rollout mit 3 Repliken
+halten die alten Pods so bis zu 15 Verbindungen (3 × 5) zusätzlich, bis zu
+vier Minuten lang. Retrieval (30 s) liegt unter der Schwelle von 120 s, die
+die Reserve deckt. Mit beidem liegt die echte Spitze bei rund 229
+Verbindungen (196 + 15 + rund 18 für Backend, Knowledge und Retrieval; der
+Surge der api steckt in ihren drainenden Pods). Dafür steht die Vorgabe bei
+270 statt 200; den Puffer verbraucht, wer `maxReplicas` erhöht, ohne dass
+die Prüfung anschlägt.
 
 Mehrere Repliken von Backend, Knowledge und API dürfen gleichzeitig starten:
 Alembic nimmt vor dem Migrieren eine Advisory-Sperre, die übrigen warten.
 Mehrere Ingest-Worker sind sicher, weil jeder Auftrag ein Übernahme-Token
-mit Heartbeat trägt; ein beim Herunterskalieren abgebrochener Auftrag wird
-nach etwa zwei Minuten neu eingestellt (`terminationGracePeriodSeconds`
-des OCR-Pools: 120 s).
+mit Heartbeat trägt. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
+im Warm-Shutdown zu Ende laufen (Frist ab Werk 1830 s, über dem
+Celery-Hard-Limit). Rollouts und Scale-in dauern dadurch bis zu 30,5 min
+länger; so lange halten die drainenden Pods auch ihre DB-Verbindungen.
+Gekappt wird die Frist bei Recreate (120 s), bei Eviction unter Knotendruck
+und bei Spot-Preemption, und vom Cluster-Autoscaler beim Knotenabbau
+(`--max-graceful-termination-sec`, Standard 600 s), wenn jemand die
+Annotationen gegen den Knotenabbau entfernt hat (siehe „Node-Drains und
+Spot“ unten). Ein OCR-Auftrag, der
+dann nicht fertig ist, wird hart beendet. Der Reaper stellt ihn neu ein, sobald sein
+letzter Heartbeat (alle 30 s, auch während der Frist) älter als
+`JOB_STALE_SECONDS` (120 s) ist. Er läuft beim Worker-Start und mit dem
+Publikations-Tick (alle `PUBLICATION_TICK_SECONDS`, 30 s, im I/O-Pool), also
+erst etwa 1,5 bis 2,5 Minuten nach dem harten Beenden (bei Recreate etwa 3,5
+bis 4,5 Minuten nach dem Stopp-Signal, nach einer Kappung durch den
+Cluster-Autoscaler bei 600 s entsprechend später). Der Auftrag beginnt
+dann von vorn (keine Zwischenstände), mit dem Profil aus seinen
+Einstellungen; ein VL-Auftrag (`vl:<id>`) läuft also wieder über
+`openai_vision` mit seiner VL-Verbindung. Der vierte Verlust in Folge
+(`JOB_MAX_RECOVERIES` = 3) beendet ihn als `failed`. Auf den schweren Profilen
+`ppocrv6_medium` und `ppocrv6_small` (auch `_structurev3`) endet er schon nach
+zwei Verlusten als `failed`, mit dem Hinweis, es mit einem kleineren Profil
+erneut zu versuchen.
+
+**Node-Drains und Spot.** Freiwillige Evictions (`kubectl drain`,
+Knotenupdates, Cluster-Autoscaler, Karpenter) und unfreiwillige (Knotendruck,
+Spot) behandelt das Chart unterschiedlich:
+
+- **PodDisruptionBudgets** (`podDisruptionBudgets.enabled`, ab Werk an): Jeder
+  Workload, der mehr als eine Replik haben kann (mit Autoscaling
+  `autoscaling.<workload>.maxReplicas`, sonst `<workload>.replicas`),
+  bekommt ein PDB mit `maxUnavailable: 1`. Ein Drain räumt dann einen
+  bereiten Pod nach dem anderen; der nächste geht erst, wenn der Ersatz
+  bereit ist. Bei gerade einer Replik blockiert das PDB nichts.
+  `unhealthyPodEvictionPolicy: AlwaysAllow` (Kubernetes ab 1.27): nicht
+  bereite Pods — etwa weil die Datenbank gerade umzieht — halten keinen
+  Drain auf. Kein PDB bekommen Repliken auf einem gemeinsamen
+  ReadWriteOnce-Volume (`sameNodeReplicas` bei embeddings, reranker,
+  runtime-Bots, OCR-Modell-Cache): Der Ersatz eines geräumten Pods könnte
+  das Volume nicht anhängen, der Drain hinge. Gilt auch für
+  `toolsBackend.mcp`, `embeddings` und `reranker`; Postgres mit CNPG bringt
+  eigene PDBs mit. Wer die Release-Rolle selbst verwaltet, braucht dafür
+  Rechte auf `poddisruptionbudgets` (API `policy/v1`).
+- **OCR-Pods gegen Konsolidierung:** `ingestWorker.podAnnotations` trägt ab
+  Werk `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` und
+  `karpenter.sh/do-not-disrupt: "true"`. Cluster-Autoscaler und Karpenter
+  räumen einen Knoten mit OCR-Pod dann nicht, um Knoten einzusparen; ein
+  Auftrag mitten in der OCR läuft weiter. Kosten: Solche Knoten bleiben
+  stehen, auch mit einem untätigen `minReplicas`-Pod. Karpenter lässt sie
+  auch bei Drift stehen. Bei Expiration (ebenso Interruption und Node Auto
+  Repair) sperrt und räumt Karpenter den Knoten trotzdem, beendet ihn aber
+  erst, wenn der OCR-Pod weg ist — bei einem untätigen Pod nie, solange
+  der NodePool keine `terminationGracePeriod` hat; dort eine setzen (etwa
+  1 h, länger als die OCR-Frist von 1830 s). Die Vorgaben gewinnen gegen
+  `global.podAnnotations`; einzelne Annotationen entfernt ein `null` unter
+  `ingestWorker.podAnnotations`, etwa
+  `ingestWorker.podAnnotations."karpenter.sh/do-not-disrupt": null`.
+  Der IO-Pool trägt sie nicht; seine Aufträge sind kurz oder setzen fort.
+- **Nicht geschützt:** Eviction unter Knotendruck und Spot-Preemption. Dort
+  gilt die Frist des Knotens bzw. Anbieters (Spot oft 30 s bis 2 min), und
+  der Reaper stellt abgebrochene Aufträge neu ein (siehe oben). Ein PDB
+  wirkt auch nicht auf Rollouts; die steuert `strategyType`.
+
+Ein Auftrag, der das Celery-Soft-Limit (Vorgabe 1500 s) überschreitet, endet
+als `failed` mit `execution.failure_kind` = `soft_time_limit` und einer
+Meldung, die das Limit in Sekunden nennt. Das gilt auch für PDF und XLS(X)
+und für Anhänge einer `.eml`. Der pypdf- bzw. Tabellen-Fallback (`engine`
+`pypdf-fallback`/`spreadsheet-fallback`, `used_fallback: true`) greift nur
+noch, wenn PaddleOCR fehlt oder die OCR-Erkennung scheitert, etwa bei PDFs
+über 1000 Seiten, sowie für Tabellen unter einem VL-Profil. Jeder Fallback
+schreibt eine WARNING mit Datei, Profil und Grund ins Worker-Log
+(`/admin/verarbeitung` → Worker-Logs).
+
+Scheitert bei einem PDF unter einem VL-Profil (VL-Verbindung oder
+`openai_vision`) der Endpunkt oder fehlt die VL-Konfiguration, fällt es nicht
+mehr auf pypdf zurück; PDFs über 1000 Seiten und nicht lesbare PDFs weiterhin
+schon. Jede Seite ist eine Anfrage mit höchstens 120 s Laufzeit.
+HTTP 429, 502, 503, 504 und Netzwerkfehler wiederholt der Worker je Seite
+zweimal, einen Timeout einmal, weil der Endpunkt die Seite schon abgerechnet
+haben kann. Die Wartezeit folgt `Retry-After` (höchstens 30 s), sonst 5 s,
+dann 10 s. Scheitert eine Seite danach weiter, endet der Auftrag als `failed`
+mit `failure_kind` = `vl_extraction`. In `execution` stehen dann
+`vl_pages_done`, `vl_pages_total` und `vl_failed_page`. Bezahlte Seiten vor
+dem Fehler sind verloren, der Auftrag beginnt bei einem Neustart von vorn.
+Eine Seite kann so bis zu etwa 7 Minuten brauchen (3 × 120 s plus
+Wartezeiten). Das Soft-Limit gilt für den ganzen Auftrag; stoppt es ein
+VL-PDF, stehen dieselben Seitenzähler neben `failure_kind` =
+`soft_time_limit`.
+
+Damit es dazu selten kommt, misst der Worker jede VL-Seite (Rendern, Anfrage,
+Wartezeiten) und rechnet ab der dritten Seite nach jeder Seite hoch: bisherige
+Zeit plus die restlichen Seiten mit dem Median der letzten drei Seitenzeiten.
+Eine einzelne langsame Seite (kaltes Modell, eine `Retry-After`-Pause) stoppt
+so kein gesundes Dokument. Liegt die Hochrechnung über 80 % des Soft-Limits
+(Vorgabe 1500 s, also 1200 s), stoppt der Auftrag sofort als `failed` mit
+`failure_kind` = `vl_time_budget`; die Meldung nennt die Hochrechnung. Eine
+Wiederholung, die vor 95 % des Soft-Limits nicht mehr fertig würde, unterbleibt
+und stoppt den Auftrag ebenso. Es gibt keine feste Seitengrenze: Das
+Budget wächst mit dem Soft-Limit (`CELERY_TASK_SOFT_TIME_LIMIT_SECONDS` am
+Worker; in `weave.yaml` und im Weave-Chart ist das kein deklarierter
+Schalter, nur im Altchart `worker.celery.taskSoftTimeLimitSeconds`). Jeder fertige
+VL-Auftrag trägt `vl_timing` (`pages`, `seconds_total`, `seconds_max`) in
+`execution`; daraus lässt sich die Seitenzeit je Verbindung messen. Das
+Budget gilt je Dokument: Mehrere große VL-PDFs als Anhänge einer `.eml` teilen
+sich das Soft-Limit des Auftrags ohne gemeinsame Hochrechnung.
 
 Confluence-Import-Runs starten ebenfalls von selbst neu: Ein Run, dessen
 Worker starb oder dessen Fortsetzungs-Nachricht verloren ging, gilt nach
@@ -2845,3 +3089,45 @@ einem Queue-Stau wartet, bleibt unberührt) und die Backoff-Versuche;
 darüber hinaus endet der Run mit einer entsprechenden Meldung samt letztem
 Fehler. Ein hängender Run zählt weiterhin gegen das Limit aktiver Runs eines
 Nutzers, bis der Reaper ihn fortsetzt oder er abgebrochen wird.
+
+Nutzer-Webhooks (`webhook_deliveries`) holen sich verlorene Nachrichten
+ebenfalls zurück. Ein Worker beansprucht eine Zustellung mit einer Lease von
+120 s; eine zweite Nachricht für dieselbe Zeile tut in dieser Zeit nichts,
+und ein beim Senden hart beendeter Worker gibt die Zeile mit dem Ablauf der
+Lease frei. Der Publikations-Tick sendet eine `pending`-Zeile ohne Lease neu,
+wenn ihr fälliger Zeitpunkt (der geplante Retry, bei einer nie versuchten
+Zeile die Anlage) mehr als 180 s zurückliegt, je Zeile höchstens einmal pro
+180 s. Eine verlorene Zustellung geht also etwa 3,5 Minuten nach ihrem
+fälligen Zeitpunkt erneut hinaus, solange die Tick-Kette läuft. Die Kette ist
+selbst eine Nachricht im Broker: Verliert Redis seine Daten (Neustart ohne
+Persistenz), endet sie mit `SH-01: publication tick chain ended` im
+Worker-Log und startet erst mit dem nächsten Start eines Ingest-Workers neu.
+Danach die I/O-Worker neu starten, sonst bleiben verlorene Zustellungen
+liegen und laufen nach 24 h ab. Ein Fehler beim Einreihen gibt bei
+`POST /webhooks/send` trotzdem `201`; die Zeile wartet auf den Abgleich.
+Zeilen, die länger als 24 h `pending` sind, enden als `failed` mit
+`expired: queue message lost` und zählen nicht mehr gegen
+`WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER`. Lease, Wartezeit und Höchstalter
+sind Code-Vorgaben (`WEBHOOK_DELIVERY_LEASE_SECONDS`,
+`WEBHOOK_RECONCILE_GRACE_SECONDS`, `WEBHOOK_PENDING_MAX_AGE_SECONDS` am
+Worker), in `weave.yaml` nicht deklariert. Mit `WEBHOOKS_ENABLED=false` ruht
+der Abgleich. Die Zustellung bleibt at-least-once: Ein Empfänger kann ein
+Event doppelt sehen. Zur Überwachung:
+`SELECT count(*) FROM webhook_deliveries WHERE status = 'pending' AND
+updated_at < now() - interval '15 minutes'` bleibt 0, solange Worker die
+Zustellungen abarbeiten; der Abgleich selbst ändert `updated_at` nicht.
+Die Zustellungszeile entsteht im selben Commit wie der Abschluss (Job
+`finished`/`failed`, Import-Lauf `finished`, Prüferinnerung als gesendet
+markiert) und wird erst danach eingereiht. Stirbt der Worker dazwischen oder
+lehnt der Broker ab, bleibt eine `pending`-Zeile für den Abgleich; ein
+abgeschlossener Job ohne Zustellungszeile kommt nicht mehr vor. Ist
+`WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` erreicht, entsteht eine Zeile mit
+Status `failed` und `pending-delivery cap reached`, die nicht gesendet wird.
+Migration `0077_webhook_delivery_lease` muss laufen, bevor die neuen Worker
+Zustellungen anlegen. Solange die Datenbank hinter der Migration des Workers
+liegt, lässt der Worker das Event aus (Warnung `skipping the delivery until
+the backend has migrated` im Worker-Log); Job und Import-Lauf enden normal.
+Prüferinnerungen (`document.review_due`) bleiben in dieser Zeit offen und
+gehen mit dem ersten Tick nach der Migration hinaus. Wird eine Verbindung
+gelöscht, während ein Worker gerade einen Job abschließt, wartet das Löschen
+auf diesen Commit, statt den Abschluss scheitern zu lassen.

@@ -551,7 +551,13 @@ gegen Weave-Runtimes echte Pipeline geprüft — siehe dessen
 und zurückgeben. Ist Weave-Runtime nicht erreichbar, antwortet mit `5xx`
 (u. a. `503`, wenn dessen eigene Weave-Retrieval-Anbindung ausfällt), liefert
 der Endpunkt `502` — die bereits persistierte User-Nachricht bleibt dabei
-erhalten und der Turn kann wiederholt werden. Lehnt Weave-Runtime die
+erhalten und der Turn kann wiederholt werden. Eine Wiederholung mit derselben
+`conversation_id` und demselben Text, solange diese Nachricht noch die
+neueste und unbeantwortet ist, verwendet sie wieder, statt sie ein zweites
+Mal zu speichern (auch über `POST /v1/chat/stream` hinweg). Zwei gleichzeitige
+identische Anfragen können weiterhin zwei Antworten auf eine Frage erzeugen;
+ein Retry ohne `conversation_id` startet wie bisher eine neue Konversation.
+Lehnt Weave-Runtime die
 Anfrage ab (z. B. unbekannter Bot, keine Berechtigung), wird dessen
 `4xx`-Status unverändert durchgereicht.
 
@@ -568,8 +574,8 @@ Gegenstück zu `POST /internal/chat` an (identischer Request-Body, identische
 Pipeline, siehe dessen `contracts/internal-chat.md`) — Weave-API nutzt das
 jetzt an zwei Stellen (`app/services/runtime_client.py:chat_stream`):
 
-- `GET /v1/models` (`app/api/openai_compat.py`) liefert die Bot-Registry im
-  OpenAI-Modellformat.
+- `GET /v1/models` (`app/api/openai_compat.py`, über `list_bots`, nicht
+  `chat_stream`) liefert die Bot-Registry im OpenAI-Modellformat.
 - `POST /v1/chat/completions` akzeptiert jetzt `"stream": true` und liefert
   dann `text/event-stream` im OpenAI-`chat.completion.chunk`-Format;
   ohne `"stream"` bleibt die bisherige, einzelne JSON-Antwort unverändert.

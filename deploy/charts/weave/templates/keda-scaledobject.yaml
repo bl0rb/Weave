@@ -4,24 +4,50 @@ KEDA fuer den OCR-Pool (ingest-worker) -- nur mit
 autoscaling.ingestWorker.enabled=true UND autoscaling.ingestWorker.engine=keda.
 
 WARUM NICHT NACH CPU
-Eine CPU-HPA skaliert erst, wenn schon gerechnet wird, und baut beim
-Herunterskalieren beliebige Pods ab -- auch einen, der gerade eine OCR
-macht. KEDA skaliert hier nach Arbeit, mit zwei Triggern (KEDA nimmt den
-groesseren Wert):
+Eine CPU-HPA skaliert erst, wenn schon gerechnet wird. KEDA skaliert hier
+nach Arbeit, mit zwei benannten Triggern, deren Werte scalingModifiers
+SUMMIERT (Formel 'waiting + running', Ziel jobsPerReplica je Replik):
 
-  redis       wartende Nachrichten in der Liste weave.ingest.ocr
-              (Celery/Kombu legt je Queue eine Redis-Liste dieses Namens an).
-  postgresql  laufende Auftraege (jobs.status = RUNNING). Die Redis-Liste
-              enthaelt nur WARTENDE Nachrichten -- ohne diesen Trigger saehe
-              KEDA bei leerer Queue keine Arbeit mehr und baute Worker ab,
-              die gerade OCR machen.
+  waiting   (redis) wartende Nachrichten in der Liste weave.ingest.ocr
+            (Celery/Kombu legt je Queue eine Redis-Liste dieses Namens an).
+  running   (postgresql) laufende Auftraege (jobs.status = RUNNING -- auch
+            solche, deren Worker schon weg ist, bis der Reaper sie
+            umstellt). Die Redis-Liste enthaelt nur WARTENDE Nachrichten --
+            ohne diesen Trigger saehe KEDA bei leerer Queue keine Arbeit
+            mehr und senkte die Replikenzahl unter den Bedarf der laufenden
+            Auftraege.
+
+Beispiel jobsPerReplica 1: 2 laufende und 3 wartende Auftraege ergeben 5
+Repliken (begrenzt durch maxReplicas). Ohne Summe (groesserer Wert) waeren
+es 3: ein wartender Auftrag startet sofort, die anderen beiden erst, wenn
+laufende fertig sind. Ein
+weiterer Trigger gehoert in die Formel, sonst zaehlt er nicht.
+
+Faellt eine der beiden Quellen aus (Redis oder Datenbank nicht erreichbar),
+liefert die Formel keinen Wert, und die HPA haelt die aktuelle Replikenzahl,
+bis beide wieder antworten -- sie skaliert dann auch nicht nach der anderen.
+
+Der Trigger haelt nur die Replikenzahl. Welcher Pod beim Herunterskalieren
+endet, waehlt der ReplicaSet-Controller (keine pod-deletion-cost) -- das
+kann auch einer mitten in einer OCR sein. Bei RollingUpdate darf er seinen
+Auftrag im Warm-Shutdown beenden (Grace ab Werk 1830 s); bei Recreate oder
+wenn Autoscaler/Eviction die Frist kappen, stellt der Reaper ihn nach
+job_stale_seconds neu ein, er beginnt dann von vorn.
 
 PENDING-Jobs in der Datenbank zaehlen bewusst NICHT: manche warten auf einen
 manuellen Start (Uploads in eine Collection) und haben noch keine Nachricht
 in der Queue.
 
 VORAUSSETZUNG
-Der KEDA-Operator mit seinen CRDs (keda.sh/v1alpha1). Fehlt die API im
+Der KEDA-Operator ab Version 2.14 mit seinen CRDs (keda.sh/v1alpha1).
+scalingModifiers gibt es seit 2.12, aber erst ab 2.14 haelt KEDA bei einer
+ausgefallenen Quelle die Replikenzahl; 2.12 und 2.13 zaehlen sie in der
+Formel als 0 und bauen dann unter laufenden Auftraegen ab. Vor 2.12 kennt
+die CRD das Feld nicht: Helm 4 (serverseitiges Apply, strenge
+Feldpruefung) bricht mit 'unknown field' ab, Helm 3 verwirft es mit einer
+Warnung, und KEDA nimmt wieder den groesseren der beiden Werte. Die
+Version prueft das Chart nicht -- die API-Gruppe ist dieselbe. Fehlt die
+API im
 Cluster, bricht das Rendern hier ab, statt ein wirkungsloses Objekt
 anzulegen. Mit `helm template` ohne Cluster: --api-versions
 keda.sh/v1alpha1/ScaledObject mitgeben.
@@ -41,6 +67,10 @@ nicht mehr als die Rolle, der jede Ingest-Tabelle gehoert.
 {{- end }}
 {{- if gt (int $auto.minReplicas) (int $auto.maxReplicas) }}
 {{- fail "autoscaling.ingestWorker: minReplicas ist groesser als maxReplicas." }}
+{{- end }}
+{{- $perReplica := toString $auto.keda.jobsPerReplica }}
+{{- if not (regexMatch "^[1-9][0-9]*$" $perReplica) }}
+{{- fail "autoscaling.ingestWorker.keda.jobsPerReplica muss eine positive ganze Zahl sein (Auftraege je Replik, passend zur Concurrency des OCR-Pools)." }}
 {{- end }}
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" "ingest-worker") }}
 {{- $secret := include "weave.secretName" . }}
@@ -86,20 +116,43 @@ spec:
   maxReplicaCount: {{ $auto.maxReplicas }}
   pollingInterval: {{ $auto.keda.pollingInterval }}
   advanced:
+    {{- /* Derselbe behavior-Block wie bei der HPA. Der alte Schluessel
+           keda.scaleDownStabilizationSeconds gewinnt nur, wenn er gesetzt
+           ist (Vorgabe null). */}}
+    {{- $behavior := deepCopy ($auto.behavior | default dict) }}
+    {{- $legacy := $auto.keda.scaleDownStabilizationSeconds }}
+    {{- if not (kindIs "invalid" $legacy) }}
+    {{- if not (regexMatch "^[0-9]+$" (toString $legacy)) }}
+    {{- fail "autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds muss eine ganze Zahl Sekunden sein (oder null: dann gilt autoscaling.ingestWorker.behavior)." }}
+    {{- end }}
+    {{- $scaleDown := deepCopy (get $behavior "scaleDown" | default dict) }}
+    {{- $_ := set $scaleDown "stabilizationWindowSeconds" (int $legacy) }}
+    {{- $_ := set $behavior "scaleDown" $scaleDown }}
+    {{- end }}
+    {{- with $behavior }}
     horizontalPodAutoscalerConfig:
       behavior:
-        scaleDown:
-          stabilizationWindowSeconds: {{ $auto.keda.scaleDownStabilizationSeconds }}
+        {{- toYaml . | nindent 8 }}
+    {{- end }}
+    {{- /* Summe statt Maximum. Die Formel sieht die Rohwerte der Trigger
+           (Listenlaenge, Zahl der RUNNING-Jobs); listLength und
+           targetQueryValue gelten dann nicht mehr fuer die Skalierung. */}}
+    scalingModifiers:
+      formula: "waiting + running"
+      target: {{ $perReplica | quote }}
+      metricType: AverageValue
   triggers:
     - type: redis
+      name: waiting
       metadata:
         address: {{ printf "%s:%v" (include "weave.redisHost" .) (include "weave.redisPort" .) | quote }}
         databaseIndex: "0"
         listName: weave.ingest.ocr
-        listLength: {{ $auto.keda.jobsPerReplica | quote }}
+        listLength: {{ $perReplica | quote }}
       authenticationRef:
         name: {{ printf "%s-redis" $name | trunc 63 | trimSuffix "-" }}
     - type: postgresql
+      name: running
       metadata:
         host: {{ include "weave.postgresHost" . | quote }}
         port: {{ include "weave.postgresPort" . | quote }}
@@ -109,7 +162,7 @@ spec:
                external postgresql.external.sslMode, im Cluster disable. */}}
         sslmode: {{ include "weave.postgresSslMode" . | default "disable" | quote }}
         query: "SELECT count(*) FROM jobs WHERE status = 'RUNNING'"
-        targetQueryValue: {{ $auto.keda.jobsPerReplica | quote }}
+        targetQueryValue: {{ $perReplica | quote }}
       authenticationRef:
         name: {{ printf "%s-postgres" $name | trunc 63 | trimSuffix "-" }}
 {{- end }}

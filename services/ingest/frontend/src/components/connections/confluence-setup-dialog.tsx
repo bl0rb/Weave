@@ -5,9 +5,10 @@ import { LoaderCircle } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
+import { useAuth } from '@/lib/auth-context';
 import { ErrorNotice, errorMessage, Field, inputClass, Modal } from '@/components/admin/admin-shared';
 import type { ImportAuthType, ImportSource } from '@/lib/imports';
-import { useImportSourceTest } from '@/lib/use-import-source-test';
+import { testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 
 /**
@@ -20,6 +21,7 @@ import { useI18n } from '@/i18n/provider';
  */
 export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (source: ImportSource) => void | Promise<void> }) {
   const { t } = useI18n();
+  const { user } = useAuth();
   const [name, setName] = useState('Confluence');
   const [baseUrl, setBaseUrl] = useState('');
   const [authType, setAuthType] = useState<ImportAuthType>('pat_bearer');
@@ -47,7 +49,7 @@ export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => v
       return;
     }
     if (outcome.kind === 'result') {
-      setError(`${t('portal.connections.confluence.testFailed')}${outcome.result.detail ? `: ${outcome.result.detail}` : ''}`);
+      setError(testFailureMessage(outcome.result, { isAdmin: user?.role === 'admin', source }, t));
     } else {
       // A 429 is the per-source cooldown itself, not a broken connection.
       setError(outcome.rateLimited ? errorMessage(outcome.error) : `${t('portal.connections.confluence.testFailed')}: ${errorMessage(outcome.error)}`);

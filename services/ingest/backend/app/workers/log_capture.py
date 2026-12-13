@@ -1,9 +1,11 @@
 """Mirrors Celery WORKER process log records into the `worker_log_entries`
 Postgres table so the admin UI can tail worker logs without docker.sock or
 kubectl -- neither is available to the backend in the EKS/k8s deployment
-(and the worker Deployment runs N replicas behind an HPA, so there is no
-single node-local log file to tail even with host access; see
-charts/weave-ingest/templates/worker-deployment.yaml). Read side is
+(and the worker runs as Deployments with N replicas and optional
+autoscaling -- two pools in deploy/charts/weave, see
+templates/ingest-worker-deployment.yaml; one in the standalone
+charts/weave-ingest -- so there is no single node-local log file to tail
+even with host access). Read side is
 GET /api/v1/auth/admin/worker-logs in app/api/auth.py.
 
 Wiring: importing this module (from app/workers/celery_app.py) connects
@@ -36,6 +38,7 @@ import traceback
 from datetime import datetime, timezone
 
 from celery._state import get_current_task
+from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import after_setup_logger
 from sqlalchemy import create_engine, delete, select
 from sqlalchemy.orm import sessionmaker
@@ -75,7 +78,8 @@ class WorkerLogDBHandler(logging.Handler):
     """Persists records at self.level+ to worker_log_entries.
 
     Never raises and never blocks task processing on a DB hiccup: emit()
-    swallows every exception via handleError(), and drops re-entrant calls
+    swallows every exception via handleError() except Celery's soft time
+    limit, which it passes on to the task, and drops re-entrant calls
     (e.g. the DB write below itself logging something, such as a
     SQLAlchemy pool warning) instead of recursing.
     """
@@ -86,6 +90,12 @@ class WorkerLogDBHandler(logging.Handler):
         _reentrant.active = True
         try:
             self._write(record)
+        except SoftTimeLimitExceeded:
+            # Celery raises the soft limit once, asynchronously, wherever the
+            # task happens to be -- possibly inside this DB write. Swallowing
+            # it here would let the task run on to the hard kill (or finish a
+            # conversion that should have failed); it belongs to the task.
+            raise
         except Exception:
             self.handleError(record)
         finally:

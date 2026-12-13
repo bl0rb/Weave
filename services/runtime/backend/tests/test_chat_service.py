@@ -905,3 +905,81 @@ def test_glossary_outage_costs_only_the_glossary(monkeypatch):
 def test_no_glossary_request_without_a_space_in_scope(monkeypatch):
     prompt, calls = _prepare_glossary_turn(monkeypatch, collections=['foreign'])
     assert calls == [] and 'Glossary of internal abbreviations' not in prompt
+
+
+# --- Answer format (_ANSWER_FORMAT_INSTRUCTION, bot.answer_max_words) ---------
+
+def _prepare_plain_turn(monkeypatch, bot: BotConfig) -> str:
+    """`_prepare_context` for `bot` without retrieval or Ingest; returns the
+    system prompt every LLM path of the turn reads."""
+    from app.schemas.chat import ChatRequest
+    from app.services import chat as chat_service
+
+    monkeypatch.setattr(chat_service, 'load_bot', lambda _bot_id: bot)
+    monkeypatch.setattr(chat_service, 'fetch_chat_provider', lambda *_: None)
+    context, _state = chat_service._prepare_context(ChatRequest(bot_id=bot.id, message='Hallo'), streaming=False)
+    return context.bot.system_prompt
+
+
+def test_answer_format_follows_bot_prompt_overview_and_glossary(monkeypatch):
+    from app.services.chat import _ANSWER_FORMAT_INSTRUCTION
+
+    prompt, _calls = _prepare_glossary_turn(monkeypatch, collections=None)
+    assert prompt.startswith('You are a bot.')
+    assert prompt.endswith(f'\n\n{_ANSWER_FORMAT_INSTRUCTION}')
+    assert prompt.index('Glossary of internal abbreviations') < prompt.index(_ANSWER_FORMAT_INSTRUCTION)
+    assert prompt.index('Knowledge available to this user') < prompt.index(_ANSWER_FORMAT_INSTRUCTION)
+    # No word limit unless the bot sets one.
+    assert 'Wörtern' not in prompt
+
+
+def test_answer_format_is_absent_when_switched_off(monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, 'chat_answer_format_default', False)
+    assert _prepare_plain_turn(monkeypatch, _bot()) == 'You are a bot.'
+
+
+def test_answer_max_words_is_added_with_and_without_the_global_switch(monkeypatch):
+    from app.core.config import settings
+    from app.services.chat import _ANSWER_FORMAT_INSTRUCTION
+
+    bot = BotConfig.model_validate({**_BASE_BOT, 'answer_max_words': 150})
+    limit = 'Halte die Antwort bei höchstens etwa 150 Wörtern; kürze lieber Details als die Kernaussage.'
+    assert _prepare_plain_turn(monkeypatch, bot) == f'You are a bot.\n\n{_ANSWER_FORMAT_INSTRUCTION} {limit}'
+    # The per-bot choice wins over the switched-off runtime default.
+    monkeypatch.setattr(settings, 'chat_answer_format_default', False)
+    assert _prepare_plain_turn(monkeypatch, bot) == f'You are a bot.\n\n{limit}'
+
+
+def test_answer_format_never_reaches_an_n8n_bot(monkeypatch):
+    bot = BotConfig.model_validate({
+        **_BASE_BOT,
+        'model': {'provider': 'n8n', 'model': 'flow'},
+        'n8n': {'webhook_url': 'https://n8n.example/hook'},
+        'answer_max_words': 150,
+    })
+    assert _prepare_plain_turn(monkeypatch, bot) == 'You are a bot.'
+
+
+def test_answer_format_and_uncertainty_lines_never_start_with_a_source_marker():
+    """FakeLLM counts context sources by lines starting with '[source'
+    (app/services/llm.py); prompt additions must not look like one."""
+    from app.services.chat import _ANSWER_FORMAT_INSTRUCTION, _UNCERTAINTY_INSTRUCTION, _answer_format_block
+
+    block = _answer_format_block(BotConfig.model_validate({**_BASE_BOT, 'answer_max_words': 2000}))
+    for text in (block, _ANSWER_FORMAT_INSTRUCTION, _UNCERTAINTY_INSTRUCTION):
+        assert not any(line.lower().lstrip().startswith('[source') for line in text.splitlines())
+
+
+@pytest.mark.parametrize('value', [0, 29, 2001, -5])
+def test_answer_max_words_outside_the_range_is_rejected(value):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        BotConfig.model_validate({**_BASE_BOT, 'answer_max_words': value})
+
+
+@pytest.mark.parametrize('value', [30, 2000])
+def test_answer_max_words_range_bounds_are_accepted(value):
+    assert BotConfig.model_validate({**_BASE_BOT, 'answer_max_words': value}).answer_max_words == value

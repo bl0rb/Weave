@@ -112,6 +112,21 @@ steuern, wie geduldig der Worker einen vorübergehend überlasteten/
 neustartenden Embeddings-Pod übersteht, statt das Dokument sofort dauerhaft
 auf `failed` zu setzen.
 
+Alle Knowledge-Tasks -- `index_document`, `post_index`, `delete_vectors`,
+`reindex_all`, `build_memory` und die sich selbst neu einreihende
+`collection_sync_tick`-Kette (kein Celery Beat, gestartet per `worker_ready`)
+-- laufen auf der einen Queue `weave.knowledge.index` und teilen sich diese
+Slots. `app/workers/celery_app.py` setzt `acks_late` und Prefetch 1, aber
+weder Celery-Time-Limits noch ein eigenes `visibility_timeout` (es gilt der
+Standard des Redis-Transports).
+
+Beim Stoppen fährt der Worker warm herunter (Celery ist PID 1): laufende
+Aufgaben dürfen 300 s lang zu Ende laufen (Helm
+`knowledgeWorker.terminationGracePeriodSeconds`, Compose
+`stop_grace_period`). Was danach noch läuft, wird hart beendet; wegen
+`acks_late` wird es erneut zugestellt, wenn der Redis-`visibility_timeout`
+abgelaufen ist.
+
 ### Optionaler Vektorindex: Amazon S3 Vectors
 
 Standard ist `VECTOR_BACKEND=pgvector` -- dann bleibt alles wie oben, boto3
@@ -176,7 +191,7 @@ docker build -f backend/Dockerfile -t weave-knowledge backend
 ```
 
 Der Compose-Service (`weave-knowledge` + `weave-knowledge-worker`) ist Teil
-von Weave-Ingests `deploy/docker-compose.weave.yml`.
+von `deploy/docker-compose.weave.yml` im Repo-Root.
 
 ## Status
 

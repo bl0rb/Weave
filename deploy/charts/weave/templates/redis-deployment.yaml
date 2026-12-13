@@ -7,9 +7,13 @@ der logischen Datenbank 0 und Weave-Knowledge auf 1 (ADR-0001 -- eine
 Instanz, getrennte logische Datenbanken, getrennte benannte Queues).
 Retrieval, Runtime, Tools und API benutzen Redis ueberhaupt nicht.
 
-Was ein Ausfall bedeutet: die noch nicht abgeholten Celery-Auftraege sind
-weg. Ein Dokument, das gerade in der Verarbeitung war, bleibt in seinem
-Zwischenzustand stehen und muss neu angestossen werden. Fuer den
+Was ein Ausfall ohne redis.bundled.persistence bedeutet: die noch nicht
+abgeholten Celery-Auftraege sind weg. Ein Dokument, das schon in der
+Warteschlange stand (PENDING), bleibt in diesem Zustand stehen und muss
+neu angestossen werden (Admin: POST /api/v1/jobs/restart-pending); einen
+laufenden Auftrag, dessen Worker weg ist, holt der Reaper zurueck -- seine
+Tick-Kette liegt aber selbst in Redis und laeuft nach einem Broker-Verlust
+erst mit dem naechsten Worker-Start wieder. Fuer den
 Produktivbetrieb gehoert redis.mode deshalb auf external, mit einer
 Instanz, die jemand anders betreibt und ueberwacht.
 

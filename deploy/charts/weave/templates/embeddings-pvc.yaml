@@ -13,10 +13,13 @@ Deployment ein PVC, das jemand anders angelegt hat -- dieses Chart legt es
 dann weder an noch veraendert es das vorhandene.
 
 Zum Zusammenspiel mit embeddings.replicas: mit ReadWriteOnce koennen
-mehrere Repliken nur starten, wenn sie auf demselben Knoten landen. Wer
-hochskalieren will, braucht hier ReadWriteMany (mehrere Leser auf einem
-Cache sind unproblematisch) -- oder schaltet die Persistenz ab und nimmt in
-Kauf, dass jede Replik ihre eigene Kopie laedt.
+mehrere Repliken nur starten, wenn sie auf demselben Knoten landen. Das
+Rendern bricht bei replicas > 1 ohne ReadWriteMany ab
+(weave.requireReplicaSafeVolumes). Auswege: ReadWriteMany (mehrere Leser auf
+einem Cache sind unproblematisch), persistence.enabled=false (jede Replik
+laedt ihre eigene Kopie und braucht dafuer Egress), eine Replik, oder
+persistence.sameNodeReplicas=true, wenn alle Repliken sicher auf einem
+Knoten laufen.
 */}}
 {{- if and .Values.embeddings.enabled .Values.embeddings.persistence.enabled (not .Values.embeddings.persistence.existingClaim) }}
 {{- include "weave.validate" . }}

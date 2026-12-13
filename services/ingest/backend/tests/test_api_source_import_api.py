@@ -267,7 +267,7 @@ def test_connection_test_authenticates_and_runs_the_test_request(fetch):
     fetch.routes[('POST', f'{BASE}/text/search')] = json_response({'success': True, 'data': {'total': 3, 'result': [{'id': 'T1'}]}})
     resp = client.post(f"/api/v1/import/sources/{source['id']}/test")
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {'ok': True, 'detail': 'Verbunden (HTTP 200)', 'server_kind': 'api'}
+    assert resp.json() == {'ok': True, 'detail': 'Verbunden (HTTP 200)', 'server_kind': 'api', 'code': None}
     call = fetch.calls[0]
     assert call['headers']['sabio-auth-token'] == 'KEY-SECRET-1'
     assert json.loads(call['body'])['limit'] == 1

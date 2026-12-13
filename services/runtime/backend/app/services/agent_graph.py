@@ -168,6 +168,9 @@ class GraphState(TypedDict):
     # The model the `answer` node's LLM call reported (requested model when
     # streaming); `None` when the guard answered.
     answer_model: str | None
+    # The `[source N]` facts block the `answer` node answered from
+    # (`_combined_context_block`); '' when the guard answered.
+    answer_context: str
 
 
 def research_area_tool_schema(available: list[AvailableAgent]) -> dict:
@@ -581,7 +584,9 @@ def _answer(
         gap_text = '\n\n' + '\n'.join(gap_notes)
         answer = answer + gap_text
         _emit(progress_cb, 'delta', gap_text)
-    return {'final_answer': answer, 'guard_triggered': False, 'answer_model': answer_model}
+    return {
+        'final_answer': answer, 'guard_triggered': False, 'answer_model': answer_model, 'answer_context': context,
+    }
 
 
 def _plan_node(state: GraphState, runtime: Runtime[AgentContext]) -> dict:
@@ -648,6 +653,11 @@ class GraphOutcome:
     # for the turn's retrieval trace (chat.py's `agent_retrieval_trace`).
     results: tuple[agents_service.SubagentResult, ...] = ()
     answer_model: str | None = None
+    # The `[source N]` facts block the final answer was written from, so
+    # bot_graph.py's `_suggest` can ground follow-ups in it -- only facts
+    # this turn's rights-scoped subagent searches already returned. '' when
+    # the guard answered.
+    answer_context: str = ''
 
 
 def subagent_trace(result: agents_service.SubagentResult, subagent: SubagentConfig | None) -> SubagentTrace:
@@ -719,6 +729,7 @@ def run_graph(
         'final_answer': None,
         'guard_triggered': False,
         'answer_model': None,
+        'answer_context': '',
     }
     final_state = COMPILED.invoke(
         initial_state, config=RunnableConfig(max_concurrency=max(1, limits.max_parallel)), context=context,
@@ -749,4 +760,5 @@ def run_graph(
         agent_trace=trace,
         results=tuple(results),
         answer_model=None if guard_triggered else final_state.get('answer_model'),
+        answer_context='' if guard_triggered else final_state.get('answer_context') or '',
     )

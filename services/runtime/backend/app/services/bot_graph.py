@@ -147,6 +147,10 @@ class TurnState(TypedDict, total=False):
     available: list[agent_graph_service.AvailableAgent]
     subagents_by_id: dict[str, SubagentConfig]
     subagent_llm_providers: dict[str, llm_service.LLMProvider]
+    # The multi_agent answer's `[source N]` facts block (agent_graph.py's
+    # `GraphOutcome.answer_context`) -- that branch builds no `messages`,
+    # so `suggest` grounds its follow-ups in this instead.
+    answer_context: str
     # `generate`'s own LLM result on the direct path.
     answer: str
     answer_model: str | None
@@ -166,7 +170,9 @@ _INTAKE_INTENTS = frozenset({'knowledge', 'complex'})
 # Branches a "Weitersuchen" turn (`TurnContext.continue_search`) re-routes
 # as a knowledge question (`_route`).
 _CONTINUE_SEARCH_FORCED_BRANCHES = frozenset({'conversational', 'overview', 'unsupported'})
-# Branches whose sourced answer gets `ChatTrace.suggestions` (`_suggest`).
+# Branches whose sourced answer gets `ChatTrace.suggestions` (`_suggest`) --
+# only when the turn holds retrieved `[source N]` passages to ground them in
+# (its messages, or a multi_agent turn's `answer_context`).
 _SUGGESTION_BRANCHES = frozenset({'knowledge', 'overview', 'agent', 'multi_agent'})
 # How often `_suggest` checks the turn's cancel flag while it waits.
 _SUGGESTIONS_POLL_SECONDS = 0.1
@@ -717,6 +723,8 @@ def _agent_multi(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         # The model the graph's own `answer` node reported (`None` when
         # the guard answered instead).
         'answer_model': outcome.answer_model,
+        # Kept for `suggest`: this branch has no `messages` to ground in.
+        'answer_context': outcome.answer_context,
         # A non-guard outcome's full answer already went out as deltas.
         'streamed': ctx.streaming and not outcome.guard_triggered,
     }
@@ -798,14 +806,20 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
 def _suggest(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """One extra LLM call after a sourced, unguarded answer of a knowledge,
-    overview or agent turn: follow-up questions and the parts of the
-    question left open (chat.py's `_suggestions`). Runs after the last
+    overview or agent turn: follow-up questions grounded in the turn's
+    retrieved passages (chat.py's `_suggestions`). Runs after the last
     delta and before the closing trace, which carries the result. Never
-    for n8n bots, guard outcomes, failed or cancelled turns."""
+    for n8n bots, guard outcomes, failed or cancelled turns, or turns
+    without retrieved passages."""
     ctx = runtime.context
     guard = state.get('guard')
+    messages = list(state.get('messages') or [])
+    if state.get('answer_context'):
+        messages.append({'role': 'system', 'content': state['answer_context']})
+    passages = chat_service.suggestion_passages(messages)
     if (
-        state.get('errored')
+        not passages
+        or state.get('errored')
         or ctx.cancel.is_set()
         or state['branch'] not in _SUGGESTION_BRANCHES
         or (guard is not None and guard.triggered)
@@ -829,6 +843,7 @@ def _suggest(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     worker = threading.Thread(
         target=lambda: result.append(turn_context.run(
             chat_service._suggestions, ctx.bot, state['message'], answer, state['sources'], ctx.llm_provider,
+            passages,
         )),
         name='weave-suggestions',
         daemon=True,

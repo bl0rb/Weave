@@ -26,6 +26,8 @@ from app.models.models import (
     JobArtifact,
     JobStatus,
     VlConnection,
+    WebhookConnection,
+    WebhookDelivery,
 )
 from app.services import security
 from app.services.confluence import AttachmentMeta, ConfluenceError, Page, PageContext
@@ -666,6 +668,92 @@ def test_chunk_continuation_re_enqueues_with_new_seq(sent, client_holder, monkey
     assert run.chunk_seq >= 3
 
 
+def test_chunk_time_budget_ends_chunk_with_continuation(sent, client_holder, monkeypatch, caplog) -> None:
+    # Far below import_chunk_pages (25): the time budget, not the page
+    # count, ends the chunk, and the continuation picks up the rest. A flat
+    # tree without body links: every page is queued exactly once, so a page
+    # the budget check dropped would stay missing.
+    pages = {pid: _page(pid, f'Page {pid}', f'<p>Body {pid}</p>') for pid in ('100', '101', '102', '103')}
+    client = FakeClient(pages, {'100': ['101', '102', '103']}, {})
+    client_holder['client'] = client
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 0.0)
+
+    with caplog.at_level(logging.INFO, logger='app.workers.import_tasks'):
+        import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.pages_imported == 1
+    assert sent == [('import_confluence', [run_id, 1])]
+    assert any('chunk time budget reached' in r.getMessage() for r in caplog.records)
+
+    _drain_continuations(sent)
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 4
+    page_ids = [j.processing_info['settings']['import']['source_page_id'] for j in _run_jobs(run_id)]
+    assert sorted(page_ids) == ['100', '101', '102', '103']  # exactly once each
+
+
+def test_chunk_time_budget_always_imports_at_least_one_page(sent, client_holder, monkeypatch) -> None:
+    # An exhausted budget still lets every chunk import one page: the run
+    # finishes instead of re-enqueueing empty chunks forever.
+    client = _three_page_tree()
+    client_holder['client'] = client
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: -1.0)
+
+    import_confluence(run_id, 0)
+    assert _get_run(run_id).pages_imported == 1
+    rounds = 0
+    while sent:
+        name, args = sent.pop(0)
+        assert name == 'import_confluence'
+        before = _get_run(run_id).pages_imported
+        import_confluence(*args)
+        rounds += 1
+        assert rounds <= 5
+        assert _get_run(run_id).pages_imported == before + 1
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 3
+    assert rounds == 2
+
+
+def test_chunk_time_budget_counts_from_the_chunk_start(sent, client_holder, monkeypatch) -> None:
+    # Each page takes 6 s on a fake clock, the budget is 10 s: the chunk
+    # imports two pages (6 s < 10 s after the first, 12 s >= 10 s after the
+    # second), not one page per budget.
+    from types import SimpleNamespace
+
+    clock = {'now': 0.0}
+    monkeypatch.setattr(import_tasks, 'time', SimpleNamespace(monotonic=lambda: clock['now']))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 10.0)
+    client = _three_page_tree()
+    client.on_fetch = lambda page_id: clock.__setitem__('now', clock['now'] + 6.0)
+    client_holder['client'] = client
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.pages_imported == 2
+    assert sent == [('import_confluence', [run_id, 1])]
+
+def test_chunk_time_budget_is_capped_by_the_soft_time_limit(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'import_chunk_budget_seconds', 300)
+    monkeypatch.setattr(settings, 'celery_task_soft_time_limit_seconds', 1500)
+    assert import_tasks._import_chunk_budget_seconds() == 300
+    # A short soft limit leaves room for the commit and the continuation.
+    monkeypatch.setattr(settings, 'celery_task_soft_time_limit_seconds', 500)
+    assert import_tasks._import_chunk_budget_seconds() == 200
+
+
 # --- Attachments ---------------------------------------------------------------
 
 def test_ocr_attachment_spawns_child_job(sent, client_holder) -> None:
@@ -1055,6 +1143,97 @@ def test_path_tags_default_off_leaves_only_run_tags(sent, client_holder) -> None
     assert _job_tag_names(by_page['101'].id) == {'imported'}
 
 
+def _run_hook(owner_id: str) -> str:
+    db = _db()
+    try:
+        connection = WebhookConnection(
+            owner_id=owner_id, name='n8n', url='https://n8n.example.com/webhook/run',
+            events=['import_run.finished'], enabled=True,
+        )
+        db.add(connection)
+        db.commit()
+        return connection.id
+    finally:
+        db.close()
+
+
+def _run_deliveries(run_id: str) -> list[tuple[str, str]]:
+    db = _db()
+    try:
+        return [
+            (d.event, d.status)
+            for d in db.scalars(select(WebhookDelivery).where(WebhookDelivery.import_run_id == run_id)).all()
+        ]
+    finally:
+        db.close()
+
+
+def test_finalize_run_commits_import_run_finished_delivery_with_the_run(monkeypatch, client_holder) -> None:
+    """P1-06: the delivery row is part of the run's FINISHED commit, so a
+    refused message (or a worker that dies right after that commit) can no
+    longer leave a finished run without its webhook."""
+    from sqlalchemy import event as sa_event
+
+    monkeypatch.setattr(worker_tasks, 'SessionLocal', TestingSessionLocal)
+    client_holder['client'] = FakeClient({'310': _page('310', 'Hooked', '<p>body</p>')}, {}, {}, root_id='310')
+    owner = _make_owner()
+    run_id = _make_run(
+        owner.id, _make_source(owner.id), scope_value='310', options={'webhook_connection_id': _run_hook(owner.id)},
+    )
+    snapshots: list[tuple] = []
+
+    def _factory():
+        session = TestingSessionLocal()
+
+        @sa_event.listens_for(session, 'after_commit')
+        def _after_commit(_session) -> None:
+            with TestingSessionLocal() as probe:
+                status = probe.scalar(select(ImportRun.status).where(ImportRun.id == run_id))
+                events = list(probe.scalars(select(WebhookDelivery.event).where(WebhookDelivery.import_run_id == run_id)))
+            snapshots.append((status, events))
+
+        return session
+
+    monkeypatch.setattr(import_tasks, 'SessionLocal', _factory)
+
+    def _send(name, args=None, **kw):
+        if name == 'deliver_webhook':
+            raise ConnectionError('broker unreachable')
+
+    monkeypatch.setattr(celery_app, 'send_task', _send)
+
+    import_confluence(run_id, 0)
+
+    assert _get_run(run_id).status == ImportRunStatus.FINISHED
+    first_finished = next(events for status, events in snapshots if status == ImportRunStatus.FINISHED)
+    assert first_finished == ['import_run.finished']
+    assert _run_deliveries(run_id) == [('import_run.finished', 'pending')]
+
+
+def test_finalize_run_lease_lost_rolls_back_staged_delivery(monkeypatch) -> None:
+    owner = _make_owner()
+    run_id = _make_run(
+        owner.id, _make_source(owner.id), scope_value='311', options={'webhook_connection_id': _run_hook(owner.id)},
+    )
+    db = _db()
+    try:
+        # Another execution took the run over: the DB holds chunk_seq 2.
+        db.execute(update(ImportRun).where(ImportRun.id == run_id).values(status=ImportRunStatus.RUNNING, chunk_seq=2))
+        db.commit()
+        run = db.get(ImportRun, run_id)
+        sent: list[str] = []
+        monkeypatch.setattr(celery_app, 'send_task', lambda name, args=None, **kw: sent.append(name))
+
+        with pytest.raises(import_tasks._LeaseLost):
+            import_tasks._finalize_run(db, run, import_tasks._RunState(run), 1)
+    finally:
+        db.close()
+
+    assert _run_deliveries(run_id) == []
+    assert 'deliver_webhook' not in sent
+    assert _get_run(run_id).status == ImportRunStatus.RUNNING
+
+
 def test_finalize_stamps_children_titles_onto_parent_markdown(sent, client_holder) -> None:
     client = _three_page_tree()
     client_holder['client'] = client
@@ -1228,6 +1407,56 @@ def test_worker_restart_redispatches_stranded_pending_children_of_terminal_run(m
     queued_map = {entry[0]: entry for entry in delayed}
     assert queued_map['stranded-child'] == ('stranded-child', 'ppocrv6_small', 'import_attachment', 'ops@example.com', None)
     assert 'fresh-child' not in queued_map
+
+
+def test_worker_restart_redispatches_stranded_pending_vl_child_with_openai_vision(monkeypatch, tmp_path) -> None:
+    """Same recovery path for a child whose run chose a 'vl:<connection_id>'
+    profile: it is re-sent with the real pipeline id 'openai_vision', never
+    the raw vl: form (which the worker would treat as an unknown profile)."""
+    monkeypatch.setattr(worker_tasks, 'SessionLocal', TestingSessionLocal)
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    stale = datetime.now(timezone.utc) - timedelta(seconds=settings.import_stale_run_seconds * 2)
+
+    db = _db()
+    try:
+        db.add(
+            Job(
+                id='stranded-vl-child',
+                original_filename='stranded-vl-child.pdf',
+                upload_path=str(tmp_path / 'stranded-vl-child.pdf'),
+                upload_object_id=stored_upload(b'x'),
+                upload_mime_type='application/pdf',
+                upload_size_bytes=1,
+                status=JobStatus.PENDING,
+                import_run_id=run_id,
+                updated_at=stale,
+                processing_info={
+                    'settings': {
+                        'mode': 'import_attachment',
+                        'email': 'ops@example.com',
+                        'department': None,
+                        'profile_id': 'vl:conn-1',
+                        'vl_connection_id': 'conn-1',
+                    },
+                },
+            )
+        )
+        db.execute(update(ImportRun).where(ImportRun.id == run_id).values(status=ImportRunStatus.FINISHED))
+        db.commit()
+    finally:
+        db.close()
+
+    delayed: list[tuple] = []
+    monkeypatch.setattr(worker_tasks.process_job, 'delay', lambda *args, **kwargs: delayed.append(tuple(args)))
+    monkeypatch.setattr(celery_app, 'send_task', lambda *args, **kwargs: None)
+
+    worker_tasks.requeue_running_jobs_after_restart()
+
+    queued_map = {entry[0]: entry for entry in delayed}
+    assert queued_map['stranded-vl-child'] == (
+        'stranded-vl-child', 'openai_vision', 'import_attachment', 'ops@example.com', None,
+    )
 
 
 # --- Diagnostic logging ---------------------------------------------------------

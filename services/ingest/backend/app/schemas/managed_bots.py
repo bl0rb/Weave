@@ -9,6 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serial
 
 from app.models.models import BotRole
 from app.schemas.bot_document import (  # noqa: F401 -- AgentLimits is re-exported for the admin API's wording
+    ANSWER_MAX_WORDS_MAX,
+    ANSWER_MAX_WORDS_MIN,
     AgentConfig,
     AgentLimits,
     BlockedTopic,
@@ -36,9 +38,10 @@ AgentSubagent = SubagentConfig
 
 class BotConfigExtras(BaseModel):
     """Runtime `BotConfig` settings that have no column of their own
-    (`ManagedBot.config_extras`): the clarify fields of `GuardConfig` and
-    the top-level `suggestions` switch. Every one optional, an omitted key
-    means "Runtime default" and is not projected at all."""
+    (`ManagedBot.config_extras`): the clarify fields of `GuardConfig`, the
+    top-level `suggestions` switch and `answer_max_words`. Every one
+    optional, an omitted key means "Runtime default" and is not projected
+    at all."""
 
     model_config = ConfigDict(extra='forbid')
 
@@ -46,9 +49,12 @@ class BotConfigExtras(BaseModel):
     clarify_question: str | None = Field(default=None, min_length=1, max_length=2000)
     clarify_ambiguous_margin: float | None = Field(default=None, ge=0, le=1)
     clarify_ambiguous_question: str | None = Field(default=None, min_length=1, max_length=2000)
-    # Follow-up questions and "Weitersuchen" after a sourced answer
-    # (Runtime's `BotConfig.suggestions`); None = Runtime's default (on).
+    # Follow-up questions after a sourced answer, grounded in the retrieved
+    # passages (Runtime's `BotConfig.suggestions`); None = Runtime's default (off).
     suggestions: bool | None = None
+    # Word limit guidance for the answering LLM (Runtime's
+    # `BotConfig.answer_max_words`); None = no limit. Answers are not cut.
+    answer_max_words: int | None = Field(default=None, ge=ANSWER_MAX_WORDS_MIN, le=ANSWER_MAX_WORDS_MAX)
 
 
 class BotGrantInput(BaseModel):
@@ -369,6 +375,7 @@ class ManagedBotInternalResponse(BaseModel):
     clarify_ambiguous_margin: float | None = None
     clarify_ambiguous_question: str | None = None
     suggestions: bool | None = None
+    answer_max_words: int | None = None
     show_sources: bool = True
     memory: bool = True
     router_mode: Literal['rules', 'llm'] | None = None

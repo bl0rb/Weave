@@ -40,9 +40,10 @@ veraendert -- das folgende ist Feld fuer Feld daraus uebernommen:
   Aufgabe) und bei Standard-`top_n` (= `len(documents)`) exakt einen
   Treffer pro Dokument, damit das Invariant von `HttpReranker` nie verletzt
   wird.
-- **Fehlerverhalten, das `HttpReranker` erwartet**: ein 429 oder 5xx wird
-  von IHM mit Backoff wiederholt (bis zu 3 Versuche gesamt), jeder andere
-  4xx sofort als `RerankError` durchgereicht. Dieser Server haelt sich
+- **Fehlerverhalten, das `HttpReranker` erwartet**: ein 429, 5xx oder
+  Transportfehler wird von IHM nach kurzer Pause (0,2 s) hoechstens einmal
+  wiederholt (hoechstens 2 Versuche, zusammen in einem festen Budget von
+  3,5 s je Suche), jeder andere 4xx sofort als `RerankError` durchgereicht. Dieser Server haelt sich
   daran: 401/413/422 sind absichtlich NICHT retryable (der Request aendert
   sich beim Wiederholen nicht), 503 ("Modell laedt noch" oder "Service
   nicht konfiguriert") faellt unter die generischen 5xx-Klasse und darf
@@ -156,7 +157,7 @@ Siehe `.env.example` fuer alle Variablen mit Begruendung. Kurzfassung:
 | `RERANKER_ONNX_FILE` | `onnx/model_int8.onnx` | ONNX-Datei im Repo, siehe Modellwahl |
 | `RERANKER_API_TOKEN` | *(leer)* | **Pflicht** -- fail-closed, siehe oben |
 | `RERANKER_BATCH_SIZE` | `16` | Paare pro onnxruntime-Durchlauf |
-| `RERANKER_THREADS` | `4` | onnxruntime `intra_op_num_threads` |
+| `RERANKER_THREADS` | `4` | onnxruntime `intra_op_num_threads`. Im Cluster auf den CPU-Request setzen (`config.reranker.RERANKER_THREADS: 2` zur Helm-Vorgabe `reranker.resources.requests.cpu: 2`); `0` heißt ein Thread; mehr Threads als angeforderte CPUs konkurrieren nur |
 | `RERANKER_CACHE_DIR` | `./.cache` | HF-Hub-Cache-Verzeichnis fuer die Modellgewichte |
 | `RERANKER_MAX_DOCUMENTS` | `50` | Harte Obergrenze, siehe Betriebsempfehlung oben |
 

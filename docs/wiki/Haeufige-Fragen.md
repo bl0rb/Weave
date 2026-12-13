@@ -429,8 +429,14 @@ davon unberührt.
 Der wahrscheinlichste Kandidat ist der Reranker. Weave-Retrieval fängt jeden
 Reranker-Fehler ab und fällt still auf die unrerankte Reihenfolge zurück — gut
 für die Verfügbarkeit, schlecht für die Beobachtbarkeit. Ein falscher Token,
-ein nie warm werdendes Modell oder ein zu knappes Dokumentlimit zeigen sich
-nicht als Fehler, sondern nur als leise schlechtere Reihenfolge.
+ein nie warm werdendes Modell, ein zu knappes Dokumentlimit oder ein
+ausgelasteter Reranker-Dienst (der mitgelieferte bewertet eine Anfrage zur
+Zeit, Retrieval wartet höchstens 3,5 Sekunden) zeigen sich nicht als Fehler,
+sondern nur als leise schlechtere Reihenfolge — erkennbar an
+`trace.retrieval.search.rerank_error` und an Warnungen im Retrieval-Log.
+Ähnlich bei den Embeddings: liefert der Provider nicht binnen 2,5 Sekunden
+einen Vektor für die Frage, sucht Retrieval nur im Volltext
+(`search.vector_candidates: 0`) und lässt den Provider zehn Sekunden lang aus.
 
 Konsequenz für die Überwachung: `warm` aus `/health` aktiv beobachten, nicht
 nur den HTTP-Status — der ist by design immer 200, auch während des Ladens.
@@ -439,28 +445,43 @@ Begründung und Details in
 
 ### Ein Auftrag hing nach einem Pod-Neustart — muss ich ihn neu anstoßen?
 
-Nein. Jeder laufende Auftrag meldet sich regelmäßig in der Datenbank. Bleibt
-das Lebenszeichen aus, weil der Worker abgestürzt ist oder beim
-Herunterskalieren beendet wurde, stellt Weave den Auftrag nach etwa zwei
-Minuten von selbst neu ein. Erst wenn derselbe Auftrag mehr als dreimal
-hintereinander verloren geht, steht er auf „Fehlgeschlagen“ — dann lohnt der Blick in die Worker-Logs, denn dann liegt es
+Nein. Jeder laufende Auftrag meldet sich alle 30 Sekunden in der Datenbank.
+Bleibt das Lebenszeichen zwei Minuten aus, stellt Weave den Auftrag beim
+nächsten Publication-Tick (alle 30 Sekunden) von selbst neu ein — nach einem
+Absturz also nach etwa zwei Minuten. Beim Herunterskalieren oder einem
+Update darf ein laufender OCR-Auftrag im Cluster ab Werk zu Ende laufen
+(Abschaltfrist 1830 Sekunden). Nur mit Modell-Cache auf ReadWriteOnce
+(Recreate) beträgt die Frist 120 Sekunden, in denen der Auftrag weiter
+Lebenszeichen sendet; dann dauert es etwa dreieinhalb bis viereinhalb
+Minuten. Der Auftrag beginnt
+dabei von vorn. Erst wenn derselbe Auftrag mehr als dreimal
+hintereinander verloren geht, steht er auf „Fehlgeschlagen“ — auf den schweren
+Profilen `ppocrv6_medium…` und `ppocrv6_small…` schon beim zweiten Verlust,
+mit dem Hinweis, es mit einem kleineren Profil erneut zu versuchen. Dann lohnt der Blick in die Worker-Logs, denn dann liegt es
 meist am Dokument, nicht am Pod.
 
 ### Ein Confluence-Import stand nach einem Worker-Neustart still
 
-Seit v0.7.12 nicht mehr: ein Lauf, dessen Worker verschwunden ist, wird beim
-nächsten Publication-Tick erneut eingereiht und ab seinem gespeicherten Stand
-fortgesetzt; vorübergehende Confluence-Fehler werden mit Backoff wiederholt.
+Seit v0.7.12 nicht mehr: ein Lauf, dessen Worker verschwunden ist, wird nach
+zehn Minuten ohne Fortschritt beim nächsten Publication-Tick erneut eingereiht
+und ab seinem gespeicherten Stand fortgesetzt; vorübergehende Confluence-Fehler
+werden mit Backoff wiederholt.
 Erst nach mehr als `IMPORT_MAX_RECOVERIES` Wiederaufnahmen (Standard 5) gilt
 der Lauf als fehlgeschlagen — dann liegt es an der Quelle, nicht am Pod.
 
 ### `helm upgrade` bricht mit einer Aufstellung der Datenbankverbindungen ab
 
-Das ist die Budgetprüfung des Charts, kein Fehler. Die geplanten Repliken
-würden zusammen mehr Verbindungen öffnen, als `postgresql.maxConnections`
-zulässt. Entweder Repliken bzw. `dbPool` einzelner Dienste senken, oder
-`maxConnections` erhöhen (am Datenbankserver etwa 5–10 MB RAM je Verbindung)
-bzw. einen Pooler davorsetzen:
+Das ist die Budgetprüfung des Charts, kein Fehler. Die geplanten Repliken —
+bei eingeschaltetem Autoscaling mit `maxReplicas` gerechnet — würden zusammen
+mit `postgresql.reservedConnections` mehr Verbindungen öffnen, als
+`postgresql.maxConnections` zulässt. Die Meldung nennt die mitgezählten
+Dienste, aber keine Zahlen. Nennt sie zusätzlich eine „Ueberlappung drainender
+Pods“, zählt das Chart Worker-Pods mit, die bei einem Rollout oder Scale-in
+noch ihre lange Grace-Frist ablaufen lassen und dabei ihre Verbindungen
+halten (OCR, IO, knowledge-worker). Entweder Repliken bzw. `dbPool` einzelner
+Dienste senken, beim OCR-Pool die Frist auf 120 s kürzen (laufende Aufträge
+werden dann abgebrochen), oder `maxConnections` erhöhen (am Datenbankserver
+etwa 5–10 MB RAM je Verbindung) bzw. einen Pooler davorsetzen:
 [betrieb.md, Abschnitt 13](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#13-skalierung-im-cluster-helm).
 
 ### Womit fange ich an, wenn ich nicht weiß, wo es klemmt?

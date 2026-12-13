@@ -21,6 +21,7 @@ const ROUTE_LABELS: [string, MessageKey][] = [
   ['/reviews', 'portal.chrome.breadcrumb.reviews'],
   ['/processing', 'portal.chrome.breadcrumb.processing'],
   ['/pruefaufgaben', 'portal.nav.reviewTasks'],
+  ['/rueckmeldungen', 'portal.nav.feedback'],
   ['/aenderungen', 'portal.nav.changes'],
   ['/bots', 'portal.nav.bots'],
   ['/imports', 'portal.chrome.breadcrumb.imports'],

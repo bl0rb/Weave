@@ -371,5 +371,11 @@ def send_webhook(
     db.add(delivery)
     db.commit()
 
-    celery_app.send_task(DELIVER_TASK_NAME, args=[delivery.id])
+    try:
+        celery_app.send_task(DELIVER_TASK_NAME, args=[delivery.id])
+    except Exception:
+        # The row is committed: answering 500 would make the client retry
+        # and queue a second delivery. The reconciler in the worker re-sends
+        # it once webhook_reconcile_grace_seconds have passed.
+        logger.exception('webhook send: enqueue failed for delivery %s; the reconciler re-sends it', delivery.id)
     return _delivery_to_response(delivery)

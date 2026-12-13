@@ -267,12 +267,12 @@ it('sends the intake question and blocked topics', async () => {
   expect(body.blocked_topic_reply).toBeNull();
 });
 
-it('shows follow-up rewrite and suggestions as on by default and sends an explicit opt-out', async () => {
+it('shows follow-up rewrite as on and suggestions as off by default and sends the explicit changes', async () => {
   render(<BotsTab />);
   fireEvent.click(await screen.findByRole('button', { name: 'Bot hinzufügen' }));
 
-  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'ohne-vorschlaege' } });
-  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'Ohne Vorschläge' } });
+  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'mit-vorschlaegen' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'Mit Vorschlägen' } });
   step(/Verhalten/);
   fireEvent.change(screen.getByRole('textbox', { name: 'System-Prompt' }), { target: { value: 'Antworte normal.' } });
   step(/Wissen$/);
@@ -280,16 +280,97 @@ it('shows follow-up rewrite and suggestions as on by default and sends an explic
   const rewrite = screen.getByRole('switch', { name: /^Folgefragen vor der Suche/ });
   const suggestions = screen.getByRole('switch', { name: /^Nach belegten Antworten Folgefragen vorschlagen/ });
   expect(rewrite.getAttribute('aria-checked')).toBe('true');
-  expect(suggestions.getAttribute('aria-checked')).toBe('true');
+  // Unset follows the Runtime default, which is off.
+  expect(suggestions.getAttribute('aria-checked')).toBe('false');
   fireEvent.click(rewrite);
   fireEvent.click(suggestions);
+  expect(suggestions.getAttribute('aria-checked')).toBe('true');
   step(/Überprüfen/);
 
   fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
   await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
   const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
   expect(body.query_rewrite).toBe(false);
-  expect(body.config_extras).toEqual({ suggestions: false });
+  expect(body.config_extras).toEqual({ suggestions: true });
+});
+
+it('sends the answer word limit only when set and blocks values outside 30 to 2000', async () => {
+  render(<BotsTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Bot hinzufügen' }));
+
+  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'kurz-antworten' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'Kurz antworten' } });
+  step(/Verhalten/);
+  fireEvent.change(screen.getByRole('textbox', { name: 'System-Prompt' }), { target: { value: 'Antworte normal.' } });
+  step(/Wissen$/);
+  const words = screen.getByRole('spinbutton', { name: /^Maximale Antwortlänge \(Wörter\)/ });
+  // Empty = no limit.
+  expect((words as HTMLInputElement).value).toBe('');
+  expect(screen.getByText(/Antworten werden nicht abgeschnitten/)).toBeTruthy();
+  fireEvent.change(words, { target: { value: '10' } });
+  expect(screen.getByText('Die maximale Antwortlänge muss eine ganze Zahl von 30 bis 2000 sein.')).toBeTruthy();
+  // The review lists the problem under the Wissen step instead of a bare disabled save button.
+  step(/Überprüfen/);
+  expect(screen.getByRole('alert').textContent).toContain('Wissen: Die maximale Antwortlänge muss eine ganze Zahl von 30 bis 2000 sein.');
+  expect((screen.getByRole('button', { name: 'Bot speichern' }) as HTMLButtonElement).disabled).toBe(true);
+  // The step button now carries the amber problem dot, which extends its accessible name.
+  step(/Wissen/);
+  fireEvent.change(screen.getByRole('spinbutton', { name: /^Maximale Antwortlänge \(Wörter\)/ }), { target: { value: '150' } });
+  expect(screen.queryByText('Die maximale Antwortlänge muss eine ganze Zahl von 30 bis 2000 sein.')).toBeNull();
+  step(/Überprüfen/);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
+  expect(body.config_extras).toEqual({ answer_max_words: 150 });
+});
+
+it('does not block an n8n bot on an invalid word limit left from the LLM form and drops it on save', async () => {
+  render(<BotsTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Bot hinzufügen' }));
+
+  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'n8n-kurz' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'n8n kurz' } });
+  step(/Wissen$/);
+  fireEvent.change(screen.getByRole('spinbutton', { name: /^Maximale Antwortlänge \(Wörter\)/ }), { target: { value: '10' } });
+  step(/Grundlagen/);
+  fireEvent.change(screen.getByRole('combobox', { name: 'Bot-Typ' }), { target: { value: 'n8n' } });
+  step(/Verhalten/);
+  fireEvent.change(screen.getByRole('textbox', { name: /^n8n-Webhook/ }), { target: { value: 'https://n8n.example.com/webhook/service' } });
+  step(/Wissen$/);
+  expect(screen.queryByRole('spinbutton', { name: /^Maximale Antwortlänge \(Wörter\)/ })).toBeNull();
+  step(/Überprüfen/);
+  expect(screen.queryByText(/maximale Antwortlänge/)).toBeNull();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
+  expect(body.kind).toBe('n8n');
+  expect(body.config_extras).toEqual({});
+});
+
+it('drops the answer word limit from config_extras when the field is cleared', async () => {
+  const llmBot = { ...savedBot, kind: 'llm', webhook_url: null, system_prompt: 'Antworte normal.', config_extras: { clarify_max_options: 3, answer_max_words: 200 } };
+  json.mockImplementation(async (path, init) => {
+    if (init?.method === 'PUT') return llmBot;
+    if (path === '/api/v1/auth/admin/bots') return { items: [llmBot] };
+    if (path === '/api/v1/auth/admin/teams') return { items: [] };
+    if (path === '/api/v1/collections') return { items: [] };
+    if (path === '/api/v1/auth/admin/chat-provider/endpoints') return { items: [] };
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<BotsTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Service-Assistent bearbeiten' }));
+  step(/Wissen$/);
+  const words = screen.getByRole('spinbutton', { name: /^Maximale Antwortlänge \(Wörter\)/ });
+  expect((words as HTMLInputElement).value).toBe('200');
+  fireEvent.change(words, { target: { value: '' } });
+  step(/Überprüfen/);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(true));
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'PUT')?.[1]?.body as string);
+  expect(body.config_extras).toEqual({ clarify_max_options: 3 });
 });
 
 it('keeps config_extras when editing an existing bot', async () => {

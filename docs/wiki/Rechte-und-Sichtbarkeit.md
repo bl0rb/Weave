@@ -102,11 +102,14 @@ lesbaren Wissensbereiche. Im Trace einer Chat-Antwort erscheint das als
 `guard.reason: no_collections` — siehe
 [docs/betrieb.md, Abschnitt 10](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#10-selbsttest).
 
-**Rechteentzug wirkt sofort.** Wird eine Gruppe aus einem Wissensbereich
-entfernt, löst das einen internen, signierten Hinweis aus, der die verkleinerte
-Liste in der Regel binnen Millisekunden weiterreicht. Schlägt das fehl, greift
-ein periodischer Abgleich als Netz; das verbleibende Zeitfenster ist dann durch
-dessen Intervall begrenzt. Der genaue Ablauf steht im
+**Rechteentzug wirkt zeitnah.** Wird eine Gruppe aus einem Wissensbereich
+entfernt, löst das einen internen, signierten Hinweis aus, den ein Ingest-Worker
+als Hintergrundaufgabe zustellt; Knowledge gleicht daraufhin sofort ab — bei
+freiem Worker binnen Sekunden. Wartet der Hinweis (im Compose-Stack etwa hinter
+einer laufenden OCR auf dem einen Worker-Platz) oder schlägt er fehl, greift ein
+periodischer Abgleich von Knowledge als Netz (Standard alle 60 Sekunden, ebenfalls
+als Hintergrundaufgabe); das verbleibende Zeitfenster ist dann durch dessen
+Intervall und die Auslastung des Knowledge-Workers begrenzt. Der genaue Ablauf steht im
 [Chunk-Store-Vertrag, Abschnitt „Sync-Richtung"](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md#sync-richtung).
 
 Wie Wissensbereiche angelegt, befüllt und freigegeben werden, steht auf

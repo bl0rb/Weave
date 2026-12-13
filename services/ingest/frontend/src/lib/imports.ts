@@ -353,6 +353,9 @@ export type ImportSourceTestResponse = {
   ok: boolean;
   detail: string | null;
   server_kind: string | null;
+  // Machine-readable failure reason (backend schemas/import_.py); localized by
+  // testFailureDetail in use-import-source-test.ts instead of showing `detail`.
+  code?: 'private_target_blocked' | null;
 };
 
 export type ImportRun = {

@@ -21,8 +21,7 @@ class Settings(BaseSettings):
     # runtime_api_token above is refused.
     ingest_runtime_token: str = ''
 
-    # --- Outgoing call to Weave-Retrieval (see app/services -- filled in a
-    # later stage, when the chat pipeline actually performs retrieval).
+    # --- Outgoing call to Weave-Retrieval (app/services/retrieval_client.py).
     # Weave-Runtime is the CALLER here: retrieval_api_token is the token
     # THIS service presents to Weave-Retrieval (RUNTIME_RETRIEVAL_TOKEN
     # there: /search, /collections, /memory only),
@@ -56,18 +55,29 @@ class Settings(BaseSettings):
     retrieval_query_rewrite_default: bool = True
     retrieval_query_rewrite_history_turns: int = 6
     # Runtime-wide default for `bot.suggestions` (app/schemas/bot.py): after
-    # a sourced answer, one extra LLM call proposes follow-up questions and
-    # names the parts of the question the answer left open
-    # (ChatTrace.suggestions, app/services/chat.py's `_suggestions`).
-    chat_suggestions_default: bool = True
+    # a sourced answer, one extra LLM call proposes follow-up questions whose
+    # answer is in that turn's retrieved passages (ChatTrace.suggestions,
+    # app/services/chat.py's `_suggestions`). Off by default: ungrounded
+    # follow-ups often asked for what the knowledge base does not hold. A
+    # bot opts in with `suggestions: true` (env CHAT_SUGGESTIONS_DEFAULT).
+    chat_suggestions_default: bool = False
     # How long a turn waits for that call. The closing `trace`/`sources`/
     # `done` events wait for it, and Weave-API saves the answer only on
     # `done` -- so it stays far below `llm_timeout_seconds` and its retries.
     # A call still running at the deadline only drops the suggestions.
-    chat_suggestions_timeout_seconds: float = 8.0
+    # 12s rather than 8s: the prompt carries up to ~12k characters of
+    # retrieved passages since the follow-ups are grounded in them.
+    chat_suggestions_timeout_seconds: float = 12.0
+    # Answer format guidance (app/services/chat.py's
+    # `_ANSWER_FORMAT_INSTRUCTION`): short direct answer first, then short
+    # paragraphs or Markdown lists, appended to every non-n8n bot's system
+    # prompt. The bot's own prompt still wins where it says otherwise.
+    # `bot.answer_max_words` is added independently of this switch (env
+    # CHAT_ANSWER_FORMAT_DEFAULT).
+    chat_answer_format_default: bool = True
 
-    # --- LLM provider abstraction (see app/services -- filled in a later
-    # stage). 'fake' is a deterministic, dependency-free provider so local
+    # --- LLM provider abstraction (app/services/llm.py). 'fake' is a
+    # deterministic, dependency-free provider so local
     # dev and the pytest suite never need a real LLM API key or outbound
     # network access, exactly like every other Weave backend's 'fake'
     # embedding/rerank provider default (see e.g. Weave-Retrieval's
@@ -103,12 +113,13 @@ class Settings(BaseSettings):
     # balancer in front of either) is free to decide the connection is dead
     # and close it long before n8n's own flow actually finishes. Must stay
     # comfortably below the SHORTEST read timeout any such hop enforces on
-    # this response -- Weave-API's gateway's own streaming client keeps its
-    # existing 10s read timeout specifically because this default (5s)
-    # satisfies it (see that service's own app/core/config.py).
+    # this response -- Weave-API's own streaming client reads it with
+    # chat_read_timeout_seconds (default 900s, see that service's own
+    # app/core/config.py); the keepalive matters for proxies and load
+    # balancers with shorter idle timeouts.
     stream_keepalive_seconds: float = 5.0
 
-    # --- Intent router (see app/services -- filled in a later stage).
+    # --- Intent router (app/services/router.py, used by bot_graph.py).
     # 'rules': a deterministic, dependency-free keyword/heuristic classifier.
     # 'llm': delegates the classification itself to llm_provider. Plain str
     # rather than a Literal/enum -- same looseness as the provider settings

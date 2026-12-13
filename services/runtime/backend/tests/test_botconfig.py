@@ -327,6 +327,21 @@ def test_centrally_managed_bot_projects_the_suggestions_switch(monkeypatch):
     assert _managed_bot(raw).suggestions is None
 
 
+def test_centrally_managed_bot_projects_answer_max_words(monkeypatch):
+    from app.services.botconfig import BotConfigError, _managed_bot
+
+    raw = {
+        'id': 'test-bot', 'name': 'Test Bot', 'kind': 'llm', 'system_prompt': 'Answer.',
+        'teams': [], 'collections': [], 'require_sources': True, 'no_context_reply': 'Nichts.',
+    }
+    assert _managed_bot({**raw, 'answer_max_words': 150}).answer_max_words == 150
+    # Absent (Ingest projects it only when set) = no length guidance.
+    assert _managed_bot(raw).answer_max_words is None
+    # Out of range is an invalid managed bot, like any other bad field.
+    with pytest.raises(BotConfigError):
+        _managed_bot({**raw, 'answer_max_words': 5})
+
+
 def test_centrally_managed_n8n_bot_ignores_agent_config(monkeypatch):
     # `is_llm` gates the `agent` passthrough -- an n8n-kind managed bot's
     # `agent` (however it got there) must never reach BotConfig at

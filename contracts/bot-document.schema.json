@@ -670,6 +670,20 @@
       ],
       "default": null
     },
+    "answer_max_words": {
+      "anyOf": [
+        {
+          "maximum": 2000,
+          "minimum": 30,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Answer Max Words"
+    },
     "collection_notices": {
       "items": {
         "$ref": "#/$defs/CollectionNotice"

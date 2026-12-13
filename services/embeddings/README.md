@@ -117,12 +117,12 @@ Siehe `.env.example` fuer alle Variablen mit ausfuehrlicher Begruendung. Kurzfas
 | `EMBEDDINGS_MODEL_REVISION` | *(leer)* | HF-Revision (Commit-SHA) beider Modelldateien. Leer: fuer das Default-Modell der in `app/core/config.py` gepinnte SHA, fuer jedes andere Modell `main` |
 | `EMBEDDINGS_API_TOKEN` | *(leer -> 503)* | Bearer-Token fuer `/v1/embeddings` und `/v1/models` |
 | `EMBEDDINGS_BATCH_SIZE` | `32` | Interne onnxruntime-Batchgroesse pro Request |
-| `EMBEDDINGS_THREADS` | `0` (= automatisch) | onnxruntime Intra-Op-Threads |
+| `EMBEDDINGS_THREADS` | `0` (= automatisch) | onnxruntime Intra-Op-Threads. Im Cluster auf den CPU-Request setzen (`config.embeddings.EMBEDDINGS_THREADS: 1` zur Helm-Vorgabe `embeddings.resources.requests.cpu: 1`): automatisch zaehlt die CPUs des Knotens, nicht des Pods |
 | `EMBEDDINGS_CACHE_DIR` | *(leer -> HF-Default)* | Wohin Modelldateien gecacht werden (im Image: `/models`) |
 | `EMBEDDINGS_MAX_INPUTS` | `256` | Max. Eintraege in `input`, sonst `413` |
 | `EMBEDDINGS_NORMALIZE` | `true` | Ob Vektoren L2-normalisiert zurueckgegeben werden |
 | `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | `1` | Max. gleichzeitige `encoder.encode()`-Aufrufe (OOM-Vorfall 2026-09-22) |
-| `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `90` | Max. Wartezeit auf einen freien Slot, danach `503` mit `Retry-After: 5` |
+| `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `90` | Max. Wartezeit auf einen freien Slot, danach `503` mit `Retry-After: 5`. Zeigen Weave-Knowledge und Weave-Retrieval auf diesen Dienst, warten Passagen-Batches und Query-Embeddings in derselben Warteschlange; Weave-Retrieval gibt selbst nach 2,5 s auf, sucht dann nur im Volltext (`trace.embedding_error`) und fragt den Provider 10 s lang nicht |
 
 ## Entwicklung
 

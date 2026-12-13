@@ -2172,3 +2172,39 @@ def test_0075_mcp_client_certificates_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'client_certificates' in inspect(engine).get_table_names()
     engine.dispose()
+
+
+def test_0077_webhook_delivery_lease_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "webhook_lease.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0076_collection_invites')
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO webhook_deliveries (id, connection_name, event, status, attempts, created_at, updated_at) "
+            "VALUES ('d1', 'n8n', 'job.finished', 'pending', 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+        ))
+    command.upgrade(cfg, '0077_webhook_delivery_lease')
+    inspector = inspect(engine)
+    columns = {column['name']: column for column in inspector.get_columns('webhook_deliveries')}
+    for name in ('next_attempt_at', 'lease_token', 'lease_until'):
+        assert columns[name]['nullable'] is True
+    assert 'ix_webhook_deliveries_status_next_attempt_at' in {
+        index['name'] for index in inspector.get_indexes('webhook_deliveries')
+    }
+    with engine.begin() as conn:
+        # Existing rows stay pending with no lease, so the reconciler picks
+        # them up after the deployment.
+        assert conn.execute(text(
+            "SELECT status, next_attempt_at, lease_token, lease_until FROM webhook_deliveries WHERE id = 'd1'"
+        )).one() == ('pending', None, None, None)
+    command.downgrade(cfg, '0076_collection_invites')
+    assert {'next_attempt_at', 'lease_token', 'lease_until'}.isdisjoint(
+        column['name'] for column in inspect(engine).get_columns('webhook_deliveries')
+    )
+    command.upgrade(cfg, 'head')
+    assert 'lease_until' in {column['name'] for column in inspect(engine).get_columns('webhook_deliveries')}
+    engine.dispose()

@@ -57,6 +57,15 @@ global:
   # podAnnotations/podLabels.
   podAnnotations: {}
   podLabels: {}
+  # true: das Rendern bricht ab, sobald ein ausgerollter Pod (auch mcp,
+  # gebuendelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar und
+  # db-bootstrap) kein resources.requests.cpu, requests.memory oder
+  # limits.memory hat. Unabhaengig davon bricht es immer ab, wenn ein
+  # Request ueber seinem Limit liegt (der API-Server lehnte den Pod ab). Fuer
+  # Produktion gedacht. Ab Werk fehlen ingestWorker.resources.limits.memory
+  # (offen bis zur Messung), ingestWorkerIo, retrieval und Postgres ebenso
+  # ein Speicherlimit -- wer einschaltet, setzt sie bewusst.
+  requireResources: false
 
 serviceAccount:
   create: true
@@ -208,7 +217,12 @@ ingestBackend:
   # fluechtigen Speicher je Pod haben.
   scratch:
     sizeLimit: 6Gi
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -256,10 +270,30 @@ ingestWorker:
     pullPolicy: ""
   replicas: 1
   # Wie lange Kubernetes beim Herunterskalieren/Update auf den Abschluss
-  # eines laufenden Auftrags wartet. Was danach noch laeuft, wird beendet
-  # und vom Reaper (Heartbeat in der Datenbank) binnen ca. zwei Minuten
-  # neu eingestellt -- laenger zu warten verzoegert nur das Rollout.
-  terminationGracePeriodSeconds: 120
+  # eines laufenden Auftrags wartet; der Heartbeat (in der Datenbank) laeuft
+  # bis dahin weiter. Leer = automatisch: bei RollingUpdate das Celery-
+  # Hard-Limit plus 30 s (1830 s; ein laufender Auftrag endet dann selbst),
+  # bei Recreate (Modell-Cache auf ReadWriteOnce) 120 s, sonst stuende der
+  # ganze Pool bis zu 30 min still. Eine Zahl gewinnt; 0 zaehlt als leer.
+  # Die automatische Frist folgt dem wirksamen Hard-Limit, max(
+  # config.ingest.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
+  # config.ingest.CELERY_TASK_TIME_LIMIT_SECONDS) wie im Worker. Drainende
+  # Pods behalten ihre Ressourcen (auch eine GPU): ohne freie Kapazitaet
+  # bleiben neue Pods Pending, und ein Rollout dauert ein Vielfaches;
+  # helm --wait/--timeout, Argo- oder Flux-Fristen entsprechend setzen oder
+  # hier eine kuerzere Zahl waehlen.
+  #
+  # Was nach der Frist noch laeuft, wird hart beendet -- auch frueher, wenn
+  # ein Knoten unter Druck Pods verdraengt, eine Spot-Instanz endet oder
+  # (ohne die Vorgaben in podAnnotations unten) der Cluster-Autoscaler einen
+  # Knoten abbaut. Der Reaper (publication_tick
+  # im IO-Pool, alle 30 s) stellt den Auftrag job_stale_seconds (120 s)
+  # nach dem letzten Heartbeat neu ein; er beginnt von vorn, schwere
+  # Profile (ppocrv6 medium/small) enden nach zwei solchen Verlusten als
+  # FAILED mit Hinweis auf ein kleineres Profil. Lange Fristen verlaengern
+  # Rollouts und Scale-in (Pods bleiben bis zu 30,5 min Terminating und
+  # halten so lange ihre DB-Verbindungen).
+  terminationGracePeriodSeconds: ""
   # Verbindungen je Celery-Kindprozess: Hauptsitzung + Heartbeat. Dazu je
   # Prozess eine Verbindung der Log-Spiegelung (WORKER_LOG_DB_POOL_SIZE).
   dbPool:
@@ -271,8 +305,27 @@ ingestWorker:
   # 1 GiB.
   scratch:
     sizeLimit: 2Gi
-  resources: {}
-  podAnnotations: {}
+  # Kein Speicherlimit, bis P5-03 den Bedarf gemessen hat (Modelle plus
+  # Parallelitaet); kein CPU-Limit ab Werk. Pflicht ist limits.cpu nur mit
+  # autoscaling.ingestWorker.engine hpa (siehe autoscaling unten).
+  resources:
+    requests:
+      cpu: "1"
+      memory: 2Gi
+  # Cluster-Autoscaler und Karpenter raeumen einen Knoten mit OCR-Pod nicht
+  # zum Einsparen von Knoten: ein Pod mitten in einer OCR wuerde sonst
+  # abgebrochen und begaenne nach dem Reaper von vorn. Kosten: solche Knoten
+  # bleiben stehen, auch mit einem untaetigen minReplicas-Pod. Karpenter
+  # laesst sie auch bei Drift stehen; bei Expiration (wie bei Interruption
+  # und Node Auto Repair) sperrt und raeumt er den Knoten trotzdem und
+  # beendet ihn erst, wenn der OCR-Pod weg ist -- fuer einen untaetigen Pod
+  # nie, solange der NodePool keine terminationGracePeriod hat (etwa 1 h
+  # setzen). Diese Vorgaben gewinnen gegen global.podAnnotations; ein
+  # Schluessel hier mit null entfernt sie. Spot und Node-Pressure schuetzt
+  # das nicht.
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    karpenter.sh/do-not-disrupt: "true"
   podLabels: {}
   nodeSelector: {}
   tolerations: []
@@ -310,13 +363,20 @@ ingestWorker:
     sizeLimit: ""
     persistence:
       enabled: false
-      # Bei mehr als einer Replik muss hier ReadWriteMany stehen, sonst
-      # starten Repliken auf anderen Knoten nie.
+      # Bei mehr als einer Replik (auch autoscaling.ingestWorker.maxReplicas
+      # > 1) muss hier ReadWriteMany stehen (ReadOnlyMany nur fuer einen
+      # vorbefuellten existingClaim), sonst starten
+      # Repliken auf anderen Knoten nie -- das Rendern bricht dann ab. Bei
+      # existingClaim beschreiben accessModes den Claim: das Chart kennt ihn
+      # nicht und prueft, was hier steht.
       accessModes:
         - ReadWriteOnce
       size: 10Gi
       storageClassName: ""
       existingClaim: ""
+      # true: alle Repliken laufen sicher auf einem Knoten (Einzelknoten,
+      # Affinity) -- dann genuegt ReadWriteOnce, und die Pruefung schweigt.
+      sameNodeReplicas: false
 
 ingestWorkerIo:
   enabled: true
@@ -326,15 +386,44 @@ ingestWorkerIo:
     tag: ""
     pullPolicy: ""
   replicas: 1
-  # Celery-Concurrency dieses Pools. Kurze, meist I/O-gebundene Auftraege.
+  # Celery-Concurrency dieses Pools. Meist kurze, I/O-gebundene Auftraege;
+  # ein Import-Chunk (bis zu IMPORT_CHUNK_PAGES Seiten) belegt einen Platz
+  # hoechstens etwa IMPORT_CHUNK_BUDGET_SECONDS (300 s) plus eine Seite und
+  # gibt dann an eine Fortsetzung ab.
   concurrency: 4
-  terminationGracePeriodSeconds: 60
+  # Auftraege je Kindprozess, bevor Celery ihn ersetzt. Der IO-Pool laedt
+  # keine Modelle; das Ersetzen ist nur ein Backstop gegen Speicherlecks in
+  # Import-Parsern. Mit dem OCR-Wert aus weave.yaml (5) ersetzte ein Tick
+  # alle 30 s jedes Kind nach wenigen Minuten samt seinem DB-Pool. Der
+  # OCR-Pool behaelt diesen Wert. Dieser Schluessel gewinnt im IO-Pool ueber
+  # config.ingest.CELERY_MAX_TASKS_PER_CHILD; null laesst den IO-Pool wieder
+  # den gemeinsamen Wert nehmen. Ab Werk hat der IO-Pool kein Speicherlimit:
+  # wer ein Leck begrenzen will, setzt resources.limits.memory.
+  maxTasksPerChild: 100
+  # Recreate (Vorgabe) oder RollingUpdate. Recreate pausiert die Queue beim
+  # Upgrade fuer das Drainen (bis zur Grace-Frist) plus den Start des neuen
+  # Pods samt Image-Pull -- Ticks, Reaper und Zustellungen ruhen so lange,
+  # und helm --wait wartet entsprechend (--timeout >= 10m). Dafuer laufen
+  # alte und neue Pods nie nebeneinander (kein Versionsmix); ohne
+  # Autoscaling entfaellt auch die Ueberlappung im Verbindungsbudget.
+  # RollingUpdate zaehlt dort alle Repliken doppelt.
+  strategyType: Recreate
+  # Zeit fuer den Warm-Shutdown: laufende Chunks enden am Budget (300 s,
+  # Auflistung einer API-Quelle eingerechnet), dazu 60 s Reserve fuer die
+  # letzte Seite und den Commit. Eine Seite mit vielen langsamen Anhaengen
+  # kann laenger brauchen; dann beendet Kubernetes den Pod, und der Lauf
+  # wird ueber die Lease-Uebernahme fortgesetzt (die Seite erneut). Wer
+  # config.ingest.IMPORT_CHUNK_BUDGET_SECONDS aendert, zieht das hier nach.
+  terminationGracePeriodSeconds: 360
   dbPool:
     size: 2
     maxOverflow: 0
   scratch:
     sizeLimit: 1Gi
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -363,7 +452,12 @@ ingestFrontend:
   service:
     type: ClusterIP
     port: 3000
-  resources: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -413,7 +507,12 @@ knowledge:
   dbPool:
     size: 3
     maxOverflow: 2
-  resources: {}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -468,11 +567,25 @@ knowledgeWorker:
   # service 'ingest') so the two cannot collide once docker-compose.weave.yml
   # resolves deploy/.env's shared variable pool.
   concurrency: ""
+  # Warm-Shutdown beim Herunterskalieren/Update: so lange duerfen laufende
+  # Auftraege (index_document samt Embedding-Backoff) zu Ende laufen.
+  # Pflichtwert.
+  terminationGracePeriodSeconds: 300
+  # Wie ingestWorkerIo.strategyType: Recreate (Vorgabe) pausiert die
+  # Indexierung beim Upgrade fuer das Drainen (bis zur Grace-Frist) plus den
+  # Start des neuen Pods; RollingUpdate zaehlt im Verbindungsbudget alle
+  # Repliken doppelt (Recreate nur ohne Autoscaling nicht).
+  strategyType: Recreate
   # Je Kindprozess: Indexierung + Fehlerpfad.
   dbPool:
     size: 2
     maxOverflow: 0
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 768Mi
+    limits:
+      memory: 1536Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -494,7 +607,8 @@ knowledgeWorker:
       # this container opens no port, so an httpGet probe cannot apply
       # here; see the template's own comment for why. Timing is
       # conservative on purpose: `inspect ping` waits on the worker's
-      # event loop, and a false positive restarts an in-progress OCR job.
+      # event loop, and a false positive restarts the worker in the middle
+      # of an index, reindex or memory-build task (this worker runs no OCR).
       enabled: true
       initialDelaySeconds: 60
       periodSeconds: 60
@@ -510,6 +624,12 @@ retrieval:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): preStop haelt
+  # den Pod 5 s erreichbar, bis Endpoints und Ingress ihn ausgetragen haben;
+  # danach enden laufende Suchen (Budget etwa 10 s) innerhalb der Frist.
+  # Die Pause zaehlt in die Frist und muss kleiner sein; 0 schaltet sie ab.
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
   service:
     type: ClusterIP
     port: 8000
@@ -518,7 +638,10 @@ retrieval:
   dbPool:
     size: 3
     maxOverflow: 3
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -557,10 +680,27 @@ runtime:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): preStop haelt
+  # den Pod 10 s erreichbar, bis Endpoints und Ingress ihn ausgetragen
+  # haben; danach laeuft ein Chat-Turn zu Ende. 210 s decken einen
+  # Agenten-Turn: Recherche bis 120 s (agent.limits.timeout_seconds), dann
+  # die Endantwort (LLM-Timeout 60 s je Lese-Phase) und Vorschlaege (12 s).
+  # n8n-Bots mit laengerem timeout_seconds werden weiter abgebrochen. Die
+  # Pause zaehlt in die Frist: ein Turn hat danach 200 s. Vor einer
+  # Aenderung den p99 von trace.timings_ms.total_ms messen (docs/betrieb.md
+  # Abschnitt 13). Mit Recreate (botsPersistence ohne ReadWriteMany) gibt es
+  # keine Pause, und ein Upgrade haelt den Chat an, bis laufende Turns enden.
+  terminationGracePeriodSeconds: 210
+  preStopSleepSeconds: 10
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -597,7 +737,11 @@ runtime:
   # von der Platte gelesen. enabled: false laesst es beim Inhalt des Images
   # (die zwei mitgelieferten Beispiel-Bots); enabled: true macht ihn
   # beschreibbar und ueberlebt einen Neustart. Bei mehr als einer Replik
-  # muessen die accessModes ReadWriteMany enthalten.
+  # (auch autoscaling.runtime.maxReplicas > 1) muessen die accessModes
+  # ReadWriteMany enthalten (ReadOnlyMany nur mit existingClaim), sonst
+  # bricht das Rendern ab;
+  # bei existingClaim beschreiben sie den Claim. Ohne ReadWriteMany laeuft
+  # runtime mit strategy Recreate: jedes Upgrade ist ein kurzer Chat-Ausfall.
   botsPersistence:
     enabled: false
     accessModes:
@@ -605,6 +749,9 @@ runtime:
     size: 1Gi
     storageClassName: ""
     existingClaim: ""
+    # true: alle Repliken laufen sicher auf einem Knoten -- dann genuegt
+    # ReadWriteOnce.
+    sameNodeReplicas: false
 
 api:
   enabled: true
@@ -613,6 +760,13 @@ api:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): wie runtime,
+  # die api reicht den Turn der runtime als Stream durch und speichert die
+  # Antwort danach (Titel bis etwa 15 s: Verbindungsaufbau 5 s plus Lesen
+  # 10 s). Darum mindestens so lang wie runtime.terminationGracePeriodSeconds.
+  # Die Pause zaehlt in die Frist.
+  terminationGracePeriodSeconds: 240
+  preStopSleepSeconds: 10
   service:
     type: ClusterIP
     port: 8000
@@ -622,7 +776,12 @@ api:
   dbPool:
     size: 3
     maxOverflow: 2
-  resources: {}
+  resources:
+    requests:
+      cpu: 200m
+      memory: 384Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -664,7 +823,12 @@ toolsBackend:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -715,7 +879,12 @@ toolsBackend:
     service:
       type: ClusterIP
       port: 8000
-    resources: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
     podAnnotations: {}
 
 chat:
@@ -728,10 +897,21 @@ chat:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): das Chat-
+  # Frontend (Next.js) leitet den Stream der api weiter; Frist wie api. Ob
+  # Next.js unter `npm run start` SIGTERM mit offenen Streams sauber
+  # abwartet, ist noch nicht im Cluster geprueft (P4-07).
+  terminationGracePeriodSeconds: 240
+  preStopSleepSeconds: 10
   service:
     type: ClusterIP
     port: 3000
-  resources: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -784,7 +964,15 @@ embeddings:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  # Threads auf den CPU-Request setzen: config.embeddings.EMBEDDINGS_THREADS: 1.
+  # Die Vorgabe aus weave.yaml ist 0 = os.cpu_count(), und das zaehlt im Pod
+  # die CPUs des Knotens, nicht die angeforderten.
+  resources:
+    requests:
+      cpu: "1"
+      memory: 1Gi
+    limits:
+      memory: 2560Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -826,6 +1014,11 @@ embeddings:
       failureThreshold: 30
   # ~448 MiB ONNX-Gewichte, zur Laufzeit von HuggingFace nachgeladen nach
   # /models. Ohne Persistenz laedt jeder Pod-Neustart sie erneut.
+  # Mit replicas > 1 muessen accessModes ReadWriteMany nennen (ReadOnlyMany
+  # nur fuer einen vorbefuellten existingClaim; bei existingClaim: den
+  # Modus des Claims), sonst bricht das
+  # Rendern ab; sameNodeReplicas: true, wenn alle Repliken auf einem Knoten
+  # laufen.
   persistence:
     enabled: true
     accessModes:
@@ -833,6 +1026,7 @@ embeddings:
     size: 5Gi
     storageClassName: ""
     existingClaim: ""
+    sameNodeReplicas: false
 
 reranker:
   # Per Vorgabe AUS, gleiche Begruendung wie embeddings: gebraucht erst mit
@@ -853,7 +1047,15 @@ reranker:
   service:
     type: ClusterIP
     port: 8000
-  resources: {}
+  # Threads auf den CPU-Request setzen: config.reranker.RERANKER_THREADS: 2.
+  # Die Vorgabe aus weave.yaml ist 4; mehr Threads als angeforderte CPUs
+  # konkurrieren nur (0 hiesse hier ein Thread, nicht automatisch).
+  resources:
+    requests:
+      cpu: "2"
+      memory: 1536Mi
+    limits:
+      memory: 2560Mi
   podAnnotations: {}
   podLabels: {}
   nodeSelector: {}
@@ -890,6 +1092,8 @@ reranker:
       periodSeconds: 10
       timeoutSeconds: 5
       failureThreshold: 60
+  # Wie embeddings.persistence: mit replicas > 1 ReadWriteMany (ReadOnlyMany
+  # nur mit existingClaim) oder sameNodeReplicas: true.
   persistence:
     enabled: true
     accessModes:
@@ -897,6 +1101,7 @@ reranker:
     size: 15Gi
     storageClassName: ""
     existingClaim: ""
+    sameNodeReplicas: false
 
 # Kein gemeinsames Dateivolume: Originale, Ergebnisse und Bilder liegen
 # ausschliesslich in PostgreSQL (docs/plan-skalierung-datenbank.md). Jeder
@@ -928,7 +1133,12 @@ postgresql:
   # plus reservedConnections darf ihn nicht ueberschreiten, sonst bricht
   # das Rendern ab. Mehr Repliken: Wert erhoehen oder einen Pooler
   # vorschalten (PgBouncer, CNPG-Pooler, RDS Proxy).
-  maxConnections: 200
+  # 270: die Pruefung zaehlt mit allen Autoscalern am Maximum 196; dazu
+  # kommen bei einem Upgrade, ungezaehlt, drainende api-Pods (bis 15) und
+  # die Surge-Pods der uebrigen HTTP-Dienste (rund 18), zusammen rund 229.
+  # Der Rest ist Puffer. Eine Aenderung startet Postgres neu (bundled: kurzer
+  # Ausfall; cnpg: Instanzen nacheinander, der Primary per primaryUpdateMethod).
+  maxConnections: 270
   # Superuser-Reserve (3), Migrationen, Monitoring, Admin-Zugriffe, KEDA.
   reservedConnections: 15
 
@@ -1060,7 +1270,13 @@ postgresql:
     # Job in diesem Modus nichts anlegen.
     superuserSecret:
       name: ""
-    resources: {}
+    # Konservativ; fuer den Betrieb >= 4 vCPU/8 GiB einplanen. CNPG empfiehlt
+    # limits gleich requests (QoS Guaranteed) -- das bleibt eine Entscheidung
+    # am Cluster.
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
     monitoring:
       # Braucht den Prometheus-Operator im Cluster; deshalb per Vorgabe aus.
       enablePodMonitor: false
@@ -1168,7 +1384,11 @@ postgresql:
       repository: pgvector/pgvector
       tag: pg16
       pullPolicy: ""
-    resources: {}
+    # Konservativ; ein produktiver Postgres braucht eher >= 4 vCPU/8 GiB.
+    resources:
+      requests:
+        cpu: 500m
+        memory: 1Gi
     podAnnotations: {}
     podLabels: {}
     nodeSelector: {}
@@ -1215,7 +1435,12 @@ dbBootstrap:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-  resources: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 999
@@ -1271,14 +1496,21 @@ redis:
     host: ""
     port: 6379
   bundled:
-    # Auch das ist ein Evaluierungspfad: eine Replik, keine Persistenz-
-    # Garantie ueber einen Pod-Neustart hinaus. Ein verlorener Broker-Zustand
-    # bedeutet verlorene, noch nicht abgeholte Celery-Auftraege.
+    # Auch das ist ein Evaluierungspfad: eine Replik. Per Vorgabe
+    # (persistence.enabled: false) keine Persistenz ueber einen Pod-Neustart
+    # hinaus; mit persistence.enabled RDB-Schnappschuss plus AOF (everysec)
+    # auf einem PVC. Ein verlorener Broker-Zustand bedeutet verlorene, noch
+    # nicht abgeholte Celery-Auftraege.
     image:
       repository: redis
       tag: "7"
       pullPolicy: ""
-    resources: {}
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 1Gi
     podAnnotations: {}
     podLabels: {}
     nodeSelector: {}
@@ -1304,6 +1536,20 @@ redis:
       existingClaim: ""
 
 # ---------------------------------------------------------------------------
+# PodDisruptionBudgets (templates/pdb.yaml)
+# ---------------------------------------------------------------------------
+# Je Workload, der mehr als eine Replik haben kann (autoscaling.<workload>
+# .maxReplicas bzw. <workload>.replicas), ein PDB mit maxUnavailable 1 und
+# unhealthyPodEvictionPolicy AlwaysAllow (Kubernetes ab 1.27): kubectl
+# drain, Knotenupdates und Autoscaler nehmen dann hoechstens einen bereiten
+# Pod je Workload auf einmal weg; nicht bereite Pods halten keinen Drain
+# auf. Keins bei Repliken auf einem gemeinsamen ReadWriteOnce-Volume
+# (sameNodeReplicas), dort hinge der Drain. Rollouts, Node-Pressure und
+# Spot deckt ein PDB nicht ab. Begruendung in templates/pdb.yaml.
+podDisruptionBudgets:
+  enabled: true
+
+# ---------------------------------------------------------------------------
 # Autoscaling
 # ---------------------------------------------------------------------------
 
@@ -1312,15 +1558,37 @@ redis:
 # warten dabei auf die Advisory-Sperre in alembic/env.py.
 #
 # targetCPUUtilizationPercentage bezieht sich auf resources.requests.cpu des
-# jeweiligen Workloads. Der ist per Vorgabe nicht gesetzt (resources: {}) --
-# ohne ihn hat die HPA keinen Bezugswert, meldet "missing request for cpu"
-# und skaliert nie. Wer hier einschaltet, setzt also auch
-# <workload>.resources.requests.cpu.
+# jeweiligen Workloads. Ab Werk ist der Wert bei jedem Workload gesetzt;
+# wer ihn mit null entfernt, nimmt der HPA den Bezugswert ("missing request
+# for cpu", Metrik <unknown>, keine Skalierung). Eigene resources-Werte
+# verschmilzt Helm mit den Vorgaben -- einen Schluessel entfernt nur null.
+#
+# ingestWorker mit engine hpa braucht ingestWorker.resources.limits.cpu,
+# sonst bricht das Rendern ab: ohne Limit nutzt ein OCR-Auftrag mehrere
+# Kerne, liegt also weit ueber seinem Request von 1 CPU, und die HPA skaliert
+# fuer einen einzigen Auftrag mehrere Repliken hoch. Mit limits.cpu gleich
+# requests.cpu haelt ein Auftrag hoechstens 2 Repliken (100 % gegen Ziel
+# 75 %). Empfohlen ist die CPU-HPA fuer OCR trotzdem erst, wenn die Modelle
+# im initContainer laden (P3-23): bis dahin zaehlt die HPA das Laden beim
+# Start als Last. Bis dahin feste Repliken oder engine keda.
+#
+# `behavior` je Block: wie schnell die HPA (bzw. das ScaledObject) auf- und
+# abbaut. Vorgaben: Worker (ingestWorker, ingestWorkerIo, knowledgeWorker)
+# bauen erst nach 600 s niedriger Last ab, hoechstens 1 Pod je 120 s -- ein
+# abgebauter Pod laeuft noch bis zu seiner Grace-Frist aus. HTTP-Dienste
+# nach 300 s, 1 Pod je 60 s. Aufbau ueberall hoechstens 4 Pods je 30 s.
+# Einzelne Schluessel wie stabilizationWindowSeconds verschmilzt Helm mit
+# der Vorgabe; policies ist eine Liste und wird als Ganzes ersetzt -- wer
+# sie aendert, gibt jeden Eintrag mit type, value und periodSeconds an.
+# null entfernt den Block (dann gelten die Kubernetes-Vorgaben: Abbau bis
+# 100 % je 15 s nach 300 s). Welcher Pool wie skaliert werden sollte: templates/hpa.yaml.
 #
 # maxReplicas zaehlt fuer die Verbindungsbudget-Pruefung (siehe
-# postgresql.maxConnections): die Vorgaben unten passen zusammen in 200
-# Verbindungen. Wer hier erhoeht, rechnet nach -- das Rendern bricht sonst
-# mit der Aufstellung ab.
+# postgresql.maxConnections), samt Ueberlappung drainender Worker-Pods: die
+# Vorgaben unten zaehlen mit allen Autoscalern an 196 Verbindungen; die
+# Vorgabe 270 laesst Platz fuer das, was die Pruefung nicht zaehlt (Surge,
+# drainende api-Pods, siehe dort). Wer hier erhoeht, rechnet nach -- das
+# Rendern bricht sonst mit der Aufstellung ab.
 #
 # `annotations` je Block: zusaetzliche Annotationen fuer genau diese HPA,
 # etwa eine ArgoCD-Sync-Wave. global.commonAnnotations kommen ohnehin dazu.
@@ -1333,76 +1601,210 @@ autoscaling:
     minReplicas: 1
     maxReplicas: 4
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   # Der OCR-Pool. engine waehlt, wer skaliert:
   #   hpa   die eingebaute HorizontalPodAutoscaler nach CPU (Vorgabe).
   #   keda  ein KEDA-ScaledObject (templates/keda-scaledobject.yaml) nach
   #         Arbeit statt CPU: wartende Nachrichten in der Redis-Queue
-  #         weave.ingest.ocr UND laufende Auftraege in der Datenbank. Die
-  #         laufenden zaehlen mit, damit KEDA keinen Worker abbaut, der
-  #         gerade OCR macht. SETZT VORAUS, dass KEDA im Cluster
-  #         installiert ist (CRD keda.sh/v1alpha1); sonst bricht das
-  #         Rendern ab.
+  #         weave.ingest.ocr plus laufende Auftraege in der Datenbank
+  #         (Summe ueber scalingModifiers, je jobsPerReplica eine Replik).
+  #         Die laufenden zaehlen mit, damit KEDA die Replikenzahl nicht
+  #         unter den Bedarf der laufenden Auftraege senkt; welcher Pod beim
+  #         Abbau endet, waehlt Kubernetes aber selbst -- auch einer mitten
+  #         in einer OCR. SETZT VORAUS, dass KEDA ab 2.14 im Cluster
+  #         installiert ist (CRD keda.sh/v1alpha1; sonst bricht das Rendern
+  #         ab). 2.12 und 2.13 zaehlen eine ausgefallene Quelle als 0 und
+  #         bauen dann ab; vor 2.12 kennt KEDA scalingModifiers nicht
+  #         (Einzelheiten in templates/keda-scaledobject.yaml).
   ingestWorker:
     enabled: false
     engine: hpa
     minReplicas: 1
-    maxReplicas: 10
+    # 4, damit alle Vorgaben samt Ueberlappung drainender Pods in 200
+    # Verbindungen passen: ein OCR-Pod zaehlt 4, bei RollingUpdate und
+    # 1830 s Grace doppelt. Mehr Repliken: postgresql.maxConnections
+    # erhoehen (8 je weiterer Replik), Recreate (RWO-Cache) oder Pooler.
+    maxReplicas: 4
     targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
     keda:
       # Auftraege je Replik -- passend zur Concurrency des OCR-Pools.
+      # Positive ganze Zahl; Ziel der Summe aus wartenden und laufenden.
       jobsPerReplica: 1
       pollingInterval: 30
-      # So lange muss die Last unten bleiben, bevor KEDA abbaut.
-      scaleDownStabilizationSeconds: 600
+      # Veraltet: frueher das Abbaufenster des ScaledObject. Gesetzt
+      # ueberschreibt es behavior.scaleDown.stabilizationWindowSeconds oben;
+      # null (Vorgabe) nimmt behavior unveraendert, wie bei der HPA.
+      scaleDownStabilizationSeconds: null
   ingestWorkerIo:
     enabled: false
     minReplicas: 1
     maxReplicas: 2
     targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   ingestFrontend:
     enabled: false
     minReplicas: 1
     maxReplicas: 3
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   knowledge:
     enabled: false
     minReplicas: 1
     maxReplicas: 2
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   knowledgeWorker:
     enabled: false
     minReplicas: 1
-    maxReplicas: 4
+    # 2: die Embedding-Kapazitaet begrenzt ohnehin, und jede Replik zaehlt
+    # im Verbindungsbudget samt Scale-in-Ueberlappung.
+    maxReplicas: 2
     targetCPUUtilizationPercentage: 75
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 600
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   retrieval:
     enabled: false
     minReplicas: 1
     maxReplicas: 4
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   runtime:
     enabled: false
     minReplicas: 1
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   api:
     enabled: false
     minReplicas: 1
     maxReplicas: 3
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   toolsBackend:
     enabled: false
     minReplicas: 1
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   # Der MCP-Server (toolsBackend.mcp). Er laeuft zustandslos (stateless_http
   # in services/tools/app/mcp_server.py): keine Sitzung im Speicher, jede
@@ -1412,12 +1814,36 @@ autoscaling:
     minReplicas: 1
     maxReplicas: 5
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
   chat:
     enabled: false
     minReplicas: 1
     maxReplicas: 3
     targetCPUUtilizationPercentage: 70
+    behavior:
+      scaleDown:
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 60
+      scaleUp:
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 30
     annotations: {}
 
 # ---------------------------------------------------------------------------

@@ -13,7 +13,8 @@ das Deployment ein PVC, das jemand anders angelegt hat.
 
 Zum Zusammenspiel mit reranker.replicas gilt dasselbe wie bei embeddings:
 mit ReadWriteOnce koennen mehrere Repliken nur starten, wenn sie auf
-demselben Knoten landen; wer hochskalieren will, braucht ReadWriteMany.
+demselben Knoten landen; das Rendern bricht dann ab, Auswege wie dort
+(ReadWriteMany, ohne Persistenz, eine Replik, sameNodeReplicas).
 */}}
 {{- if and .Values.reranker.enabled .Values.reranker.persistence.enabled (not .Values.reranker.persistence.existingClaim) }}
 {{- include "weave.validate" . }}

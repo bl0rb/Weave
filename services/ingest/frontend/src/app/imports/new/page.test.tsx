@@ -9,6 +9,7 @@ const navigation = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), query: '
 vi.mock('next/navigation', () => ({ useRouter: () => navigation, useSearchParams: () => new URLSearchParams(navigation.query) }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
 vi.mock('@/lib/webhooks', () => ({ listWebhookConnections: async () => ({ items: [] }) }));
+vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ user: { role: 'user' } }) }));
 afterEach(() => { cleanup(); navigation.push.mockReset(); navigation.replace.mockReset(); navigation.query = 'from=old-run'; vi.mocked(apiJson).mockReset(); });
 
 const SOURCE = { id: 'source-1', name: 'Confluence', base_url: 'https://wiki.example', server_kind: 'cloud', auth_type: 'cloud_basic', auth_username: 'ada@example.com', has_credential: true };

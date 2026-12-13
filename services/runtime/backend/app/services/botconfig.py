@@ -402,6 +402,8 @@ def _managed_bot(raw: dict) -> BotConfig:
             'intake': raw.get('intake') or None if is_llm else None,
             # Ingest projects it only when set (ManagedBot.config_extras); absent = runtime default.
             'suggestions': raw.get('suggestions'),
+            # Same as `suggestions`; absent = no length guidance.
+            'answer_max_words': raw.get('answer_max_words'),
         })
     except (ValidationError, KeyError, TypeError) as exc:
         raise BotConfigError(f'managed bot {bot_id!r}: invalid control-plane data') from exc

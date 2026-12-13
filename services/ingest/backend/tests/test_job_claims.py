@@ -39,7 +39,7 @@ def _worker_env(monkeypatch, tmp_path):
 def events(monkeypatch) -> list[tuple[str, str]]:
     sent: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        tasks.webhook_tasks, 'dispatch_job_event', lambda db, job, event: sent.append((job.id, event))
+        tasks.webhook_tasks, 'stage_job_event', lambda db, job, event: sent.append((job.id, event)) or []
     )
     return sent
 
@@ -204,6 +204,21 @@ def test_reaper_requeues_lost_jobs_and_stops_repeat_offenders(monkeypatch, event
     assert ('reap-poison', 'job.failed') in events
 
 
+def test_reaper_requeues_lost_vl_job_with_openai_vision(monkeypatch, events) -> None:
+    """A lost job whose settings carry the 'vl:<connection_id>' selection is
+    re-sent with the real pipeline id. Sending the raw vl: form made the
+    worker fall back to the default OCR profile without a trace."""
+    _add_job('reap-vl', JobStatus.RUNNING, heartbeat_at=_stale(), claim_token='t1', profile_id='vl:conn-1')
+    delayed: list[tuple] = []
+    monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: delayed.append(args))
+
+    assert tasks.reap_stale_running_jobs() == 1
+
+    assert [entry[:2] for entry in delayed] == [('reap-vl', 'openai_vision')]
+    # The stored selection stays the user-facing identity.
+    assert _get('reap-vl').processing_info['settings']['profile_id'] == 'vl:conn-1'
+
+
 def test_active_running_job_ids_follow_the_heartbeat() -> None:
     _add_job('active-fresh', JobStatus.RUNNING, heartbeat_at=_now())
     _add_job('active-stale', JobStatus.RUNNING, heartbeat_at=_stale())
@@ -233,3 +248,93 @@ def test_scratch_dirs_of_dead_task_processes_are_purged(monkeypatch, tmp_path) -
     assert not dead.exists()
     assert alive.exists()
     assert unrelated.exists()
+
+
+def test_soft_time_limit_fails_the_job_with_a_readable_reason(monkeypatch, events) -> None:
+    """Celery's soft limit inside the conversion ends the job FAILED with a
+    message that names the limit, not the bare 'SoftTimeLimitExceeded()'."""
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    _add_job('soft-limit', JobStatus.PENDING, profile_id='ppocrv6_tiny')
+
+    def convert(*args, **kwargs):
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', convert)
+
+    tasks.process_job('soft-limit', 'ppocrv6_tiny')
+
+    job = _get('soft-limit')
+    assert job.status == JobStatus.FAILED
+    execution = job.processing_info['execution']
+    assert execution['failure_kind'] == 'soft_time_limit'
+    assert f'{settings.celery_task_soft_time_limit_seconds} s' in job.error_message
+    assert execution['error'] == job.error_message
+    assert job.result_markdown is None
+    assert ('soft-limit', 'job.failed') in events
+
+
+def test_vl_extraction_error_fails_job_and_records_page_progress(monkeypatch, events) -> None:
+    """A VL page that keeps failing ends the job FAILED; how far it got is kept
+    in execution so the user sees which page broke."""
+    from app.services.paddle_service import VlExtractionError
+
+    _add_job('vl-page-error', JobStatus.PENDING, profile_id='openai_vision')
+    progress = {'vl_pages_done': 4, 'vl_pages_total': 9, 'vl_failed_page': 5}
+
+    def convert(*args, **kwargs):
+        raise VlExtractionError('VL endpoint "Prod VL" returned HTTP 503 for page 5', progress=progress)
+
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', convert)
+
+    tasks.process_job('vl-page-error', 'openai_vision')
+
+    job = _get('vl-page-error')
+    assert job.status == JobStatus.FAILED
+    assert job.error_message == 'VL endpoint "Prod VL" returned HTTP 503 for page 5'
+    execution = job.processing_info['execution']
+    assert execution['failure_kind'] == 'vl_extraction'
+    assert {key: execution[key] for key in progress} == progress
+    assert ('vl-page-error', 'job.failed') in events
+
+
+def test_soft_time_limit_in_a_vl_page_keeps_the_page_progress(monkeypatch, events) -> None:
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    _add_job('vl-soft-limit', JobStatus.PENDING, profile_id='openai_vision')
+    progress = {'vl_pages_done': 40, 'vl_pages_total': 60, 'vl_failed_page': 41}
+
+    def convert(*args, **kwargs):
+        exc = SoftTimeLimitExceeded()
+        exc.progress = progress
+        raise exc
+
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', convert)
+
+    tasks.process_job('vl-soft-limit', 'openai_vision')
+
+    execution = _get('vl-soft-limit').processing_info['execution']
+    assert execution['failure_kind'] == 'soft_time_limit'
+    assert {key: execution[key] for key in progress} == progress
+
+
+def test_vl_time_budget_stop_is_its_own_failure_kind_with_timing(monkeypatch, events) -> None:
+    from app.services.paddle_service import VlExtractionError
+
+    _add_job('vl-budget', JobStatus.PENDING, profile_id='openai_vision')
+    progress = {
+        'vl_pages_done': 3, 'vl_pages_total': 100,
+        'vl_timing': {'pages': 3, 'seconds_total': 60.0, 'seconds_max': 20.0},
+    }
+
+    def convert(*args, **kwargs):
+        raise VlExtractionError('projected', progress=progress, kind='vl_time_budget')
+
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', convert)
+
+    tasks.process_job('vl-budget', 'openai_vision')
+
+    execution = _get('vl-budget').processing_info['execution']
+    assert execution['failure_kind'] == 'vl_time_budget'
+    assert execution['vl_pages_done'] == 3
+    assert execution['vl_timing'] == progress['vl_timing']

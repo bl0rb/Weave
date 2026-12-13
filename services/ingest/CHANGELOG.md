@@ -11,6 +11,244 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Chat: a retried question is no longer stored twice:** when a chat turn failed (e.g. `502`) and
+  was sent again — the chat's non-streaming fallback after a failed stream request, or the user's
+  retry — the conversation held the same question twice in a row and sent it as history on every
+  later turn. `POST /v1/chat` and `POST /v1/chat/stream` now reuse the unanswered question when the
+  retry has the same `conversation_id` and text. The same question after an answer, or a different
+  one, is still a new message. Not covered yet: when the first turn of a new chat fails, the retry
+  carries no `conversation_id` and still starts a second conversation.
+- **VL jobs keep their VL connection after a requeue:** a job on a `vl:<id>` profile that was
+  requeued after its worker died (reaper, worker start, stranded import children) ran on the default
+  OCR profile `ppocrv6_tiny` instead, without any notice. It now runs on `openai_vision` with its VL
+  connection again; a disabled connection fails the job visibly. Jobs that already finished this way
+  are not repaired; restart them.
+- **Soft time limit fails the job instead of a silent pypdf result:** a PDF or XLS(X) that ran
+  past Celery's soft time limit (default 1500 s) ended FINISHED with the pypdf/spreadsheet fallback
+  text; in an `.eml` the attachment was skipped, and other files failed with the bare message
+  `SoftTimeLimitExceeded()`. Such jobs now end FAILED with `execution.failure_kind` `soft_time_limit`
+  and a message naming the limit. The fallback remains for OCR conversion errors, spreadsheets under a VL
+  profile, a missing PaddleOCR and PDFs over the 1000-page OCR budget, and now logs a WARNING with
+  file, profile and reason each time.
+- **VL page errors: retries, then FAILED instead of pypdf text:** a single 429 or 5xx from a VL
+  endpoint turned a PDF into pypdf text without layout. Each page now retries HTTP 429/502/503/504
+  and network errors twice and a timeout once, honouring `Retry-After` (at most 30 s), with each
+  request bounded to 120 s in total. If a page still fails, the PDF ends FAILED with
+  `execution.failure_kind` `vl_extraction` and `vl_pages_done`, `vl_pages_total` and
+  `vl_failed_page` (also recorded when the soft time limit stops a VL PDF); unreachable and
+  timed-out pages now name the page too. A missing `OPENAI_API_BASE_URL`/`OPENAI_API_BEARER_TOKEN`
+  also fails a PDF.
+  Spreadsheets under a VL profile keep their spreadsheet fallback; a failing PDF attached to an
+  `.eml` is still skipped. `safe_fetch`'s `SafeFetchError` has a new `timed_out` flag.
+- **VL time budget:** a VL PDF that would not finish within the soft time limit paid for every page
+  until the limit stopped it. Each page is now timed, and from the third page on the time so far plus the
+  remaining pages at the median of the last three page times is projected; above 80 % of the soft
+  limit (1200 s by default) the PDF stops at once and ends FAILED with `execution.failure_kind`
+  `vl_time_budget`. One slow page (cold model, a `Retry-After` wait) does not stop it, and a retry
+  that could not finish before 95 % of the soft limit is skipped with the same result. Finished VL jobs
+  carry `vl_timing` (`pages`, `seconds_total`, `seconds_max`) in their processing details.
+- **Worker shutdown:** the ingest worker image starts Celery with `exec`, so Celery is PID 1 and
+  receives the stop signal itself. A pod deletion or `docker stop` now reliably triggers the warm
+  shutdown within the grace period.
+- **Webhook deliveries no longer stay pending for good:** a delivery whose queue message was lost
+  (failed enqueue, a worker killed mid-send) is sent again by the publication tick about 3.5 minutes
+  after it was due, at most once per 180 s. After Redis loses its data the tick chain itself only
+  restarts with the next ingest worker start (`SH-01: publication tick chain ended` in the log), so
+  restart the I/O workers then. Workers claim a
+  delivery with a 120 s lease, so a duplicate message does nothing while another worker sends it.
+  A failed enqueue no longer fails a delivery: after a 5xx it stays pending for the reconciler, and
+  `POST /webhooks/send` answers `201` instead of `500`. Rows pending for more than 24 h end as
+  `failed` with `expired: queue message lost`. **On upgrade** (Alembic `0077_webhook_delivery_lease`,
+  three nullable columns and an index), migrate the backend before the new workers start: on the old
+  schema a new worker cannot create deliveries and the event is lost (logged; the job or run still
+  finishes). Existing pending rows older than 24 h are expired at the first tick, not sent; younger
+  ones are sent, those already retrying only after the longest backoff (240 s) plus 180 s. While old
+  and new workers overlap, the old ones ignore the lease. Delivery stays at least once: receivers may
+  see an event twice.
+- **A finished job always has its webhook delivery:** the delivery rows for `job.finished`,
+  `document.processed`, `job.failed`, `import_run.finished` and `document.review_due` are now written in
+  the same commit as the job's or run's final status (or the review task's "sent" mark) and enqueued
+  only after it. A worker that died right after finishing a job, or a broker that refused the message,
+  used to leave the job without any delivery; now the row stays pending and the reconciler sends it.
+  A review reminder whose "sent" mark could not be saved is no longer sent again by the next tick.
+  Over `WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` an event now leaves a visible `failed` row with
+  `pending-delivery cap reached` instead of only a worker log line. While the database is behind the
+  worker's newest migration, the worker skips the delivery with a warning, so a wrong rollout order
+  never fails a job, an import run or the stale-job reaper; review reminders wait and go out with the
+  first tick after the migration. Deleting a webhook connection while a job using it finishes now
+  waits for that job's commit instead of failing it.
+
+### Changed
+- **Helm: `postgresql.maxConnections` defaults to 270 (was 200).** With every autoscaler at its
+  maximum the budget check counts 196, but an upgrade also holds connections it does not count: up to
+  15 in draining api pods (grace 240 s) and about 18 in the surge pods of the other HTTP services,
+  about 229 in all. **Upgrade:** in modes `bundled` and `cnpg` the chart sets `max_connections` on
+  the server, and changing it restarts Postgres — `bundled` is briefly down, CNPG restarts the
+  instances one by one and the primary per `primaryUpdateMethod` (default `restart`). Plan the
+  upgrade for a quiet time, or pin `postgresql.maxConnections: 200` to keep the old value. In mode
+  `external`, raise `max_connections` on the server first or set the chart value to the server's,
+  otherwise the check passes settings the server rejects with "too many clients".
+- **Chat turns survive rollouts: grace and preStop for runtime, api, retrieval and chat.** Kubernetes
+  (30 s) and Docker (10 s) killed these containers soon after SIGTERM, so a chat turn running during
+  an update or `docker compose up -d` ended mid-stream. New `terminationGracePeriodSeconds` and
+  `preStopSleepSeconds` per service: runtime 210/10, api 240/10, retrieval 30/5, chat 240/10. The
+  preStop `sleep` keeps the pod reachable until it is out of the endpoints; then uvicorn or Next.js
+  let running responses and streams finish. 210 s cover an agent turn (research up to 120 s, final
+  answer, suggestions); the api waits at least as long as the runtime it streams from. Rendering
+  fails on non-integer values or a pause not shorter than the grace; 0 drops the pause. Compose:
+  `stop_grace_period` 210 s (weave-runtime), 240 s (weave-api), 30 s (weave-retrieval). Rollouts
+  and scale-in of these services take longer; n8n bots with a longer timeout are still cut off.
+  Whether Next.js under `npm run start` waits for open streams on SIGTERM is not verified in a
+  cluster yet. With `runtime.botsPersistence` on ReadWriteOnce (strategy Recreate) the runtime has
+  no pause, and an upgrade holds the chat until running turns end (up to 210 s). Not in the
+  connection budget: draining api pods hold their DB connections up to 240 s (up to 15 with 3
+  replicas). **Upgrade:** `helm upgrade --reuse-values` keeps the old chart's defaults, so new
+  required keys from this release (these graces, `knowledgeWorker.terminationGracePeriodSeconds`,
+  the worker `strategyType`) are missing and rendering fails; use `--reset-then-reuse-values`
+  (Helm 3.14 or newer). The runbooks in `docs/betrieb.md` now do.
+- **Helm: PodDisruptionBudgets and autoscaler protection for OCR pods.** A `kubectl drain`, a node
+  update or a cluster autoscaler could evict every pod of a workload at once, and node consolidation
+  could stop an OCR job midway. New `templates/pdb.yaml` (switch `podDisruptionBudgets.enabled`,
+  on by default) gives every workload that can run more than one replica
+  (`autoscaling.<workload>.maxReplicas` with autoscaling, else `<workload>.replicas`) a PDB with
+  `maxUnavailable: 1` and `unhealthyPodEvictionPolicy: AlwaysAllow` (Kubernetes 1.27 or newer), so
+  unready pods never hold a drain. Covered are also `toolsBackend.mcp`, `embeddings` and
+  `reranker`; replicas sharing one ReadWriteOnce volume (`sameNodeReplicas`) get none, since their
+  drain would hang. With the defaults (single replicas, autoscaling off) no PDB is rendered. `ingestWorker.podAnnotations` now defaults to
+  `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` and `karpenter.sh/do-not-disrupt: "true"`.
+  **Upgrade:** nodes running an OCR pod are no longer consolidated, which costs node hours; Karpenter
+  also leaves them on drift, and on expiration drains them but terminates them only once the OCR pod
+  is gone (never for an idle one) unless the NodePool sets a `terminationGracePeriod`. These
+  defaults win over `global.podAnnotations`; set a key under `ingestWorker.podAnnotations` to `null`
+  to drop it. Node-pressure eviction and spot preemption stay unprotected. A
+  release role managed by hand needs rights on `poddisruptionbudgets` (`policy/v1`).
+- **Helm: autoscaled deployments no longer reset the HPA's replica count.** `api`, `chat`,
+  `runtime`, `tools-backend` and `tools-mcp` wrote `minReplicas` as `replicas` while their HPA was
+  on. With Helm 3 (and client-side GitOps syncs) every upgrade set them back to `minReplicas` and
+  undid the HPA's scale-up; with Helm 4 server-side apply the upgrade failed with a conflict on
+  `.spec.replicas` once the HPA had scaled. Like the other deployments, they now leave `replicas`
+  out while autoscaling is on; `<workload>.replicas` applies only without autoscaling.
+  **Upgrade:** when Helm removes the field from a running deployment (this first upgrade for these
+  five, or turning on `autoscaling.<workload>.enabled` for any workload), it drops to 1 replica
+  until the HPA scales it back (next sync, about 15 s, to `minReplicas`): always with Helm 3, with
+  Helm 4 only while the HPA does not own the field yet. Roll it out at a quiet time.
+- **Helm: every autoscaler scales down slowly; the OCR CPU HPA needs a CPU limit.** Without a
+  `behavior` block an HPA could remove up to all pods in 15 s once 5 minutes of low load had passed,
+  while each removed worker pod still drains for its grace period. `autoscaling.<workload>.behavior`
+  now defaults to: workers (`ingestWorker`, `ingestWorkerIo`, `knowledgeWorker`) scale down after
+  600 s, at most 1 pod per 120 s; HTTP services after 300 s, 1 pod per 60 s; every HPA scales up by
+  at most 4 pods per 30 s. Single keys override the default; `null` drops the block. The KEDA
+  `ScaledObject` takes the same block. `autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds`
+  now defaults to `null` and, when set, only overrides the scale-down window. With
+  `autoscaling.ingestWorker.engine: hpa`, rendering now fails without
+  `ingestWorker.resources.limits.cpu`: without a limit one OCR job uses several cores and the HPA
+  scaled up several replicas for a single job. `templates/hpa.yaml` and `docs/betrieb.md` §13 say
+  which pool should scale how; with an `ingestBackend` HPA, pin it during a backup or restore (a
+  scale-in ends the run). **Upgrade:** an OCR HPA without `limits.cpu` must set it (best equal to
+  `requests.cpu`) or switch to `engine: keda`. Scaling down now takes longer and costs accordingly.
+- **Helm: KEDA scales the OCR pool on waiting plus running jobs.** With
+  `autoscaling.ingestWorker.engine: keda`, KEDA used the larger of its two triggers, so 2 running and
+  3 waiting OCR jobs gave 3 replicas: one waiting job started, the other two queued behind the
+  running ones. The
+  triggers are now named `waiting` (Redis queue) and `running` (`RUNNING` jobs), and
+  `advanced.scalingModifiers` adds them up (`waiting + running`, target `keda.jobsPerReplica`): the
+  same case gives 5 replicas, still capped by `maxReplicas`. `keda.jobsPerReplica` must be a
+  positive integer, otherwise rendering fails. If Redis or the database cannot be reached, KEDA
+  keeps the current replica count instead of scaling on the other source. **Upgrade:** needs KEDA
+  2.14 or newer. 2.12 and 2.13 count a failing source as 0 and scale down under running jobs.
+  Before 2.12 the CRD lacks the field: Helm 4 fails with `unknown field
+  "spec.advanced.scalingModifiers"`, Helm 3 drops it with a warning and KEDA keeps using the larger
+  value.
+- **Helm: the connection budget counts draining worker pods.** A pod in `Terminating` keeps its DB
+  connections until its grace ends but no longer counts as a replica, so long graces (OCR 1830 s, IO
+  360 s, knowledge worker 300 s) could push a rollout past `postgresql.maxConnections` while the
+  render check passed. The check now adds, per worker pool with a grace above 120 s, all replicas
+  again for RollingUpdate and for Recreate with autoscaling (node drains and evictions are not
+  counted). `ingestWorkerIo.strategyType` and `knowledgeWorker.strategyType` default to `Recreate`:
+  an upgrade pauses their queues for the drain (up to the grace) plus the new pod's start, so ticks,
+  the reaper and deliveries rest that long and `helm upgrade --wait` needs `--timeout` of at least
+  10 min. **Upgrade:** `autoscaling.ingestWorker.maxReplicas` goes from 10 to 4, so OCR autoscaling
+  now stops at 4 pods instead of 10, and `autoscaling.knowledgeWorker.maxReplicas` from 4 to 2.
+  With these all defaults fit 200 connections even with every autoscaler on (196). With only OCR
+  autoscaling on, 10 OCR replicas still fit; with several autoscalers on, each extra OCR replica
+  needs 8 more `postgresql.maxConnections` (or a grace up to 120 s, Recreate via an RWO model cache,
+  or a pooler). The budget does not cover the HTTP services' surge pods during an upgrade.
+- **Helm: OCR and knowledge workers finish running tasks on a rollout.** The OCR pool's
+  `terminationGracePeriodSeconds` was 120 s, so a scale-in or update aborted any longer OCR job, which
+  then restarted from scratch about 4 min later. It is now empty by default = automatic: 1830 s with
+  RollingUpdate (the worker's effective Celery hard limit, max of the soft and hard limit in
+  `config.ingest`, plus 30 s)
+  and 120 s with Recreate (RWO model cache, where the whole pool stops at once). A number still wins.
+  The knowledge worker gets `knowledgeWorker.terminationGracePeriodSeconds: 300` (required) instead of
+  Kubernetes' 30 s, and Compose `stop_grace_period: 300s`. **Upgrade:** rollouts and scale-in can take
+  up to 30.5 min longer per pod, and draining pods keep their DB connections and resources (GPUs too)
+  that long; without spare capacity new pods stay `Pending` and a rollout runs pod by pod, so raise
+  `helm upgrade --timeout` (default 5 min) or Argo/Flux limits, or set a shorter number. Cluster autoscaler,
+  node-pressure eviction and spot preemption still cut the grace short. The documented stop procedure
+  now waits up to 32 min.
+- **Helm: the IO worker pool recycles its child processes less often.** Both pools used
+  `CELERY_MAX_TASKS_PER_CHILD` 5 from `weave.yaml`, so on the IO pool a tick every 30 s replaced each
+  child, and its DB connection pool, every few minutes. The IO pool loads no models; it now uses
+  `ingestWorkerIo.maxTasksPerChild` (default 100) as a leak backstop. The OCR pool keeps 5.
+  **Upgrade:** on the IO pool this key now wins over `config.ingest.CELERY_MAX_TASKS_PER_CHILD`; if
+  you had lowered that value to contain a leak, set `ingestWorkerIo.maxTasksPerChild` too (or `null`
+  to use the shared value). The IO pool has no memory limit by default.
+  `docs/betrieb.md` §13 gains "Concurrency oder Repliken" (when to raise concurrency, when to add
+  replicas).
+- **Import chunks have a time budget; IO grace 360 s.** A chunk of a Confluence or API import used
+  to hold its IO-pool slot for up to 25 pages or the Celery soft time limit (25 min), and ticks,
+  webhook deliveries and releases queued behind it waited that long. The page loop now ends at the
+  next page boundary once `IMPORT_CHUNK_BUDGET_SECONDS` (default 300 s, capped at 40 % of the soft
+  time limit, at least one page per chunk) is used up, and the continuation goes to the back of the
+  queue (log `chunk time budget reached`). An API source's record listing counts toward the same
+  budget (before, it had its own 600 s on top). A tick can still wait up to the budget plus one page
+  when all four IO slots are busy; lower the budget if you need less. In Helm,
+  `ingestWorkerIo.terminationGracePeriodSeconds` goes from 60 to 360 s so a running chunk usually
+  finishes on a warm shutdown (a page with many slow attachments can exceed the 60 s reserve; the
+  run then resumes through the lease reclaim). Imports now run in more, shorter chunks.
+- **Helm chart: render checks for autoscaling, the ingest pools and shared volumes.** Three
+  configurations used to render and then fail quietly in the cluster; they now fail `helm template` /
+  `helm upgrade` with the field name (never a value). (1) An enabled HPA (engine `hpa`) without
+  `<workload>.resources.requests.cpu` (`toolsBackend.mcp.resources.requests.cpu` for `toolsMcp`): the
+  HPA showed `<unknown>` and never scaled. (2) `ingestBackend` without `ingestWorker` or
+  `ingestWorkerIo`: that pool's queue had no consumer. (3) `embeddings.persistence`,
+  `reranker.persistence`, `runtime.botsPersistence` or `ingestWorker.modelCache.persistence` with more
+  than one possible replica (`replicas` > 1, or `maxReplicas` > 1 with autoscaling) and `accessModes`
+  without `ReadWriteMany` (`ReadOnlyMany` counts only with a pre-filled `existingClaim`): replicas on
+  other nodes stayed `Pending`. **Upgrade:** if all replicas run on one node, set
+  `<path>.sameNodeReplicas: true`; with an `existingClaim`, set `accessModes` to the claim's real
+  mode. A PVC the chart created cannot change its `accessModes`: for `ReadWriteMany`, create a new
+  claim and set it as `existingClaim` (copy the bots first), or delete the old one so the chart
+  recreates it (models are downloaded again). `runtime` with RWO bot storage now uses
+  `strategy: Recreate`, so each upgrade briefly takes the chat down; prefer `ReadWriteMany`.
+- **Helm chart: every pod requests CPU and memory by default.** All `resources` blocks were empty, so
+  every pod ran as BestEffort (evicted first) and an enabled HPA showed `<unknown>` and never scaled.
+  Each workload, including the MCP server, bundled Redis/Postgres, the CNPG cluster and `db-bootstrap`,
+  now has start values for requests; non-OCR services except `ingestWorkerIo`, `retrieval` and Postgres
+  also get a memory limit. There is no CPU limit, and the OCR memory limit stays open until measured.
+  The defaults request 3.45 CPU and 7.25 GiB in total (6.45 CPU and 9.75 GiB with embeddings and
+  reranker): a tight cluster can leave pods `Pending`. Your own `resources` values are merged with the
+  defaults; set a key to `null` to remove it. **Upgrade:** if you set only `limits` before (Kubernetes
+  then used them as requests), the default requests now come on top; where they exceed your limit,
+  the render fails naming the field (e.g. `reranker.resources.requests.cpu`) instead of the API
+  server rejecting the pod. Set your own `requests` or null them. New `global.requireResources=true`
+  fails the render when an active pod (including the CNPG Barman Cloud sidecar) lacks
+  `requests.cpu`, `requests.memory` or `limits.memory`, naming the field. Set
+  `config.embeddings.EMBEDDINGS_THREADS: 1` and `config.reranker.RERANKER_THREADS: 2` to match the
+  CPU requests. See `docs/betrieb.md` §13.
+- **Follow-up questions are off by default and come from the sources:** suggested follow-up
+  questions under chat answers often asked for things the knowledge base does not hold. They are now
+  off unless a bot opts in (bot editor, "Wissen" step; the switch now shows off for bots that never
+  set it), and runtime-wide `CHAT_SUGGESTIONS_DEFAULT` defaults to `false`. When on, only questions
+  whose answer is in the passages found for that answer are offered; without such passages there is
+  no extra LLM call. The "Offen: …" rows with "Weitersuchen" are gone, also for answers stored
+  earlier (`open_questions` stays in the API, always empty). `CHAT_SUGGESTIONS_TIMEOUT_SECONDS`
+  now defaults to 12 seconds.
+- **Deployment:** `CHAT_SUGGESTIONS_DEFAULT` and `CHAT_ANSWER_FORMAT_DEFAULT` (Runtime) and
+  `IMPORT_PRIVATE_HOST_ALLOWLIST` (Ingest backend and worker) are now declared in `weave.yaml`, so
+  operators can set them in the compose stack and the Helm chart.
+
 ## [0.7.39] - 2026-12-09
 
 ### Added

@@ -303,6 +303,36 @@ def test_suggestions_switch_projects_to_runtime_and_round_trips_through_the_bot_
     }
 
 
+def test_answer_max_words_projects_to_runtime_and_round_trips_through_the_bot_document(monkeypatch):
+    admin_client, team_name, collection_slug = _setup('answer-words-admin')
+    plain = _payload(team_name, collection_slug)
+    assert admin_client.post('/api/v1/auth/admin/bots', json=plain).status_code == 201
+    payload = _llm_payload(team_name, collection_slug)
+    for invalid in (29, 2001):
+        bad = {**payload, 'config_extras': {**payload['config_extras'], 'answer_max_words': invalid}}
+        assert admin_client.post('/api/v1/auth/admin/bots', json=bad).status_code == 422
+    payload['config_extras'] = {**payload['config_extras'], 'answer_max_words': 150}
+    created = admin_client.post('/api/v1/auth/admin/bots', json=payload)
+    assert created.status_code == 201, created.text
+    assert created.json()['config_extras']['answer_max_words'] == 150
+
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-control-token')
+    projected = {item['id']: item for item in admin_client.get('/api/v1/internal/bots', headers=INTERNAL).json()['items']}
+    assert projected[payload['id']]['answer_max_words'] == 150
+    # Unset = no length guidance in Runtime.
+    assert projected[plain['id']].get('answer_max_words') is None
+
+    exported = admin_client.get(f"/api/v1/auth/admin/bots/{payload['id']}/export").content
+    doc = yaml.safe_load(exported)
+    assert doc['answer_max_words'] == 150 and 'answer_max_words' not in doc['guard']
+    plain_doc = yaml.safe_load(admin_client.get(f"/api/v1/auth/admin/bots/{plain['id']}/export").content)
+    assert 'answer_max_words' not in plain_doc
+
+    applied = _import(admin_client, exported, dry_run=False, bot_id='kopie-mit-wortgrenze')
+    assert applied.status_code == 200, applied.text
+    assert applied.json()['bot']['config_extras']['answer_max_words'] == 150
+
+
 _INTAKE = {
     'question': 'Um welche Beschäftigungsart geht es?', 'options': ['Vollzeit', 'Teilzeit'],
     'allow_free_text': False, 'label': 'Beschäftigungsart',

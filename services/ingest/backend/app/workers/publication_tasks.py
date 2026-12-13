@@ -362,9 +362,11 @@ def publication_tick(self, lock_token: str | None = None) -> None:
 
 def _housekeeping() -> None:
     """Piggybacks on this tick's single-leader chain: requeue jobs whose
-    worker died (within seconds rather than at the next worker restart) and
-    delete stored objects nothing references any more. A failure here must
-    never end the tick chain."""
+    worker died (about job_stale_seconds after their last heartbeat plus up
+    to one tick, rather than at the next worker restart), re-send stale
+    import runs, re-send webhook deliveries whose message was lost, advance admin re-ingest runs and delete stored objects
+    nothing references any more. A failure here must never end the tick
+    chain."""
     # Imported lazily: app.workers.tasks imports this module at load time.
     from app.workers.tasks import reap_stale_import_runs, reap_stale_running_jobs
 
@@ -376,6 +378,14 @@ def _housekeeping() -> None:
         reap_stale_import_runs()
     except Exception:
         logger.exception('stale import-run reaper failed; retrying next tick')
+    try:
+        # Imported lazily like the reapers: webhook_tasks loads with the
+        # worker entrypoint, after this module.
+        from app.workers import webhook_tasks
+
+        webhook_tasks.reconcile_pending_webhooks()
+    except Exception:
+        logger.exception('webhook reconciler failed; retrying next tick')
     try:
         with SessionLocal() as db:
             object_store.collect_garbage(db)

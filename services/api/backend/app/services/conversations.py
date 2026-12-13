@@ -129,6 +129,29 @@ def append_message(
     return message
 
 
+def append_user_message_once(db: Session, conversation: Conversation, content: str) -> Message:
+    """The caller's message of a new turn, stored once. When the
+    conversation's newest message is an unanswered user message with the
+    same content, that message is the turn being retried -- the chat
+    client re-sends a turn whose stream request failed with 5xx over
+    POST /v1/chat (non-streaming fallback), and "retry" sends it again --
+    so it is reused (and the conversation's
+    activity time refreshed) instead of stored a second time. The same
+    question after an answer, or a different one, is a new message.
+
+    Two identical requests running at the same time can both reuse it and
+    both get an answer; that stays possible."""
+    last = db.scalar(
+        select(Message).where(Message.conversation_id == conversation.id).order_by(Message.id.desc()).limit(1)
+    )
+    if last is None or last.role != MessageRole.USER or last.content != content:
+        return append_message(db, conversation, role=MessageRole.USER, content=content)
+    conversation.updated_at = datetime.now(timezone.utc)
+    db.add(conversation)
+    db.commit()
+    return last
+
+
 _TITLE_MAX_LENGTH = 80
 # Weave-Runtime's per-item history cap (its ChatRequest schema).
 HISTORY_CONTENT_MAX_CHARS = 32_000

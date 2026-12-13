@@ -2,8 +2,12 @@
 
 One execution processes at most `import_chunk_pages` pages, persists the
 crawl frontier/visited map on the ImportRun row, and re-enqueues itself for
-the next chunk -- so OCR jobs interleave on the shared queue and each
-execution stays well under the Celery time limits. `chunk_seq` is an
+the next chunk -- so a long crawl never holds one worker slot for the whole
+run (OCR has its own queue, weave.ingest.ocr; only where one worker consumes
+both queues do OCR jobs interleave between chunks). A chunk's page loop
+also has a time budget (`import_chunk_budget_seconds`, at least one page per
+chunk), the API enumeration its own; either ends the chunk with a
+continuation, as does the Celery soft time limit. `chunk_seq` is an
 optimistic lease: each execution's claim UPDATE increments it, a stale-lease
 reclaim recovers runs whose worker died mid-chunk (acks_late redelivery),
 and duplicate deliveries while the owner is alive no-op silently.
@@ -821,18 +825,19 @@ def _finalize_run(db, run: ImportRun, state: _RunState, claimed_seq: int) -> Non
     )
     state.persist(run)
     _record_refresh_outcome(db, run, error=None)
-    _commit_owned(db, run.id, claimed_seq)
-
-    # 'import_run.finished' webhook dispatch: only reached once the run's
-    # FINISHED commit above has actually gone through (a _LeaseLost from
-    # _commit_owned raises past this point instead, see the caller). Never
-    # allowed to break run completion -- same try/except+logger.exception
-    # discipline as the job.finished/job.failed hooks in
-    # app/workers/tasks.py.
+    # 'import_run.finished' webhook: staged so it commits together with the
+    # run's FINISHED status (outbox, see app/workers/webhook_tasks.py), and
+    # enqueued only after that commit. A _LeaseLost from _commit_owned rolls
+    # the staged row back with everything else. Never allowed to break run
+    # completion -- same try/except+logger.exception discipline as the job
+    # hooks in app/workers/tasks.py.
+    staged: list = []
     try:
-        webhook_tasks.dispatch_run_event(db, run)
-    except Exception:  # pragma: no cover - webhooks must never break run completion
+        staged = webhook_tasks.stage_run_event(db, run)
+    except Exception:
         logger.exception('webhook dispatch failed for import run %s (import_run.finished)', run.id)
+    _commit_owned(db, run.id, claimed_seq)
+    webhook_tasks.enqueue_deliveries(staged)
 
     # Backstop for child OCR jobs that were committed but never enqueued (a
     # crash between a per-page commit and its send_task, or a heartbeat
@@ -1749,6 +1754,12 @@ def _api_token_private_hosts(source: ImportSource) -> frozenset[str]:
     )
 
 
+def _import_chunk_budget_seconds() -> float:
+    # Same cap as the enumeration: leaves the rest of the soft time limit for
+    # the commit and the continuation.
+    return min(float(settings.import_chunk_budget_seconds), 0.4 * settings.celery_task_soft_time_limit_seconds)
+
+
 def _api_enumeration_budget_seconds() -> float:
     # Leaves the rest of the chunk's soft time limit for the commit and the
     # continuation; a long enumeration simply spans several chunks.
@@ -1761,7 +1772,10 @@ def _drain_api_notes(client, state: _RunState, page_id: str) -> None:
         state.add_error(page_id, '', notes.pop(0), level=logging.INFO)
 
 
-def _enumerate_api_records(db, run: ImportRun, state: _RunState, client, source: ImportSource, options: dict, claimed_seq: int, app) -> bool:
+def _enumerate_api_records(
+    db, run: ImportRun, state: _RunState, client, source: ImportSource, options: dict, claimed_seq: int, app,
+    *, started: float | None = None,
+) -> bool:
     """Enumerate an API run's list endpoint into the frontier, one committed
     list page at a time (the commit is the heartbeat). Resumable: the
     position lives in state.api_enum, so a time-budget stop, a soft time
@@ -1797,8 +1811,11 @@ def _enumerate_api_records(db, run: ImportRun, state: _RunState, client, source:
 
     max_items = _api_max_items(options)
     seen = {str(entry[0]) for entry in state.frontier} | set(state.visited) | set(state.api_items)
-    started = time.monotonic()
-    budget = _api_enumeration_budget_seconds()
+    # Measured from the chunk's start and capped by the chunk budget: the
+    # enumeration and the page loop after it share one budget, so a chunk
+    # holds its slot for at most about that plus one list page or record.
+    started = time.monotonic() if started is None else started
+    budget = min(_api_enumeration_budget_seconds(), _import_chunk_budget_seconds())
     try:
         while not state.api_enum.get('done'):
             if _cancel_requested(db, run.id):
@@ -2044,8 +2061,11 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
         # API runs: enumerate the list endpoint into the frontier first --
         # resumable across chunks (state.api_enum); records are imported only
         # once the enumeration is done.
+        chunk_started = time.monotonic()
         if run.scope_type == 'api' and not state.api_enum.get('done'):
-            if not _enumerate_api_records(db, run, state, client, source, options, claimed_seq, self.app):
+            if not _enumerate_api_records(
+                db, run, state, client, source, options, claimed_seq, self.app, started=chunk_started,
+            ):
                 return
         # First chunk: count the seeded frontier as discovered, and resolve
         # the space homepage for space-scoped runs (creation makes no
@@ -2103,6 +2123,8 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
         byte_cap_hit = False
         cancelled = False
         pages_this_chunk = 0
+        # chunk_started was taken before an API enumeration: both share the budget.
+        chunk_budget = _import_chunk_budget_seconds()
         # The page currently being imported; None between pages. Read by the
         # soft-time-limit handler to keep the §3 resume contract (a crash
         # re-imports at most the in-flight page -- never silently drops it).
@@ -2120,6 +2142,15 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                     break
                 if _cancel_requested(db, run_id):
                     cancelled = True
+                    break
+                if pages_this_chunk and time.monotonic() - chunk_started >= chunk_budget:
+                    # At a page boundary, before the pop: the continuation
+                    # below persists the frontier and re-enqueues the run at
+                    # the back of the queue, so waiting ticks get their turn.
+                    logger.info(
+                        'import run %s: chunk time budget reached after %d pages; continuing in a new chunk',
+                        run.id, pages_this_chunk,
+                    )
                     break
 
                 page_id, depth, path_titles, parent_page_id = state.frontier.pop(0)

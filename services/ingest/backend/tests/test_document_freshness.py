@@ -388,7 +388,7 @@ def test_failed_webhook_dispatch_is_retried_by_the_next_tick(monkeypatch):
     _connection(space.member.id, ['document.review_due'])
     _set_due(job_id, datetime.now(timezone.utc) + timedelta(days=3))
 
-    with patch.object(webhook_tasks, 'dispatch_review_due_event', side_effect=RuntimeError('broker down')):
+    with patch.object(webhook_tasks, 'stage_review_due_event', side_effect=RuntimeError('broker down')):
         (result, _send_task) = document_freshness_pass()
     assert (job_id, space.id) in result['created']
     assert len(_review_tasks(job_id)) == 1
@@ -406,6 +406,79 @@ def test_failed_webhook_dispatch_is_retried_by_the_next_tick(monkeypatch):
     (result, send_task) = document_freshness_pass()
     assert len(_deliveries(job_id)) == 1
     send_task.assert_not_called()
+
+
+def test_review_due_delivery_and_sent_mark_commit_together(monkeypatch):
+    """The reminder's delivery rows and its "sent" mark land in one commit:
+    a failure in between leaves neither, so the next tick sends it exactly
+    once instead of a second time."""
+    monkeypatch.setattr(settings, 'document_review_lead_days', 7)
+    space = _space(interval=365)
+    client = login_as(space.owner.username)
+    job_id = make_doc(space)
+    release(client, job_id)
+    _connection(space.member.id, ['document.review_due'])
+    _set_due(job_id, datetime.now(timezone.utc) + timedelta(days=3))
+
+    with patch.object(document_freshness, 'mark_webhook_sent', side_effect=RuntimeError('db hiccup')):
+        (result, send_task) = document_freshness_pass()
+    assert (job_id, space.id) in result['created']
+    assert _deliveries(job_id) == []
+    send_task.assert_not_called()
+
+    (result, send_task) = document_freshness_pass()
+    assert len(_deliveries(job_id)) == 1
+    send_task.assert_called_once()
+    assert result['webhooks'] == 1
+
+
+def test_review_due_waits_for_the_migration_instead_of_being_marked_sent(monkeypatch):
+    """A new worker before the backend migrated must not mark the reminder
+    sent without a delivery: the first tick after the migration sends it."""
+    from app.workers import schema_guard
+
+    monkeypatch.setattr(settings, 'document_review_lead_days', 7)
+    space = _space(interval=365)
+    client = login_as(space.owner.username)
+    job_id = make_doc(space)
+    release(client, job_id)
+    _connection(space.member.id, ['document.review_due'])
+    _set_due(job_id, datetime.now(timezone.utc) + timedelta(days=3))
+
+    with patch.object(schema_guard, 'schema_lag', return_value=('0076_collection_invites', '0077_webhook_delivery_lease')):
+        (result, send_task) = document_freshness_pass()
+    assert (job_id, space.id) in result['created']
+    assert result['webhooks'] == 0 and _deliveries(job_id) == []
+    send_task.assert_not_called()
+    assert 'webhook_sent_at' not in _review_tasks(job_id)[0].details
+
+    (result, send_task) = document_freshness_pass()
+    assert len(_deliveries(job_id)) == 1
+    send_task.assert_called_once()
+    assert _review_tasks(job_id)[0].details['webhook_sent_at']
+
+
+def test_review_due_over_the_pending_cap_leaves_a_visible_failed_delivery(monkeypatch):
+    monkeypatch.setattr(settings, 'document_review_lead_days', 7)
+    monkeypatch.setattr(settings, 'webhook_max_pending_deliveries_per_user', 0)
+    space = _space(interval=365)
+    client = login_as(space.owner.username)
+    job_id = make_doc(space)
+    release(client, job_id)
+    _connection(space.member.id, ['document.review_due'])
+    _set_due(job_id, datetime.now(timezone.utc) + timedelta(days=3))
+
+    (result, send_task) = document_freshness_pass()
+
+    send_task.assert_not_called()
+    assert result['webhooks'] == 0
+    assert [(d.event, d.status, d.error_message) for d in _deliveries(job_id)] == [
+        ('document.review_due', 'failed', webhook_tasks.CAP_REACHED_MESSAGE),
+    ]
+    # Handled: the next tick does not try (and fail) again.
+    assert _review_tasks(job_id)[0].details['webhook_sent_at']
+    (result, send_task) = document_freshness_pass()
+    assert len(_deliveries(job_id)) == 1
 
 
 def test_tick_ignores_far_dates_respects_closed_tasks_and_dismisses_stale_ones(monkeypatch):

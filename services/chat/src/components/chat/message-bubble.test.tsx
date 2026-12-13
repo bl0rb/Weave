@@ -446,14 +446,14 @@ describe('MessageBubble script injection in answers', () => {
   });
 });
 
-describe('MessageBubble follow-ups and Weitersuchen', () => {
+describe('MessageBubble follow-ups', () => {
   afterEach(cleanup);
 
   const OPEN_QUESTION = 'Wer muss die Kündigung unterschreiben?';
   const FOLLOW_UPS = ['Gilt die Frist auch für Teilzeitkräfte?', 'Ab wann läuft die Probezeit?'];
 
-  // Acceptance case: the answer covers two of three parts of the question,
-  // the third comes back as the one open question.
+  // The answer covers two of three parts of the question; a trace stored
+  // before Runtime stopped filling `open_questions` still names the third.
   function answeredTwoOfThree(overrides: Partial<UiMessage> = {}): UiMessage {
     return {
       ...makeMessage([]),
@@ -477,18 +477,12 @@ describe('MessageBubble follow-ups and Weitersuchen', () => {
     };
   }
 
-  it('names the open question with a Weitersuchen button that re-asks exactly that question', () => {
-    const searched: string[] = [];
-    render(
-      <MessageBubble message={answeredTwoOfThree()} isLatestAnswer onContinueSearch={(text) => searched.push(text)} />
-    );
-    const group = screen.getByTestId('open-questions');
-    expect(group.getAttribute('aria-label')).toBe('Nicht beantwortete Teilfragen');
-    expect(screen.getByText(`Offen: ${OPEN_QUESTION}`)).toBeTruthy();
-    const button = screen.getByRole('button', { name: 'Weitersuchen' });
-    expect(button.getAttribute('title')).toContain(OPEN_QUESTION);
-    fireEvent.click(button);
-    expect(searched).toEqual([OPEN_QUESTION]);
+  it('never shows open questions or Weitersuchen, not even from a stored trace that has them', () => {
+    render(<MessageBubble message={answeredTwoOfThree()} isLatestAnswer onFollowUp={vi.fn()} />);
+    expect(screen.getByTestId('follow-up-suggestions')).toBeTruthy();
+    expect(screen.queryByTestId('open-questions')).toBeNull();
+    expect(screen.queryByText(OPEN_QUESTION, { exact: false })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Weitersuchen' })).toBeNull();
   });
 
   it('renders the follow-up questions as chips that send the question', () => {
@@ -501,16 +495,14 @@ describe('MessageBubble follow-ups and Weitersuchen', () => {
   });
 
   it('shows nothing on an older answer, while streaming, without handlers or without suggestions', () => {
-    const handlers = { onFollowUp: vi.fn(), onContinueSearch: vi.fn() };
+    const handlers = { onFollowUp: vi.fn() };
     const { rerender } = render(<MessageBubble message={answeredTwoOfThree()} {...handlers} />);
-    expect(screen.queryByTestId('open-questions')).toBeNull();
     expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
 
     rerender(<MessageBubble message={answeredTwoOfThree({ streaming: true })} isLatestAnswer {...handlers} />);
-    expect(screen.queryByTestId('open-questions')).toBeNull();
+    expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
 
     rerender(<MessageBubble message={answeredTwoOfThree()} isLatestAnswer />);
-    expect(screen.queryByTestId('open-questions')).toBeNull();
     expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
 
     // A trace stored before this field existed.
@@ -518,7 +510,6 @@ describe('MessageBubble follow-ups and Weitersuchen', () => {
     const legacyTrace = { ...old.trace! };
     delete legacyTrace.suggestions;
     rerender(<MessageBubble message={{ ...old, trace: legacyTrace }} isLatestAnswer {...handlers} />);
-    expect(screen.queryByTestId('open-questions')).toBeNull();
     expect(screen.queryByTestId('follow-up-suggestions')).toBeNull();
   });
 });

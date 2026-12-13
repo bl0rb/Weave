@@ -24,6 +24,11 @@ celery_app.conf.update(
     # worker that dies mid-task must not silently drop it (acks_late +
     # reject_on_worker_lost -> redelivered to another worker), and prefetch=1
     # keeps one in-flight task per worker slot instead of hoarding a batch.
+    # Unlike Weave-Ingest, no broker visibility_timeout and no task time
+    # limits are set: kombu's Redis default visibility_timeout (1 h) applies
+    # and no Celery limit cuts a task short. Every task (index, reindex_all,
+    # build_memory, post_index, delete_vectors, the collection_sync_tick
+    # chain) shares this one queue.
     worker_prefetch_multiplier=1,
     task_acks_late=True,
     task_reject_on_worker_lost=True,

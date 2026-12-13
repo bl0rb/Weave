@@ -68,7 +68,7 @@ it('shows Prüfaufgaben with the active-task badge to owners and members of a sp
   mockApi(1, () => open);
   render(<SidebarNav open={false} onOpenChange={() => {}} />);
   const link = await screen.findByRole('link', { name: /Prüfaufgaben/ });
-  expect(navHrefs()).toEqual(['/', '/documents', '/pruefaufgaben', '/aenderungen', '/knowledge', '/connections']);
+  expect(navHrefs()).toEqual(['/', '/documents', '/pruefaufgaben', '/rueckmeldungen', '/aenderungen', '/knowledge', '/connections']);
   await waitFor(() => expect(link.textContent).toContain('4'));
   // The inbox announces a change: the badge refreshes without a navigation.
   open = 0;
@@ -95,6 +95,38 @@ it('hides Prüfaufgaben from readers and never loads their count', async () => {
   expect(screen.queryByRole('link', { name: /Prüfaufgaben/ })).toBeNull();
   expect(screen.queryByText('5')).toBeNull();
   expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === '/api/v1/portal/review-tasks/count')).toBe(false);
+});
+
+it('shows Feedbacks right after Prüfaufgaben to owners/members and admins, not to readers', async () => {
+  window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
+  mockApi(1, () => 0);
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  expect((await screen.findByRole('link', { name: 'Feedbacks' })).getAttribute('href')).toBe('/rueckmeldungen');
+  cleanup();
+
+  auth.user.role = 'admin';
+  mockApi(0, () => 0);
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  expect(await screen.findByRole('link', { name: 'Feedbacks' })).toBeTruthy();
+  expect(navHrefs()).toEqual(['/', '/documents', '/pruefaufgaben', '/rueckmeldungen', '/aenderungen', '/knowledge', '/connections']);
+  cleanup();
+
+  auth.user.role = 'user';
+  mockApi(0, () => 0);
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  await waitFor(() => expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === '/api/v1/collections')).toBe(true));
+  await screen.findByRole('link', { name: 'Übersicht' });
+  expect(screen.queryByRole('link', { name: 'Feedbacks' })).toBeNull();
+  expect(navHrefs()).not.toContain('/rueckmeldungen');
+});
+
+it('marks Feedbacks, not Prüfaufgaben, as the current page on /rueckmeldungen, in English as "Feedback"', async () => {
+  window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
+  route.pathname = '/rueckmeldungen';
+  mockApi(1, () => 0);
+  render(<I18nProvider initialLocale="en"><SidebarNav open={false} onOpenChange={() => {}} /></I18nProvider>);
+  expect((await screen.findByRole('link', { name: 'Feedback' })).getAttribute('aria-current')).toBe('page');
+  expect(screen.getByRole('link', { name: 'Review tasks' }).getAttribute('aria-current')).toBeNull();
 });
 
 it('loads every badge and the activity flag with one summary request, without redirecting to login', async () => {

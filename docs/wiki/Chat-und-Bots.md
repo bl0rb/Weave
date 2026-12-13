@@ -38,12 +38,15 @@ wie man ihn liest, steht in
 
 Bevor irgendetwas durchsucht wird, klassifiziert der Intent-Router die Nachricht
 in einen der Intents `conversational`, `knowledge`, `document`, `action`,
-`complex` und — mit eingeschaltetem Wissensgedächtnis — `overview`. Nur
-`knowledge` führt zu einer Suche; `overview` beantwortet der Bot aus den
+`complex` und — mit eingeschaltetem Wissensgedächtnis — `overview`. Zu einer
+Suche führen `knowledge` und, wenn der Bot Retrieval aktiviert hat, auch
+`complex`; `overview` beantwortet der Bot aus den
 Zusammenfassungen (siehe unten). `conversational` geht direkt ans Modell und
-liefert bewusst keine Quellen. `document`, `action` und `complex` beantwortet
-ein LLM-Bot in dieser Version mit einem festen Hinweistext, ohne Modellaufruf
-— bei einem n8n-Bot dagegen werden genau diese Intents an den Flow
+liefert bewusst keine Quellen. `document`, `action` und ein `complex` ohne
+Retrieval beantwortet ein LLM-Bot in dieser Version mit einem festen
+Hinweistext, ohne Modellaufruf — außer im eingeschalteten Agentenmodus, der
+`knowledge`, `document`, `action` und `complex` an seine Subagenten gibt. Bei
+einem n8n-Bot dagegen werden genau diese Intents an den Flow
 weitergereicht.
 
 Ebenfalls vor jeder Suche prüft der Router die **gesperrten Themen** eines

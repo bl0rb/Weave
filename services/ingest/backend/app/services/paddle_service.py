@@ -10,14 +10,17 @@ import logging
 import math
 import platform
 import re
+import statistics
 import time
 import zipfile
+from email.utils import parsedate_to_datetime
 from io import BytesIO
 from xml.parsers import expat
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
+from celery.exceptions import SoftTimeLimitExceeded
 from celery.exceptions import TimeoutError as CeleryTimeoutError
 from fastapi import HTTPException, status
 from pypdf import PdfReader, PdfWriter
@@ -32,6 +35,7 @@ from app.services.quality_gate import evaluate_document_quality
 from app.services.form_latex import normalize_form_latex
 from app.services.field_validation import validate_document
 from app.services.mail_ingest import (
+    MailParseError,
     _parse_bytes as _parse_eml_bytes,
     _walk_tree,
     _extract_envelope,
@@ -41,6 +45,14 @@ if TYPE_CHECKING:
     from app.services.transcript_refine import TranscriptRefinement
 
 logger = logging.getLogger(__name__)
+
+# Exceptions that must leave convert_to_markdown_with_details unchanged: no
+# pypdf/spreadsheet fallback, no "skipped" attachment, no RuntimeError
+# wrapping. Celery's soft time limit is an Exception subclass, so without
+# this every broad except below would catch it -- a PDF over the limit then
+# ended FINISHED with pypdf text instead of FAILED (process_job,
+# app/workers/tasks.py, turns it into a readable failure).
+_NEVER_FALLBACK: tuple[type[BaseException], ...] = (SoftTimeLimitExceeded,)
 
 # Row in runtime_settings (app/models/models.py) holding the admin's choices.
 _RUNTIME_SETTINGS_KEY = 'paddle'
@@ -142,8 +154,8 @@ del _profile
 # Prefix marking a profile_id as "use this admin-configured VlConnection
 # instead of a static preset" (value shape: 'vl:<connection_id>') -- see
 # get_paddle_capabilities, resolve_profile_selection, and
-# effective_pipeline_profile_id below, plus app/api/benchmarks.py's variant
-# generation, whose settings shape this mirrors.
+# effective_pipeline_profile_id below; app/api/portal_benchmark.py's variant
+# generation goes through resolve_profile_selection as well.
 _VL_PROFILE_PREFIX = 'vl:'
 
 
@@ -1216,6 +1228,92 @@ _OPENAI_VISION_DEFAULT_SYSTEM_PROMPT = (
 )
 
 
+class VlExtractionError(RuntimeError):
+    """A vision-language endpoint could not extract a page, after the retries
+    `_call_vision_chat_api` allows, or the VL pipeline is not configured.
+
+    A PDF fails with it instead of ending in the pypdf fallback
+    (convert_to_markdown_with_details): plain text without layout is not
+    what a VL profile was chosen for, and the user should see the failure.
+    `progress` (set by `_openai_vision_to_structure` for PDFs) records how
+    far the document got -- process_job copies it into
+    processing_info.execution. A RuntimeError subclass, so callers and
+    messages stay as before. `kind` becomes execution.failure_kind:
+    'vl_extraction' for a page or configuration error, 'vl_time_budget' when
+    the projection stopped a document that would not finish in time."""
+
+    def __init__(
+        self, message: str, *, progress: dict[str, object] | None = None, kind: str = 'vl_extraction',
+    ) -> None:
+        super().__init__(message)
+        self.progress = dict(progress or {})
+        self.kind = kind
+
+
+# Retries per page. 429 and gateway errors are typical for a busy or
+# restarting endpoint; a network error (DNS, refused connection) may clear
+# within seconds. A timeout is retried once only: the endpoint may already
+# have processed, and billed, the page. Every other HTTP error (4xx, 500),
+# invalid JSON and policy rejections fail at once.
+_VL_RETRY_STATUSES = frozenset({429, 502, 503, 504})
+_VL_MAX_RETRIES = 2
+_VL_MAX_TIMEOUT_RETRIES = 1
+_VL_RETRY_DEFAULT_DELAY_SECONDS = 5.0
+_VL_RETRY_MAX_DELAY_SECONDS = 30.0
+# Bounds one request in total (connect, upload, waiting, download), not
+# only each socket operation; safe_fetch's own default is 300 s.
+_VL_REQUEST_TOTAL_TIMEOUT_SECONDS = 120
+# Indirection so tests can skip the waits and drive the clock.
+_sleep = time.sleep
+_monotonic = time.monotonic
+
+# Time budget for a VL document. After _VL_PROJECTION_AFTER_PAGES pages, and
+# again after every further page, the time so far plus the remaining pages
+# at the median of the last _VL_PROJECTION_AFTER_PAGES page times is the
+# projection; a document projected past _VL_TIME_BUDGET_SHARE of the soft
+# time limit stops at once with a VlExtractionError instead of paying for
+# more pages and then hitting the limit. The median keeps one slow page (a
+# cold model, one Retry-After wait) from stopping a healthy document, while
+# a lasting slowdown still shows within two pages. Page time includes
+# rendering and retry waits. A retry that could not finish before
+# _VL_RETRY_DEADLINE_SHARE of the soft limit is not attempted: the page
+# then stops the document the same way. Scales with
+# CELERY_TASK_SOFT_TIME_LIMIT_SECONDS; no fixed page cap.
+_VL_PROJECTION_AFTER_PAGES = 3
+_VL_TIME_BUDGET_SHARE = 0.8
+_VL_RETRY_DEADLINE_SHARE = 0.95
+
+
+def _vl_timing(page_seconds: list[float]) -> dict[str, object]:
+    return {
+        'pages': len(page_seconds),
+        'seconds_total': round(sum(page_seconds), 3),
+        'seconds_max': round(max(page_seconds, default=0.0), 3),
+    }
+
+
+def _retry_after_seconds(headers: dict[str, str], *, default: float) -> float:
+    """Seconds to wait per the Retry-After header: delta-seconds or an
+    HTTP date. Missing or unparsable values give `default`."""
+    value = next((v for k, v in (headers or {}).items() if k.lower() == 'retry-after'), None)
+    if value is None:
+        return default
+    value = value.strip()
+    # isascii: str.isdigit() also accepts e.g. a Latin-1 superscript two,
+    # which float() rejects.
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        return default
+    if when is None:
+        return default
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
 def _call_vision_chat_api(
     *,
     api_base: str,
@@ -1225,6 +1323,7 @@ def _call_vision_chat_api(
     image_b64: str,
     page_num: int,
     connection_label: str,
+    deadline: float | None = None,
 ) -> str:
     """POST one page image to an OpenAI-compatible /v1/chat/completions
     endpoint and return the extracted Markdown. Shared by
@@ -1239,10 +1338,16 @@ def _call_vision_chat_api(
     host) that regular team members must never see: raised RuntimeErrors
     propagate straight into `job.error_message` / `processing_info.execution`
     (job detail response, `_fallback_convert_with_frontmatter`'s
-    fallback_reason) and the benchmark report/export (`_variant_metrics_from_job`
-    reads `job.error_message` verbatim) -- both readable by any teammate who
-    can see the job/run, not just admins. The full `api_base` is logged here
+    fallback_reason) and the portal profile comparison (portal_benchmark.py's
+    `_variant` returns `job.error_message` verbatim) -- both readable by anyone
+    who can see the job/document, not just admins. The full `api_base` is logged here
     instead, for operators with worker log access.
+
+    Transient failures are retried (see _VL_RETRY_STATUSES and the limits
+    beside it), honouring Retry-After up to _VL_RETRY_MAX_DELAY_SECONDS;
+    every error raised here is a VlExtractionError. With `deadline` (a
+    _monotonic() value) a retry that could not finish before it is not
+    attempted; the error then carries kind 'vl_time_budget'.
     """
     payload = {
         'model': model_name,
@@ -1264,15 +1369,62 @@ def _call_vision_chat_api(
         ],
         'max_tokens': 4096,
     }
-    try:
-        response = _vl_chat_completion(api_base, bearer_token, payload, timeout=120)
-    except safe_fetch_module.SafeFetchError as exc:
-        # SafeFetchError embeds the URL it was fetching, and api_base may be an
-        # internal/VPC-only host that must not reach job.error_message or the
-        # log stream (see the api_base note in this function's docstring). The
-        # detail goes to the chained exception; the message stays label-only.
-        logger.warning('VL endpoint "%s" unreachable', connection_label)
-        raise RuntimeError(f'VL endpoint "{connection_label}" unreachable') from exc
+    def _check_time_for_retry(delay: float, reason: str) -> None:
+        if deadline is not None and _monotonic() + delay + _VL_REQUEST_TOTAL_TIMEOUT_SECONDS > deadline:
+            logger.warning(
+                'VL endpoint "%s" %s for page %s; no time left in the budget to retry', connection_label, reason, page_num,
+            )
+            raise VlExtractionError(
+                f'VL endpoint "{connection_label}" {reason} for page {page_num}; '
+                'no time left in the time budget to retry',
+                kind='vl_time_budget',
+            )
+
+    retries = 0
+    timeout_retries = 0
+    while True:
+        try:
+            response = _vl_chat_completion(
+                api_base, bearer_token, payload, timeout=120, total_timeout=_VL_REQUEST_TOTAL_TIMEOUT_SECONDS,
+            )
+        except safe_fetch_module.SafeFetchError as exc:
+            # SafeFetchError embeds the URL it was fetching, and api_base may be an
+            # internal/VPC-only host that must not reach job.error_message or the
+            # log stream (see the api_base note in this function's docstring). The
+            # detail goes to the chained exception; the message stays label-only.
+            timed_out = getattr(exc, 'timed_out', False)
+            if exc.transient and retries < _VL_MAX_RETRIES and (
+                not timed_out or timeout_retries < _VL_MAX_TIMEOUT_RETRIES
+            ):
+                delay = min(_VL_RETRY_DEFAULT_DELAY_SECONDS * (retries + 1), _VL_RETRY_MAX_DELAY_SECONDS)
+                _check_time_for_retry(delay, 'timed out' if timed_out else 'unreachable')
+                retries += 1
+                timeout_retries += int(timed_out)
+                logger.warning(
+                    'VL endpoint "%s" %s for page %s; retry %s/%s in %.0f s',
+                    connection_label, 'timed out' if timed_out else 'unreachable', page_num,
+                    retries, _VL_MAX_RETRIES, delay,
+                )
+                _sleep(delay)
+                continue
+            reason = 'timed out' if timed_out else 'unreachable'
+            logger.warning('VL endpoint "%s" %s for page %s', connection_label, reason, page_num)
+            raise VlExtractionError(f'VL endpoint "{connection_label}" {reason} for page {page_num}') from exc
+
+        if response.status_code in _VL_RETRY_STATUSES and retries < _VL_MAX_RETRIES:
+            delay = min(
+                _retry_after_seconds(response.headers, default=_VL_RETRY_DEFAULT_DELAY_SECONDS * (retries + 1)),
+                _VL_RETRY_MAX_DELAY_SECONDS,
+            )
+            _check_time_for_retry(delay, f'returned HTTP {response.status_code}')
+            retries += 1
+            logger.warning(
+                'VL endpoint "%s" returned HTTP %s for page %s; retry %s/%s in %.0f s',
+                connection_label, response.status_code, page_num, retries, _VL_MAX_RETRIES, delay,
+            )
+            _sleep(delay)
+            continue
+        break
 
     if response.status_code >= 400:
         error_body = response.body.decode(errors='replace')
@@ -1282,7 +1434,7 @@ def _call_vision_chat_api(
         )
         # The body stays in the server log only: this message becomes
         # job.error_message and is shown in the portal.
-        raise RuntimeError(
+        raise VlExtractionError(
             f'VL endpoint "{connection_label}" returned HTTP {response.status_code} for page {page_num}'
         )
 
@@ -1290,14 +1442,14 @@ def _call_vision_chat_api(
         body = _json.loads(response.body.decode())
     except ValueError as exc:
         logger.warning('VL endpoint "%s" returned invalid JSON for page %s', connection_label, page_num)
-        raise RuntimeError(
+        raise VlExtractionError(
             f'VL endpoint "{connection_label}" returned invalid JSON for page {page_num}'
         ) from exc
 
     choices = body.get('choices') or []
     if not choices:
         logger.warning('VL endpoint "%s" returned no choices for page %s', connection_label, page_num)
-        raise RuntimeError(f'VL endpoint "{connection_label}" returned no choices for page {page_num}')
+        raise VlExtractionError(f'VL endpoint "{connection_label}" returned no choices for page {page_num}')
     content = (choices[0].get('message') or {}).get('content') or ''
     return content.strip()
 
@@ -1313,6 +1465,7 @@ def _vl_chat_completion(
     bearer_token: str,
     payload: dict,
     timeout: float,
+    total_timeout: float = safe_fetch_module.DEFAULT_TOTAL_TIMEOUT_SECONDS,
 ) -> 'safe_fetch_module.SafeFetchResponse':
     """POST a chat-completion request to a VL endpoint through safe_fetch.
 
@@ -1333,6 +1486,7 @@ def _vl_chat_completion(
         },
         body=_json.dumps(payload).encode(),
         timeout=timeout,
+        total_timeout=total_timeout,
         max_bytes=_VL_MAX_RESPONSE_BYTES,
         allowed_private_hosts=frozenset(settings.vl_private_host_allowlist),
     )
@@ -1403,7 +1557,7 @@ def _openai_vision_to_structure(
         OPENAI_API_BEARER_TOKEN – API key / bearer token
 
     `vl_override` (base_url/api_key/model/system_prompt, all optional keys)
-    lets an admin-configured VlConnection (see app/api/benchmarks.py,
+    lets an admin-configured VlConnection (see resolve_profile_selection,
     app/workers/tasks.py) take priority over the env-based profile on a
     per-job basis, without touching the env-based path when absent (`None`
     is a no-op -- byte-identical to the pre-override behavior).
@@ -1423,12 +1577,12 @@ def _openai_vision_to_structure(
     api_base = ((vl_override or {}).get('base_url') or settings.openai_api_base_url or '').rstrip('/')
     bearer_token = (vl_override or {}).get('api_key') or settings.openai_api_bearer_token or ''
     if not api_base:
-        raise RuntimeError(
+        raise VlExtractionError(
             'OPENAI_API_BASE_URL is not configured. '
             'Set it via environment variable before using the openai_vision profile.'
         )
     if not bearer_token:
-        raise RuntimeError(
+        raise VlExtractionError(
             'OPENAI_API_BEARER_TOKEN is not configured. '
             'Set it via environment variable before using the openai_vision profile.'
         )
@@ -1438,11 +1592,11 @@ def _openai_vision_to_structure(
     # Shown to any teammate who can see the job/benchmark run (error
     # messages, fallback_reason, report/export -- see _call_vision_chat_api's
     # docstring); the connection's admin-assigned name, never its base_url.
-    # No VlConnection is attached on the env-based (non-benchmark) path, so
+    # No VlConnection is attached on the env-based (no 'vl:' selection) path, so
     # there's no name to borrow -- fall back to a generic, non-secret label.
     connection_label = (vl_override or {}).get('name') or 'OpenAI vision (env-configured)'
 
-    def _call_vision_api(image_b64: str, page_num: int) -> str:
+    def _call_vision_api(image_b64: str, page_num: int, deadline: float | None = None) -> str:
         return _call_vision_chat_api(
             api_base=api_base,
             bearer_token=bearer_token,
@@ -1451,11 +1605,14 @@ def _openai_vision_to_structure(
             image_b64=image_b64,
             page_num=page_num,
             connection_label=connection_label,
+            # Only the PDF loop has a budget; a single image keeps the plain call.
+            **({'deadline': deadline} if deadline is not None else {}),
         )
 
     suffix = source.suffix.lower()
     page_structures: list[dict] = []
     raw_outputs: list[dict] = []
+    page_seconds: list[float] = []
 
     if suffix == '.pdf':
         reader = PdfReader(str(source))
@@ -1466,11 +1623,27 @@ def _openai_vision_to_structure(
 
         # Opened once for all pages (not once per page, never closed).
         pdf_document = pypdfium2.PdfDocument(str(source))
+        soft_limit = settings.celery_task_soft_time_limit_seconds
+        time_budget = _VL_TIME_BUDGET_SHARE * soft_limit
+        retry_deadline = _monotonic() + _VL_RETRY_DEADLINE_SHARE * soft_limit
         try:
             for page_index in range(total_pages):
                 page_num = page_index + 1
+                page_started = _monotonic()
                 image_b64 = _page_to_base64_png(pdf_document, page_index)
-                markdown_text = _call_vision_api(image_b64, page_num)
+                try:
+                    markdown_text = _call_vision_api(image_b64, page_num, deadline=retry_deadline)
+                except (VlExtractionError, SoftTimeLimitExceeded) as exc:
+                    # Also on the soft limit, which retries against a
+                    # throttling endpoint can reach: process_job records it.
+                    exc.progress = {
+                        'vl_pages_done': page_index,
+                        'vl_pages_total': total_pages,
+                        'vl_failed_page': page_num,
+                        'vl_timing': _vl_timing(page_seconds),
+                    }
+                    raise
+                page_seconds.append(_monotonic() - page_started)
                 # Wrap output in the same page_structures schema the rest of the pipeline expects
                 page_structures.append({
                     'parsing_res_list': [
@@ -1483,13 +1656,35 @@ def _openai_vision_to_structure(
                     ]
                 })
                 raw_outputs.append({'page': page_num, 'markdown': markdown_text})
+                pages_done = page_num
+                if _VL_PROJECTION_AFTER_PAGES <= pages_done < total_pages:
+                    recent = statistics.median(page_seconds[-_VL_PROJECTION_AFTER_PAGES:])
+                    projected = sum(page_seconds) + recent * (total_pages - pages_done)
+                    if projected > time_budget:
+                        logger.warning(
+                            'Stopping VL extraction of %s after %s of %s pages: projected %.0f s, budget %.0f s',
+                            source.name, pages_done, total_pages, projected, time_budget,
+                        )
+                        raise VlExtractionError(
+                            f'VL extraction of {total_pages} pages is projected to take {projected:.0f} s, '
+                            f'over the time budget of {time_budget:.0f} s (stopped after {pages_done} pages). '
+                            'Split the document or use a faster connection or profile.',
+                            progress={
+                                'vl_pages_done': pages_done,
+                                'vl_pages_total': total_pages,
+                                'vl_timing': _vl_timing(page_seconds),
+                            },
+                            kind='vl_time_budget',
+                        )
         finally:
             pdf_document.close()
     else:
         # For non-PDF files (images) render directly
         with source.open('rb') as fh:
             image_b64 = base64.b64encode(fh.read()).decode()
+        page_started = _monotonic()
         markdown_text = _call_vision_api(image_b64, 1)
+        page_seconds.append(_monotonic() - page_started)
         page_structures.append({
             'parsing_res_list': [
                 {
@@ -1510,6 +1705,7 @@ def _openai_vision_to_structure(
         'pdf_chunking': {'enabled': False, 'chunk_page_size': 1},
         'vision_model': model_name,
         'api_base': api_base,
+        'vl_timing': _vl_timing(page_seconds),
     }
 
 
@@ -1769,10 +1965,10 @@ def _vl_connection_settings(db: Session, connection_id: str) -> tuple[dict[str, 
 
 def resolve_profile_selection(db: Session, profile_id: str | None) -> dict[str, str]:
     """Translates a client-supplied profile_id into the extra
-    processing_info.settings fields it implies, mirroring the shape
-    app/api/benchmarks.py's variant generation writes for its 'vl' variant
-    (vl_connection_id + a human-readable label under 'variant_label') -- see
-    app/workers/tasks.py's vl_override build (~line 335) for the consumer,
+    processing_info.settings fields it implies (vl_connection_id + a
+    human-readable label under 'variant_label'; also used for
+    app/api/portal_benchmark.py's comparison variants) -- see
+    app/workers/tasks.py's vl_override build in process_job for the consumer,
     which only needs settings.vl_connection_id to work unchanged.
 
     Static preset ids (the _PADDLE_PROFILES keys) need no extra settings
@@ -1808,7 +2004,7 @@ def vl_settings_for_worker(db: Session, profile_id: str | None) -> dict[str, str
     (import_routes.py's create_import_run calls resolve_profile_selection);
     if it has since been deleted/disabled, this still returns
     vl_connection_id so process_job's own disabled-connection check
-    (tasks.py ~335) fails just that one child job with its normal clear
+    (tasks.py, process_job) fails just that one child job with its normal clear
     message, instead of silently dropping the selection."""
     if not isinstance(profile_id, str) or not profile_id.startswith(_VL_PROFILE_PREFIX):
         return {}
@@ -1821,9 +2017,9 @@ def effective_pipeline_profile_id(profile_id: str | None) -> str | None:
     """The real OCR/VL pipeline id to hand to process_job.delay /
     convert_to_markdown_with_details -- a 'vl:<connection_id>' selection
     always resolves to 'openai_vision' (the same real profile
-    app/api/benchmarks.py's vl variant spec uses), matching the
+    app/api/portal_benchmark.py dispatches its vl variants with), matching the
     settings.vl_connection_id the worker's vl_override build already reads
-    unchanged (tasks.py ~335). The stored settings.profile_id stays the
+    unchanged (tasks.py, process_job). The stored settings.profile_id stays the
     display value ('vl:<connection_id>', see resolve_profile_selection) --
     this function is only for the argument passed to the Celery task /
     conversion call, never for what's persisted."""
@@ -1886,7 +2082,14 @@ def _eml_to_markdown(
 
     # Read and parse the .eml file
     raw_eml = source.read_bytes()
-    msg = _parse_eml_bytes(raw_eml)
+    try:
+        msg = _parse_eml_bytes(raw_eml)
+    except MailParseError as exc:
+        # mail_ingest stays free of Celery, so its catch-all wraps a soft
+        # time limit that fires mid-parse; hand the limit on unwrapped.
+        if isinstance(exc.__cause__, _NEVER_FALLBACK):
+            raise exc.__cause__ from None
+        raise
     envelope = _extract_envelope(msg)
     chosen_body, leaves = _walk_tree(msg)
 
@@ -1987,6 +2190,8 @@ def _eml_to_markdown(
                         total_attachment_pages += attachment_details['page_count']
                 finally:
                     temp_file.unlink(missing_ok=True)
+            except _NEVER_FALLBACK:
+                raise
             except Exception as exc:
                 # If attachment conversion fails, log it as skipped
                 sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
@@ -2023,6 +2228,13 @@ def _fallback_convert_with_frontmatter(
     `suffix` must be '.pdf', '.xls', or '.xlsx'.
     """
     engine = 'pypdf-fallback' if suffix == '.pdf' else 'spreadsheet-fallback'
+    # Fallback output is text without layout or OCR; the job still ends
+    # FINISHED. The warning makes that visible in the worker log (and so in
+    # the admin Logs tab) instead of only in the job's execution details.
+    logger.warning(
+        'Conversion of %s fell back to %s (profile %s): %s',
+        source.name, engine, selected_profile_id, fallback_reason,
+    )
     frontmatter_metadata = {
         **(metadata or {}),
         'profile_id': selected_profile_id,
@@ -2211,6 +2423,8 @@ def convert_to_markdown_with_details(
                 'quality_gate': quality_gate,
                 **capability,
             }
+        except _NEVER_FALLBACK:
+            raise
         except Exception as exc:
             raise RuntimeError(f'Failed to convert .eml file: {exc}') from exc
 
@@ -2236,6 +2450,8 @@ def convert_to_markdown_with_details(
                     original_title=Path(original_filename).stem if original_filename else None,
                     transcript_refinement=transcript_refinement if suffix == '.vtt' else None,
                 )
+        except _NEVER_FALLBACK:
+            raise
         except Exception as exc:
             raise RuntimeError(f'Failed to convert {suffix} file: {exc}') from exc
         frontmatter_metadata = {
@@ -2327,10 +2543,20 @@ def convert_to_markdown_with_details(
             'pdf_chunking': extraction_meta.get('pdf_chunking'),
             'stray_cjk_removed': stray_cjk_removed,
             'converter': converter,
+            # Per-page timing of VL documents (openai_vision only), the
+            # measurement behind the time budget above.
+            **({'vl_timing': extraction_meta['vl_timing']} if extraction_meta.get('vl_timing') else {}),
             **capability,
         }
+    except _NEVER_FALLBACK:
+        raise
     except Exception as exc:
         suffix = source.suffix.lower()
+        if isinstance(exc, VlExtractionError) and suffix == '.pdf':
+            # A VL profile was chosen for layout-aware extraction; pypdf text
+            # would silently replace it. Spreadsheets keep their fallback:
+            # the VL pipeline sends them as one image, which endpoints reject.
+            raise
         if suffix in {'.pdf', '.xls', '.xlsx'}:
             return _fallback_convert_with_frontmatter(
                 source, suffix, selected_profile_id, selected_profile, metadata, str(exc), capability,

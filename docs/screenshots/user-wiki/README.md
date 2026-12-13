@@ -76,7 +76,7 @@ documentation, zooming and export.
 | [10-confluence-imports.png](10-confluence-imports.png) | Import history |
 | [11-new-confluence-import.png](11-new-confluence-import.png) | New Confluence import and connection form |
 | [13-job-management.png](13-job-management.png) | Advanced processing-job management |
-| [14-quality-benchmark.png](14-quality-benchmark.png) | Compare document-processing profiles |
+| [14-quality-benchmark.png](14-quality-benchmark.png) | Former admin VL benchmark (`/benchmark`, removed in v0.7.7); today's per-document profile comparison (`/reviews/<id>/benchmark`, v0.7.38) is not pictured |
 | [15-advanced-processing.png](15-advanced-processing.png) | Advanced processing entry point |
 | [29-connections-webhooks.png](29-connections-webhooks.png) | Outgoing webhooks |
 | [30-connections-document-ai.png](30-connections-document-ai.png) | Vision-language connections |

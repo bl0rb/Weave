@@ -16,13 +16,17 @@ search results, it only answers "what's readable", app/services/search.py's
 apply_filters() is the one hard boundary that actually enforces it.
 """
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.auth import require_caller
 from app.core.db import get_db
 from app.schemas.collections import CollectionOut, ReleaseCollectionOut
-from app.services.collections import readable_collections, release_document
+from app.services.collections import mirror_is_stale, readable_collections, release_document
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix='/api/v1')
 
@@ -53,6 +57,18 @@ def list_collections(
     collections = readable_collections(
         db, team, teams=teams, user=user, explicit=explicit, include_chat_only=include_chat_only
     )
+    # An empty explicit-grant list while the mirror is stale is not "no
+    # grant": the caller's grant may just be sitting on a row the lagging
+    # Weave-Knowledge sync has not refreshed (readable_collections() drops it,
+    # fail closed). Answer 503 so Weave-API reports "authority unavailable"
+    # (retryable) instead of its 403 "no knowledge access" -- still a denial.
+    # An empty mirror is not stale (mirror_is_stale()), so a fresh install
+    # keeps the legitimate empty answer.
+    if explicit and not collections and mirror_is_stale(db):
+        logger.warning('collections: explicit-grant lookup on a stale registry mirror; answering 503')
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Collection registry mirror is stale'
+        )
     return [
         CollectionOut(
             slug=c.slug, name=c.name, description=c.description, public=c.visibility == 'public', chat_only=c.chat_only

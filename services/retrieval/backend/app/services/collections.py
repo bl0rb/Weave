@@ -20,7 +20,7 @@ back as `SearchRequest.allowed_collections` on the actual search call.
 
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, undefer
 
 from app.models.models import Collection, Document, DocumentStatus
@@ -107,6 +107,24 @@ def readable_collections(
             or (user is not None and user in (collection.read_users or []))
         )
     ]
+
+
+def mirror_is_stale(db: Session) -> bool:
+    """True when the permission mirror as a whole has gone stale: rows exist
+    and the OLDEST `synced_at` is older than `MIRROR_MAX_AGE`. One
+    Weave-Knowledge sync stamps every row it upserts with the same
+    `synced_at` (its app/services/collection_sync.py), so the oldest row says
+    whether the sync is still running -- no per-caller scan needed.
+
+    An EMPTY mirror is not stale: on a fresh install with no spaces the
+    explicit-grant list is legitimately empty and Weave-API must keep
+    answering its 403 "no knowledge access". GET /api/v1/collections
+    (app/api/collections.py) uses this to turn an empty `explicit=true`
+    answer into a 503 instead, so a lagging sync reads as "authority
+    unavailable" (retryable) rather than as "you hold no grant".
+    `readable_collections()` itself stays fail-closed either way."""
+    oldest = db.scalar(select(func.min(Collection.synced_at)))
+    return oldest is not None and _aware_utc(oldest) < datetime.now(timezone.utc) - MIRROR_MAX_AGE
 
 
 def release_document(db: Session, release_id: str) -> Document | None:

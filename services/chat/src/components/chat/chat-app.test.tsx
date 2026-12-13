@@ -430,9 +430,9 @@ describe('ChatApp collection filter', () => {
     expect(streamBodies()[2]).not.toHaveProperty('collections');
   });
 
-  // Acceptance: the answer covered 2 of 3 parts; "Weitersuchen" re-asks
-  // exactly the third across all sources, without the composer's filter.
-  it('sends Weitersuchen for the open question without collections and keeps the selection; follow-ups keep it', async () => {
+  // Open questions ("Offen: …" + "Weitersuchen") are no longer offered, even
+  // when a trace still carries them; a follow-up keeps the composer's filter.
+  it('offers no open questions or Weitersuchen and sends follow-ups with the selection', async () => {
     const openQuestion = 'Wer muss die Kündigung unterschreiben?';
     const followUp = 'Ab wann läuft die Probezeit?';
     const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>((input) => {
@@ -472,18 +472,16 @@ describe('ChatApp collection filter', () => {
     fireEvent.click(screen.getByRole('checkbox', { name: /Legal 2026/ }));
     await sendMessage(fetchMock, 'Wie lang ist die Frist, gilt sie in der Probezeit und wer unterschreibt?');
 
-    expect(await screen.findByText(`Offen: ${openQuestion}`)).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Weitersuchen' }));
-    await waitFor(() => expect(streamBodies()).toHaveLength(2));
-    expect(streamBodies()[1]).toMatchObject({ message: openQuestion, continue_search: true });
-    expect(streamBodies()[1]).not.toHaveProperty('collections');
+    const followUpButton = await screen.findByRole('button', { name: followUp });
+    expect(screen.queryByText(openQuestion, { exact: false })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Weitersuchen' })).toBeNull();
     // The composer's selection is untouched: still one chosen space.
     expect(screen.queryByRole('button', { name: /Alle Bereiche/ })).toBeNull();
 
-    fireEvent.click(await screen.findByRole('button', { name: followUp }));
-    await waitFor(() => expect(streamBodies()).toHaveLength(3));
-    expect(streamBodies()[2]).toMatchObject({ message: followUp, collections: ['legal-2026'] });
-    expect(streamBodies()[2]).not.toHaveProperty('continue_search');
+    fireEvent.click(followUpButton);
+    await waitFor(() => expect(streamBodies()).toHaveLength(2));
+    expect(streamBodies()[1]).toMatchObject({ message: followUp, collections: ['legal-2026'] });
+    expect(streamBodies()[1]).not.toHaveProperty('continue_search');
   });
 });
 
@@ -774,5 +772,119 @@ describe('ChatApp answer feedback', () => {
     expect(screen.getByRole('button', { name: 'Falsch' }).getAttribute('aria-pressed')).toBe('true');
     // One feedback row: the user message never gets one.
     expect(screen.getAllByRole('group', { name: 'Wie hilfreich war diese Antwort?' })).toHaveLength(1);
+  });
+});
+
+describe('ChatApp no-access screen', () => {
+  beforeEach(() => {
+    window.matchMedia =
+      window.matchMedia ??
+      ((() => ({
+        matches: false, media: '', onchange: null, addListener: () => {}, removeListener: () => {},
+        addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia);
+    Element.prototype.scrollIntoView = Element.prototype.scrollIntoView ?? vi.fn();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+  });
+
+  // Weave-API's 403 for a caller without any knowledge-space grant -- also
+  // what a lagging permission sync used to produce -- as this app's own
+  // Route Handlers forward it: already shaped as a `no_access` MappedError
+  // (lib/errors.ts, lib/api-client.ts's toJsonResult).
+  function noAccessResponse(): Response {
+    return new Response(JSON.stringify({ kind: 'no_access', message: 'Kein Zugriff', detail: 'No knowledge space access' }), {
+      status: 403,
+      headers: { 'content-type': 'application/json' },
+    });
+  }
+
+  it('recovers from a no-access answer at mount via "Erneut prüfen"', async () => {
+    let granted = false;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(granted ? jsonResponse([BOTS[0]]) : noAccessResponse());
+      return Promise.resolve(jsonResponse([]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<I18nProvider initialLocale="de"><ChatApp /></I18nProvider>);
+
+    expect(await screen.findByRole('heading', { name: 'Kein Zugriff auf Wissensbereiche' })).toBeTruthy();
+
+    // Still no grant: the screen stays.
+    fireEvent.click(screen.getByRole('button', { name: 'Erneut prüfen' }));
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.filter(([req]) => String(req).endsWith('/api/bots'))).toHaveLength(2);
+    });
+    expect(await screen.findByRole('button', { name: 'Erneut prüfen' })).toBeTruthy();
+    expect(screen.getByRole('heading', { name: 'Kein Zugriff auf Wissensbereiche' })).toBeTruthy();
+
+    // The grant has arrived: the retry brings up the chat.
+    granted = true;
+    await waitFor(() => {
+      expect((screen.getByRole('button', { name: 'Erneut prüfen' }) as HTMLButtonElement).disabled).toBe(false);
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Erneut prüfen' }));
+    expect(await screen.findByRole('option', { name: 'Bot A' })).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: 'Kein Zugriff auf Wissensbereiche' })).toBeNull();
+  });
+
+  it('re-checks once when the tab regains focus instead of polling', async () => {
+    let granted = false;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(granted ? jsonResponse([BOTS[0]]) : noAccessResponse());
+      return Promise.resolve(jsonResponse([]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<I18nProvider initialLocale="de"><ChatApp /></I18nProvider>);
+    await screen.findByRole('heading', { name: 'Kein Zugriff auf Wissensbereiche' });
+
+    granted = true;
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    expect(await screen.findByRole('option', { name: 'Bot A' })).toBeTruthy();
+  });
+
+  it('keeps a working chat when the post-turn conversations refresh answers no-access', async () => {
+    let conversationsCalls = 0;
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(jsonResponse([BOTS[0]]));
+      if (url.endsWith('/api/conversations')) {
+        conversationsCalls += 1;
+        return Promise.resolve(conversationsCalls === 1 ? jsonResponse([]) : noAccessResponse());
+      }
+      if (url.endsWith('/api/chat/stream')) {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode('data: {"type":"delta","text":"Antwort"}\n\n'));
+            controller.enqueue(encoder.encode('data: {"type":"done","message_id":42}\n\n'));
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+      }
+      return Promise.resolve(jsonResponse([]));
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<I18nProvider initialLocale="de"><ChatApp /></I18nProvider>);
+    const textarea = (await screen.findByPlaceholderText('Nachricht schreiben…')) as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: 'Frage' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Nachricht senden' }));
+
+    await screen.findByText('Antwort');
+    await waitFor(() => expect(conversationsCalls).toBe(2));
+    expect(screen.queryByRole('heading', { name: 'Kein Zugriff auf Wissensbereiche' })).toBeNull();
+    expect(screen.getByText('Antwort')).toBeTruthy();
+    expect(screen.getByPlaceholderText('Nachricht schreiben…')).toBeTruthy();
   });
 });

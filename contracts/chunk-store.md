@@ -117,7 +117,11 @@ Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
       |  Millisekunden in den lokalen Spiegel bringt; schlaegt
       |  der Sync bei Event-Empfang fehl (Weave-Ingest kurz nicht erreichbar),
       |  bleibt der Tick das Netz -- das verbleibende Zeitfenster ist dann
-      |  hoechstens COLLECTION_SYNC_TICK_SECONDS. Ein `collection.updated`-Event
+      |  ueblicherweise COLLECTION_SYNC_TICK_SECONDS, aber keine harte
+      |  Grenze: der Tick teilt sich die Slots des Knowledge-Workers auf
+      |  weave.knowledge.index mit Index-, Reindex- und Gedaechtnis-Laeufen
+      |  und wartet hinter ihnen; Ingest muss beim Tick erreichbar sein.
+      |  Ein `collection.updated`-Event
       |  erzeugt bewusst KEINEN `ingest_events`-Eintrag (kein job_id/
       |  content_sha256 zum Schluesseln, ein doppelter Sync ist harmlos) --
       |  siehe _handle_collection_updated's Docstring.

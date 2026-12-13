@@ -4,11 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, apiJson } from '@/lib/api';
 import { I18nProvider } from '@/i18n/provider';
 import { REVIEW_TASKS_CHANGED_EVENT, type ReviewTask } from '@/lib/review-tasks';
-import { ReviewTasks } from './review-tasks';
+import { FeedbackPage, ReviewTasks } from './review-tasks';
 
 const auth = vi.hoisted(() => ({ user: { id: 'me', username: 'ada', role: 'user' as const } }));
+const navigation = vi.hoisted(() => ({ push: vi.fn(), refresh: vi.fn() }));
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => auth }));
-vi.mock('next/navigation', () => ({ usePathname: () => '/pruefaufgaben', useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }) }));
+vi.mock('next/navigation', () => ({ usePathname: () => '/pruefaufgaben', useRouter: () => navigation }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
 
 const api = vi.mocked(apiJson);
@@ -99,6 +100,7 @@ beforeEach(() => {
   aiCheckResult = () => { throw new ApiError(503, 'AI check not configured'); };
   api.mockReset();
   api.mockImplementation(async (path, init) => route(path as string, init));
+  navigation.push.mockReset();
 });
 afterEach(cleanup);
 
@@ -645,5 +647,55 @@ describe('ReviewTasks', () => {
     expect(await screen.findByRole('heading', { name: 'Review tasks · 4' })).toBeTruthy();
     expect(screen.getByText('Unanswered questions')).toBeTruthy();
     expect(screen.getAllByText(/Possible contradiction/).length).toBeGreaterThan(0);
+  });
+});
+
+describe('FeedbackPage', () => {
+  it('loads the ratings with the URL presets, without the task inbox or a back button', async () => {
+    render(<FeedbackPage initial={{ bewertung: 'wrong', bereich: 'space-1' }} />);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Feedbacks' })).toBeTruthy();
+    expect(await screen.findByRole('heading', { name: 'Rückmeldungen: Falsch · 2' })).toBeTruthy();
+    const params = feedbackCalls()[0].searchParams;
+    expect(params.get('rating')).toBe('wrong');
+    expect(params.get('collection_id')).toBe('space-1');
+    expect(params.get('page')).toBe('1');
+    expect(screen.queryByRole('button', { name: /Zu den Prüfaufgaben/ })).toBeNull();
+    // Neither the task list nor the summary strip of /pruefaufgaben is loaded here.
+    expect(listCalls()).toHaveLength(0);
+    expect(api.mock.calls.some(call => String(call[0]).startsWith('/api/v1/portal/quality/summary'))).toBe(false);
+  });
+
+  it('ignores invalid presets and a space the caller does not maintain', async () => {
+    render(<FeedbackPage initial={{ bewertung: 'bogus', bereich: 'space-2' }} />);
+    expect(await screen.findByRole('heading', { name: 'Alle Rückmeldungen · 2' })).toBeTruthy();
+    expect(feedbackCalls()[0].searchParams.has('rating')).toBe(false);
+    await waitFor(() => expect(feedbackCalls().at(-1)?.searchParams.has('collection_id')).toBe(false));
+    const spaceSelect = screen.getByRole('combobox', { name: 'Wissensbereich' }) as HTMLSelectElement;
+    await waitFor(() => expect(within(spaceSelect).getAllByRole('option')).toHaveLength(2));
+    expect(spaceSelect.value).toBe('');
+  });
+
+  it('opens the related task on /pruefaufgaben and filters by rating and space', async () => {
+    render(<FeedbackPage />);
+    expect(await screen.findByRole('heading', { name: 'Alle Rückmeldungen · 2' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Zur Prüfaufgabe/ }));
+    expect(navigation.push).toHaveBeenCalledWith('/pruefaufgaben?aufgabe=fb-1');
+
+    fireEvent.change(screen.getByRole('combobox', { name: 'Bewertung' }), { target: { value: 'helpful' } });
+    expect(await screen.findByRole('heading', { name: 'Rückmeldungen: Hilfreich · 0' })).toBeTruthy();
+    const spaceSelect = screen.getByRole('combobox', { name: 'Wissensbereich' });
+    await waitFor(() => expect(within(spaceSelect).getAllByRole('option')).toHaveLength(2));
+    fireEvent.change(spaceSelect, { target: { value: 'space-1' } });
+    await waitFor(() => {
+      const params = feedbackCalls().at(-1)!.searchParams;
+      expect(params.get('rating')).toBe('helpful');
+      expect(params.get('collection_id')).toBe('space-1');
+    });
+  });
+
+  it('renders in English', async () => {
+    render(<I18nProvider initialLocale="en"><FeedbackPage /></I18nProvider>);
+    expect(await screen.findByRole('heading', { level: 1, name: 'Feedback' })).toBeTruthy();
+    expect(screen.getByText(/Anonymous ratings of chat answers from the last 90 days/)).toBeTruthy();
   });
 });

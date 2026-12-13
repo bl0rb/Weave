@@ -56,7 +56,10 @@ export function ChatApp() {
 
   const [bots, setBots] = useState<Bot[] | null>(null);
   const [botsError, setBotsError] = useState<MappedError | null>(null);
-  // Weave-API's 403 for a non-admin without any knowledge-space grant.
+  // Weave-API's 403 for a non-admin without any knowledge-space grant. Set
+  // only by the initial load's /api/bots (loadInitial below), never by a
+  // later request, and cleared again by <NoAccess/>'s retry: a short gap in
+  // the permission sync must not turn a working chat into a dead end.
   const [noAccess, setNoAccess] = useState(false);
   const [collections, setCollections] = useState<Collection[] | null>(null);
   const [collectionsError, setCollectionsError] = useState<MappedError | null>(null);
@@ -134,7 +137,9 @@ export function ChatApp() {
 
   // Re-fetches the rail's history list — called on mount and again after
   // anything that can change it (a turn creating/renaming a conversation,
-  // or a delete) so the rail never goes stale.
+  // or a delete) so the rail never goes stale. A `no_access` here only shows
+  // as the rail's error: it must not replace a working chat with <NoAccess/>
+  // (that latch belongs to loadInitial's /api/bots alone).
   const refreshConversations = useCallback(async () => {
     const result = await getJson<ConversationSummary[]>('/api/conversations');
     if (result.ok) {
@@ -143,69 +148,110 @@ export function ChatApp() {
     } else {
       setConversationsError(result.error);
       if (result.error.kind === 'auth_expired') router.replace('/login');
-      if (result.error.kind === 'no_access') setNoAccess(true);
     }
   }, [router]);
 
+  // Everything the chat loads up front: bots, spaces, the account (/me),
+  // then the rail's history. Runs once at mount and again from <NoAccess/>'s
+  // retry (retryAccess below) -- on the retry it is still the first load that
+  // gets past the access gate, so the account locale and `?conversation=`
+  // are applied then, exactly once.
+  async function loadInitial(isCancelled: () => boolean = () => false) {
+    const [botsResult, collectionsResult, meResult] = await Promise.all([
+      getJson<Bot[]>('/api/bots'),
+      getJson<Collection[]>('/api/collections'),
+      getJson<MeResponse>('/api/session/me'),
+    ]);
+    if (isCancelled()) return;
+
+    if (botsResult.ok) {
+      setBots(botsResult.data);
+      setBotsError(null);
+      setNoAccess(false);
+      setSelectedBotId((current) => current ?? botsResult.data[0]?.id ?? null);
+    } else {
+      setBotsError(botsResult.error);
+      if (botsResult.error.kind === 'auth_expired') {
+        router.replace('/login');
+        return;
+      }
+      if (botsResult.error.kind === 'no_access') {
+        setNoAccess(true);
+        return;
+      }
+      // Any other failure (e.g. a 503 while the permission mirror is stale)
+      // is a retryable banner in the chat, not the no-access dead end.
+      setNoAccess(false);
+    }
+
+    if (collectionsResult.ok) {
+      setCollections(collectionsResult.data);
+      setCollectionsError(null);
+    } else {
+      setCollectionsError(collectionsResult.error);
+    }
+
+    // Account locale wins over whatever the cookie/browser picked, but
+    // only once, on the first load past the access gate — `locale`/
+    // `applyLocale` are read from this render only (see the eslint-disable
+    // on the mount effect below); this must never become a dependency of
+    // that effect, or every manual switch via <LanguageSwitch/> would re-run
+    // it and immediately re-apply the (by-then stale) account value.
+    if (meResult.ok && meResult.data.locale && meResult.data.locale !== locale) {
+      applyLocale(meResult.data.locale);
+    }
+    if (meResult.ok) setApiTokensEnabled(meResult.data.api_tokens_enabled === true);
+
+    await refreshConversations();
+
+    // `?conversation=<id>` -- the desktop app's "Im Web öffnen" link --
+    // opens that conversation once, then leaves a plain URL behind.
+    const linked = new URLSearchParams(window.location.search).get('conversation');
+    if (linked && !isCancelled()) {
+      window.history.replaceState(null, '', window.location.pathname);
+      await handleSelectConversation(linked);
+    }
+  }
+
   useEffect(() => {
     let cancelled = false;
-
-    (async () => {
-      const [botsResult, collectionsResult, meResult] = await Promise.all([
-        getJson<Bot[]>('/api/bots'),
-        getJson<Collection[]>('/api/collections'),
-        getJson<MeResponse>('/api/session/me'),
-      ]);
-      if (cancelled) return;
-
-      if (botsResult.ok) {
-        setBots(botsResult.data);
-        setSelectedBotId((current) => current ?? botsResult.data[0]?.id ?? null);
-      } else {
-        setBotsError(botsResult.error);
-        if (botsResult.error.kind === 'auth_expired') {
-          router.replace('/login');
-          return;
-        }
-        if (botsResult.error.kind === 'no_access') {
-          setNoAccess(true);
-          return;
-        }
-      }
-
-      if (collectionsResult.ok) {
-        setCollections(collectionsResult.data);
-      } else {
-        setCollectionsError(collectionsResult.error);
-      }
-
-      // Account locale wins over whatever the cookie/browser picked, but
-      // only once, right here at mount — `locale`/`applyLocale` are read
-      // at mount time only (see the eslint-disable below); this must
-      // never become a dependency of this effect, or every manual switch
-      // via <LanguageSwitch/> would re-run it and immediately re-apply
-      // the (by-then stale) account value.
-      if (meResult.ok && meResult.data.locale && meResult.data.locale !== locale) {
-        applyLocale(meResult.data.locale);
-      }
-      if (meResult.ok) setApiTokensEnabled(meResult.data.api_tokens_enabled === true);
-
-      await refreshConversations();
-
-      // `?conversation=<id>` -- the desktop app's "Im Web öffnen" link --
-      // opens that conversation once, then leaves a plain URL behind.
-      const linked = new URLSearchParams(window.location.search).get('conversation');
-      if (linked && !cancelled) {
-        window.history.replaceState(null, '', window.location.pathname);
-        await handleSelectConversation(linked);
-      }
-    })();
-
+    void loadInitial(() => cancelled);
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs once on mount only
   }, []);
+
+  // <NoAccess/>'s "Erneut prüfen": re-runs the whole initial load; it clears
+  // the screen only once /api/bots no longer answers `no_access` (so the
+  // screen does not flash away while the check runs). One check at a time.
+  const retryingAccessRef = useRef(false);
+  async function retryAccess() {
+    if (retryingAccessRef.current) return;
+    retryingAccessRef.current = true;
+    try {
+      await loadInitial();
+    } finally {
+      retryingAccessRef.current = false;
+    }
+  }
+
+  // While the no-access screen shows, re-check once whenever the user comes
+  // back to the tab (focus / visibilitychange) -- e.g. after asking an admin
+  // for a grant -- instead of polling in the background.
+  useEffect(() => {
+    if (!noAccess) return;
+    function recheck() {
+      if (document.visibilityState === 'visible') void retryAccess();
+    }
+    window.addEventListener('focus', recheck);
+    document.addEventListener('visibilitychange', recheck);
+    return () => {
+      window.removeEventListener('focus', recheck);
+      document.removeEventListener('visibilitychange', recheck);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- re-subscribed only when the screen toggles
+  }, [noAccess]);
 
   function updateMessage(id: string, updater: (message: UiMessage) => UiMessage) {
     setMessages((prev) => prev.map((message) => (message.id === id ? updater(message) : message)));
@@ -422,7 +468,7 @@ export function ChatApp() {
     : (botEndpoints[0]?.id ?? null);
 
   const sendTurn = useCallback(
-    async (text: string, collectionsForRequest: string[], options: { continueSearch?: boolean } = {}) => {
+    async (text: string, collectionsForRequest: string[]) => {
       const trimmed = text.trim();
       if (!trimmed || !selectedBotId || sending) return;
 
@@ -444,7 +490,6 @@ export function ChatApp() {
         conversationId,
         selectedCollections: collectionsForRequest,
         llmEndpoint: effectiveEndpointId,
-        continueSearch: options.continueSearch,
       });
 
       try {
@@ -608,7 +653,7 @@ export function ChatApp() {
     </p>
   ) : null;
 
-  if (noAccess) return <NoAccess />;
+  if (noAccess) return <NoAccess onRetry={retryAccess} />;
 
   return (
     <CitationHighlightProvider spaceNames={spaceNames}>
@@ -698,12 +743,6 @@ export function ChatApp() {
             }}
             onFollowUp={(text) => {
               void sendTurn(text, selectedCollections);
-            }}
-            // "Weitersuchen" searches all of the bot's sources for this one
-            // question: no collections filter for this turn only -- the
-            // composer's selection stays as it is for the next question.
-            onContinueSearch={(text) => {
-              void sendTurn(text, [], { continueSearch: true });
             }}
             selectedSourceMessageId={sourcesPanelShown ? (activeSourceMessage?.id ?? null) : null}
             onSelectForSourcesPanel={(id) => {

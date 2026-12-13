@@ -363,10 +363,10 @@ class Suggestions(BaseModel):
     """What the chat offers under a sourced answer (one extra LLM call,
     app/services/chat.py's `_suggestions`; `bot.suggestions`). Each entry is
     a standalone question a client sends verbatim as the next user message.
-    `follow_ups`: up to three questions that dig into a concrete statement
-    of the answer. `open_questions`: the parts of the user's question the
-    answer and its sources did NOT answer -- the client offers to search
-    for each again across all sources (`ChatRequest.continue_search`)."""
+    `follow_ups`: up to three questions whose answer is in the passages this
+    turn retrieved but not yet in the answer. `open_questions`: always empty
+    now -- questions the sources did not answer were rarely answerable on a
+    second search; the field stays for API compatibility."""
 
     follow_ups: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)

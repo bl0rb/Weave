@@ -1310,7 +1310,11 @@ def test_intake_is_asked_once_then_the_original_question_is_answered_with_the_an
     ).json()
     assert answered['trace']['guard'] is None
     assert searches == [_KNOWLEDGE_QUESTION]
-    assert seen[-1][0]['content'].endswith('Beschäftigungsart: "Aushilfe"')
+    # The intake answer closes the bot's own prompt; only the answer format
+    # (app/services/chat.py's `_ANSWER_FORMAT_INSTRUCTION`) follows it.
+    from app.services.chat import _ANSWER_FORMAT_INSTRUCTION
+    intake_tail = f'Beschäftigungsart: "Aushilfe"\n\n{_ANSWER_FORMAT_INSTRUCTION}'
+    assert seen[-1][0]['content'].endswith(intake_tail)
     assert seen[-1][-1] == {'role': 'user', 'content': _KNOWLEDGE_QUESTION}
     assert _INTAKE_QUESTION not in [turn['content'] for turn in seen[-1]]
 
@@ -1321,4 +1325,4 @@ def test_intake_is_asked_once_then_the_original_question_is_answered_with_the_an
         headers=AUTH_HEADERS,
     ).json()
     assert later['trace']['guard'] is None
-    assert seen[-1][0]['content'].endswith('Beschäftigungsart: "Aushilfe"')
+    assert seen[-1][0]['content'].endswith(intake_tail)

@@ -423,6 +423,8 @@ services:
       CHAT_LLM_PRIVATE_HOST_ALLOWLIST: '${CHAT_LLM_PRIVATE_HOST_ALLOWLIST:-[]}'
       SYSTEM_STATUS_TARGETS: '${SYSTEM_STATUS_TARGETS:-["ingest-frontend=http://weave-ingest-frontend:3000","knowledge=http://weave-knowledge:8000","embeddings=http://weave-embeddings:8000","retrieval=http://weave-retrieval:8000","reranker=http://weave-reranker:8000","runtime=http://weave-runtime:8000","api=http://weave-api:8000","tools=http://weave-tools-backend:8000","tools-mcp=http://weave-tools-mcp:8000","chat=http://weave-tools-frontend:3000"]}'
       WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
+      # Private import targets (`host:port`); the worker below needs the same list.
+      IMPORT_PRIVATE_HOST_ALLOWLIST: '${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}'
     volumes:
       # Only archives uploaded for a restore (BACKUP_DIR's default) --
       # exports are streamed, never stored. Uploads, results and images
@@ -493,6 +495,7 @@ services:
       PORTAL_KNOWLEDGE_BASE_URL: ${PORTAL_KNOWLEDGE_BASE_URL:-http://weave-knowledge:8000}
       PORTAL_KNOWLEDGE_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:-}
       WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
+      IMPORT_PRIVATE_HOST_ALLOWLIST: '${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}'
     volumes:
       # No shared storage with the backend: the worker copies each job's
       # original from PostgreSQL into its own per-task temp directory.
@@ -665,6 +668,11 @@ services:
     # CELERY_WORKER_CONCURRENCY=5 left this command's --concurrency
     # unchanged when it used the old KNOWLEDGE_WORKER_CONCURRENCY name).
     command: ["celery", "-A", "app.workers.tasks", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}", "-Q", "weave.knowledge.index"]
+    # Celery is PID 1 (exec-form command) and shuts down warm on SIGTERM:
+    # running index_document tasks (embedding backoff included) may finish.
+    # Docker's default of 10 s killed them; same value as the Helm chart's
+    # knowledgeWorker.terminationGracePeriodSeconds.
+    stop_grace_period: 300s
     environment:
       DATABASE_URL: postgresql+psycopg://weave_knowledge:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
@@ -717,6 +725,10 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-retrieval:${WEAVE_RETRIEVAL_TAG:-latest}
     restart: always
+    # uvicorn stops accepting on SIGTERM and lets running searches (about 10 s budget) finish. Docker's
+    # default of 10 s cut them off on every `docker compose up -d`; same value
+    # as the Helm chart's terminationGracePeriodSeconds.
+    stop_grace_period: 30s
     container_name: weave_retrieval
     # Internal: no host port; reachable only on the Compose
     # networks. Health check: `docker compose exec weave-retrieval ...`.
@@ -941,6 +953,11 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-runtime:${WEAVE_RUNTIME_TAG:-latest}
     restart: always
+    # uvicorn stops accepting on SIGTERM and lets a running chat turn, agent mode included (research up to 120 s, final
+    # answer, suggestions) finish. Docker's
+    # default of 10 s cut them off on every `docker compose up -d`; same value
+    # as the Helm chart's terminationGracePeriodSeconds.
+    stop_grace_period: 210s
     container_name: weave_runtime
     # Internal: no host port; reachable only on the Compose
     # networks. Health check: `docker compose exec weave-runtime ...`.
@@ -973,6 +990,11 @@ services:
       # 'rules': deterministic keyword/heuristic intent router. 'llm':
       # delegates classification to LLM_PROVIDER above.
       ROUTER_MODE: ${ROUTER_MODE:-rules}
+      # Default for bots that leave `suggestions` unset: grounded follow-up
+      # questions after a sourced answer (one extra LLM call). Off by default.
+      CHAT_SUGGESTIONS_DEFAULT: ${CHAT_SUGGESTIONS_DEFAULT:-false}
+      # Answer-format guidance appended to every non-n8n bot's system prompt.
+      CHAT_ANSWER_FORMAT_DEFAULT: ${CHAT_ANSWER_FORMAT_DEFAULT:-true}
       # ADR-0009: anything but 'off' answers overview questions from the
       # knowledge memory (same value as weave-knowledge-worker).
       KNOWLEDGE_MEMORY_MODE: ${KNOWLEDGE_MEMORY_MODE:-off}
@@ -1031,6 +1053,11 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-api:${WEAVE_API_TAG:-latest}
     restart: always
+    # uvicorn stops accepting on SIGTERM and lets the chat turn it streams from weave-runtime plus saving the answer
+    # (at least as long as weave-runtime) finish. Docker's
+    # default of 10 s cut them off on every `docker compose up -d`; same value
+    # as the Helm chart's terminationGracePeriodSeconds.
+    stop_grace_period: 240s
     container_name: weave_api
     ports:
       - ${API_PORT:-8004}:8000

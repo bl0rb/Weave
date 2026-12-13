@@ -4,18 +4,33 @@ Je Workload eine HorizontalPodAutoscaler, alle per Vorgabe aus.
 
 WARUM DAS OBJEKT WIRKLICH GEBRAUCHT WIRD
 
-Jedes Deployment schreibt seine replicas als
-`ternary $auto.minReplicas $c.replicas $auto.enabled`. Ohne dieses Template
-haette autoscaling.<workload>.enabled=true also GENAU EINE Wirkung: die
-Replikenzahl faellt auf minReplicas und bleibt dort. Das waere schlechter
-als gar keine Einstellung.
+Jedes Deployment laesst replicas bei eingeschaltetem Autoscaling ganz weg
+(Begruendung in ingest-backend-deployment.yaml; api, runtime, toolsBackend,
+toolsMcp und chat seit P2-09 ebenso). Ohne dieses Template haette
+autoscaling.<workload>.enabled=true also GENAU EINE Wirkung: die
+Replikenzahl fiele auf 1 (beim ersten Anlegen wie beim Einschalten fuer
+einen laufenden Dienst) und bliebe dort. Das waere schlechter als gar keine
+Einstellung.
 
-WARUM replicas UEBERHAUPT WEITER GESCHRIEBEN WIRD
+WARUM replicas NICHT MEHR ALS STARTWERT GESCHRIEBEN WIRD
 
-Ein Deployment ohne replicas-Feld faehrt beim ersten Anlegen mit 1 hoch,
-bis die HPA das erste Mal misst. minReplicas als Startwert ist der
-ruhigere Weg; danach besitzt die HPA das Feld, und Helm fasst es beim
-Upgrade nicht mehr an, solange der Wert im Manifest gleich bleibt.
+Frueher schrieben api, runtime, toolsBackend, toolsMcp und chat minReplicas
+als Startwert. Mit Helm 3 (bzw. einem Release, das mit Helm 3 installiert
+wurde) und clientseitigen GitOps-Syncs setzte jedes Upgrade die Zahl der
+HPA auf minReplicas zurueck. Mit Helm 4 (serverseitiges Apply) brach das
+Upgrade stattdessen mit einem Konflikt auf .spec.replicas ab, sobald die
+HPA skaliert hatte (oder setzte mit --force-conflicts zurueck).
+
+EINMALIG AUF 1 REPLIK
+
+Entfernt Helm das Feld -- beim ersten Upgrade auf diese Version fuer die
+fuenf Dienste oben, und fuer jeden Workload beim Einschalten von
+autoscaling.<workload>.enabled --, faellt das Deployment auf 1 Replik:
+mit Helm 3 immer, mit Helm 4 nur, solange die HPA das Feld noch nicht
+uebernommen hat. Die HPA hebt bei ihrem naechsten Abgleich (etwa 15 s)
+auf minReplicas und danach nach Messung weiter. Ein minReplicas in Hoehe
+der aktuellen Zahl verhindert den Einbruch nicht, verkuerzt ihn nur. In
+einer lastarmen Zeit ausrollen.
 
 WELCHE WORKLOADS FEHLEN, UND WARUM
 
@@ -26,7 +41,10 @@ WELCHE WORKLOADS FEHLEN, UND WARUM
   reranker        Eine CPU-getriebene HPA skaliert genau dann hoch, wenn
                   ohnehin schon Last anliegt, und der neue Pod ist erst
                   Minuten spaeter bereit. Das gehoert ueber Warteschlangen-
-                  laenge oder gar nicht gesteuert, nicht ueber CPU.
+                  laenge oder gar nicht gesteuert, nicht ueber CPU. Eine
+                  solche Metrik stellen beide Dienste derzeit nicht bereit
+                  (sie antworten nur mit 503, wenn ein Aufruf zu lange auf
+                  seinen Platz wartet) -- also gar nicht.
 
 Zu ingestBackend, knowledge und api gehoert der Hinweis aus values.yaml:
 diese drei fahren beim Start Alembic; gleichzeitig startende Repliken
@@ -38,6 +56,42 @@ seine eigene an, zwei Autoscaler auf einem Deployment ueberschrieben sich.
 
 toolsMcp: der MCP-Server liegt in values.yaml unter toolsBackend.mcp, nicht
 auf oberster Ebene; daher der Eintrag "values" in der Liste unten.
+
+BEHAVIOR (autoscaling.<workload>.behavior)
+
+Ohne behavior baut Kubernetes nach 300 s bis zu 100 % der Pods je 15 s ab.
+Ein abgebauter Worker-Pod laeuft aber noch bis zu seiner Grace-Frist aus
+(OCR bis 1830 s), und ein Lastknick nach einer Welle wuerde den Pool sonst
+auf einen Schlag leeren. Vorgaben in values.yaml:
+
+  Worker (ingestWorker, ingestWorkerIo, knowledgeWorker)
+                 Abbau nach 600 s niedriger Last, 1 Pod je 120 s
+  HTTP-Dienste   Abbau nach 300 s, 1 Pod je 60 s
+  alle           Aufbau hoechstens 4 Pods je 30 s
+
+null entfernt den Block (Kubernetes-Vorgaben). Das KEDA-ScaledObject
+uebernimmt denselben Block.
+
+WELCHER POOL WIE SKALIEREN SOLLTE
+
+  HTTP-Dienste (ingestBackend,  HPA nach CPU: die Last ist Rechenzeit je
+  ingestFrontend, knowledge,    Anfrage. ingestBackend: ein Abbau beendet
+  retrieval, runtime, api,      laufende Backups und Restores im Pod --
+  toolsBackend, toolsMcp, chat) vor einem Backup oder Restore
+                                minReplicas der HPA auf die aktuelle
+                                Replikenzahl setzen (docs/betrieb.md,
+                                "Regelmaessige Sicherung").
+  ingestWorker (OCR)            engine keda (nach Auftraegen) oder feste
+                                Repliken. engine hpa nur mit
+                                resources.limits.cpu (Pflicht, siehe unten)
+                                und erst empfohlen, wenn die Modelle im
+                                initContainer laden (P3-23); bis dahin
+                                zaehlt die HPA das Laden beim Start als
+                                Last und kann weitere Pods anfordern.
+  ingestWorkerIo,               Feste Repliken. Ihre Auftraege warten
+  knowledgeWorker               ueberwiegend auf Netz und Datenbank; die
+                                CPU zeigt die Warteschlange kaum. Die HPA
+                                ist moeglich, skaliert aber spaet.
 ===========================================================================
 */}}
 {{- $workloads := list
@@ -67,6 +121,20 @@ auf oberster Ebene; daher der Eintrag "values" in der Liste unten.
 {{- if gt (int $auto.minReplicas) (int $auto.maxReplicas) }}
 {{- fail (printf "autoscaling.%s: minReplicas ist groesser als maxReplicas." $w.key) }}
 {{- end }}
+{{/* Die HPA misst in Prozent von requests.cpu. Ohne Request meldet sie
+     "missing request for cpu", zeigt <unknown> und skaliert nie -- auch
+     das nur in ihrem status. KEDA (engine=keda) braucht ihn nicht. */}}
+{{- if not (dig "requests" "cpu" "" ($c.resources | default dict)) }}
+{{- $path := ternary "toolsBackend.mcp" $w.key (eq $w.key "toolsMcp") }}
+{{- fail (printf "autoscaling.%s.enabled=true braucht %s.resources.requests.cpu. Ohne Request meldet die HPA 'missing request for cpu' und skaliert nie." $w.key $path) }}
+{{- end }}
+{{/* OCR: ohne CPU-Limit nutzt ein Auftrag mehrere Kerne, liegt weit ueber
+     seinem Request, und die HPA fordert fuer einen einzigen Auftrag
+     mehrere Repliken an. KEDA (engine=keda) skaliert nach Auftraegen und
+     braucht kein Limit. */}}
+{{- if and (eq $w.key "ingestWorker") (not (dig "limits" "cpu" "" ($c.resources | default dict))) }}
+{{- fail "autoscaling.ingestWorker.enabled=true mit engine hpa braucht ingestWorker.resources.limits.cpu (am besten gleich requests.cpu). Ohne Limit nutzt ein OCR-Auftrag mehrere Kerne, und die HPA skaliert schon fuer einen einzigen Auftrag mehrere Repliken hoch. Alternative: autoscaling.ingestWorker.engine=keda." }}
+{{- end }}
 {{- $name := include "weave.componentName" (dict "ctx" $ "component" $w.component) }}
 ---
 apiVersion: autoscaling/v2
@@ -95,8 +163,13 @@ spec:
           type: Utilization
           # Prozent der REQUESTS, nicht der Limits. Ein Workload ohne
           # resources.requests.cpu hat keinen Bezugswert: die HPA meldet
-          # dann "missing request for cpu" und skaliert nie. Wer hier
-          # einschaltet, setzt also auch <workload>.resources.
+          # dann "missing request for cpu" und skaliert nie. Ab Werk ist
+          # der Wert ueberall gesetzt (values.yaml); fehlt er, bricht das
+          # Rendern oben ab.
           averageUtilization: {{ $auto.targetCPUUtilizationPercentage }}
+  {{- with $auto.behavior }}
+  behavior:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 {{- end }}
 {{- end }}

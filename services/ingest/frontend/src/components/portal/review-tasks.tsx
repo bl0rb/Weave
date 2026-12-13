@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 import {
   ArrowLeft, ArrowRight, Bot, CheckCheck, CircleQuestionMark, Clock, FileText, GitCompare, Info, LoaderCircle, MessageSquareX, RefreshCw, Sparkles, UserCheck, Users, X, CircleX,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ import { EmptyState, Notice, PortalPage } from './shared';
  * of chat users vs. findings of Weave's automatic checks. The list opens a
  * detail panel with kind-specific details and the actions Übernehmen /
  * Erledigt / Verwerfen. The chat side is anonymous: no detail names a chat user.
+ * The ratings view also has a page of its own: FeedbackPage (/rueckmeldungen).
  */
 
 type T = (key: MessageKey, vars?: Record<string, string | number>) => string;
@@ -333,6 +335,48 @@ export function ReviewTasks({ initial = {} }: { initial?: ReviewTasksInitialFilt
           </div>
         </>
       )}
+    </PortalPage>
+  );
+}
+
+/** URL params of /rueckmeldungen: `bewertung=helpful|wrong|outdated` and `bereich=<collection id>` preset the filters. */
+export type FeedbackInitialFilters = { bewertung?: string; bereich?: string };
+
+/**
+ * 'Feedbacks' (/rueckmeldungen, own sidebar entry): the same anonymous chat
+ * ratings as the 'Rückmeldungen' view inside Prüfaufgaben, as a page of its
+ * own so they are found without the detour over the summary tiles.
+ * "Zur Prüfaufgabe" opens the task on /pruefaufgaben (?aufgabe= deep link).
+ */
+export function FeedbackPage({ initial = {} }: { initial?: FeedbackInitialFilters }) {
+  const { t } = useI18n();
+  const router = useRouter();
+  const [rating, setRating] = useState<FeedbackRating | ''>(() => initialRating(initial.bewertung));
+  const [collectionId, setCollectionId] = useState(initial.bereich ?? '');
+  const [page, setPage] = useState(1);
+  const [spaces, setSpaces] = useState<KnowledgeSpace[]>([]);
+
+  // Same as ReviewTasks: only the spaces the caller maintains; a foreign or stale ?bereich= is ignored.
+  useEffect(() => {
+    loadWritableSpaces()
+      .then(result => {
+        setSpaces(result);
+        setCollectionId(current => (current && !result.some(space => space.collection_id === current) ? '' : current));
+      })
+      .catch(() => setSpaces([]));
+  }, []);
+
+  return (
+    <PortalPage title={t('portal.feedback.title')} description={t('portal.feedback.description')} eyebrow={t('portal.feedback.eyebrow')}>
+      <FeedbackView
+        rating={rating}
+        onRatingChange={value => { setRating(value); setPage(1); }}
+        collectionId={collectionId}
+        spaceFilter={<SpaceSelect value={collectionId} spaces={spaces} onChange={value => { setCollectionId(value); setPage(1); }} />}
+        page={page}
+        onPageChange={setPage}
+        onOpenTask={taskId => router.push(`/pruefaufgaben?${new URLSearchParams({ aufgabe: taskId })}`)}
+      />
     </PortalPage>
   );
 }
@@ -803,7 +847,8 @@ function FeedbackView({ rating, onRatingChange, collectionId, spaceFilter, page,
   rating: FeedbackRating | ''; onRatingChange: (rating: FeedbackRating | '') => void;
   collectionId: string; spaceFilter: React.ReactNode;
   page: number; onPageChange: (page: number) => void;
-  onOpenTask: (taskId: string) => void; onBack: () => void;
+  // Without onBack (the standalone /rueckmeldungen page) there is no "Zu den Prüfaufgaben" button.
+  onOpenTask: (taskId: string) => void; onBack?: () => void;
 }) {
   const { t, locale, formatDate } = useI18n();
   // Result and error belong to the filters they were loaded for; for other filters the view shows "loading", never a stale list.
@@ -839,9 +884,11 @@ function FeedbackView({ rating, onRatingChange, collectionId, spaceFilter, page,
           <p className="portal-eyebrow">{t('portal.reviewTasks.feedbackView.eyebrow')}</p>
           <h2 id="review-feedback-title">{heading}{result ? ` · ${result.total}` : ''}</h2>
         </div>
-        <Button variant="ghost" size="sm" onClick={onBack}>
-          <ArrowLeft size={15} aria-hidden="true" /> {t('portal.reviewTasks.feedbackView.back')}
-        </Button>
+        {onBack && (
+          <Button variant="ghost" size="sm" onClick={onBack}>
+            <ArrowLeft size={15} aria-hidden="true" /> {t('portal.reviewTasks.feedbackView.back')}
+          </Button>
+        )}
       </div>
       <p className="portal-field-hint px-5 pt-4">{t('portal.reviewTasks.feedbackView.hint')}</p>
 

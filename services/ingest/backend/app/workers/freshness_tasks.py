@@ -88,22 +88,31 @@ def run_document_review_pass() -> dict:
     db = SessionLocal()
     try:
         result = document_freshness.run_review_tick(db)
-        from app.workers.webhook_tasks import dispatch_review_due_event
+        from app.workers import webhook_tasks
 
+        if result['pending_webhooks'] and webhook_tasks.schema_behind(db):
+            # A new worker before the backend migrated: leave the reminders
+            # unmarked, the first tick after the migration sends them.
+            return {**result, 'webhooks': 0}
         sent = 0
         for task_id, job_id, collection_id in result['pending_webhooks']:
             try:
                 job, collection = db.get(Job, job_id), db.get(Collection, collection_id)
-                if job is not None and collection is not None:
-                    sent += dispatch_review_due_event(db, job, collection)
-                # Marked only after a successful dispatch: a failure (or a
-                # worker that dies in between) leaves it pending, and the
-                # next tick sends it.
+                staged = (
+                    webhook_tasks.stage_review_due_event(db, job, collection)
+                    if job is not None and collection is not None else []
+                )
+                # The delivery rows and the "sent" mark commit together: a
+                # failure (or a worker that dies before the commit) leaves
+                # neither, and the next tick sends the reminder exactly once.
                 document_freshness.mark_webhook_sent(db, task_id)
                 db.commit()
             except Exception:  # noqa: BLE001 - the task exists; a webhook failure must not undo it
                 logger.exception('document review: webhook dispatch failed for job %s', job_id)
                 db.rollback()
+                continue
+            webhook_tasks.enqueue_deliveries(staged)
+            sent += sum(1 for delivery in staged if delivery.status == 'pending')
         return {**result, 'webhooks': sent}
     finally:
         db.close()

@@ -39,7 +39,7 @@ N8N_SYSTEM_PROMPT = 'Du führst Anfragen über den konfigurierten n8n-Workflow a
 
 EXTRA_GUARD_KEYS = ('clarify_max_options', 'clarify_question', 'clarify_ambiguous_margin', 'clarify_ambiguous_question')
 # `config_extras` keys that are top-level BotConfig fields, not guard fields.
-EXTRA_TOP_LEVEL_KEYS = ('suggestions',)
+EXTRA_TOP_LEVEL_KEYS = ('suggestions', 'answer_max_words')
 
 WarningCode = Literal['missing_secret', 'dropped_field', 'permissions_reset']
 
@@ -185,15 +185,16 @@ def parse_document(raw: bytes, filename: str) -> BotDocument:
 
 def _extras_from_document(doc: BotDocument) -> BotConfigExtras | None:
     """Only the clarify fields that differ from Runtime's defaults, plus
-    `suggestions` when the document sets it."""
+    the top-level extras (`suggestions`, `answer_max_words`) the document sets."""
     guard = doc.guard
     values = {
         key: getattr(guard, key)
         for key in EXTRA_GUARD_KEYS
         if getattr(guard, key) != GuardConfig.model_fields[key].default
     }
-    if doc.suggestions is not None:
-        values['suggestions'] = doc.suggestions
+    for key in EXTRA_TOP_LEVEL_KEYS:
+        if getattr(doc, key) is not None:
+            values[key] = getattr(doc, key)
     return BotConfigExtras(**values) if values else None
 
 

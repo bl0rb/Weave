@@ -4,6 +4,7 @@ test, website runs (scope 'url' on the connection's host), sync re-runs and
 catalog permissions -- listing an entry is open to everyone, managing it is
 admin-only, and importing from it still needs a controllable space."""
 
+import socket
 import uuid
 
 import pytest
@@ -14,6 +15,7 @@ from app.models.models import ImportRun, ImportSource, ImportSync, SourceCatalog
 from app.services import security
 from app.services.security import rate_limiter
 from tests.conftest import TestingSessionLocal, add_legacy_collection, create_test_user, login_as
+from tests.test_safe_fetch import _install_fake_transport, _mock_getaddrinfo
 
 
 @pytest.fixture(autouse=True)
@@ -135,12 +137,12 @@ def test_website_source_test_sets_server_kind_and_hides_credential(monkeypatch):
 
     def fake_probe(base_url, **kwargs):
         seen.update(kwargs, base_url=base_url)
-        return True, 'Reachable (HTTP 200)'
+        return True, 'Reachable (HTTP 200)', None
 
     monkeypatch.setattr(import_routes.website, 'probe', fake_probe)
     resp = client.post(f"/api/v1/import/sources/{source['id']}/test")
     assert resp.status_code == 200, resp.text
-    assert resp.json() == {'ok': True, 'detail': 'Reachable (HTTP 200)', 'server_kind': 'website'}
+    assert resp.json() == {'ok': True, 'detail': 'Reachable (HTTP 200)', 'server_kind': 'website', 'code': None}
     assert seen['credential'] == 'secret-tok' and seen['base_url'] == 'https://docs.example.com'
     with _db() as db:
         row = db.get(ImportSource, source['id'])
@@ -148,6 +150,38 @@ def test_website_source_test_sets_server_kind_and_hides_credential(monkeypatch):
         assert security.decrypt_import_credential(row.credential_encrypted) == 'secret-tok'
     listed = client.get('/api/v1/import/sources').json()['items'][0]
     assert listed['server_kind'] == 'website' and 'secret-tok' not in str(listed)
+
+
+def test_website_source_test_reports_private_target_blocked_code(monkeypatch):
+    # The real probe and safe_fetch (only DNS and the socket are faked): an
+    # intranet host yields code 'private_target_blocked' for the portal to
+    # localize; an admin's release on the own connection lifts the block.
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'intranet.example': '10.0.0.5'}))
+    made = _install_fake_transport(monkeypatch, {'intranet.example:443/': (200, {'Content-Type': 'text/html'}, b'<html></html>')})
+    client = login_as(_user('web-intra').username)
+    source = _website_source(client, base_url='https://intranet.example', tested=False)
+    resp = client.post(f"/api/v1/import/sources/{source['id']}/test")
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body['ok'] is False and body['code'] == 'private_target_blocked'
+    assert '10.0.0.5' not in resp.text and made == []
+
+    admin_client = login_as(_user('web-intra-admin', role=UserRole.ADMIN).username)
+    own = _website_source(admin_client, base_url='https://intranet.example', tested=False)
+    resp = admin_client.post(f"/api/v1/import/sources/{own['id']}/test")
+    assert resp.json()['code'] == 'private_target_blocked'
+    # The portal's "release and test again" step: PATCH, then re-test.
+    resp = admin_client.patch(f"/api/v1/import/sources/{own['id']}", json={'allow_private_target': True})
+    assert resp.status_code == 200 and resp.json()['allow_private_target'] is True
+    rate_limiter.reset()
+    with _db() as db:
+        # The test-slot cooldown (_claim_test_slot) throttles back-to-back
+        # tests of one source; the portal waits it out before re-testing.
+        db.get(ImportSource, own['id']).last_test_at = None
+        db.commit()
+    resp = admin_client.post(f"/api/v1/import/sources/{own['id']}/test")
+    assert resp.json() == {'ok': True, 'detail': 'Reachable (HTTP 200)', 'server_kind': 'website', 'code': None}
+    assert made == [('intranet.example:443/', '10.0.0.5')]
 
 
 # --- runs / syncs ----------------------------------------------------------------

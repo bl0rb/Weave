@@ -1,6 +1,7 @@
 {{/*
-Das Volume unter /data, in das Redis seinen RDB-Schnappschuss schreibt
-(`--save 60 1`, siehe redis-deployment.yaml).
+Das Volume unter /data, in das Redis seinen RDB-Schnappschuss
+(`--save 60 1`) und die AOF-Datei (`--appendonly yes`, nur mit diesem
+Volume) schreibt, siehe redis-deployment.yaml.
 
 Rendert nur, wenn der Modus bundled gilt, die Persistenz eingeschaltet ist
 und kein fremder Claim benannt wurde: mit persistence.existingClaim

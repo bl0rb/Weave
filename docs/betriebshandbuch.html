@@ -304,7 +304,7 @@
       <tbody>
         <tr>
           <td class="k"><strong>Weave-Ingest</strong></td>
-          <td><strong>Eigene Oberfläche.</strong> <code>/admin</code> für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout, VL-Verbindungen; <code>/connections</code> für Webhooks, Wissensbereichsverwaltung unter <code>/admin</code>, technische Werkzeuge ebenfalls dort. Alles Übrige <code>deploy/.env</code></td>
+          <td><strong>Eigene Oberfläche.</strong> <code>/admin</code> für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout (der Timeout wird nur am Auftrag vermerkt, nicht durchgesetzt; es greifen die Celery-Zeitgrenzen, Standard 1500 s weich / 1800 s hart), VL-Verbindungen; <code>/connections</code> für Webhooks, Wissensbereichsverwaltung unter <code>/admin</code>, technische Werkzeuge ebenfalls dort. Alles Übrige <code>deploy/.env</code></td>
           <td>FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19</td>
           <td>Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) <em>oder</em> Personal-Token <code>pd_…</code>. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route</td>
         </tr>
@@ -365,7 +365,7 @@
 <span class="c"># Bauen und starten — ohne OCR-Worker, der ist mehrere GB groß</span>
 <span class="p">docker compose</span> -f docker-compose.weave.yml -f docker-compose.local.yml up -d --build
 
-<span class="c"># OCR-Worker nachziehen, wenn du wirklich Dokumente verarbeiten willst</span>
+<span class="c"># OCR-Worker nachziehen: lokal der einzige Ingest-Worker, ohne ihn keine Verarbeitung, keine Importe, keine Zustellung von Freigaben an Knowledge</span>
 <span class="p">docker compose</span> -f docker-compose.weave.yml -f docker-compose.local.yml \
   --profile ocr up -d weave-ingest-worker</pre>
   <p>Beenden mit <code>down</code>; die Daten bleiben in den Volumes. Erst <code>down -v</code> löscht auch die Datenbanken.</p>
@@ -410,7 +410,7 @@
       <thead><tr><th>Dienst</th><th>Variable</th><th>Wofür</th></tr></thead>
       <tbody>
         <tr><td class="k">Ingest</td><td><code>SECRET_KEY</code></td><td>Verschlüsselt gespeicherte Zugangsdaten. Pflicht bei jedem Start, mindestens 32 Zeichen und 8 verschiedene Zeichen</td></tr>
-        <tr><td class="k">Ingest</td><td><code>REDIS_URL</code></td><td>Celery-Broker für die OCR-Verarbeitung — logische DB <code>0</code></td></tr>
+        <tr><td class="k">Ingest</td><td><code>REDIS_URL</code></td><td>Celery-Broker für OCR, Importe, Freigabe-Zustellung und die Tick-Ketten, dazu Rate-Limit und Sperren — logische DB <code>0</code></td></tr>
         <tr><td class="k">Ingest</td><td><code>CORS_ORIGINS</code></td><td>Erlaubte Frontend-Herkunft. Zugleich der CSRF-Schutz</td></tr>
         <tr><td class="k">Knowledge</td><td><code>WEAVE_INGEST_BASE_URL</code></td><td>Woher Markdown und Registry geholt werden</td></tr>
         <tr><td class="k">Knowledge</td><td><code>WEAVE_INGEST_API_TOKEN</code></td><td>Service-Credential für Registry und Snapshots</td></tr>
@@ -566,15 +566,21 @@
 
   <div class="trap">
     <div class="sym"><span class="var">WORKER_TMP_DIR</span>Platz für laufende Aufträge</div>
-    <div class="why">Originale, Ergebnisse und Bilder liegen ausschließlich in PostgreSQL. Der Worker kopiert das Original pro Auftrag in ein eigenes Verzeichnis und löscht es danach; ein gemeinsames Volume zwischen API und Worker gibt es nicht.</div>
+    <div class="why">Originale, Ergebnisse und Bilder liegen in PostgreSQL (Voreinstellung) oder mit <code>OBJECT_STORAGE_BACKEND=s3</code> in einem S3-kompatiblen Bucket. Der Worker kopiert das Original pro Auftrag in ein eigenes Verzeichnis und löscht es danach; ein gemeinsames Volume zwischen API und Worker gibt es nicht.</div>
     <div class="fix"><b>Prüfen</b>Pro gleichzeitigem Auftrag etwa das Dreifache der Uploadgröße an freiem Platz unter <code>WORKER_TMP_DIR</code> vorsehen.</div>
+  </div>
+
+  <div class="trap">
+    <div class="sym"><span class="var">stop_grace_period</span>Ein Update bricht laufende Chats ab</div>
+    <div class="why">Docker und Kubernetes beenden einen Container nach SIGTERM nach 10 bzw. 30 Sekunden hart. Ein Agenten-Turn dauert bis etwa 200 Sekunden; ohne längere Frist endete jeder Turn, der während <code>docker compose up -d</code> oder eines Rollouts lief, mitten im Stream. Ab Werk warten runtime 210 s, api 240 s, retrieval 30 s und (nur Helm) das Chat-Frontend 240 s; im Helm-Pfad hält ein <code>preStop</code>-Sleep den Pod vorher kurz erreichbar.</div>
+    <div class="fix"><b>Prüfen</b>Werte nicht senken, ohne den p99 der Turn-Dauer (<code>trace.timings_ms.total_ms</code>) zu kennen; die api-Frist muss mindestens so lang sein wie die der runtime. n8n-Bots mit längerem Timeout werden weiter abgebrochen. Einzelheiten: <code>docs/betrieb.md</code> Abschnitt 13.</div>
   </div>
 </section>
 
 <!-- ══════════ 7 ══════════ -->
 <section id="echt">
   <div class="sec-head"><span class="no">07</span><h2>Echte Provider</h2></div>
-  <p>Voreingestellt laufen Embeddings, LLM und Reranker als Attrappen: die Kette funktioniert vollständig, ohne Schlüssel und ohne Kosten. Für den echten Betrieb sind es drei Blöcke.</p>
+  <p>Voreingestellt laufen Embeddings und LLM als Attrappen, der Reranker ist aus (<code>RERANK_PROVIDER=none</code>: die RRF-Reihenfolge geht unverändert hinaus). Die Kette funktioniert vollständig, ohne Schlüssel und ohne Kosten. Für den echten Betrieb sind es drei Blöcke.</p>
   <div class="t-scroll">
     <table>
       <thead><tr><th>Wofür</th><th>Variablen</th><th>Wo</th></tr></thead>

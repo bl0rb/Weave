@@ -74,9 +74,10 @@ def _try_acquire_cleanup_lock() -> str | None:
 def _renew_cleanup_lock(token: str) -> bool:
     """Per-tick heartbeat for the chain's leadership, mirroring
     import_tasks._commit_owned's lease-guard: only extends the TTL while
-    `token` is still the current holder. False means this execution was
-    superseded -- the caller must stop re-enqueuing so at most one chain
-    ever survives."""
+    `token` is still the current holder. False means the carried token is
+    no longer the holder -- the caller (_acquire_or_renew) then tries a fresh
+    acquisition and stands down only if another chain holds the lock, so at
+    most one chain ever survives."""
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     if client.get(_CLEANUP_LOCK_KEY) != token:
         return False

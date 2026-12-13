@@ -155,6 +155,17 @@ const scoreOrNull = (raw: string): number | null => {
 /** A top_k/final_k field: empty input means "use the central default" (null). */
 const hitCountOrNull = (raw: string): number | null => (raw.trim() === '' ? null : Math.max(1, Math.min(100, Math.trunc(Number(raw)) || 1)));
 
+/** Range of Runtime's `BotConfig.answer_max_words` (BotConfigExtras in Ingest). */
+const ANSWER_MAX_WORDS_MIN = 30;
+const ANSWER_MAX_WORDS_MAX = 2000;
+
+/** `config_extras` with `answer_max_words` set from the input, or dropped when it is empty (= no limit). */
+const withAnswerMaxWords = (extras: BotDraft['config_extras'], raw: string): Record<string, number | string | boolean> => {
+  const next = { ...extras };
+  delete next.answer_max_words;
+  return raw.trim() === '' ? next : { ...next, answer_max_words: Number(raw) };
+};
+
 const emptyDraft = (noContextReply: string): BotDraft => ({
   id: '',
   kind: 'llm',
@@ -416,10 +427,18 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
   // Checked whatever the kind or retrieval switch, as the values are saved (and validated) either way.
   const hitsError = draft.top_k != null && draft.final_k != null && draft.final_k > draft.top_k
     ? t('admin.bots.problem.finalAboveTop') : null;
+  const answerMaxWords = draft.config_extras?.answer_max_words;
+  const answerWordsInvalid = answerMaxWords !== undefined && (
+    typeof answerMaxWords !== 'number' || !Number.isInteger(answerMaxWords) ||
+    answerMaxWords < ANSWER_MAX_WORDS_MIN || answerMaxWords > ANSWER_MAX_WORDS_MAX
+  );
+  // Only an error for LLM bots, where the field is shown. An invalid value left behind after switching
+  // a new bot to n8n cannot be fixed there (field hidden, Runtime ignores it), so save() drops it instead.
+  const answerWordsError = draft.kind === 'llm' && answerWordsInvalid ? t('admin.bots.problem.answerMaxWords') : null;
   const canSave = Boolean(
     draft.id.trim() && draft.name.trim() &&
     (draft.kind === 'llm' ? draft.system_prompt?.trim() : owner || draft.webhook_url?.trim()) &&
-    agentErrors.length === 0 && guardRuleErrors.length === 0 && !hitsError && !saving
+    agentErrors.length === 0 && guardRuleErrors.length === 0 && !hitsError && !answerWordsError && !saving
   );
 
   async function save(event: FormEvent) {
@@ -454,7 +473,7 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
       weak_context_below: draft.weak_context_below ?? null,
       query_rewrite: draft.query_rewrite ?? null,
       uncertainty_hint: draft.uncertainty_hint ?? true,
-      config_extras: draft.config_extras ?? null,
+      config_extras: answerWordsInvalid ? withAnswerMaxWords(draft.config_extras, '') : draft.config_extras ?? null,
       show_sources: draft.show_sources ?? true,
       disclaimer: draft.disclaimer?.trim() || null,
       memory: draft.memory ?? true,
@@ -497,7 +516,10 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
         : (!owner && !draft.webhook_url?.trim() ? [t('admin.bots.problem.webhook')] : [])),
       ...guardRuleErrors,
     ],
-    knowledge: hitsError ? [hitsError] : [],
+    knowledge: [
+      ...(hitsError ? [hitsError] : []),
+      ...(answerWordsError ? [answerWordsError] : []),
+    ],
     agents: agentErrors,
   };
   const goTo = (next: BotStep) => setStep(next);
@@ -591,7 +613,8 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
           <Field label={t('admin.bots.field.weakContextBelow.label')} hint={t('admin.bots.field.weakContextBelow.hint')}><input className={inputClass} type="number" min={0} max={1} step={0.05} value={draft.weak_context_below ?? ''} onChange={event => set('weak_context_below', scoreOrNull(event.target.value))} /></Field>
         </div>}
         {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.query_rewrite !== false} onChange={value => set('query_rewrite', value)} label={t('admin.bots.toggle.queryRewrite')} />}
-        {draft.kind === 'llm' && <Toggle checked={draft.config_extras?.suggestions !== false} onChange={value => set('config_extras', { ...draft.config_extras, suggestions: value })} label={t('admin.bots.toggle.suggestions')} />}
+        {draft.kind === 'llm' && <Toggle checked={draft.config_extras?.suggestions === true} onChange={value => set('config_extras', { ...draft.config_extras, suggestions: value })} label={t('admin.bots.toggle.suggestions')} />}
+        {draft.kind === 'llm' && <Field label={t('admin.bots.field.answerMaxWords.label')} hint={t('admin.bots.field.answerMaxWords.hint')} error={answerWordsError}><input className={inputClass} type="number" min={ANSWER_MAX_WORDS_MIN} max={ANSWER_MAX_WORDS_MAX} step={1} value={typeof answerMaxWords === 'number' ? answerMaxWords : ''} placeholder={t('admin.bots.field.answerMaxWords.placeholder')} onChange={event => set('config_extras', withAnswerMaxWords(draft.config_extras, event.target.value))} /></Field>}
         {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.memory !== false} onChange={value => set('memory', value)} label={t('admin.bots.toggle.memory')} />}
         <Toggle checked={draft.require_sources} onChange={value => set('require_sources', value)} label={t('admin.bots.toggle.requireSources')} />
         {draft.require_sources && <Toggle checked={draft.uncertainty_hint !== false} onChange={value => set('uncertainty_hint', value)} label={t('admin.bots.toggle.uncertaintyHint')} />}

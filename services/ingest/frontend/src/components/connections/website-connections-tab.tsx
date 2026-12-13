@@ -7,7 +7,8 @@ import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
 import { Badge, ConfirmDialog, ErrorNotice, errorMessage, inputClass, LoadingState, SectionCard, apiSend } from '@/components/admin/admin-shared';
 import { sourceKind, type ImportSource, type ImportSourceListResponse, type ImportSourceTestResponse, type ImportSync, type ImportSyncListResponse } from '@/lib/imports';
-import { useImportSourceTest } from '@/lib/use-import-source-test';
+import { useAuth } from '@/lib/auth-context';
+import { testFailureDetail, useImportSourceTest } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 import { WebsiteSetupDialog } from './website-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
@@ -17,6 +18,8 @@ import { ConfluenceSyncs } from './confluence-syncs';
  * through each of them. Which pages go where is decided in "add source". */
 export function WebsiteConnectionsTab() {
   const { t } = useI18n();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [sources, setSources] = useState<ImportSource[]>([]);
   const [syncs, setSyncs] = useState<ImportSync[]>([]);
   const [loading, setLoading] = useState(true);
@@ -155,7 +158,7 @@ export function WebsiteConnectionsTab() {
                       {testResults[source.id].ok ? <CircleCheck className="h-4 w-4 flex-shrink-0" /> : <CircleX className="h-4 w-4 flex-shrink-0" />}
                       {testResults[source.id].ok ? t('portal.connections.confluence.testSuccess') : t('portal.connections.confluence.testFailed')}
                     </div>
-                    {testResults[source.id].detail && <p className="mt-1 text-xs">{testResults[source.id].detail}</p>}
+                    {testFailureDetail(testResults[source.id], { isAdmin, source }, t) && <p className="mt-1 text-xs">{testFailureDetail(testResults[source.id], { isAdmin, source }, t)}</p>}
                   </div>
                 )}
                 <ConfluenceSyncs kind="website" sourceId={source.id} syncs={syncs.filter(sync => sync.source_id === source.id)} onChanged={reload} />

@@ -27,6 +27,9 @@ SECRET_PLACEHOLDER = '${WEAVE_SECRET}'
 SCHEMA_VERSION = 1
 
 _SLUG_PATTERN = re.compile(r'^[a-z0-9]+(-[a-z0-9]+)*$')
+# Range of Runtime's `BotConfig.answer_max_words` (also BotConfigExtras').
+ANSWER_MAX_WORDS_MIN = 30
+ANSWER_MAX_WORDS_MAX = 2000
 
 
 class ModelConfig(BaseModel):
@@ -283,6 +286,7 @@ class BotConfig(BaseModel):
     collection_notices: list[CollectionNotice] = Field(default_factory=list, max_length=50)
     intake: IntakeConfig | None = None
     suggestions: bool | None = None
+    answer_max_words: int | None = Field(default=None, ge=ANSWER_MAX_WORDS_MIN, le=ANSWER_MAX_WORDS_MAX)
 
     @field_validator('id')
     @classmethod

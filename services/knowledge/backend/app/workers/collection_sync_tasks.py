@@ -73,9 +73,10 @@ def _try_acquire_sync_lock() -> str | None:
 
 
 def _renew_sync_lock(token: str) -> bool:
-    """Per-tick heartbeat for the chain's leadership. False means this
-    execution was superseded -- the caller must stop re-enqueuing so at most
-    one chain ever survives."""
+    """Per-tick heartbeat for the chain's leadership. False means the
+    carried token is no longer the holder -- the caller (_acquire_or_renew)
+    then tries a fresh acquisition and stands down only if another chain
+    holds the lock, so at most one chain ever survives."""
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     if client.get(_SYNC_LOCK_KEY) != token:
         return False
@@ -119,6 +120,30 @@ def _reenqueue_next_tick(token: str | None) -> None:
                 return
             logger.warning('collection sync: re-enqueue attempt %d/%d failed, retrying', attempt, _REENQUEUE_MAX_ATTEMPTS)
             time.sleep(_REENQUEUE_BACKOFF_SECONDS)
+
+
+# Slack on top of one lock TTL before the kickstart's single retry, so a
+# dead chain's lock has surely expired by the time the retry runs.
+_KICKSTART_RETRY_SLACK_SECONDS = 5
+
+
+def _retry_kickstart_once() -> None:
+    """A token-less kickstart (worker_ready, app/workers/tasks.py) that
+    finds the lock held cannot tell a live chain from a dead one whose lock
+    simply has not expired yet -- e.g. right after a hard worker kill, when
+    the dead chain's queued tick may only be redelivered by the broker much
+    later. Re-send the kickstart ONCE, after the lock TTL: a live chain
+    renews within one TTL, so if the lock is still held then, the retry
+    stands down for good; if it expired, the retry takes over the chain.
+    Never loops -- the retry carries `kickstart_retried=True`. Without this
+    the permission mirror could go stale for every user (Weave-Retrieval's
+    MIRROR_MAX_AGE) until the broker redelivers the dead chain's tick."""
+    try:
+        celery_app.send_task(
+            TICK_TASK_NAME, args=[None, True], countdown=_sync_lock_ttl_seconds() + _KICKSTART_RETRY_SLACK_SECONDS
+        )
+    except Exception:
+        logger.exception('collection sync: failed to schedule the kickstart retry; standing down')
 
 
 _REDRIVE_MAX_PER_TICK = 50
@@ -332,7 +357,7 @@ def _run_sync() -> int:
 
 
 @celery_app.task(name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
-def collection_sync_tick(self, lock_token: str | None = None) -> None:
+def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried: bool = False) -> None:
     """One fetch-and-upsert cycle, then self-re-enqueue -- see the module
     docstring for the singleton design. `lock_token=None` is the sentinel
     the worker_ready kickstart uses (it doesn't hold the lock yet, unlike
@@ -341,6 +366,10 @@ def collection_sync_tick(self, lock_token: str | None = None) -> None:
     mid-tick gets redelivered, which -- combined with the lock still being
     valid -- keeps the chain alive across that crash instead of silently
     dying with it.
+
+    A token-less kickstart that finds the lock held re-sends itself once
+    (`kickstart_retried=True`, see _retry_kickstart_once); the default keeps
+    old `args=[None]` / `args=[token]` messages valid.
     """
     try:
         token = _acquire_or_renew(lock_token)
@@ -355,6 +384,10 @@ def collection_sync_tick(self, lock_token: str | None = None) -> None:
         _reenqueue_next_tick(lock_token)
         return
     if token is None:
+        if lock_token is None and not kickstart_retried:
+            logger.info('collection sync: kickstart found the leadership lock held; re-checking once after its TTL')
+            _retry_kickstart_once()
+            return
         logger.info('collection sync: leadership lock unavailable (already held elsewhere, or lease lost); standing down')
         return
     try:

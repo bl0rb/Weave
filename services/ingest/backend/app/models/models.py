@@ -511,15 +511,18 @@ class AuthProvider(Base):
 
 
 class VlConnection(Base):
-    """Admin-managed OpenAI-compatible vision-API endpoint, usable as a
-    benchmark variant (see BenchmarkRun / app/api/benchmarks.py) alongside
-    the env-configured openai_vision profile.
+    """Admin-managed OpenAI-compatible vision-API endpoint, selectable as
+    profile 'vl:<id>' (uploads, restarts, imports and portal profile
+    comparisons -- see paddle_service.resolve_profile_selection, BenchmarkRun)
+    alongside the env-configured openai_vision profile.
 
     `api_key_encrypted` is Fernet-encrypted at rest with a key derived via
     HKDF-SHA256(SECRET_KEY, info="vl-connection-api-key") -- see
     app/services/security.py. Write-only at the API: no response schema
     carries it (only a `has_api_key` boolean), decrypted only inside the
-    admin /test endpoint and app/workers/tasks.py's benchmark job dispatch.
+    admin /test endpoint, process_job's vl_override build for every job with
+    a vl_connection_id (app/workers/tasks.py) and the backup re-encryption
+    (app/services/backup.py).
     Global resource (not owned by a user), so there is no owner FK.
     """
 
@@ -1796,8 +1799,10 @@ class WorkerLogEntry(Base):
     """A single Celery worker log record, mirrored here by
     app.workers.log_capture.WorkerLogDBHandler so the admin UI can tail
     worker container logs without docker.sock/kubectl access -- the EKS/k8s
-    deployment runs the worker as a Deployment with N replicas + an HPA (see
-    charts/weave-ingest/templates/worker-deployment.yaml), so there is no
+    deployment runs the worker as Deployments with N replicas and optional
+    autoscaling (deploy/charts/weave: two pools, ingest-worker and
+    ingest-worker-io, templates/ingest-worker-deployment.yaml; the standalone
+    charts/weave-ingest: one worker-deployment.yaml), so there is no
     single node-local log file to read either, and compose has no shared
     volume mounted read-only into the backend for the same purpose.
 
@@ -1891,7 +1896,10 @@ class WebhookDelivery(Base):
     """
 
     __tablename__ = 'webhook_deliveries'
-    __table_args__ = (Index('ix_webhook_deliveries_owner_id_created_at', 'owner_id', 'created_at'),)
+    __table_args__ = (
+        Index('ix_webhook_deliveries_owner_id_created_at', 'owner_id', 'created_at'),
+        Index('ix_webhook_deliveries_status_next_attempt_at', 'status', 'next_attempt_at'),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     connection_id: Mapped[str | None] = mapped_column(
@@ -1918,6 +1926,15 @@ class WebhookDelivery(Base):
     http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     attempts: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)
+    # Lease of the deliver_webhook run that holds the row (same shape as
+    # DocumentRelease): a second message for the row is a no-op while the
+    # lease lives, and a worker killed mid-send gives the row back when it
+    # runs out. next_attempt_at is when the next send is due: the scheduled
+    # retry, or the moment the reconciler re-sent a row whose message was
+    # lost (app/workers/webhook_tasks.py's reconcile_pending_webhooks).
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc)

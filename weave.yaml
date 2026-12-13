@@ -977,6 +977,18 @@ services:
         type: json_list
         required: false
         comment: "Private webhook targets as `host:port` (a bare host is rejected at startup); keep weave-knowledge:8000 for portal publication."
+      IMPORT_PRIVATE_HOST_ALLOWLIST:
+        secret: false
+        value: []
+        type: json_list
+        required: false
+        comment: >
+          Private-network import targets (intranet Confluence, website and
+          API connections) as `host:port`, reachable for every user's
+          connections. Checked by backend (connection test) and worker
+          (import) on every redirect hop; cloud-metadata addresses stay
+          blocked regardless. Empty: public targets only, unless an admin
+          releases an internal target per connection.
       WORKER_MEMORY_LIMIT:
         secret: false
         value: "3g"
@@ -1270,6 +1282,28 @@ services:
         type: string
         required: false
         comment: "'rules': deterministic keyword router. 'llm': delegates classification to LLM_PROVIDER."
+      CHAT_SUGGESTIONS_DEFAULT:
+        secret: false
+        value: false
+        type: bool
+        required: false
+        comment: >
+          Runtime-wide default for a bot's `suggestions` (a bot that leaves
+          it unset follows this): after a sourced answer, one extra LLM call
+          proposes follow-up questions whose answer is in that turn's
+          retrieved passages. Off by default; a bot (or the portal bot
+          editor, "Wissen" step) opts in per bot.
+      CHAT_ANSWER_FORMAT_DEFAULT:
+        secret: false
+        value: true
+        type: bool
+        required: false
+        comment: >
+          Runtime-wide switch for the answer-format guidance (short direct
+          answer first, then short paragraphs or Markdown lists) appended to
+          every non-n8n bot's system prompt; the bot's own prompt still wins
+          where it says otherwise. On by default; false leaves answer
+          structure to each bot's own system prompt.
       DELEGATION_TOKEN_TTL_SECONDS:
         secret: false
         value: 300
@@ -1665,7 +1699,7 @@ services:
         value: 0
         type: int
         required: false
-        comment: "0 = automatic (os.cpu_count() at load time)."
+        comment: "0 = automatic (os.cpu_count() at load time). In Kubernetes os.cpu_count() counts the node's CPUs, not the pod's: set this to the CPU request (Helm: config.embeddings.EMBEDDINGS_THREADS: 1 for the default embeddings.resources.requests.cpu: 1)."
       EMBEDDINGS_MAX_INPUTS:
         secret: false
         value: 256
@@ -1733,6 +1767,7 @@ services:
         value: 4
         type: int
         required: false
+        comment: "onnxruntime intra-op threads. In Kubernetes set this to the CPU request (Helm: config.reranker.RERANKER_THREADS: 2 for the default reranker.resources.requests.cpu: 2); more threads than requested CPUs only contend. 0 means one thread."
       RERANKER_MAX_DOCUMENTS:
         secret: false
         value: 50
