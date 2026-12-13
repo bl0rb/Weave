@@ -9,6 +9,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -1322,13 +1323,27 @@ def test_recreated_runtime_skips_the_pre_stop_pause() -> None:
 
 
 def _notes(*sets: str) -> str:
-    """NOTES.txt as `helm install` prints it (helm template does not render it)."""
-    cmd = ["helm", "install", "t", str(CHART), "--dry-run=client", "--set", "secrets.existingSecret=s"]
-    for value in sets:
-        cmd += ["--set", value]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    """NOTES.txt rendered with the given values. `helm template` skips
+    NOTES.txt and `helm install --dry-run=client` still wants a cluster on
+    Helm 3 (CI), so a copy of the chart renders the same text as a
+    ConfigMap instead."""
+    with tempfile.TemporaryDirectory() as tmp:
+        chart = Path(tmp) / "weave"
+        shutil.copytree(CHART, chart)
+        notes = chart / "templates" / "NOTES.txt"
+        (chart / "templates" / "_zz_test_notes.tpl").write_text(
+            '{{- define "test.notes" -}}\n' + notes.read_text(encoding="utf-8") + "\n{{- end -}}\n", encoding="utf-8")
+        notes.unlink()
+        (chart / "templates" / "zz-test-notes.yaml").write_text(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: test-notes\n"
+            'data:\n  notes: {{ include "test.notes" . | quote }}\n', encoding="utf-8")
+        cmd = ["helm", "template", "t", str(chart), "--show-only", "templates/zz-test-notes.yaml",
+               "--set", "secrets.existingSecret=s"]
+        for value in sets:
+            cmd += ["--set", value]
+        proc = subprocess.run(cmd, capture_output=True, text=True)
     assert proc.returncode == 0, proc.stderr
-    return proc.stdout.split("NOTES:", 1)[1]
+    return yaml.safe_load(proc.stdout)["data"]["notes"]
 
 
 def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
