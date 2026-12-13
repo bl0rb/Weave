@@ -399,8 +399,7 @@ def test_adopt_commits_its_deliveries_with_the_adoption_and_enqueues_after(monke
 
     monkeypatch.setattr('app.api.portal_benchmark.webhook_tasks.celery_app.send_task', _send_task)
     from sqlalchemy import event as sa_event
-
-    from tests.conftest import TestingSessionLocal
+    from sqlalchemy.orm import Session
 
     snapshots: list[tuple] = []
 
@@ -410,16 +409,20 @@ def test_adopt_commits_its_deliveries_with_the_adoption_and_enqueues_after(monke
             events = sorted(probe.scalars(select(WebhookDelivery.event).where(WebhookDelivery.job_id == job.id)))
         snapshots.append((adopted, events))
 
-    sa_event.listen(TestingSessionLocal, 'after_commit', _after_commit)
+    # On the Session class, not on a sessionmaker: the suite has two copies of
+    # conftest (`conftest` and `tests.conftest`, each with its own
+    # TestingSessionLocal), and test_api.py swaps get_db to the other one.
+    sa_event.listen(Session, 'after_commit', _after_commit)
     try:
         response = client.post(
             f'/api/v1/portal/documents/{job.id}/benchmark/adopt',
             json={'variant_job_id': variant.id, 'markdown_sha256': sha},
         )
     finally:
-        sa_event.remove(TestingSessionLocal, 'after_commit', _after_commit)
+        sa_event.remove(Session, 'after_commit', _after_commit)
 
     assert response.status_code == 200, response.text
+    assert snapshots, 'the adoption never committed through a Session'
     # The deliveries are part of the adoption's own commit.
     assert next(events for adopted, events in snapshots if adopted) == ['document.processed', 'job.finished']
     assert sorted(seen) == [('document.processed', 'pending', True), ('job.finished', 'pending', True)]
