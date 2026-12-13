@@ -1059,7 +1059,7 @@ def test_documented_compose_start_brings_up_only_the_fixed_standard_services(tmp
     ups = [c[2] for c in calls if " up " in c[2]]
     assert len(ups) == 1 and ups[0].startswith(f"{base} up -d --force-recreate --no-deps ")
     started = ups[0].split("--force-recreate --no-deps ", 1)[1].split()
-    assert set(started) == services - {"postgres", "redis"} - callers and len(started) == 11
+    assert set(started) == services - {"postgres", "redis"} - callers and len(started) == 12
     assert "betriebsclient" not in started and "weave-retrieval" in started
     # Every docker call of steps 2-8 is bound to the target project.
     for step in ("2. **Die ganze", "5. **Alle betroffenen", "6. **Verteilung", "7. **Token"):

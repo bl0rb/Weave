@@ -890,7 +890,22 @@ setzen) ohne Herzschlag als verwaist: die Anzeige erlaubt dann einen neuen
 Start, und die erneut zugestellte Aufgabe übernimmt ihn von vorn. Sofort
 erneut zugestellt wird sie nur, wenn allein ein Kindprozess starb. Endet der
 ganze Worker-Container, geschieht das erst nach dem Redis-`visibility_timeout`
-(Knowledge setzt keinen eigenen, es gilt die Kombu-Vorgabe von 3600 s).
+(Knowledge ab Werk 7200 s, `CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS`;
+mindestens längster Embedding-Retry-Countdown plus Index-Limit, sonst liefe
+ein Retry doppelt).
+
+Zeitlimits in Knowledge (beide Werte in `weave.yaml`, Dienst knowledge):
+`index_document` stoppt nach `INDEX_TASK_SOFT_TIME_LIMIT_SECONDS` (ab Werk
+1800 s, inklusive der Wartezeit auf Lineage- und Zeilensperre; hartes Limit
+60 s später). Das Dokument endet
+dann `failed` mit dem Grund `indexing exceeded the time limit`; ein schon
+indiziertes behält seinen bisherigen Index (seine Wiederholungszähler gehen
+auf 0, sonst stieße die Wiederholungs-Nachsteuerung es endlos neu an). Nach
+einem harten Kill bleibt ein neues Dokument `pending`. Ein Retry läuft genau
+einmal, solange er innerhalb von etwa einer halben Stunde nach seiner
+Fälligkeit einen freien Worker-Platz bekommt. `post_index` und `delete_vectors` haben nur ein
+hartes Limit von 600 s, der `collection_sync_tick` ein weiches von
+Lock-TTL minus einem Intervall (ab Werk 120 s), `reindex_all` keines.
 
 Knowledge-API und Knowledge-Worker dürfen in beliebiger Reihenfolge
 ausgerollt werden (Compose ersetzt erst die API, dann den Worker; Helm beide
@@ -1038,7 +1053,7 @@ Handgriff sonst nötig:
 
 ```bash
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
-  up -d weave-knowledge weave-knowledge-worker weave-retrieval
+  up -d weave-knowledge weave-knowledge-worker weave-knowledge-worker-background weave-retrieval
 ```
 
 Warum das reicht: `entrypoint.sh` führt bei jedem Containerstart automatisch
@@ -1121,7 +1136,7 @@ Danach, in dieser Reihenfolge:
 #    dieser Datei bauen/pushen und WEAVE_KNOWLEDGE_TAG entsprechend setzen.
 cd deploy
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
-  up -d --build weave-knowledge weave-knowledge-worker weave-retrieval
+  up -d --build weave-knowledge weave-knowledge-worker weave-knowledge-worker-background weave-retrieval
 # `up -d` startet die Container neu (neue .env-Werte aus 7.3 UND die neue
 # Migration greifen erst dadurch) -- entrypoint.sh fuehrt `alembic upgrade
 # head` automatisch aus, BEVOR uvicorn wieder Verbindungen annimmt.
@@ -1191,6 +1206,32 @@ ab:
   neustartenden Embeddings-Pod übersteht, bevor es endgültig auf `failed`
   gesetzt wird. Details: `services/knowledge/README.md`.
 
+**Dokument hängt in `pending`.** Geht die Index-Nachricht eines freigegebenen
+Dokuments verloren (Redis ohne Persistenz neu gestartet, ein Versand nach dem
+Commit gescheitert), schickt der `collection_sync_tick` sie neu ab: Ein
+Dokument im Status `pending`, das noch keinen Versuch hinter sich hat
+(`index_attempts` und `embedding_attempts` beide 0) und sich seit 1 Stunde
+nicht verändert hat, wird erneut eingereiht, höchstens 50 je Tick. Der
+Durchlauf läuft nur, wenn die Queue `weave.knowledge.index` leer ist (unter
+Dauerlast also nie) und Redis ihre Länge liefert; sonst wartet er auf den
+nächsten Tick. Jeder Versand setzt die Stunde neu. Ein doppelter Versand ist
+harmlos. Der Tick wartet auf PostgreSQL höchstens 2 s auf eine gesperrte
+Zeile (`lock_timeout`), ein laufender Index-Auftrag hält ihn also nicht auf.
+Vor dem Rollout lohnt ein Blick auf Altbestände ohne Freigabe-Metadaten: Sie
+bleiben Leerläufe und würden stündlich erneut eingereiht.
+
+```sql
+-- Knowledge-Datenbank: hängende und Alt-Dokumente ohne Freigabe-Metadaten
+SELECT status, (frontmatter::jsonb ? '_weave_release_id') AS mit_freigabe, count(*)
+FROM documents
+WHERE status = 'PENDING' AND index_attempts = 0 AND embedding_attempts = 0
+GROUP BY 1, 2;
+```
+
+Zeilen `mit_freigabe = false` sind solche Altbestände; sie lassen sich mit
+`UPDATE documents SET status = 'FAILED', error = 'legacy document without
+release metadata' WHERE …` aus dem Durchlauf nehmen.
+
 ### 7.8 Optionaler Vektorindex: Amazon S3 Vectors
 
 Nur für Betrieb auf AWS und standardmäßig aus. Mit `VECTOR_BACKEND=pgvector`
@@ -1241,7 +1282,7 @@ Vektortreffer fehlen still, und die Volltextsuche verdeckt das. Deshalb:
 #    Die Werte entweder in weave.yaml eintragen oder beim Rendern exportieren:
 KNOWLEDGE_VECTOR_BACKEND=s3vectors S3VECTORS_BUCKET=<bucket> \
   S3VECTORS_REGION=<region> python scripts/weave_config.py render
-docker compose -f deploy/docker-compose.weave.yml up -d weave-knowledge weave-knowledge-worker
+docker compose -f deploy/docker-compose.weave.yml up -d weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
 
 # 2. Index anlegen bzw. Dimension/Metrik eines bestehenden prüfen, dann
 #    den Bestand schreiben. sync wiederholen, bis er mit Exit-Code 0 endet.
@@ -2043,10 +2084,10 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    ```bash
    COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="${CF:?}" docker compose -p "${PROJ:?}" --env-file deploy/.env \
      up -d --force-recreate --no-deps weave-ingest-worker weave-ingest-frontend weave-knowledge \
-     weave-knowledge-worker weave-retrieval weave-embeddings weave-reranker weave-runtime \
-     weave-tools-backend weave-tools-mcp weave-tools-frontend
+     weave-knowledge-worker weave-knowledge-worker-background weave-retrieval weave-embeddings \
+     weave-reranker weave-runtime weave-tools-backend weave-tools-mcp weave-tools-frontend
    docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}}' | sort | uniq -c
-   # Erwartet: postgres, redis und genau diese elf Dienste, kein weiterer Container des Projekts
+   # Erwartet: postgres, redis und genau diese zwölf Dienste, kein weiterer Container des Projekts
    # Postgres und Redis laufen auf ihren bisherigen Volumes: Dokumente und Bots sind wieder da.
    # Helm: rendert ausschliesslich die neuen Werte. Jedes Deployment des Charts
    # setzt seine Replikatzahl selbst, der Upgrade hebt den Stopp aus Schritt 2 auf.
@@ -2820,7 +2861,7 @@ Verbrauchern zusammen neu erstellen:
 
 ```bash
 python scripts/weave_config.py render && python scripts/weave_config.py check
-docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-knowledge weave-knowledge-worker
+docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
 ```
 
 Der Redis-Inhalt (Volume `redisdata`) bleibt erhalten. Bis alle Verbraucher
@@ -2842,6 +2883,7 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 |---|---|
 | `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
 | `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
+| `knowledgeWorkerBackground` | Eigener Pool für `reindex_all` und `build_memory` auf `weave.knowledge.background` (P3-11), 1 Replik, Concurrency `config.knowledge.KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (Vorgabe 1), `terminationGracePeriodSeconds` 120, Recreate, ohne Autoscaling, mit `safe-to-evict: "false"`. Keine Frist deckt einen stundenlangen Lauf: Ein abgebrochenes `reindex_all` wird nach dem `visibility_timeout` (7200 s) erneut zugestellt und übernimmt seinen Lauf; ein Build läuft mit dem nächsten Claim neu. `enabled: false` lässt `knowledgeWorker` beide Queues abarbeiten (wie vor P3-11). Compose: `weave-knowledge-worker-background`, `stop_grace_period: 120s`; der Dienst muss mitgestartet werden. |
 | `runtime`, `api`, `retrieval`, `chat`: `terminationGracePeriodSeconds`, `preStopSleepSeconds` | Abschalten im Chat-Pfad. Ab Werk runtime 210/10, api 240/10, retrieval 30/5, chat 240/10 (Frist/Pause in Sekunden). Vor SIGTERM hält `preStop` (`sleep`) den Pod erreichbar, bis Endpoints und Ingress ihn ausgetragen haben; danach nimmt uvicorn bzw. Next.js nichts Neues mehr an und lässt laufende Antworten samt Chat-Streams zu Ende laufen. Die Pause zählt in die Frist und muss kleiner sein (sonst bricht das Rendern ab); 0 schaltet sie ab. 210 s decken einen Agenten-Turn (Recherche bis 120 s, Endantwort, Vorschläge 12 s); die api wartet mindestens so lange wie die runtime, von der sie streamt. n8n-Bots mit längerem `timeout_seconds` werden beim Rollout weiter abgebrochen. Prüfen mit dem p99 von `trace.timings_ms.total_ms` der Assistenten-Antworten der letzten 14 Tage (Tabelle `messages` in `weave_api`, `role = 'ASSISTANT'`): p99 plus runtime-Pause muss unter der runtime-Frist liegen (ab Werk p99 unter 200 s), und p99 plus etwa 15 s für den Titel plus api-Pause unter der api-Frist; sonst die Fristen anheben. Mit `strategy: Recreate` bei der runtime (`botsPersistence` ohne `ReadWriteMany`) entfällt deren Pause, und ein Upgrade hält den Chat an, bis laufende Turns enden. Ob Next.js unter `npm run start` offene Streams bei SIGTERM sauber abwartet, ist noch nicht im Cluster geprüft. Compose: `stop_grace_period` runtime 210 s, api 240 s, retrieval 30 s (ohne Pause; das Chat-Frontend gibt es nur im Helm-Pfad). Rollouts und Scale-in dieser Dienste dauern entsprechend länger. |
 | `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
 | `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
@@ -2869,6 +2911,7 @@ Container nachgezogen.
 | `ingestFrontend` | 50m / 128Mi | 256Mi |
 | `knowledge` | 200m / 384Mi | 1Gi |
 | `knowledgeWorker` | 250m / 768Mi | 1536Mi |
+| `knowledgeWorkerBackground` | 250m / 768Mi | 1536Mi |
 | `retrieval` | 250m / 256Mi | — |
 | `runtime` | 250m / 384Mi | 1Gi |
 | `api` | 200m / 384Mi | 1Gi |
@@ -2943,7 +2986,8 @@ Deshalb laufen `ingestWorkerIo` und `knowledgeWorker` ab Werk mit
 Queues für das Drainen (bis zur Frist) plus den Start des neuen Pods samt
 Image-Pull; Ticks, Reaper und Zustellungen ruhen so lange, und
 `helm upgrade --wait` wartet entsprechend (`--timeout` mindestens 10 min).
-Mit allen Autoscalern an zählt die Prüfung 196 von 270 Verbindungen. Mehr
+Mit allen Autoscalern an zählt die Prüfung 199 von 270 Verbindungen (196
+plus 3 für den Hintergrund-Pool von Weave-Knowledge). Mehr
 Repliken erfordern ein höheres `maxConnections` (etwa 5–10 MB RAM je
 Verbindung am Datenbankserver), beim OCR-Pool eine Frist bis 120 s oder
 Recreate über einen Modell-Cache auf ReadWriteOnce, oder einen Pooler. Jede

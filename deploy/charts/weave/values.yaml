@@ -622,6 +622,66 @@ knowledgeWorker:
     readiness:
       enabled: false
 
+# P3-11: eigener Pool fuer die langen Hintergrundauftraege von Weave-Knowledge
+# -- reindex_all (Neuberechnung aller Vektoren, Stunden) und build_memory
+# (Wissensgedaechtnis, bis etwa eine Stunde Modellaufrufe). Sie laufen auf
+# der Queue weave.knowledge.background und belegen so nie die Plaetze, die
+# neue Freigaben indizieren. Gleiches Image und gleiche Umgebung wie
+# knowledgeWorker (knowledgeWorker.image gilt fuer beide). enabled=false: der
+# knowledgeWorker arbeitet beide Queues ab, wie vor P3-11.
+knowledgeWorkerBackground:
+  enabled: true
+  replicas: 1
+  queue: weave.knowledge.background
+  logLevel: info
+  # Leer: config.knowledge.KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY (weave.yaml,
+  # Vorgabe 1). Ein Platz genuegt: build_memory wartet hinter einem langen
+  # reindex_all, der Claim-Vergleich verhindert dabei doppelte Builds.
+  concurrency: ""
+  # Ein reindex_all laeuft Stunden, ein Build bis knapp unter einer Stunde:
+  # keine Frist deckt das. 120 s genuegen fuer einen kurzen Rest; ein
+  # abgebrochener Lauf wird nach dem Broker-visibility_timeout (Knowledge
+  # 7200 s) erneut zugestellt, ein Build schon mit dem naechsten Claim.
+  terminationGracePeriodSeconds: 120
+  strategyType: Recreate
+  dbPool:
+    size: 2
+    maxOverflow: 0
+  resources:
+    requests:
+      cpu: 250m
+      memory: 768Mi
+    limits:
+      memory: 1536Mi
+  # Wie beim OCR-Pool: der Cluster-Autoscaler bzw. Karpenter raeumt einen Pod
+  # mitten in einem stundenlangen Lauf nicht ab. Zum Abschalten auf null setzen.
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    karpenter.sh/do-not-disrupt: "true"
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile:
+      type: RuntimeDefault
+  securityContext:
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: ["ALL"]
+  probes:
+    liveness:
+      enabled: true
+      initialDelaySeconds: 60
+      periodSeconds: 60
+      timeoutSeconds: 20
+      failureThreshold: 3
+    readiness:
+      enabled: false
+
 retrieval:
   enabled: true
   image:

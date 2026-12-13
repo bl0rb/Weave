@@ -1065,7 +1065,7 @@ def test_compose_hands_each_service_token_only_to_its_caller_and_target():
     expected = {
         "CHAT_CONFIG_SERVICE_TOKEN": {"weave-ingest-backend", "weave-runtime"},
         "KNOWLEDGE_INGEST_API_TOKEN": {"weave-ingest-backend"},
-        "WEAVE_KNOWLEDGE_INGEST_API_TOKEN": {"weave-knowledge", "weave-knowledge-worker"},
+        "WEAVE_KNOWLEDGE_INGEST_API_TOKEN": {"weave-knowledge", "weave-knowledge-worker", "weave-knowledge-worker-background"},
         "API_INGEST_TOKEN": {"weave-ingest-backend"},
         "INGEST_SERVICE_TOKEN": {"weave-api"},
         "RETRIEVAL_INGEST_TOKEN": {"weave-ingest-backend"},

@@ -63,6 +63,7 @@ Workload -> Dienstname in config/secrets -> Komponentenname im Objektnamen
   ingestFrontend     ingest + chat        ingest-frontend     3000
   knowledge          knowledge            knowledge           8000
   knowledgeWorker    knowledge            knowledge-worker    -
+  knowledgeWorkerBackground knowledge     knowledge-worker-background -
   retrieval          retrieval            retrieval           8000
   runtime            runtime              runtime             8000
   api                api                  api                 8000
@@ -166,7 +167,7 @@ Cluster nicht gibt.
              gelesen wird sie aber vom Ingest-Frontend -- zwei Aufrufe)
     keine Geheimnisse
 
-  knowledge / knowledgeWorker
+  knowledge / knowledgeWorker / knowledgeWorkerBackground
     env      service "knowledge", except [POSTGRES_USER, POSTGRES_PORT]
              (die beiden gehen nur in die DATABASE_URL ein),
              rename KNOWLEDGE_VECTOR_BACKEND -> VECTOR_BACKEND
@@ -178,7 +179,7 @@ Cluster nicht gibt.
                        WEAVE_INGEST_BASE_URL = weave.internalUrl ingestBackend
     secretEnv service "knowledge" mit der rename-Tabelle oben
              (POSTGRES_PASSWORD und REDIS_PASSWORD bleiben drin, s.o.)
-    knowledgeWorker zusaetzlich: command aus knowledgeWorker.queue/logLevel
+    knowledgeWorker(Background) zusaetzlich: command aus <pool>.queue/logLevel
 
   retrieval
     env      service "retrieval", except [RETRIEVAL_DB_USER],
@@ -1475,9 +1476,10 @@ Die Meldungen nennen Pfade in values.yaml, nie Werte.
 {{- define "weave.resourceChecks" -}}
 {{- $v := .Values -}}
 {{- $checks := list -}}
-{{- range $key := list "ingestBackend" "ingestWorker" "ingestWorkerIo" "ingestFrontend" "knowledge" "knowledgeWorker" "retrieval" "runtime" "api" "toolsBackend" "chat" "embeddings" "reranker" "dbBootstrap" -}}
+{{- range $key := list "ingestBackend" "ingestWorker" "ingestWorkerIo" "ingestFrontend" "knowledge" "knowledgeWorker" "knowledgeWorkerBackground" "retrieval" "runtime" "api" "toolsBackend" "chat" "embeddings" "reranker" "dbBootstrap" -}}
 {{- $c := get $v $key -}}
-{{- if $c.enabled -}}
+{{- /* Der Hintergrund-Pool laeuft nur zusammen mit knowledgeWorker. */ -}}
+{{- if and $c.enabled (or (ne $key "knowledgeWorkerBackground") $v.knowledgeWorker.enabled) -}}
 {{- $checks = append $checks (dict "path" (printf "%s.resources" $key) "resources" $c.resources) -}}
 {{- end -}}
 {{- end -}}
@@ -1589,14 +1591,15 @@ sondern aus weave.postgresPort (dort steht der Port des Compose-Stacks).
       "chat" (list "chat")
       "embeddings" (list "embeddings")
       "ingest" (list "ingestBackend" "ingestWorker" "ingestWorkerIo")
-      "knowledge" (list "knowledge" "knowledgeWorker")
+      "knowledge" (list "knowledge" "knowledgeWorker" "knowledgeWorkerBackground")
       "reranker" (list "reranker")
       "retrieval" (list "retrieval")
       "runtime" (list "runtime")
       "tools" (list "toolsBackend") -}}
 {{- if hasKey $components .service -}}
 {{- range $c := get $components .service -}}
-{{- if (get $v $c | default dict).enabled -}}true{{- end -}}
+{{- /* Der Hintergrund-Pool laeuft nur zusammen mit knowledgeWorker. */ -}}
+{{- if and (get $v $c | default dict).enabled (or (ne $c "knowledgeWorkerBackground") $v.knowledgeWorker.enabled) -}}true{{- end -}}
 {{- end -}}
 {{- else -}}
 {{- /* postgres und alle unbekannten Dienste: immer vergleichen. config.postgres.POSTGRES_DB benennt die Ingest-Datenbank in jedem Modus. */ -}}
@@ -1694,7 +1697,7 @@ Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") 
 {{- end -}}
 
 {{- define "weave.requireWorkerStrategies" -}}
-{{- range $key := list "ingestWorkerIo" "knowledgeWorker" -}}
+{{- range $key := list "ingestWorkerIo" "knowledgeWorker" "knowledgeWorkerBackground" -}}
 {{- $w := get $.Values $key -}}
 {{- if not (has $w.strategyType (list "Recreate" "RollingUpdate")) -}}
 {{- fail (printf "%s.strategyType muss Recreate oder RollingUpdate sein." $key) -}}
@@ -1709,6 +1712,7 @@ Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") 
 {{- $knowledgeCfg := get $cfg "knowledge" | default dict -}}
 {{- $ocrConcurrency := int (get $ingestCfg "INGEST_WORKER_CONCURRENCY" | default 1) -}}
 {{- $knowledgeConcurrency := int ($v.knowledgeWorker.concurrency | default (get $knowledgeCfg "CELERY_WORKER_CONCURRENCY") | default 2) -}}
+{{- $backgroundConcurrency := int ($v.knowledgeWorkerBackground.concurrency | default (get $knowledgeCfg "KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY") | default 1) -}}
 {{- $logPool := 1 -}}
 {{- $rows := list
       (dict "key" "ingestBackend"   "perPod" (add $v.ingestBackend.dbPool.size $v.ingestBackend.dbPool.maxOverflow))
@@ -1719,6 +1723,9 @@ Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") 
       (dict "key" "knowledge"       "perPod" (add $v.knowledge.dbPool.size $v.knowledge.dbPool.maxOverflow))
       (dict "key" "knowledgeWorker" "perPod" (add (mul $knowledgeConcurrency (add $v.knowledgeWorker.dbPool.size $v.knowledgeWorker.dbPool.maxOverflow)) 1)
             "grace" (toString $v.knowledgeWorker.terminationGracePeriodSeconds) "recreate" (eq $v.knowledgeWorker.strategyType "Recreate"))
+      (dict "key" "knowledgeWorkerBackground" "perPod" (add (mul $backgroundConcurrency (add $v.knowledgeWorkerBackground.dbPool.size $v.knowledgeWorkerBackground.dbPool.maxOverflow)) 1)
+            "grace" (toString $v.knowledgeWorkerBackground.terminationGracePeriodSeconds) "recreate" (eq $v.knowledgeWorkerBackground.strategyType "Recreate")
+            "parent" "knowledgeWorker")
       (dict "key" "retrieval"       "perPod" (add $v.retrieval.dbPool.size $v.retrieval.dbPool.maxOverflow))
       (dict "key" "api"             "perPod" (add $v.api.dbPool.size $v.api.dbPool.maxOverflow)) -}}
 {{- $total := int $v.postgresql.reservedConnections -}}
@@ -1726,7 +1733,7 @@ Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") 
 {{- $overlapping := list -}}
 {{- range $row := $rows -}}
 {{- $w := get $v $row.key -}}
-{{- if $w.enabled -}}
+{{- if and $w.enabled (or (not $row.parent) (get $v $row.parent).enabled) -}}
 {{- $auto := get $v.autoscaling $row.key | default dict -}}
 {{- $replicas := ternary $auto.maxReplicas $w.replicas (default false $auto.enabled) | int -}}
 {{- $sum := mul $replicas $row.perPod -}}

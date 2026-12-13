@@ -1072,7 +1072,33 @@ services:
           (incident 2026-09-22: 3 attempts at 1/2/4s could not outlast a
           ~15s pod restart). Backoff beyond the first quick retries is
           scheduled via Celery's countdown retry path (30s, 2m, 10m, 30m,
-          60m), not in-process sleeps.
+          60m), not in-process sleeps. The worker's broker visibility
+          timeout (CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS) outlasts the
+          longest of these countdowns plus an index run, so a retry that gets
+          a worker slot within about half an hour of its due time runs once.
+      CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS:
+        secret: false
+        value: 7200
+        type: int
+        required: false
+        comment: >
+          Seconds after which Redis hands an unacknowledged Weave-Knowledge
+          task out again although a worker still holds it. Raised by the
+          worker to at least 3600 s (the longest embedding retry countdown)
+          plus INDEX_TASK_SOFT_TIME_LIMIT_SECONDS plus 360 s, or a retry runs
+          twice. Higher means a task of a killed worker is redelivered later
+          (a re-embedding run: up to this long).
+      INDEX_TASK_SOFT_TIME_LIMIT_SECONDS:
+        secret: false
+        value: 1800
+        type: int
+        required: false
+        comment: >
+          index_document stops after this many seconds (including the wait for
+          the lineage and row locks; hard limit 60 s later). A new document then
+          ends failed with "indexing exceeded the time limit", an already
+          indexed one keeps its index. Raise it for very large documents; the
+          visibility timeout above follows.
       REINDEX_STALE_SECONDS:
         secret: false
         value: 300
@@ -1098,6 +1124,18 @@ services:
           above is the unrelated OCR worker's own knob, kept under a
           different name so the two cannot collide in the shared deploy/.env
           variable pool.
+      KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY:
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Celery worker process concurrency for weave-knowledge-worker-background,
+          the pool for the long background tasks (reindex_all, the knowledge
+          memory build) on the queue weave.knowledge.background, so they never
+          hold the slots that index new releases. One slot is enough: a build
+          that waits behind a long reindex is skipped once the tick claimed its
+          collection again.
       KNOWLEDGE_VECTOR_BACKEND:
         secret: false
         value: pgvector

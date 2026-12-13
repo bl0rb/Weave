@@ -33,6 +33,9 @@ services:
   weave-knowledge-worker:
     build: *knowledge_build
 
+  weave-knowledge-worker-background:
+    build: *knowledge_build
+
   weave-retrieval:
     build:
       context: ../services/retrieval/backend

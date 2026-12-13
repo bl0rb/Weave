@@ -115,7 +115,10 @@ def test_workers_counts_broadcast_replies(workers_endpoint, version_broadcast, m
     version_broadcast.replies = [{'w1': {'version': '0.7.39'}}, {'w2': {'version': '0.7.39'}}]
     resp = client.get('/workers', headers=ADMIN_HEADERS)
     assert resp.status_code == 200
-    assert resp.json() == {'status': 'ok', 'workers': 2, 'versions': {'w1': '0.7.39', 'w2': '0.7.39'}}
+    assert resp.json() == {
+        'status': 'ok', 'workers': 2, 'versions': {'w1': '0.7.39', 'w2': '0.7.39'},
+        'index_workers': 2, 'background_workers': 0,
+    }
     assert version_broadcast.calls == [('weave_version', {'reply': True, 'timeout': 1.0})]
 
     monkeypatch.setattr(workers_endpoint, '_workers_cached', None)
@@ -139,7 +142,39 @@ def test_workers_counts_old_workers_with_a_null_version(workers_endpoint, versio
         'status': 'ok',
         'workers': 4,
         'versions': {'new': '0.7.39', 'old': None, 'odd': None, 'empty': None},
+        'index_workers': 4, 'background_workers': 0,
     }
+
+
+def test_workers_needs_a_worker_on_the_index_queue(workers_endpoint, version_broadcast, monkeypatch):
+    """P3-11: the background pool answers too; only a worker consuming
+    weave.knowledge.index keeps the row healthy."""
+    version_broadcast.replies = [{'bg': {'version': '0.8.0', 'queues': ['weave.knowledge.background']}}]
+    resp = client.get('/workers', headers=ADMIN_HEADERS)
+    assert resp.status_code == 503
+    assert resp.json()['status'] == 'unavailable'
+    assert (resp.json()['index_workers'], resp.json()['background_workers']) == (0, 1)
+    assert resp.json()['versions'] == {'bg': '0.8.0'}
+
+    monkeypatch.setattr(workers_endpoint, '_workers_cached', None)
+    version_broadcast.replies = [
+        {'bg': {'version': '0.8.0', 'queues': ['weave.knowledge.background']}},
+        {'ix': {'version': '0.8.0', 'queues': ['weave.knowledge.index']}},
+    ]
+    resp = client.get('/workers', headers=ADMIN_HEADERS)
+    assert resp.status_code == 200
+    assert (resp.json()['index_workers'], resp.json()['background_workers']) == (1, 1)
+
+
+def test_weave_version_reports_the_consumed_queues():
+    from types import SimpleNamespace
+
+    from app.workers.celery_app import weave_version
+
+    queues = [SimpleNamespace(name='weave.knowledge.index'), SimpleNamespace(name='weave.knowledge.background')]
+    state = SimpleNamespace(consumer=SimpleNamespace(task_consumer=SimpleNamespace(queues=queues)))
+    assert weave_version(state)['queues'] == ['weave.knowledge.background', 'weave.knowledge.index']
+    assert weave_version(SimpleNamespace(consumer=None))['queues'] is None
 
 
 def test_workers_broker_failure_is_unavailable(workers_endpoint, version_broadcast):
@@ -153,7 +188,9 @@ def test_workers_caches_the_broadcast(workers_endpoint, version_broadcast):
     version_broadcast.replies = [{'w1': {'ok': 'pong'}}]
     first = client.get('/workers', headers=ADMIN_HEADERS)
     second = client.get('/workers', headers=ADMIN_HEADERS)
-    assert first.json() == second.json() == {'status': 'ok', 'workers': 1, 'versions': {'w1': None}}
+    assert first.json() == second.json() == {
+        'status': 'ok', 'workers': 1, 'versions': {'w1': None}, 'index_workers': 1, 'background_workers': 0,
+    }
     assert len(version_broadcast.calls) == 1
 
 

@@ -648,6 +648,8 @@ services:
   weave-knowledge-worker:
     # Celery worker consuming the `weave.knowledge.index` queue (docs/adr/0001:
     # every service gets its own named queue on the shared Redis instance).
+    # The long background tasks (reindex_all, the memory build) run in
+    # weave-knowledge-worker-background below (P3-11) -- start both.
     # Same image as weave-knowledge -- only the command differs, mirroring
     # how weave-ingest-worker/weave-ingest-backend split today.
     security_opt:
@@ -673,7 +675,8 @@ services:
     # Docker's default of 10 s killed them; same value as the Helm chart's
     # knowledgeWorker.terminationGracePeriodSeconds.
     stop_grace_period: 300s
-    environment:
+    # Anchored: weave-knowledge-worker-background gets exactly this environment.
+    environment: &knowledge-worker-env
       DATABASE_URL: postgresql+psycopg://weave_knowledge:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
       WEAVE_INGEST_BASE_URL: http://weave-ingest-backend:8000
@@ -688,6 +691,9 @@ services:
       # Re-embedding run lock (guided embedding change): orphaned after this
       # long without a heartbeat. API and worker must agree.
       REINDEX_STALE_SECONDS: ${REINDEX_STALE_SECONDS:-300}
+      # P3-10: broker visibility timeout and index time limit (weave.yaml).
+      CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS: ${CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS:-7200}
+      INDEX_TASK_SOFT_TIME_LIMIT_SECONDS: ${INDEX_TASK_SOFT_TIME_LIMIT_SECONDS:-1800}
       # ADR-0009 knowledge memory, built by this worker ('off' | 'extractive' | 'llm').
       KNOWLEDGE_MEMORY_MODE: ${KNOWLEDGE_MEMORY_MODE:-off}
       # Same shared `x-embedding-env` anchor as weave-knowledge above --
@@ -697,6 +703,33 @@ services:
       # The worker is what writes the S3 Vectors index after each index run
       # -- same switch as weave-knowledge above.
       VECTOR_BACKEND: ${KNOWLEDGE_VECTOR_BACKEND:-pgvector}
+    depends_on:
+      weave-knowledge:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - weave_netbridge
+      - weave_data
+
+  weave-knowledge-worker-background:
+    # P3-11: the long background tasks of Weave-Knowledge -- reindex_all
+    # (re-embedding everything, hours) and the knowledge memory build (up to
+    # an hour of model calls) -- on their own queue weave.knowledge.background,
+    # so they never hold the slots that index new releases. Same image and
+    # environment as weave-knowledge-worker. Without this service running,
+    # re-embedding runs and memory builds wait in their queue.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    image: ghcr.io/bl0rb/weave-knowledge:${WEAVE_KNOWLEDGE_TAG:-latest}
+    restart: always
+    command: ["celery", "-A", "app.workers.tasks", "worker", "--loglevel=info", "--concurrency=${KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY:-1}", "-Q", "weave.knowledge.background"]
+    # No grace covers an hours-long reindex; an interrupted run is redelivered
+    # after the broker visibility timeout (7200 s), a build with the next claim.
+    stop_grace_period: 120s
+    environment: *knowledge-worker-env
     depends_on:
       weave-knowledge:
         condition: service_healthy

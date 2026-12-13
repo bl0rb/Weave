@@ -68,6 +68,15 @@ def _around():
     _cleanup()
 
 
+@pytest.fixture(autouse=True)
+def _index_queue_empty(monkeypatch):
+    """P3-12: the lost-PENDING sweep asks Redis for the index queue's
+    length; no test talks to a real Redis."""
+    backlog = {'value': 0}
+    monkeypatch.setattr(collection_sync_tasks, '_index_queue_backlog', lambda: backlog['value'])
+    return backlog
+
+
 @pytest.fixture()
 def sent(monkeypatch):
     monkeypatch.setattr(collection_sync_tasks, 'SessionLocal', TestingSessionLocal)
@@ -457,3 +466,171 @@ def test_redrive_ignores_a_document_that_indexed_successfully_after_a_transient_
 
     index_sends = [(args, kw) for name, args, kw in captured if name == 'weave.knowledge.index_document']
     assert index_sends == []
+
+
+def test_tick_reenqueues_after_soft_time_limit_in_sync(sent, monkeypatch):
+    """P3-10: the tick's soft time limit (lock TTL minus one interval) can
+    fire anywhere in its work; the chain must carry on."""
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    monkeypatch.setattr(collection_sync_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+
+    def _too_slow():
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(collection_sync_tasks, '_run_sync', _too_slow)
+    monkeypatch.setattr(collection_sync_tasks, '_redrive_stalled_index_retries', _too_slow)
+
+    collection_sync_tick(None)
+
+    assert sent == [(collection_sync_tasks.TICK_TASK_NAME, ['token-xyz'])]
+
+
+# --- P3-12: PENDING documents that never made progress -------------------------
+
+
+def _hours_ago(hours: float) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(hours=hours)
+
+
+def _index_sends(sent) -> list[tuple[list, dict]]:
+    from app.workers.tasks import INDEX_TASK_NAME
+
+    return [(args, kwargs) for name, args, kwargs in sent if name == INDEX_TASK_NAME]
+
+
+@pytest.fixture()
+def sent_kw(monkeypatch):
+    monkeypatch.setattr(collection_sync_tasks, 'SessionLocal', TestingSessionLocal)
+    captured: list[tuple[str, list, dict]] = []
+    monkeypatch.setattr(
+        celery_app, 'send_task',
+        lambda name, args=None, kwargs=None, **kw: captured.append((name, list(args or []), dict(kwargs or {}))),
+    )
+    return captured
+
+
+def test_redrive_resends_a_pending_document_that_never_made_progress(sent_kw):
+    lost = _make_document(status=DocumentStatus.PENDING, index_attempts=0, updated_at=_hours_ago(2))
+
+    assert collection_sync_tasks._redrive_lost_pending() == 1
+
+    assert _index_sends(sent_kw) == [([str(lost.id)], {'reindex': False})]
+    db = _db()
+    try:
+        assert collection_sync_tasks._aware_utc(db.get(Document, lost.id).updated_at) > _hours_ago(0.1)
+    finally:
+        db.close()
+
+
+def test_lost_pending_sweep_skips_while_index_queue_has_backlog(sent_kw, _index_queue_empty):
+    _make_document(status=DocumentStatus.PENDING, index_attempts=0, updated_at=_hours_ago(2))
+    _index_queue_empty['value'] = 3
+
+    assert collection_sync_tasks._redrive_lost_pending() == 0
+    assert _index_sends(sent_kw) == []
+
+
+def test_lost_pending_sweep_skips_when_redis_is_unreachable(sent_kw, monkeypatch, caplog):
+    _make_document(status=DocumentStatus.PENDING, index_attempts=0, updated_at=_hours_ago(2))
+    # The real helper, with Redis down.
+    monkeypatch.undo()
+    monkeypatch.setattr(collection_sync_tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(collection_sync_tasks, 'Redis', type('R', (), {'from_url': staticmethod(lambda *a, **kw: (_ for _ in ()).throw(ConnectionError('down')))}))
+    captured = []
+    monkeypatch.setattr(celery_app, 'send_task', lambda *a, **kw: captured.append(a))
+
+    with caplog.at_level('WARNING'):
+        assert collection_sync_tasks._redrive_lost_pending() == 0
+    assert captured == []
+    assert 'index queue length unknown' in caplog.text
+
+
+def test_lost_pending_sweep_ignores_recent_blocked_and_indexed(sent_kw):
+    recent = _make_document(status=DocumentStatus.PENDING, index_attempts=0, updated_at=_hours_ago(0.5))
+    blocked = _make_document(status=DocumentStatus.BLOCKED, index_attempts=0, updated_at=_hours_ago(2))
+    indexed = _make_document(status=DocumentStatus.INDEXED, index_attempts=0, updated_at=_hours_ago(2))
+    # A document with a retry in flight belongs to passes 1-4, not here.
+    retrying = _make_document(status=DocumentStatus.PENDING, index_attempts=0, embedding_attempts=1, updated_at=_hours_ago(0.01))
+
+    assert collection_sync_tasks._redrive_lost_pending() == 0
+    sent_ids = {args[0] for args, _ in _index_sends(sent_kw)}
+    assert not sent_ids & {str(d.id) for d in (recent, blocked, indexed, retrying)}
+
+
+def test_second_sweep_in_same_window_does_not_resend(sent_kw):
+    _make_document(status=DocumentStatus.PENDING, index_attempts=0, updated_at=_hours_ago(2))
+
+    assert collection_sync_tasks._redrive_lost_pending() == 1
+    assert collection_sync_tasks._redrive_lost_pending() == 0
+    assert len(_index_sends(sent_kw)) == 1
+
+
+def test_tick_runs_the_lost_pending_sweep(sent_kw, monkeypatch):
+    calls = []
+    monkeypatch.setattr(collection_sync_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+    monkeypatch.setattr(collection_sync_tasks, '_run_sync', lambda: 0)
+    monkeypatch.setattr(collection_sync_tasks, '_redrive_lost_pending', lambda: calls.append(1) or 0)
+
+    collection_sync_tick(None)
+
+    assert calls == [1]
+
+
+def test_claim_never_takes_a_document_whose_status_changed_meanwhile(sent_kw):
+    """P3-12: the claim re-checks the status it selected: a document indexed
+    between the candidate read and the claim is not re-sent."""
+    indexed = _make_document(status=DocumentStatus.INDEXED, index_attempts=0, updated_at=_hours_ago(2))
+    observed = _hours_ago(2)
+    db = _db()
+    try:
+        observed = db.get(Document, indexed.id).updated_at
+    finally:
+        db.close()
+
+    claimed = collection_sync_tasks._claim_and_dispatch(
+        [(indexed.id, observed, {Document.index_attempts: 0, Document.embedding_attempts: 0})],
+        status=DocumentStatus.PENDING, reindex=False,
+    )
+    assert claimed == 0
+    assert _index_sends(sent_kw) == []
+
+
+def test_tick_reenqueues_when_the_soft_limit_fires_inside_an_except_handler(sent, monkeypatch):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    monkeypatch.setattr(collection_sync_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+
+    def _boom():
+        raise RuntimeError('ingest down')
+
+    monkeypatch.setattr(collection_sync_tasks, '_run_sync', _boom)
+
+    def _logging_hits_the_limit(*args, **kwargs):
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(collection_sync_tasks.logger, 'exception', _logging_hits_the_limit)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        collection_sync_tick(None)
+    assert sent == [(collection_sync_tasks.TICK_TASK_NAME, ['token-xyz'])]
+
+
+def test_reenqueue_survives_the_soft_limit_during_its_retry_pause(monkeypatch):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    attempts = []
+
+    def flaky_send(name, args=None, **kwargs):
+        attempts.append(name)
+        if len(attempts) == 1:
+            raise ConnectionError('broker blip')
+
+    def limit_in_sleep(seconds):
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(celery_app, 'send_task', flaky_send)
+    monkeypatch.setattr(collection_sync_tasks.time, 'sleep', limit_in_sleep)
+
+    collection_sync_tasks._reenqueue_next_tick('token-xyz')
+    assert len(attempts) == 2

@@ -12,6 +12,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Weave Knowledge: own worker pool for long background tasks:** `reindex_all` (re-embedding
+  everything, hours) and the knowledge memory build (up to an hour of model calls) now run on the
+  queue `weave.knowledge.background` in their own pool, so they never hold the slots that index new
+  releases. Helm: `knowledgeWorkerBackground` (1 replica, concurrency 1, grace 120 s, no autoscaling,
+  not evicted by the cluster autoscaler); disabled, the index worker takes both queues. Compose: new
+  service `weave-knowledge-worker-background` -- **start it too** (commands that name services
+  explicitly must add it), or re-embedding runs and memory builds wait in their queue. New
+  `weave.yaml` key `KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (1). The database budget grows by 3
+  connections (199 of 270 with every autoscaler at its maximum). A memory build carries the tick's
+  claim in the header `weave_memory_claimed_at` and does nothing once the collection was claimed
+  again (it waited behind a long reindex); it stops before further model work at a deadline and
+  continues on the next tick, with a hard time limit just below the claim window. A stale claim is
+  due again by itself, so a build killed mid-run is not lost. Knowledge `GET /workers` reports
+  `index_workers` and `background_workers` and answers 503 while no worker consumes the index queue.
+- **Weave Knowledge: lost index messages are re-sent:** a PENDING document that never made progress
+  (both attempt counters 0) and has not changed for an hour is re-sent by the collection-sync tick
+  once the index queue is empty (at most 50 per tick; skipped while Redis cannot report the queue
+  length). The tick's redrive claims wait at most 2 s for a row lock on PostgreSQL
+  (`lock_timeout`), so a long index run no longer holds the tick. `docs/betrieb.md` 7.7 has SQL to
+  find legacy PENDING documents without release metadata before the rollout.
 - **Helm warns about Redis without persistence:** with the default `redis.mode=bundled` and
   `redis.bundled.persistence.enabled=false`, the install/upgrade notes now say that a Redis restart
   loses queued tasks and what heals itself when (tick chains after 2 to 4 minutes, waiting documents
@@ -72,6 +92,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the lock, so it no longer overwrites a job a worker claimed a moment before.
 
 ### Fixed
+- **Weave Knowledge: embedding retries no longer run twice; time limits per task:** the broker
+  `visibility_timeout` was Kombu's default of 1 hour, as long as the longest embedding retry
+  countdown, so Redis handed such a retry out a second time. It is now 7200 s
+  (`CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS`, at least the longest countdown plus an index run).
+  `index_document` stops after `INDEX_TASK_SOFT_TIME_LIMIT_SECONDS` (1800 s, hard limit 60 s later,
+  also while waiting for a lock) and ends FAILED with `indexing exceeded the time limit`; an already
+  indexed document keeps its index and its retry counters are reset. Both are new `weave.yaml` keys
+  (service knowledge). A retry runs once as long as it gets a worker slot within about half an hour
+  of its due time. `post_index` and `delete_vectors` get a hard limit of 600 s, the collection-sync
+  tick a soft limit of its lock TTL minus one interval (the next tick is always sent). A task of a
+  killed worker is now redelivered after up to 2 hours instead of 1.
 - **Tick chains no longer multiply:** Redis hands a message out again once it waited longer than
   the broker's `visibility_timeout` (30 minutes by default), although a worker still holds it. The
   hourly `document_review_tick` and the daily `session_cleanup_tick` waited that long on every

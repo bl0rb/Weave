@@ -22,7 +22,7 @@ from app.core.config import settings
 from app.core.db import get_db
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
-from app.workers.celery_app import celery_app
+from app.workers.celery_app import BACKGROUND_QUEUE_NAME, INDEX_QUEUE, celery_app
 
 # Events carry release metadata only (the markdown itself is fetched from
 # Ingest), so 2 MiB leaves ample room; the signed status/diagnostics lookups
@@ -155,7 +155,28 @@ def _ping_workers() -> tuple[int, dict]:
     versions = _worker_versions(replies)
     if not versions:
         return 503, {'status': 'unavailable', 'workers': 0, 'versions': {}}
-    return 200, {'status': 'ok', 'workers': len(versions), 'versions': versions}
+    # P3-11: a background-pool worker answers too, but only the index pool
+    # indexes new releases. A worker that does not report its queues
+    # (older release, consumer still starting) counts as an index worker.
+    queues = _worker_queues(replies)
+    index_workers = sum(1 for names in queues.values() if names is None or INDEX_QUEUE in names)
+    background_workers = sum(1 for names in queues.values() if names and BACKGROUND_QUEUE_NAME in names)
+    content = {
+        'status': 'ok' if index_workers else 'unavailable', 'workers': len(versions), 'versions': versions,
+        'index_workers': index_workers, 'background_workers': background_workers,
+    }
+    return (200 if index_workers else 503), content
+
+
+def _worker_queues(replies: list[dict]) -> dict[str, list[str] | None]:
+    queues: dict[str, list[str] | None] = {}
+    for reply in replies:
+        if not isinstance(reply, dict):
+            continue
+        for hostname, answer in reply.items():
+            names = answer.get('queues') if isinstance(answer, dict) else None
+            queues[hostname] = [str(n) for n in names] if isinstance(names, list) else None
+    return queues
 
 
 def _worker_versions(replies: list[dict]) -> dict[str, str | None]:

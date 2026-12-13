@@ -180,11 +180,12 @@ Versteckter Verbraucher: Die Log-Spiegelung der Ingest-Worker hat eine eigene En
 | ingest-worker-ocr | Hauptprozess: Log 1 · 1 Kindprozess: 2 + 0, Log 1 | 4 | 4 (seit P2-06, vorher 10) | 16 |
 | ingest-worker-io | Hauptprozess: Log 1 · 4 Kindprozesse: je 2 + 0, Log 1 | 13 | 2 | 26 |
 | knowledge-worker | Hauptprozess 1 **(A)** · 2 Kindprozesse: je 2 + 0 | 5 | 2 (seit P2-06, vorher 4) | 10 |
+| knowledge-worker-background (seit P3-11) | Hauptprozess 1 · 1 Kindprozess: 2 + 0 | 3 | 1 | 3 |
 | Überlappung OCR (RollingUpdate, Grace 1830 s) | drainende Pods beim Rollout | 4 | 4 | 16 |
 | Überlappung IO (Recreate + Autoscaling, Grace 360 s) | Scale-in, danach Scale-out | 13 | 2 | 26 |
 | Überlappung knowledge-worker (Recreate + Autoscaling, Grace 300 s) | Scale-in, danach Scale-out | 5 | 2 | 10 |
 | Reserve | Superuser (3), Migrations-Job, KEDA, Monitoring, Admin | – | – | 15 |
-| **Summe** | | | | **196** (seit P2-06; vorher 178 ohne Überlappung) |
+| **Summe** | | | | **199** (seit P3-11; 196 seit P2-06, vorher 178 ohne Überlappung) |
 
 - Die `maxReplicas` der HPA (heute 5–10, `deploy/charts/weave/values.yaml:1091-1149`) werden auf diese Werte gesetzt. Für die OCR-Worker bleiben die bisherigen 10. (Seit P2-06: OCR 4 und knowledge-worker 2, weil das Chart die Überlappung drainender Pods mitzählt; siehe `docs/betrieb.md` §13.)
 - Die restlichen ≈ 20 Verbindungen sind Puffer für Rolling Updates: Zusätzliche Pods (`maxSurge`) halten kurz eigene Verbindungen. (Seit P2-06 bleiben mit allen Autoscalern am Maximum nur 4; die Surge-Pods der HTTP-Dienste zählt das Budget nicht, siehe `docs/betrieb.md` §13.)

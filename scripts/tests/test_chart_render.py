@@ -411,6 +411,7 @@ def test_every_service_connects_with_its_own_role() -> None:
         "t-weave-ingest-worker": ("weave_ingest", "INGEST_DB_PASSWORD", "weave_ingest"),
         "t-weave-knowledge": ("weave_knowledge", "KNOWLEDGE_DB_PASSWORD", "weave_knowledge"),
         "t-weave-knowledge-worker": ("weave_knowledge", "KNOWLEDGE_DB_PASSWORD", "weave_knowledge"),
+        "t-weave-knowledge-worker-background": ("weave_knowledge", "KNOWLEDGE_DB_PASSWORD", "weave_knowledge"),
         "t-weave-retrieval": ("weave_retrieval_ro", "RETRIEVAL_DB_PASSWORD", "weave_knowledge"),
         "t-weave-api": ("weave_api", "API_DB_PASSWORD", "weave_api"),
     }
@@ -486,7 +487,8 @@ def test_external_database_private_ca_is_mounted_where_it_is_used() -> None:
     users = {name for name, spec in pods.items()
              if "DATABASE_URL" in {e["name"] for e in spec["containers"][0].get("env", [])}}
     assert users == {"t-weave-api", "t-weave-ingest-backend", "t-weave-ingest-worker", "t-weave-ingest-worker-io",
-                     "t-weave-knowledge", "t-weave-knowledge-worker", "t-weave-retrieval"}
+                     "t-weave-knowledge", "t-weave-knowledge-worker", "t-weave-knowledge-worker-background",
+                     "t-weave-retrieval"}
     for name in users | {"t-weave-db-bootstrap"}:
         spec = pods[name]
         (volume,) = [v for v in spec["volumes"] if v["name"] == "pg-ca"]
@@ -522,7 +524,7 @@ def test_internal_services_only_accept_their_callers() -> None:
         policies[doc["spec"]["podSelector"]["matchLabels"]["app.kubernetes.io/component"]] = (
             callers, [p["port"] for p in rule["ports"]])
     workers = {"ingest-worker", "ingest-worker-io"}
-    knowledge = {"knowledge", "knowledge-worker"}
+    knowledge = {"knowledge", "knowledge-worker", "knowledge-worker-background"}
     assert policies == {
         "knowledge": ({"ingest-backend"} | workers, ["http"]),
         "retrieval": ({"ingest-backend", "api", "runtime", "tools-backend", "tools-mcp"}, ["http"]),
@@ -692,7 +694,7 @@ def test_shared_value_check_ignores_what_does_not_reach_a_container(sets: tuple[
 # Jeder resources-Block, den das Chart in einen Pod schreibt (P2-02).
 RESOURCE_PATHS = (
     "ingestBackend", "ingestWorker", "ingestWorkerIo", "ingestFrontend",
-    "knowledge", "knowledgeWorker", "retrieval", "runtime", "api",
+    "knowledge", "knowledgeWorker", "knowledgeWorkerBackground", "retrieval", "runtime", "api",
     "toolsBackend", "toolsBackend.mcp", "chat", "embeddings", "reranker",
     "redis.bundled", "postgresql.bundled", "dbBootstrap",
 )
@@ -1142,7 +1144,9 @@ def test_recreate_with_autoscaling_still_counts_the_drain() -> None:
     proc = _render(*base, "postgresql.maxConnections=205")
     assert proc.returncode != 0
     assert "knowledgeWorker" in _overlap_pools(proc.stderr)
-    assert _render(*base, "postgresql.maxConnections=216").returncode == 0
+    # 219 = 216 before P3-11 plus the knowledge background pool (1 pod x 3).
+    assert _render(*base, "postgresql.maxConnections=218").returncode != 0
+    assert _render(*base, "postgresql.maxConnections=219").returncode == 0
 
 
 @pytest.mark.parametrize("sets", [
@@ -1356,3 +1360,73 @@ def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
     assert "redis.bundled.persistence.enabled" in notes
     assert warning not in _notes("redis.bundled.persistence.enabled=true")
     assert warning not in _notes("redis.mode=external", "redis.external.host=redis.example")
+
+
+
+# --- P3-11: Hintergrund-Pool fuer Weave-Knowledge ---------------------------
+
+
+def _worker_command(docs: list[dict], name: str) -> list[str]:
+    return _deployment(docs, name)["spec"]["template"]["spec"]["containers"][0]["command"]
+
+
+def test_knowledge_worker_pools_split_queues_and_grace() -> None:
+    """reindex_all and build_memory run in their own pool, so they never
+    hold the slots that index new releases."""
+    docs = _docs()
+    index = _worker_command(docs, "t-weave-knowledge-worker")
+    background = _worker_command(docs, "t-weave-knowledge-worker-background")
+    assert index[index.index("-Q") + 1] == "weave.knowledge.index"
+    assert background[background.index("-Q") + 1] == "weave.knowledge.background"
+    assert "--concurrency=2" in index and "--concurrency=1" in background
+    # No -n: the liveness probe pings celery@$HOSTNAME in both pools.
+    assert "-n" not in background
+    for name in ("t-weave-knowledge-worker", "t-weave-knowledge-worker-background"):
+        probe = _deployment(docs, name)["spec"]["template"]["spec"]["containers"][0]["livenessProbe"]
+        assert probe["exec"]["command"] == ["sh", "-c", "celery -A app.workers.tasks inspect ping -d celery@$HOSTNAME"]
+    assert _grace(docs, "t-weave-knowledge-worker") == 300
+    assert _grace(docs, "t-weave-knowledge-worker-background") == 120
+    assert _deployment(docs, "t-weave-knowledge-worker-background")["spec"]["strategy"] == {"type": "Recreate"}
+    # A long reindex is not evicted by the cluster autoscaler.
+    annotations = _deployment(docs, "t-weave-knowledge-worker-background")["spec"]["template"]["metadata"]["annotations"]
+    assert annotations["cluster-autoscaler.kubernetes.io/safe-to-evict"] == "false"
+    assert _env(_deployment(docs, "t-weave-knowledge-worker-background"))["REDIS_URL"].endswith("/1")
+
+
+def test_knowledge_index_worker_takes_both_queues_without_the_background_pool() -> None:
+    docs = _docs("knowledgeWorkerBackground.enabled=false")
+    assert "t-weave-knowledge-worker-background" not in _kinds(docs, "Deployment")
+    index = _worker_command(docs, "t-weave-knowledge-worker")
+    assert index[index.index("-Q") + 1] == "weave.knowledge.index,weave.knowledge.background"
+
+
+def test_knowledge_background_pool_has_replicas_while_the_index_pool_autoscales() -> None:
+    docs = _docs("autoscaling.knowledgeWorker.enabled=true")
+    assert "replicas" not in _deployment(docs, "t-weave-knowledge-worker")["spec"]
+    assert _deployment(docs, "t-weave-knowledge-worker-background")["spec"]["replicas"] == 1
+    assert "t-weave-knowledge-worker-background" not in {
+        d["metadata"]["name"] for d in docs if d["kind"] == "HorizontalPodAutoscaler"}
+
+
+def test_knowledge_background_concurrency_from_weave_yaml_or_override() -> None:
+    docs = _docs("knowledgeWorkerBackground.concurrency=3")
+    assert "--concurrency=3" in _worker_command(docs, "t-weave-knowledge-worker-background")
+    proc = _render("knowledgeWorkerBackground.terminationGracePeriodSeconds=null")
+    assert proc.returncode != 0 and "knowledgeWorkerBackground.terminationGracePeriodSeconds" in proc.stderr
+
+
+def test_knowledge_background_pool_follows_its_parent_in_every_check() -> None:
+    """Without knowledgeWorker the background pool does not run; config and
+    resource checks must not treat it as running."""
+    sized = [value for value in FULLY_SIZED if not value.startswith("knowledgeWorkerBackground.")]
+    proc = _render("knowledgeWorker.enabled=false", "global.requireResources=true",
+                   "knowledgeWorkerBackground.resources=null", *sized)
+    assert proc.returncode == 0, proc.stderr
+    assert "t-weave-knowledge-worker-background" not in _kinds(_docs("knowledgeWorker.enabled=false"), "Deployment")
+
+
+def test_knowledge_background_pool_rejects_autoscaling_and_name_collisions() -> None:
+    proc = _render("autoscaling.knowledgeWorkerBackground.enabled=true")
+    assert proc.returncode != 0 and "autoscaling.knowledgeWorkerBackground" in proc.stderr
+    proc = _render("fullnameOverride=" + "x" * 46)
+    assert proc.returncode != 0 and "Release-Name ist zu lang" in proc.stderr

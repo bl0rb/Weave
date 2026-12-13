@@ -110,22 +110,50 @@ anhängen. `EMBEDDING_REQUEST_TIMEOUT_SECONDS` (Default 180) und
 `EMBEDDING_MAX_ATTEMPTS` (Default 6, Backoff 30s/2min/10min/30min/60min)
 steuern, wie geduldig der Worker einen vorübergehend überlasteten/
 neustartenden Embeddings-Pod übersteht, statt das Dokument sofort dauerhaft
-auf `failed` zu setzen.
+auf `failed` zu setzen. Ein Dokument, dessen Index-Nachricht verloren ging
+(`pending`, beide Versuchszähler 0, seit 1 h unverändert), schickt der
+`collection_sync_tick` erneut ab, sobald die Index-Queue leer ist; Details
+und eine SQL-Vorprüfung in `docs/betrieb.md` (7.7).
 
-Alle Knowledge-Tasks -- `index_document`, `post_index`, `delete_vectors`,
-`reindex_all`, `build_memory` und die sich selbst neu einreihende
-`collection_sync_tick`-Kette (kein Celery Beat, gestartet per `worker_ready`)
--- laufen auf der einen Queue `weave.knowledge.index` und teilen sich diese
-Slots. `app/workers/celery_app.py` setzt `acks_late` und Prefetch 1, aber
-weder Celery-Time-Limits noch ein eigenes `visibility_timeout` (es gilt der
-Standard des Redis-Transports).
+`index_document`, `post_index`, `delete_vectors` und die sich selbst neu
+einreihende `collection_sync_tick`-Kette (kein Celery Beat, gestartet per
+`worker_ready`) laufen auf der Queue `weave.knowledge.index` und teilen sich
+deren Slots. `reindex_all` (Stunden) und `build_memory` (bis etwa eine Stunde
+Modellaufrufe) laufen auf `weave.knowledge.background` in einem eigenen Pool
+(Compose `weave-knowledge-worker-background`, Helm
+`knowledgeWorkerBackground`, Concurrency `KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY`,
+Vorgabe 1), damit sie nie die Plätze neuer Freigaben belegen. Ist der Pool
+abgeschaltet, arbeitet der Index-Worker im Chart beide Queues ab; in Compose
+muss der Dienst laufen, sonst bleiben Neuberechnungen und Gedächtnis-Builds
+liegen. Ein Build trägt den Claim des Ticks im Header
+`weave_memory_claimed_at`: Wartet er hinter einem langen `reindex_all`, bis
+der Tick die Sammlung neu beansprucht, tut er nichts; er hält vor jeder
+weiteren Modellarbeit an einer Deadline an, setzt beim nächsten Tick fort und
+hat ein hartes Limit knapp unter dem Claim-Fenster.
+`app/workers/celery_app.py` setzt `acks_late`, Prefetch 1 und ein
+`visibility_timeout` von 7200 s (`CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS`,
+mindestens längster Embedding-Retry-Countdown von 3600 s plus Index-Limit
+plus 300 s). Zeitlimits gelten je Task: `index_document` weich
+`INDEX_TASK_SOFT_TIME_LIMIT_SECONDS` (1800 s, danach `failed` mit lesbarem
+Grund, ein schon indiziertes Dokument behält seinen Index), hart 60 s
+später; `post_index` und `delete_vectors` hart 600 s; der Tick weich
+Lock-TTL minus ein Intervall; `reindex_all` ohne Limit.
 
-Beim Stoppen fährt der Worker warm herunter (Celery ist PID 1): laufende
-Aufgaben dürfen 300 s lang zu Ende laufen (Helm
+Beim Stoppen fahren die Worker warm herunter (Celery ist PID 1): laufende
+Aufgaben dürfen im Index-Pool 300 s lang zu Ende laufen (Helm
 `knowledgeWorker.terminationGracePeriodSeconds`, Compose
-`stop_grace_period`). Was danach noch läuft, wird hart beendet; wegen
-`acks_late` wird es erneut zugestellt, wenn der Redis-`visibility_timeout`
-abgelaufen ist.
+`stop_grace_period`), im Hintergrund-Pool 120 s
+(`knowledgeWorkerBackground.terminationGracePeriodSeconds`). Was danach noch
+läuft, wird hart beendet; wegen `acks_late` wird es erneut zugestellt, wenn
+der Redis-`visibility_timeout` (7200 s) abgelaufen ist. Ein unterbrochenes
+`reindex_all` übernimmt dann seinen Lauf, ein unterbrochener Gedächtnis-Build
+läuft schon vorher mit dem nächsten Claim des Ticks neu.
+
+`GET /workers` meldet `status: ok` nur, solange mindestens ein Worker die
+Index-Queue abarbeitet (`index_workers`); Worker des Hintergrund-Pools zählen
+dort nicht (`background_workers`). Die Systemstatus-Seite von Ingest zeigt
+die Zeile `knowledge-worker` damit als gestört, wenn nur noch der
+Hintergrund-Pool läuft.
 
 ### Optionaler Vektorindex: Amazon S3 Vectors
 
@@ -190,7 +218,7 @@ Benötigte IAM-Aktionen: `s3vectors:PutVectors`, `DeleteVectors`,
 docker build -f backend/Dockerfile -t weave-knowledge backend
 ```
 
-Der Compose-Service (`weave-knowledge` + `weave-knowledge-worker`) ist Teil
+Der Compose-Service (`weave-knowledge` + `weave-knowledge-worker` + `weave-knowledge-worker-background`) ist Teil
 von `deploy/docker-compose.weave.yml` im Repo-Root.
 
 ## Status

@@ -18,10 +18,10 @@ Die Abfrage läuft über die bestehende Ingest-Anmeldung. Nur sichtbare Dokument
 
 Ingest API und Worker verwenden `PORTAL_KNOWLEDGE_BASE_URL` (im Compose-Stack `http://weave-knowledge:8000`) und `PORTAL_KNOWLEDGE_WEBHOOK_SECRET`. Knowledge verwendet denselben Wert als `WEAVE_INGEST_WEBHOOK_SECRET`. `WEBHOOK_PRIVATE_HOST_ALLOWLIST` enthält nur Einträge der Form `host:port` (ein Eintrag ohne Port verhindert den Start); `weave-knowledge:8000` muss enthalten sein, z. B. `["n8n:5678", "weave-knowledge:8000"]`. Fehlt der Portal-Secret, bleibt die Portal-Publikation deaktiviert, während Ingest weiter startet. Im Kubernetes-Chart wird der gemeinsame Wert über ein vorhandenes Secret referenziert.
 
-Knowledge benötigt außerdem das vor dem Deployment erzeugte Service-Credential `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`. Der Konfigurationsrenderer spiegelt es für Ingest nach `KNOWLEDGE_INGEST_API_TOKEN`; API und Worker von Knowledge erhalten es als `WEAVE_INGEST_API_TOKEN`. Ein persönlicher Admin-Token ist nicht erforderlich. Dieser Lesezugang ist vom Webhook-Signaturschlüssel unabhängig. Bei Rotation Ingest und beide Knowledge-Container mit identischem neuem Wert neu erstellen:
+Knowledge benötigt außerdem das vor dem Deployment erzeugte Service-Credential `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`. Der Konfigurationsrenderer spiegelt es für Ingest nach `KNOWLEDGE_INGEST_API_TOKEN`; API und beide Worker von Knowledge erhalten es als `WEAVE_INGEST_API_TOKEN`. Ein persönlicher Admin-Token ist nicht erforderlich. Dieser Lesezugang ist vom Webhook-Signaturschlüssel unabhängig. Bei Rotation Ingest und alle drei Knowledge-Container mit identischem neuem Wert neu erstellen:
 
 ```sh
-docker compose --env-file deploy/.env -f deploy/docker-compose.weave.yml -f deploy/docker-compose.local.yml up -d --no-deps weave-knowledge weave-knowledge-worker
+docker compose --env-file deploy/.env -f deploy/docker-compose.weave.yml -f deploy/docker-compose.local.yml up -d --no-deps weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
 ```
 
 Der Portal-Konfigurationshinweis prüft in dieser Ausbaustufe nur das Vorhandensein von Zieladresse und Signaturschlüssel. Er ist kein Nachweis, dass der Rückabruf mit dem Dienst-Token oder die Indexierung erfolgreich ist.

@@ -29,7 +29,11 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
      Release-Auslieferung, Ticks; ein Watchdog im Hauptprozess jedes
      Workers startet alle 120 s Tick-Ketten ohne lebendes Lock neu). Ein Worker wählt seine Queues mit `-Q`
      (`CELERY_QUEUES`); ohne Angabe bedient er beide (so in Compose).
-   - Weave-Knowledge (`app/workers/celery_app.py`): `weave.knowledge.index`.
+   - Weave-Knowledge (`app/workers/celery_app.py`): `weave.knowledge.index`
+     für Indizierung, Nacharbeit und die Tick-Kette, seit P3-11
+     `weave.knowledge.background` für `reindex_all` und `build_memory` in
+     einem eigenen Worker-Pool (`knowledgeWorkerBackground`, Compose
+     `weave-knowledge-worker-background`).
 
 2. **Eine logische Redis-DB je Dienst, Broker und Result-Backend zusammen:**
    - DB 0: Weave-Ingest (Broker, Ergebnisse, Ratenbegrenzung eingehender
@@ -39,8 +43,10 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
    Ein eigenes Cache-DB gibt es nicht.
 
 3. **Explizites Task-Routing via `task_routes`** in jedem der beiden Dienste
-   (`process_job` → `weave.ingest.ocr`, `weave.knowledge.*` →
-   `weave.knowledge.index`).
+   (`process_job` → `weave.ingest.ocr`; `weave.knowledge.reindex_all` und
+   `weave.knowledge.build_memory` → `weave.knowledge.background`, alle
+   übrigen `weave.knowledge.*` → `weave.knowledge.index`; exakte Namen
+   gehen vor dem Glob).
 
 4. **Zugang:** ein gemeinsames Redis-Passwort (`REDIS_PASSWORD`,
    `--requirepass`) für beide Dienste. Es gibt keine Redis-ACL-Benutzer je

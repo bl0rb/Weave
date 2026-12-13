@@ -33,8 +33,9 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from celery.exceptions import SoftTimeLimitExceeded
 from redis import Redis
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.config import settings
 from app.core.db import SessionLocal
@@ -119,7 +120,11 @@ def _reenqueue_next_tick(token: str | None) -> None:
                 )
                 return
             logger.warning('collection sync: re-enqueue attempt %d/%d failed, retrying', attempt, _REENQUEUE_MAX_ATTEMPTS)
-            time.sleep(_REENQUEUE_BACKOFF_SECONDS)
+            try:
+                time.sleep(_REENQUEUE_BACKOFF_SECONDS)
+            except SoftTimeLimitExceeded:
+                # P3-10: the tick's soft limit must not end the chain here.
+                pass
 
 
 # Slack on top of one lock TTL before the kickstart's single retry, so a
@@ -148,6 +153,12 @@ def _retry_kickstart_once() -> None:
 
 _REDRIVE_MAX_PER_TICK = 50
 _REDRIVE_CANDIDATE_LIMIT = 200
+# P3-12: a PENDING document that never made progress (both attempt counters
+# 0) this long after its last change had its index message lost (Redis
+# restarted without persistence, a send that failed after the commit).
+# Code default like the other redrive constants.
+_PENDING_REDRIVE_SECONDS = 3600
+_INDEX_QUEUE = 'weave.knowledge.index'
 
 
 def _aware_utc(value: datetime) -> datetime:
@@ -217,10 +228,9 @@ def _redrive_counter(
     attempts for one real stall event. This is a real, currently open gap
     in the retry-budget guarantee (not a closed no-op) during a sustained
     outage; closing it fully would need a per-document in-process/cross-
-    replica reservation beyond this CAS.
+    replica reservation beyond this CAS. The claim itself is
+    _claim_and_dispatch.
     """
-    from app.workers.tasks import INDEX_TASK_NAME
-
     now = datetime.now(timezone.utc)
     db = SessionLocal()
     try:
@@ -248,31 +258,49 @@ def _redrive_counter(
         )
     ][:_REDRIVE_MAX_PER_TICK]
 
+    redriven = _claim_and_dispatch(
+        [(document_id, updated_at, {counter: attempts}) for document_id, updated_at, attempts in due],
+        status=status, reindex=reindex,
+    )
+    if redriven:
+        logger.info('SH-03: re-drove %d stalled index retry(ies) (status=%s)', redriven, status.value)
+    return redriven
+
+
+def _claim_and_dispatch(due, *, status: DocumentStatus, reindex: bool) -> int:
+    """Claim each due document with a conditional UPDATE (its updated_at,
+    status and the given counter values still as read) and send
+    index_document for the ones claimed. `due` holds (id, observed
+    updated_at, {counter column: observed value}).
+
+    SH-03 fix 2: the claim keeps a concurrent legitimate retry or a second
+    redrive from causing a duplicate attempt (see _redrive_counter). P3-12:
+    on PostgreSQL the claim waits at most 2 s for the row lock
+    (SET LOCAL lock_timeout): a running index_document holds it until its
+    commit, and the tick must not hang behind it -- such a document is
+    skipped this tick."""
+    from app.workers.tasks import INDEX_TASK_NAME
+
     redriven = 0
-    for document_id, observed_updated_at, observed_attempts in due:
-        # SH-03 fix 2: claim the document before dispatching -- a
-        # conditional UPDATE that only proceeds if updated_at AND the
-        # counter still match what we just read. This is the same
-        # compare-and-swap the row's updated_at column already gets bumped
-        # by (ORM onupdate) whenever a legitimate retry's own commit
-        # touches the row; also requiring the counter to match catches a
-        # concurrent legitimate commit that raced in between our candidate
-        # read and this claim, so a concurrent legitimate retry or a second
-        # redrive makes this a safe no-op instead of a duplicate attempt +
-        # attempt-count increment.
+    for document_id, observed_updated_at, observed_counters in due:
         db = SessionLocal()
         try:
-            result = db.execute(
+            if db.bind.dialect.name == 'postgresql':
+                db.execute(text("SET LOCAL lock_timeout = '2s'"))
+            update = (
                 Document.__table__.update()
                 .where(Document.id == document_id)
+                .where(Document.status == status)
                 .where(Document.updated_at == observed_updated_at)
-                .where(counter == observed_attempts)
-                .values(updated_at=datetime.now(timezone.utc))
             )
+            for column, value in observed_counters.items():
+                update = update.where(column == value)
+            result = db.execute(update.values(updated_at=datetime.now(timezone.utc)))
             db.commit()
             claimed = result.rowcount == 1
         except Exception:
-            logger.exception('SH-03: failed to claim document %s before redrive', document_id)
+            db.rollback()
+            logger.warning('SH-03: could not claim document %s for a redrive this tick', document_id, exc_info=True)
             claimed = False
         finally:
             db.close()
@@ -288,8 +316,57 @@ def _redrive_counter(
             logger.exception('SH-03: failed to re-drive stalled index retry for document %s', document_id)
             continue
         redriven += 1
+    return redriven
+
+
+def _index_queue_backlog() -> int | None:
+    """Messages waiting in weave.knowledge.index; None if Redis does not
+    answer within 2 s."""
+    try:
+        client = Redis.from_url(settings.redis_url, socket_timeout=2, socket_connect_timeout=2)
+        return int(client.llen(_INDEX_QUEUE))
+    except Exception:
+        logger.warning('lost PENDING sweep: index queue length unknown (Redis unreachable); skipped this tick')
+        return None
+
+
+def _redrive_lost_pending() -> int:
+    """P3-12: re-send index_document for PENDING documents that never made
+    progress (index_attempts and embedding_attempts both 0) and have not
+    changed for _PENDING_REDRIVE_SECONDS -- their message was lost. Runs
+    only while the index queue is empty (under a steady backlog, never; a
+    document may simply still be waiting) and not at all if Redis cannot
+    say. A duplicate send is harmless: index_document of an indexed
+    document is a no-op. Each send bumps updated_at, so a document is
+    re-sent at most once per window. Legacy PENDING rows without release
+    metadata are re-sent too and stay no-ops (docs/betrieb.md has the SQL
+    to find them)."""
+    backlog = _index_queue_backlog()
+    if backlog != 0:
+        return 0
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=_PENDING_REDRIVE_SECONDS)
+    db = SessionLocal()
+    try:
+        candidates = db.execute(
+            select(Document.id, Document.updated_at)
+            .where(Document.status == DocumentStatus.PENDING)
+            .where(Document.index_attempts == 0)
+            .where(Document.embedding_attempts == 0)
+            .where(Document.updated_at <= cutoff)
+            .order_by(Document.updated_at)
+            .limit(_REDRIVE_MAX_PER_TICK)
+        ).all()
+    finally:
+        db.close()
+    redriven = _claim_and_dispatch(
+        [
+            (document_id, updated_at, {Document.index_attempts: 0, Document.embedding_attempts: 0})
+            for document_id, updated_at in candidates
+        ],
+        status=DocumentStatus.PENDING, reindex=False,
+    )
     if redriven:
-        logger.info('SH-03: re-drove %d stalled index retry(ies) (status=%s)', redriven, status.value)
+        logger.warning('lost PENDING sweep: re-sent %d document(s) whose index message was lost', redriven)
     return redriven
 
 
@@ -356,7 +433,13 @@ def _run_sync() -> int:
         db.close()
 
 
-@celery_app.task(name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
+@celery_app.task(
+    name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True,
+    # P3-10: stop the work before the leadership lock (TTL three ticks)
+    # could lapse under this tick; each step catches it and the chain
+    # re-enqueues. No hard limit: a kill would end the chain.
+    soft_time_limit=_sync_lock_ttl_seconds() - settings.collection_sync_tick_seconds,
+)
 def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried: bool = False) -> None:
     """One fetch-and-upsert cycle, then self-re-enqueue -- see the module
     docstring for the singleton design. `lock_token=None` is the sentinel
@@ -390,21 +473,29 @@ def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried:
             return
         logger.info('collection sync: leadership lock unavailable (already held elsewhere, or lease lost); standing down')
         return
+    # One outer finally (P3-10): the soft time limit may fire anywhere, also
+    # inside an except handler below; the next tick is sent regardless.
     try:
-        count = _run_sync()
-        logger.info('collection sync: synced %d collection(s)', count)
-    except Exception:
-        logger.exception('collection sync tick failed')
-    try:
-        # SH-03: durable re-drive for stalled index retries, piggybacked on
-        # this already-periodic tick -- see _redrive_stalled_index_retries.
-        _redrive_stalled_index_retries()
-    except Exception:
-        logger.exception('collection sync: stalled index retry re-drive failed')
-    try:
-        # ADR-0009: rebuild the knowledge memory of collections that changed.
-        memory_tasks.schedule_memory_builds()
-    except Exception:
-        logger.exception('collection sync: scheduling knowledge memory builds failed')
+        try:
+            count = _run_sync()
+            logger.info('collection sync: synced %d collection(s)', count)
+        except Exception:
+            logger.exception('collection sync tick failed')
+        try:
+            # SH-03: durable re-drive for stalled index retries, piggybacked on
+            # this already-periodic tick -- see _redrive_stalled_index_retries.
+            _redrive_stalled_index_retries()
+        except Exception:
+            logger.exception('collection sync: stalled index retry re-drive failed')
+        try:
+            # P3-12: PENDING documents whose index message was lost.
+            _redrive_lost_pending()
+        except Exception:
+            logger.exception('collection sync: lost PENDING sweep failed')
+        try:
+            # ADR-0009: rebuild the knowledge memory of collections that changed.
+            memory_tasks.schedule_memory_builds()
+        except Exception:
+            logger.exception('collection sync: scheduling knowledge memory builds failed')
     finally:
         _reenqueue_next_tick(token)

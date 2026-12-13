@@ -81,6 +81,7 @@ CONTAINERS: dict[str, tuple[str, ...]] = {
     "ingest-frontend": ("ingest", "chat"),
     "knowledge": ("knowledge",),
     "knowledge-worker": ("knowledge",),
+    "knowledge-worker-background": ("knowledge",),
     "retrieval": ("retrieval",),
     "runtime": ("runtime",),
     "api": ("api",),
@@ -117,6 +118,7 @@ RENAMES: dict[str, dict[str, str]] = {
     "ingest": {"INGEST_WORKER_CONCURRENCY": "CELERY_WORKER_CONCURRENCY"},
 }
 RENAMES["knowledge-worker"] = RENAMES["knowledge"]
+RENAMES["knowledge-worker-background"] = RENAMES["knowledge"]
 RENAMES["ingest-worker"] = RENAMES["ingest"]
 RENAMES["ingest-worker-io"] = RENAMES["ingest"]
 
@@ -452,12 +454,14 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
 }
 # Der I/O-Pool ist derselbe Worker mit anderer Queue -- dieselben Gruende,
 # nur ohne Modell-Cache (kein HOME).
+# P3-11: same image, environment and chart wiring as knowledge-worker.
+DEVIATIONS["knowledge-worker-background"] = dict(DEVIATIONS["knowledge-worker"])
 DEVIATIONS["ingest-worker-io"] = {
     k: v for k, v in DEVIATIONS["ingest-worker"].items() if k != "HOME"
 }
 for _container in (
     "ingest-backend", "ingest-worker", "ingest-worker-io",
-    "knowledge", "knowledge-worker", "retrieval", "api",
+    "knowledge", "knowledge-worker", "knowledge-worker-background", "retrieval", "api",
 ):
     DEVIATIONS.setdefault(_container, {}).update(DB_POOL)
 

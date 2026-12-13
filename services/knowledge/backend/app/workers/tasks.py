@@ -35,6 +35,7 @@ import uuid
 import weakref
 from datetime import datetime, timezone
 
+from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import worker_ready
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
@@ -185,6 +186,38 @@ def _mark_unexpected_failure(db: Session, document_id: str, error: str) -> None:
     document.status = DocumentStatus.FAILED
     document.error = error
     db.commit()
+
+
+def _mark_time_limit_exceeded(db: Session, document_id: str, error: str) -> Session:
+    """P3-10: terminal transition after the soft time limit. The limit may
+    have fired while PostgreSQL waited for a lock (lineage advisory lock,
+    row lock): psycopg then leaves the connection mid-query and a rollback
+    on it fails -- so the session is discarded and a fresh one writes the
+    outcome. A new document ends FAILED with `error`. An already INDEXED
+    one (a reindex) keeps its index; its retry counters are reset, or the
+    stalled-retry redrive would send it into the same limit forever.
+    Returns the session to close."""
+    try:
+        db.rollback()
+    except Exception:  # noqa: BLE001 - the connection is unusable, drop it
+        db.invalidate()
+    db.close()
+    db = SessionLocal()
+    document = db.execute(
+        select(Document).where(Document.id == uuid.UUID(document_id)).with_for_update()
+    ).scalar_one_or_none()
+    if document is None:
+        return db
+    if document.status == DocumentStatus.INDEXED:
+        if document.index_attempts or document.embedding_attempts:
+            document.index_attempts = 0
+            document.embedding_attempts = 0
+            db.commit()
+        return db
+    document.status = DocumentStatus.FAILED
+    document.error = error
+    db.commit()
+    return db
 
 
 def _lineage_siblings(document: Document):
@@ -517,6 +550,10 @@ def _index_document_unlocked(self, document_id: str, *, reindex: bool = False) -
                 logger.warning('index_document: document %s not found; nothing to do', document_id)
                 return
             _run_pipeline(self, db, document, reindex=reindex)
+    except SoftTimeLimitExceeded:
+        limit = settings.index_task_soft_time_limit_seconds
+        logger.error('index_document: document %s exceeded the time limit of %s s', document_id, limit)
+        db = _mark_time_limit_exceeded(db, document_id, f'indexing exceeded the time limit of {limit} s')
     except Exception as exc:  # noqa: BLE001 - defensive terminal transition, see docstring
         logger.exception('index_document: unexpected failure for document %s', document_id)
         _mark_unexpected_failure(db, document_id, str(exc))
@@ -524,7 +561,14 @@ def _index_document_unlocked(self, document_id: str, *, reindex: bool = False) -
         db.close()
 
 
-@celery_app.task(name=INDEX_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
+@celery_app.task(
+    name=INDEX_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True,
+    # P3-10: a run (including the wait for the lineage and row locks) stops
+    # at the soft limit and ends FAILED with a readable reason; the hard
+    # limit is the backstop if the soft one is swallowed.
+    soft_time_limit=settings.index_task_soft_time_limit_seconds,
+    time_limit=settings.index_task_soft_time_limit_seconds + 60,
+)
 def index_document(self, document_id: str, reindex: bool = False) -> None:
     # reindex=True (set by app/api/events.py from payload.reindex, or by
     # the SH-03 redrive sweep resuming a stalled reindex retry) forces a
@@ -539,7 +583,9 @@ def index_document(self, document_id: str, reindex: bool = False) -> None:
         _index_document_unlocked(self, document_id, reindex=reindex)
 
 
-@celery_app.task(name=POST_INDEX_TASK_NAME, acks_late=True, reject_on_worker_lost=True)
+# P3-10: post_index and delete_vectors swallow their own errors (best
+# effort), so a soft limit would never reach them -- only a hard backstop.
+@celery_app.task(name=POST_INDEX_TASK_NAME, acks_late=True, reject_on_worker_lost=True, time_limit=600)
 def post_index_document(document_id: str, stale_keys: list[str] | None = None) -> None:
     """Follow-up of a committed index run (enqueued by _run_pipeline): the
     optional S3 Vectors mirror (vector_index.mirror_document, which also
@@ -558,7 +604,7 @@ def post_index_document(document_id: str, stale_keys: list[str] | None = None) -
         db.close()
 
 
-@celery_app.task(name=DELETE_VECTORS_TASK_NAME, acks_late=True, reject_on_worker_lost=True)
+@celery_app.task(name=DELETE_VECTORS_TASK_NAME, acks_late=True, reject_on_worker_lost=True, time_limit=600)
 def delete_vectors(keys: list[str], document_id: str | None = None) -> None:
     """Delete the optional S3 Vectors copies of chunks whose delete is
     already committed -- enqueued by the document.withdrawn webhook
