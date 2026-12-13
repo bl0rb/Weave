@@ -7,6 +7,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import worker_process_init, worker_ready
 from redis import Redis
 from sqlalchemy import and_, case, func, or_, select, update
@@ -15,7 +16,9 @@ from app.core.config import settings
 from app.database.session import SessionLocal, engine
 from app.models.models import ImportRun, ImportRunStatus, Job, JobStatus, User, VlConnection
 from app.services.paddle_service import (
+    VlExtractionError,
     convert_to_markdown_with_details,
+    effective_pipeline_profile_id,
     get_paddle_settings,
     get_runtime_capability,
     is_paddle_available,
@@ -227,17 +230,36 @@ def _release_recovery_lock(client: Redis | None, token: str | None) -> None:
         pass
 
 
+def _stage_webhooks(db, job: Job, *events: str) -> list:
+    """Stage the job's webhook deliveries in the transaction that writes its
+    terminal status (outbox, see app/workers/webhook_tasks.py): the caller
+    commits them together with that status and calls
+    webhook_tasks.enqueue_deliveries after the commit. Webhooks must never
+    break a job: a failing stage is logged and the job goes on without that
+    delivery."""
+    staged: list = []
+    for event in events:
+        try:
+            staged += webhook_tasks.stage_job_event(db, job, event)
+        except Exception:
+            logger.exception('webhook dispatch failed for job %s (%s)', job.id, event)
+    return staged
+
+
 def reap_stale_running_jobs() -> int:
     """Requeue RUNNING jobs whose worker stopped heartbeating.
 
     Runs at worker start and on every publication tick (see
     app/workers/publication_tasks.py), so a job lost to a killed worker, a
-    scale-down or the OOM killer is picked up again within about
-    job_stale_seconds -- not only after the broker's visibility timeout or
-    the next worker restart. Clearing claim_token fences the lost attempt:
-    should its worker still be alive after all, its heartbeat and its result
-    write find the claim gone. After job_max_recoveries lost attempts in a
-    row the job is failed instead of looping forever.
+    scale-down or the OOM killer is picked up again about job_stale_seconds
+    after its last heartbeat, plus up to one publication_tick_seconds -- not
+    only after the broker's visibility timeout or the next worker restart.
+    The requeued job starts over from the beginning. Clearing claim_token
+    fences the lost attempt: should its worker still be alive after all, its
+    heartbeat and its result write find the claim gone. Once
+    job_max_recoveries recoveries in a row are used up, the next loss fails
+    the job instead of looping forever (heavy profiles stop earlier, see
+    _PROFILE_DOWNGRADE_AFTER_RECOVERIES).
     """
     db = SessionLocal()
     to_restart: list[tuple[str, str | None, str | None, str | None, str | None]] = []
@@ -290,13 +312,11 @@ def reap_stale_running_jobs() -> int:
             }
             to_restart.append((job.id, profile_id, mode, email, department))
 
+        staged = [delivery for job in failed_jobs for delivery in _stage_webhooks(db, job, 'job.failed')]
         db.commit()
         for job in failed_jobs:
             logger.warning('Stopping job %s after %s lost attempts', job.id, settings.job_max_recoveries + 1)
-            try:
-                webhook_tasks.dispatch_job_event(db, job, 'job.failed')
-            except Exception:  # pragma: no cover - webhooks must never break recovery
-                logger.exception('webhook dispatch failed for job %s (job.failed)', job.id)
+        webhook_tasks.enqueue_deliveries(staged)
     except Exception:
         db.rollback()
         raise
@@ -304,7 +324,9 @@ def reap_stale_running_jobs() -> int:
         db.close()
 
     for job_id, profile_id, mode, email, department in to_restart:
-        process_job.delay(job_id, profile_id, mode, email, department)
+        # settings.profile_id holds the user-facing selection, which may be
+        # 'vl:<connection_id>'; the task needs the real pipeline id.
+        process_job.delay(job_id, effective_pipeline_profile_id(profile_id), mode, email, department)
         logger.warning('Requeued job %s after its worker stopped heartbeating', job_id)
 
     return len(to_restart)
@@ -439,7 +461,7 @@ def requeue_running_jobs_after_restart() -> int:
         # SH-04: still PENDING, so the normal PENDING->RUNNING claim in
         # process_job makes a duplicate send (e.g. a concurrent late
         # _finalize_run backstop) a no-op -- same idempotency as to_restart.
-        process_job.delay(job_id, profile_id, mode, email, department)
+        process_job.delay(job_id, effective_pipeline_profile_id(profile_id), mode, email, department)
         logger.warning('Requeued stranded PENDING child job %s of a terminal import run', job_id)
 
     return restarted_jobs + restarted_runs + len(stranded_pending_children)
@@ -595,7 +617,11 @@ def process_job(
         if job is None:
             return
 
-        effective_profile_id = profile_id
+        # Normalised here as well as at every dispatch site: a message that
+        # still carries the 'vl:<connection_id>' form (an older sender, a
+        # message queued before an upgrade) must run the real VL pipeline,
+        # not fall back to the default OCR profile.
+        effective_profile_id = effective_pipeline_profile_id(profile_id)
 
         # Do not auto-downgrade the profile after repeated worker loss (the
         # usual cause is the OOM killer on a heavy profile). Mark the job
@@ -630,12 +656,10 @@ def process_job(
                     },
                 }
                 job.recovery_count = 0
+                staged = _stage_webhooks(db, job, 'job.failed')
                 db.commit()
                 logger.warning('Stopping redelivered job %s for manual retry: %s -> %s', job_id, profile_id, suggested)
-                try:
-                    webhook_tasks.dispatch_job_event(db, job, 'job.failed')
-                except Exception:  # pragma: no cover - webhooks must never break job completion
-                    logger.exception('webhook dispatch failed for job %s (job.failed)', job_id)
+                webhook_tasks.enqueue_deliveries(staged)
                 return
 
         runtime = get_paddle_settings()
@@ -643,7 +667,9 @@ def process_job(
         existing_info = job.processing_info if isinstance(job.processing_info, dict) else {}
         existing_settings = existing_info.get('settings') if isinstance(existing_info.get('settings'), dict) else {}
 
-        # Benchmark variant jobs (see app/api/benchmarks.py) stamp
+        # Jobs created with a 'vl:<connection_id>' profile (uploads, restarts,
+        # imports, portal comparison variants -- see paddle_service.
+        # resolve_profile_selection / vl_settings_for_worker) stamp
         # vl_connection_id into settings at creation time; every other job
         # leaves it unset and vl_override stays None, which is a no-op for
         # every non-openai_vision profile and byte-identical to the
@@ -660,11 +686,9 @@ def process_job(
                     'execution': {'status': 'failed', 'error': job.error_message},
                 }
                 job.recovery_count = 0
+                staged = _stage_webhooks(db, job, 'job.failed')
                 db.commit()
-                try:
-                    webhook_tasks.dispatch_job_event(db, job, 'job.failed')
-                except Exception:  # pragma: no cover - webhooks must never break job completion
-                    logger.exception('webhook dispatch failed for job %s (job.failed)', job_id)
+                webhook_tasks.enqueue_deliveries(staged)
                 return
             vl_override = {
                 'base_url': vl_conn.base_url,
@@ -678,11 +702,11 @@ def process_job(
                 'name': vl_conn.name,
             }
 
-        # Callers translate a 'vl:<connection_id>' selection into the real
-        # pipeline id before dispatch (effective_pipeline_profile_id), so this
-        # task's profile_id parameter never carries the vl: form. The vl:
-        # selection recorded in settings at creation time is the job's
-        # user-facing profile identity (jobs table, detail page, restart's
+        # Dispatch sites translate a 'vl:<connection_id>' selection into the
+        # real pipeline id (effective_pipeline_profile_id), and
+        # effective_profile_id above normalises any message that still carries
+        # the vl: form. The vl: selection recorded in settings at creation
+        # time is the job's user-facing profile identity (jobs table, detail page, restart's
         # previous_profile_id audit) and must survive the RUNNING transition —
         # vl_override resolution reads settings.vl_connection_id either way.
         existing_profile = (
@@ -804,19 +828,13 @@ def process_job(
         }
         job.error_message = None
         job.recovery_count = 0
-        db.commit()
-        try:
-            webhook_tasks.dispatch_job_event(db, job, 'job.finished')
-        except Exception:  # pragma: no cover - webhooks must never break job completion
-            logger.exception('webhook dispatch failed for job %s (job.finished)', job_id)
         # document.processed (contracts/events/document.processed.md) rides
-        # alongside job.finished -- same per-task opt-in, own try/except so a
-        # failure here can never mask (or get masked by) the job.finished
-        # dispatch above, and never fires for job.failed.
-        try:
-            webhook_tasks.dispatch_job_event(db, job, 'document.processed')
-        except Exception:  # pragma: no cover - webhooks must never break job completion
-            logger.exception('webhook dispatch failed for job %s (document.processed)', job_id)
+        # alongside job.finished -- same per-task opt-in, staged separately
+        # so a failure in one never drops the other, and never fires for
+        # job.failed. Both commit with FINISHED and are enqueued after it.
+        staged = _stage_webhooks(db, job, 'job.finished', 'document.processed')
+        db.commit()
+        webhook_tasks.enqueue_deliveries(staged)
         # An attachment of an auto-approved import that finishes after its run.
         if job.import_run_id:
             from app.workers import publication_tasks
@@ -831,25 +849,28 @@ def process_job(
         job = db.get(Job, job_id) if token is not None and _owns_claim(db, job_id, token) else None
         if job is not None:
             failed_now = datetime.now(timezone.utc)
+            error, failure_kind = _failure_reason(exc)
             job.status = JobStatus.FAILED
             job.recovery_count = 0
-            job.error_message = str(exc)
+            job.error_message = error
             existing = job.processing_info if isinstance(job.processing_info, dict) else {}
             job.processing_info = {
                 **existing,
                 'execution': {
                     'status': 'failed',
-                    'error': str(exc),
+                    'error': error,
+                    **({'failure_kind': failure_kind} if failure_kind else {}),
+                    # How far a VL document got (vl_pages_done/_total, vl_failed_page),
+                    # set on VlExtractionError and on a soft limit in the VL page loop.
+                    **_vl_progress(exc),
                     'started_at': now.isoformat(),
                     'finished_at': failed_now.isoformat(),
                     'duration_seconds': round((failed_now - now).total_seconds(), 3),
                 },
             }
+            staged = _stage_webhooks(db, job, 'job.failed')
             db.commit()
-            try:
-                webhook_tasks.dispatch_job_event(db, job, 'job.failed')
-            except Exception:  # pragma: no cover - webhooks must never break job completion
-                logger.exception('webhook dispatch failed for job %s (job.failed)', job_id)
+            webhook_tasks.enqueue_deliveries(staged)
             reingest.nudge_for_job(job)
     finally:
         if heartbeat is not None:
@@ -857,6 +878,31 @@ def process_job(
         if task_dir is not None:
             shutil.rmtree(task_dir, ignore_errors=True)
         db.close()
+
+
+def _vl_progress(exc: BaseException) -> dict[str, int]:
+    progress = getattr(exc, 'progress', None)
+    if not isinstance(progress, dict):
+        return {}
+    return {
+        key: value for key, value in progress.items()
+        if key.startswith('vl_') and isinstance(value, (int, dict))
+    }
+
+
+def _failure_reason(exc: BaseException) -> tuple[str, str | None]:
+    """The message stored on a failed job and, where known, a machine-readable
+    kind for it. str(SoftTimeLimitExceeded()) is just 'SoftTimeLimitExceeded()',
+    which tells nobody what happened."""
+    if isinstance(exc, SoftTimeLimitExceeded):
+        return (
+            f'Processing exceeded the time limit of {settings.celery_task_soft_time_limit_seconds} s '
+            'and was stopped. Split the document or retry with a faster profile.',
+            'soft_time_limit',
+        )
+    if isinstance(exc, VlExtractionError):
+        return str(exc), exc.kind
+    return str(exc), None
 
 
 @celery_app.task(name='probe_paddle')

@@ -2005,8 +2005,9 @@ def admin_test_provider(provider_id: str, db: Session = Depends(get_db)) -> Prov
 
 # --- admin: VL connections -------------------------------------------------------
 #
-# Admin-managed OpenAI-compatible vision-API endpoints, usable as benchmark
-# variants (see app/api/benchmarks.py, app/models/models.VlConnection).
+# Admin-managed OpenAI-compatible vision-API endpoints, selectable as
+# 'vl:<id>' profiles, also as variants of the portal profile comparison
+# (see app/api/portal_benchmark.py, app/models/models.VlConnection).
 # Mirrors the OIDC-providers admin block above 1:1, PUT instead of PATCH for
 # the update verb per the API contract.
 

@@ -82,6 +82,7 @@ from app.schemas.import_ import (
     ImportSyncUpdateRequest,
 )
 from app.services.confluence import (
+    PRIVATE_TARGET_BLOCKED,
     ConfluenceError,
     _extract_display_parts,
     create_client,
@@ -693,16 +694,16 @@ def test_import_source(
     _acquire_probe_slot()
     try:
         if source.kind == 'api':
-            ok, detail = _api_client(source, credential).test_connection()
+            ok, detail, code = _api_client(source, credential).test_connection()
             if not ok:
-                return ImportSourceTestResponse(ok=False, detail=detail, server_kind=None)
+                return ImportSourceTestResponse(ok=False, detail=detail, server_kind=None, code=code)
             source.server_kind = 'api'
             source.api_base_path = ''
             source.last_validated_at = datetime.now(timezone.utc)
             db.commit()
             return ImportSourceTestResponse(ok=True, detail=detail, server_kind='api')
         if source.kind == 'website':
-            ok, detail = website.probe(
+            ok, detail, code = website.probe(
                 source.base_url,
                 auth_type=source.auth_type,
                 auth_username=source.auth_username,
@@ -712,7 +713,7 @@ def test_import_source(
                 max_bytes=settings.import_fetch_max_bytes,
             )
             if not ok:
-                return ImportSourceTestResponse(ok=False, detail=detail, server_kind=None)
+                return ImportSourceTestResponse(ok=False, detail=detail, server_kind=None, code=code)
             source.server_kind = 'website'
             source.api_base_path = ''
             source.last_validated_at = datetime.now(timezone.utc)
@@ -730,7 +731,12 @@ def test_import_source(
     except ConfluenceError as exc:
         # ConfluenceError messages carry URLs/statuses, never headers or the
         # credential.
-        return ImportSourceTestResponse(ok=False, detail=str(exc), server_kind=None)
+        return ImportSourceTestResponse(
+            ok=False,
+            detail=str(exc),
+            server_kind=None,
+            code=PRIVATE_TARGET_BLOCKED if exc.blocked_target else None,
+        )
     finally:
         _probe_semaphore.release()
 

@@ -310,6 +310,8 @@ Jeder Treffer enthält neben `text` seinen `rank` (1-basierte Position nach Rera
 
 Ein einzelner Chat-Turn: Nachricht rein, Antwort inkl. Quellen und Debug-Trace raus. Persistiert automatisch in einer Konversation.
 
+Schlägt ein Turn fehl (z. B. `502`), bleibt die Frage gespeichert. Wird sie mit derselben `conversation_id` und demselben Text wiederholt, solange sie die neueste, unbeantwortete Nachricht ist, wird sie wiederverwendet statt doppelt gespeichert. Das gilt für `POST /v1/chat` und `POST /v1/chat/stream` gleichermaßen. Ein Retry ohne `conversation_id` (etwa nach einem fehlgeschlagenen ersten Turn, dessen `502` keine ID nennt) startet weiterhin eine neue Konversation.
+
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
 | `bot_id` | `string` | ja | ID des Bots (aus `GET /v1/bots`) |
@@ -391,16 +393,17 @@ with requests.post(
 
 | `type` | Wann | Payload |
 |---|---|---|
-| `trace` | genau einmal, als erstes Ereignis | `{ "trace": { … } }` |
+| `trace` | zweimal: als erstes Ereignis und erneut unmittelbar vor `sources` (nicht vor `error`) | `{ "trace": { … } }` — das erste ist vorläufig (ohne Trefferliste und Gesamtzeiten), das zweite vollständig; maßgeblich ist das zuletzt empfangene |
 | `delta` | 0..n mal | `{ "text": "…" }` — ein Textfragment der Antwort |
 | `status` | nur bei Bots mit Agentenmodus, 0..n mal | `{ "stage": "researching", "agent_id": "...", "message": "…" }` |
 | `sources` | genau einmal, nach dem letzten `delta` | `{ "sources": [ … ] }` |
-| `done` | genau einmal, Abschluss ohne Fehler | keine Payload |
+| `done` | genau einmal, Abschluss ohne Fehler | `{ "message_id": "…" }` — ID der gespeicherten Antwort |
+| `title` | höchstens einmal, nur nach der ersten Antwort einer Konversation, **nach** `done` | `{ "title": "…" }` — der erzeugte Konversationstitel |
 | `error` | höchstens einmal, **statt** `sources`+`done` | `{ "detail": "…" }` |
 
 Zusätzlich sendet der Stream `: keepalive` als reine SSE-Kommentarzeile (kein `data:`, kein `type`), wenn ein Bot lange auf eine externe Verarbeitung wartet — diese Zeilen sind kein Ereignis und müssen ignoriert werden.
 
-> **Wichtig:** Ein `200 OK` allein beweist nicht, dass der Turn vollständig gelungen ist. Werten Sie den Stream bis `done` (Erfolg) oder `error` (Abbruch mitten im Turn) aus — nach beidem folgt garantiert kein weiteres Ereignis mehr.
+> **Wichtig:** Ein `200 OK` allein beweist nicht, dass der Turn vollständig gelungen ist. Werten Sie den Stream bis `done` (Erfolg) oder `error` (Abbruch mitten im Turn) aus. Nach `error` folgt garantiert kein weiteres Ereignis mehr, nach `done` höchstens noch `title`. Gespeichert wird die Antwort erst mit `done`; endet der Stream mit `error` oder bricht er ab, enthält die Konversation für diesen Turn nur die Nutzernachricht.
 
 ### Konversationen
 

@@ -246,15 +246,43 @@ def test_reaper_replay_resumes_a_lost_run_to_completion(sent, client_holder) -> 
     assert 'requeued_at' in run.state
 
 
-def test_housekeeping_runs_both_reapers(monkeypatch) -> None:
+def _record_housekeeping(monkeypatch, *, failing: str | None = None) -> list[str]:
+    from app.services import reingest
+    from app.workers import webhook_tasks
+
     calls: list[str] = []
-    monkeypatch.setattr(worker_tasks, 'reap_stale_running_jobs', lambda: calls.append('jobs'))
-    monkeypatch.setattr(worker_tasks, 'reap_stale_import_runs', lambda: calls.append('runs'))
-    monkeypatch.setattr(publication_tasks.object_store, 'collect_garbage', lambda db: None)
+
+    def _step(name):
+        def run(*args, **kwargs):
+            calls.append(name)
+            if name == failing:
+                raise RuntimeError(f'{name} broke')
+        return run
+
+    monkeypatch.setattr(worker_tasks, 'reap_stale_running_jobs', _step('jobs'))
+    monkeypatch.setattr(worker_tasks, 'reap_stale_import_runs', _step('runs'))
+    monkeypatch.setattr(webhook_tasks, 'reconcile_pending_webhooks', _step('webhooks'))
+    monkeypatch.setattr(publication_tasks.object_store, 'collect_garbage', _step('gc'))
+    monkeypatch.setattr(reingest, 'nudge_active_runs', _step('reingest'))
+    return calls
+
+
+def test_housekeeping_runs_both_reapers(monkeypatch) -> None:
+    calls = _record_housekeeping(monkeypatch)
 
     publication_tasks._housekeeping()
 
-    assert calls == ['jobs', 'runs']
+    # The webhook reconciler (P1-05) runs right after the reapers, every tick.
+    assert calls == ['jobs', 'runs', 'webhooks', 'gc', 'reingest']
+
+
+@pytest.mark.parametrize('failing', ['jobs', 'runs', 'webhooks', 'gc'])
+def test_one_failing_housekeeping_step_never_skips_the_others(monkeypatch, failing) -> None:
+    calls = _record_housekeeping(monkeypatch, failing=failing)
+
+    publication_tasks._housekeeping()
+
+    assert calls == ['jobs', 'runs', 'webhooks', 'gc', 'reingest']
 
 
 # --- transient setup failures ---------------------------------------------------

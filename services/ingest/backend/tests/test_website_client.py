@@ -6,12 +6,14 @@ attachments."""
 
 from __future__ import annotations
 
+import socket
+
 import pytest
 
 from app.models.models import ImportAuthType
 from app.services import website
 from app.services.confluence import ConfluenceError, Page
-from app.services.safe_fetch import SafeFetchError, SafeFetchResponse
+from app.services.safe_fetch import SafeFetchError, SafeFetchResponse, resolve_and_pin
 
 START = 'https://docs.example.com/handbuch/index.html'
 
@@ -178,7 +180,13 @@ class FakeFetch:
         self.private_hosts.append(frozenset(allowed_private_hosts or ()))
         host = url.split('/')[2]
         if host.startswith('10.') and host not in (allowed_private_hosts or ()):
-            raise SafeFetchError(f'{url!r} resolves to a private/blocked address')
+            # Same shape as resolve_and_pin's policy rejection: the wording
+            # names no "private"/"blocked", only the structured flag does
+            # (a message-substring check once hid a regression here).
+            raise SafeFetchError(
+                f'{host!r} is not an allowed target: non-public addresses are rejected by default.',
+                blocked_target=True,
+            )
         if url not in self.pages:
             return SafeFetchResponse(status_code=404, headers={'content-type': 'text/html'}, body=b'nope', final_url=url)
         body = self.pages[url]
@@ -304,7 +312,7 @@ def test_private_target_blocked_unless_released(monkeypatch):
     blocked = website.create_website_client(base_url='http://10.0.0.5', start_url='http://10.0.0.5/intranet/', respect_robots=False)
     with pytest.raises(ConfluenceError) as info:
         blocked.fetch_page('http://10.0.0.5/intranet/')
-    assert 'private' in str(info.value)
+    assert info.value.blocked_target is True and 'not an allowed target' in str(info.value)
     released = website.create_website_client(
         base_url='http://10.0.0.5', start_url='http://10.0.0.5/intranet/', respect_robots=False,
         allowed_private_hosts=frozenset({'10.0.0.5'}),
@@ -314,21 +322,44 @@ def test_private_target_blocked_unless_released(monkeypatch):
 
 
 def test_probe_reports_reachability_without_credential(fetch):
-    ok, detail = website.probe(
+    ok, detail, code = website.probe(
         'https://docs.example.com/handbuch/index.html', auth_type='bearer', auth_username='', credential='tok-123',
         allowed_private_hosts=frozenset(), timeout=5, max_bytes=1024,
     )
-    assert ok and 'HTTP 200' in detail
-    ok, detail = website.probe(
+    assert ok and 'HTTP 200' in detail and code is None
+    ok, detail, code = website.probe(
         'https://docs.example.com/nope', auth_type='none', auth_username='', credential='',
         allowed_private_hosts=frozenset(), timeout=5, max_bytes=1024,
     )
-    assert not ok and 'HTTP 404' in detail and 'tok-123' not in detail
-    ok, detail = website.probe(
+    assert not ok and 'HTTP 404' in detail and 'tok-123' not in detail and code is None
+    ok, detail, code = website.probe(
         'http://10.1.1.1/', auth_type='none', auth_username='', credential='',
         allowed_private_hosts=frozenset(), timeout=5, max_bytes=1024,
     )
-    assert not ok and 'administrator' in detail
+    assert not ok and 'administrator' in detail and code == 'private_target_blocked'
+
+
+def test_probe_reports_private_target_blocked_from_real_resolve_and_pin(monkeypatch):
+    # Regression (902d6f7f): the real safe_fetch policy message, not a fake
+    # one, must still yield the code the portal localizes. Only DNS is faked.
+    def fake_getaddrinfo(host, *args, **kwargs):
+        assert host == 'intranet.example'
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.5', 0))]
+
+    monkeypatch.setattr(socket, 'getaddrinfo', fake_getaddrinfo)
+    ok, detail, code = website.probe(
+        'https://intranet.example/', auth_type='none', auth_username='', credential='',
+        allowed_private_hosts=frozenset(), timeout=5, max_bytes=1024,
+    )
+    assert not ok and code == 'private_target_blocked'
+    assert '10.0.0.5' not in detail
+
+    # The per-connection release alone exempts the host (no global entry):
+    # resolve_and_pin then pins the private address instead of rejecting it.
+    released = website.private_hosts_for(
+        kind='website', base_url='https://intranet.example', allow_private_target=True, global_allowlist=[],
+    )
+    assert resolve_and_pin('intranet.example', port=443, allowed_private_hosts=released) == '10.0.0.5'
 
 
 def test_unsupported_auth_type_is_refused():

@@ -192,12 +192,63 @@ def test_continue_search_routes_an_open_question_like_a_knowledge_question(monke
     assert plain['branch'] == 'conversational' and plain['decision'].intent == 'conversational'
 
 
+_SUGGEST_PASSAGE = '[source 1] a.pdf\nText aus a.pdf'
+
+
 def _suggest_state():
-    # As `_cited` leaves it: the source the answer cites carries its number.
+    # As `_cited` leaves it: the source the answer cites carries its number,
+    # and the turn's messages hold the retrieved `[source N]` passage.
     source = Source(document_id='d1', chunk_id=1, source='a.pdf', ref=1)
     return {
         'message': 'q', 'answer': 'a [1]', 'sources': [source], 'branch': 'knowledge', 'timings_ms': {},
+        'messages': [
+            {'role': 'system', 'content': 'Du bist ein Test-Bot.'},
+            {'role': 'system', 'content': _SUGGEST_PASSAGE},
+            {'role': 'user', 'content': 'q'},
+        ],
     }
+
+
+def _suggest_runtime(**bot_overrides):
+    # Suggestions are off by default: the bot opts in.
+    runtime = _runtime([])
+    runtime.context = replace(runtime.context, bot=_bot(suggestions=True, **bot_overrides))
+    return runtime
+
+
+def test_suggest_passes_the_turns_retrieved_passages(monkeypatch):
+    calls = []
+    monkeypatch.setattr(bot_graph.chat_service, '_suggestions', lambda *args: calls.append(args))
+    bot_graph._suggest(_suggest_state(), _suggest_runtime())
+    assert len(calls) == 1 and calls[0][-1] == _SUGGEST_PASSAGE
+
+
+def test_no_suggestions_by_default_or_without_retrieved_passages(monkeypatch):
+    monkeypatch.setattr(
+        bot_graph.chat_service, '_suggestions', lambda *a, **k: pytest.fail('no suggestions call expected'),
+    )
+    # A bot that leaves `suggestions` unset follows the runtime default: off.
+    assert bot_graph._suggest(_suggest_state(), _runtime([])) == {}
+    # Opted in, but nothing to ground them in (no `[source N]` passages, and
+    # a multi_agent turn without a facts block).
+    for messages in ([], [{'role': 'system', 'content': 'Du bist ein Test-Bot.'}]):
+        state = {**_suggest_state(), 'messages': messages, 'branch': 'multi_agent', 'answer_context': ''}
+        assert bot_graph._suggest(state, _suggest_runtime()) == {}
+
+
+def test_suggest_grounds_a_multi_agent_turn_in_its_facts_block(monkeypatch):
+    # A multi_agent turn builds no `messages`; its answer's facts block
+    # (agent_graph.py's `answer_context`) grounds the follow-ups instead,
+    # without the answer instructions in front of it.
+    calls = []
+    monkeypatch.setattr(bot_graph.chat_service, '_suggestions', lambda *args: calls.append(args))
+    facts = '[source 1] (IT) VPN braucht das Zertifikat.'
+    state = {
+        **_suggest_state(), 'branch': 'multi_agent', 'messages': [],
+        'answer_context': f'Answer using only the facts below.\n\n{facts}',
+    }
+    bot_graph._suggest(state, _suggest_runtime())
+    assert len(calls) == 1 and calls[0][-1] == facts
 
 
 def test_no_suggestions_for_an_answer_that_cites_none_of_its_sources(monkeypatch):
@@ -209,7 +260,7 @@ def test_no_suggestions_for_an_answer_that_cites_none_of_its_sources(monkeypatch
     uncited = {**_suggest_state(), 'answer': 'Ich habe Zugriff auf Beihilfe.'}
     uncited['sources'] = [source.model_copy(update={'ref': None, 'uncited': True}) for source in uncited['sources']]
     for branch in ('knowledge', 'overview'):
-        assert bot_graph._suggest({**uncited, 'branch': branch}, _runtime([])) == {}
+        assert bot_graph._suggest({**uncited, 'branch': branch}, _suggest_runtime()) == {}
 
 
 def test_suggest_gives_up_at_its_deadline_or_a_cancelled_turn(monkeypatch):
@@ -219,7 +270,7 @@ def test_suggest_gives_up_at_its_deadline_or_a_cancelled_turn(monkeypatch):
         bot_graph.chat_service, '_suggestions', lambda *a, **k: release.wait(5) and None,
     )
     monkeypatch.setattr(bot_graph.settings, 'chat_suggestions_timeout_seconds', 0.2)
-    runtime = _runtime([])
+    runtime = _suggest_runtime()
     try:
         update = bot_graph._suggest(_suggest_state(), runtime)
         assert update['suggestions'] is None and update['timings_ms']['suggest_ms'] < 2_000

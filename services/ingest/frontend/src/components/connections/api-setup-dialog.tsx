@@ -19,7 +19,7 @@ import {
   loadApiPresets,
 } from '@/lib/api-sources';
 import type { ApiConnectionConfig, ApiHttpMethod, ApiPreset, ImportAuthType, ImportSource } from '@/lib/imports';
-import { useImportSourceTest } from '@/lib/use-import-source-test';
+import { releasePrivateTarget, testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
 import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 
@@ -74,6 +74,9 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
   const [created, setCreated] = useState<ImportSource | null>(null);
   // Editing: the backend dropped the admin's private-target release (a non-admin retargeted the connection).
   const [privateDropped, setPrivateDropped] = useState(false);
+  // The last test failed on a blocked internal target: an admin gets a one-step release.
+  const [privateBlocked, setPrivateBlocked] = useState(false);
+  const [releasing, setReleasing] = useState(false);
   const { test, testingId, cooldownSecondsFor } = useImportSourceTest();
   const testing = testingId !== null;
   const cooldownSeconds = created ? cooldownSecondsFor(created.id) : 0;
@@ -176,14 +179,35 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
 
   async function testCreated(source: ImportSource) {
     setError(null);
+    setPrivateBlocked(false);
     const outcome = await test(source.id);
     if (outcome.kind === 'result' && outcome.result.ok) {
       await onCreated({ ...source, server_kind: outcome.result.server_kind ?? source.server_kind, last_validated_at: new Date().toISOString() });
       return;
     }
-    if (outcome.kind === 'result') setError(`${t('portal.connections.confluence.testFailed')}${outcome.result.detail ? `: ${outcome.result.detail}` : ''}`);
-    else setError(outcome.rateLimited ? errorMessage(outcome.error) : `${t('portal.connections.confluence.testFailed')}: ${errorMessage(outcome.error)}`);
+    if (outcome.kind === 'result') {
+      setError(testFailureMessage(outcome.result, { isAdmin, source }, t));
+      setPrivateBlocked(outcome.result.code === 'private_target_blocked');
+    } else setError(outcome.rateLimited ? errorMessage(outcome.error) : `${t('portal.connections.confluence.testFailed')}: ${errorMessage(outcome.error)}`);
   }
+
+  // Admins release their own connection here (the backend refuses it for anyone else),
+  // then test again once the per-source test cooldown allows it.
+  async function releaseAndRetest(saved: ImportSource) {
+    setReleasing(true);
+    setError(null);
+    try {
+      const released = await releasePrivateTarget(saved.id);
+      setCreated(released);
+      setAllowPrivate(Boolean(released.allow_private_target));
+      setReleasing(false);
+      await testCreated(released);
+    } catch (err) {
+      setError(errorMessage(err));
+      setReleasing(false);
+    }
+  }
+  const offerRelease = isAdmin && privateBlocked && created !== null && !created.allow_private_target;
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -357,8 +381,14 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
         )}
         {created ? (
           <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="outline" size="sm" onClick={() => void onCreated(created)} disabled={testing}>{t('portal.connections.confluence.keepUntested')}</Button>
-            <Button type="button" size="sm" onClick={() => void testCreated(created)} disabled={testing || cooldownSeconds > 0}>
+            <Button type="button" variant="outline" size="sm" onClick={() => void onCreated(created)} disabled={testing || releasing}>{t('portal.connections.confluence.keepUntested')}</Button>
+            {offerRelease && (
+              <Button type="button" variant="outline" size="sm" onClick={() => void releaseAndRetest(created)} disabled={testing || releasing || cooldownSeconds > 0}>
+                {releasing && <LoaderCircle className="h-4 w-4 animate-spin" />}
+                {cooldownSeconds > 0 ? t('portal.connections.privateTarget.releaseAndRetestWithCooldown', { seconds: cooldownSeconds }) : t('portal.connections.privateTarget.releaseAndRetest')}
+              </Button>
+            )}
+            <Button type="button" size="sm" onClick={() => void testCreated(created)} disabled={testing || releasing || cooldownSeconds > 0}>
               {testing && <LoaderCircle className="h-4 w-4 animate-spin" />}
               {cooldownSeconds > 0 ? t('portal.connections.confluence.testWithCooldown', { seconds: cooldownSeconds }) : t('portal.connections.confluence.test')}
             </Button>

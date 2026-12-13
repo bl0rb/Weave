@@ -11,6 +11,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Chat: a retried question is no longer stored twice:** when a chat turn failed (e.g. `502`) and
+  was sent again — the chat's non-streaming fallback after a failed stream request, or the user's
+  retry — the conversation held the same question twice in a row and sent it as history on every
+  later turn. `POST /v1/chat` and `POST /v1/chat/stream` now reuse the unanswered question when the
+  retry has the same `conversation_id` and text. The same question after an answer, or a different
+  one, is still a new message. Not covered yet: when the first turn of a new chat fails, the retry
+  carries no `conversation_id` and still starts a second conversation.
+- **VL jobs keep their VL connection after a requeue:** a job on a `vl:<id>` profile that was
+  requeued after its worker died (reaper, worker start, stranded import children) ran on the default
+  OCR profile `ppocrv6_tiny` instead, without any notice. It now runs on `openai_vision` with its VL
+  connection again; a disabled connection fails the job visibly. Jobs that already finished this way
+  are not repaired; restart them.
+- **Soft time limit fails the job instead of a silent pypdf result:** a PDF or XLS(X) that ran
+  past Celery's soft time limit (default 1500 s) ended FINISHED with the pypdf/spreadsheet fallback
+  text; in an `.eml` the attachment was skipped, and other files failed with the bare message
+  `SoftTimeLimitExceeded()`. Such jobs now end FAILED with `execution.failure_kind` `soft_time_limit`
+  and a message naming the limit. The fallback remains for OCR conversion errors, spreadsheets under a VL
+  profile, a missing PaddleOCR and PDFs over the 1000-page OCR budget, and now logs a WARNING with
+  file, profile and reason each time.
+- **VL page errors: retries, then FAILED instead of pypdf text:** a single 429 or 5xx from a VL
+  endpoint turned a PDF into pypdf text without layout. Each page now retries HTTP 429/502/503/504
+  and network errors twice and a timeout once, honouring `Retry-After` (at most 30 s), with each
+  request bounded to 120 s in total. If a page still fails, the PDF ends FAILED with
+  `execution.failure_kind` `vl_extraction` and `vl_pages_done`, `vl_pages_total` and
+  `vl_failed_page` (also recorded when the soft time limit stops a VL PDF); unreachable and
+  timed-out pages now name the page too. A missing `OPENAI_API_BASE_URL`/`OPENAI_API_BEARER_TOKEN`
+  also fails a PDF.
+  Spreadsheets under a VL profile keep their spreadsheet fallback; a failing PDF attached to an
+  `.eml` is still skipped. `safe_fetch`'s `SafeFetchError` has a new `timed_out` flag.
+- **VL time budget:** a VL PDF that would not finish within the soft time limit paid for every page
+  until the limit stopped it. Each page is now timed, and from the third page on the time so far plus the
+  remaining pages at the median of the last three page times is projected; above 80 % of the soft
+  limit (1200 s by default) the PDF stops at once and ends FAILED with `execution.failure_kind`
+  `vl_time_budget`. One slow page (cold model, a `Retry-After` wait) does not stop it, and a retry
+  that could not finish before 95 % of the soft limit is skipped with the same result. Finished VL jobs
+  carry `vl_timing` (`pages`, `seconds_total`, `seconds_max`) in their processing details.
+- **Worker shutdown:** the ingest worker image starts Celery with `exec`, so Celery is PID 1 and
+  receives the stop signal itself. A pod deletion or `docker stop` now reliably triggers the warm
+  shutdown within the grace period.
+- **Webhook deliveries no longer stay pending for good:** a delivery whose queue message was lost
+  (failed enqueue, a worker killed mid-send) is sent again by the publication tick about 3.5 minutes
+  after it was due, at most once per 180 s. After Redis loses its data the tick chain itself only
+  restarts with the next ingest worker start (`SH-01: publication tick chain ended` in the log), so
+  restart the I/O workers then. Workers claim a
+  delivery with a 120 s lease, so a duplicate message does nothing while another worker sends it.
+  A failed enqueue no longer fails a delivery: after a 5xx it stays pending for the reconciler, and
+  `POST /webhooks/send` answers `201` instead of `500`. Rows pending for more than 24 h end as
+  `failed` with `expired: queue message lost`. **On upgrade** (Alembic `0077_webhook_delivery_lease`,
+  three nullable columns and an index), migrate the backend before the new workers start: on the old
+  schema a new worker cannot create deliveries and the event is lost (logged; the job or run still
+  finishes). Existing pending rows older than 24 h are expired at the first tick, not sent; younger
+  ones are sent, those already retrying only after the longest backoff (240 s) plus 180 s. While old
+  and new workers overlap, the old ones ignore the lease. Delivery stays at least once: receivers may
+  see an event twice.
+- **A finished job always has its webhook delivery:** the delivery rows for `job.finished`,
+  `document.processed`, `job.failed`, `import_run.finished` and `document.review_due` are now written in
+  the same commit as the job's or run's final status (or the review task's "sent" mark) and enqueued
+  only after it. A worker that died right after finishing a job, or a broker that refused the message,
+  used to leave the job without any delivery; now the row stays pending and the reconciler sends it.
+  A review reminder whose "sent" mark could not be saved is no longer sent again by the next tick.
+  Over `WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` an event now leaves a visible `failed` row with
+  `pending-delivery cap reached` instead of only a worker log line. While the database is behind the
+  worker's newest migration, the worker skips the delivery with a warning, so a wrong rollout order
+  never fails a job, an import run or the stale-job reaper; review reminders wait and go out with the
+  first tick after the migration. Deleting a webhook connection while a job using it finishes now
+  waits for that job's commit instead of failing it.
+
+### Changed
+- **Follow-up questions are off by default and come from the sources:** suggested follow-up
+  questions under chat answers often asked for things the knowledge base does not hold. They are now
+  off unless a bot opts in (bot editor, "Wissen" step; the switch now shows off for bots that never
+  set it), and runtime-wide `CHAT_SUGGESTIONS_DEFAULT` defaults to `false`. When on, only questions
+  whose answer is in the passages found for that answer are offered; without such passages there is
+  no extra LLM call. The "Offen: …" rows with "Weitersuchen" are gone, also for answers stored
+  earlier (`open_questions` stays in the API, always empty). `CHAT_SUGGESTIONS_TIMEOUT_SECONDS`
+  now defaults to 12 seconds.
+- **Deployment:** `CHAT_SUGGESTIONS_DEFAULT` and `CHAT_ANSWER_FORMAT_DEFAULT` (Runtime) and
+  `IMPORT_PRIVATE_HOST_ALLOWLIST` (Ingest backend and worker) are now declared in `weave.yaml`, so
+  operators can set them in the compose stack and the Helm chart.
+
 ## [0.7.39] - 2026-12-09
 
 ### Added

@@ -371,6 +371,95 @@ def test_chat_returns_502_when_runtime_is_unavailable_but_keeps_the_user_message
     assert messages[0].trace is None  # no {"error": ...} assistant turn was ever fabricated
 
 
+def _messages(db_session, conversation_id) -> list[tuple[MessageRole, str]]:
+    db_session.expire_all()
+    rows = db_session.query(Message).filter(Message.conversation_id == conversation_id).order_by(Message.id).all()
+    return [(m.role, m.content) for m in rows]
+
+
+def _only_conversation_of(db_session, user) -> Conversation:
+    return db_session.query(Conversation).filter(Conversation.user_id == user.id).one()
+
+
+def test_chat_retry_after_502_reuses_the_unanswered_user_message(db_session, monkeypatch):
+    """The chat client re-sends a turn whose stream failed (non-streaming
+    fallback) and the user may press "retry": the unanswered question must
+    not be stored a second time."""
+    from app.services.runtime_client import RuntimeUnavailable
+
+    user, raw_token = make_user_with_token(db_session, username='chat-retry-reuse')
+    db_session.commit()
+    monkeypatch.setattr(
+        'app.services.runtime_client.chat', _RecordingChat(error=RuntimeUnavailable('Weave-Runtime unreachable')),
+    )
+    assert client.post(
+        '/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Hallo?'}, headers=auth_headers(raw_token)
+    ).status_code == 502
+    conversation = _only_conversation_of(db_session, user)
+
+    recorder = _RecordingChat(result={'answer': 'Hallo zurück', 'sources': None, 'trace': None})
+    monkeypatch.setattr('app.services.runtime_client.chat', recorder)
+    response = client.post(
+        '/v1/chat',
+        json={'bot_id': 'faq-bot', 'message': 'Hallo?', 'conversation_id': str(conversation.id)},
+        headers=auth_headers(raw_token),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _messages(db_session, conversation.id) == [
+        (MessageRole.USER, 'Hallo?'), (MessageRole.ASSISTANT, 'Hallo zurück'),
+    ]
+    # The reused question goes out once, as `message`, never also in history.
+    assert recorder.calls[0]['message'] == 'Hallo?'
+    assert recorder.calls[0]['history'] == []
+
+
+def test_chat_same_question_after_an_answer_is_a_new_turn(db_session, monkeypatch):
+    user, raw_token = make_user_with_token(db_session, username='chat-same-again')
+    conversation = _seed_conversation(db_session, user_id=user.id)
+    monkeypatch.setattr(
+        'app.services.runtime_client.chat', _RecordingChat(result={'answer': 'Nochmal', 'sources': None, 'trace': None}),
+    )
+
+    response = client.post(
+        '/v1/chat',
+        json={'bot_id': 'faq-bot', 'message': 'Erste Frage', 'conversation_id': str(conversation.id)},
+        headers=auth_headers(raw_token),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _messages(db_session, conversation.id) == [
+        (MessageRole.USER, 'Erste Frage'), (MessageRole.ASSISTANT, 'Erste Antwort'),
+        (MessageRole.USER, 'Erste Frage'), (MessageRole.ASSISTANT, 'Nochmal'),
+    ]
+
+
+def test_chat_different_question_after_failed_turn_is_appended(db_session, monkeypatch):
+    from app.services.runtime_client import RuntimeUnavailable
+
+    user, raw_token = make_user_with_token(db_session, username='chat-retry-other')
+    db_session.commit()
+    monkeypatch.setattr(
+        'app.services.runtime_client.chat', _RecordingChat(error=RuntimeUnavailable('Weave-Runtime unreachable')),
+    )
+    client.post('/v1/chat', json={'bot_id': 'faq-bot', 'message': 'Frage A'}, headers=auth_headers(raw_token))
+    conversation = _only_conversation_of(db_session, user)
+
+    recorder = _RecordingChat(result={'answer': 'Antwort B', 'sources': None, 'trace': None})
+    monkeypatch.setattr('app.services.runtime_client.chat', recorder)
+    response = client.post(
+        '/v1/chat',
+        json={'bot_id': 'faq-bot', 'message': 'Frage B', 'conversation_id': str(conversation.id)},
+        headers=auth_headers(raw_token),
+    )
+
+    assert response.status_code == 200, response.text
+    assert _messages(db_session, conversation.id) == [
+        (MessageRole.USER, 'Frage A'), (MessageRole.USER, 'Frage B'), (MessageRole.ASSISTANT, 'Antwort B'),
+    ]
+    assert recorder.calls[0]['history'] == [{'role': 'user', 'content': 'Frage A'}]
+
+
 def test_chat_passes_through_runtime_rejected_status_for_an_unknown_bot(db_session, monkeypatch):
     from app.services.runtime_client import RuntimeRejected
 

@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import copy
 import json
+import socket
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -872,6 +873,26 @@ def test_private_host_entries_for_api_connections():
     assert api_source.oauth_private_hosts(token_url='https://kb.corp/token', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset({'kb.corp:443'})
     assert api_source.oauth_private_hosts(token_url='https://sso.corp/token', base_url='https://kb.corp', allow_private_target=True, global_allowlist=[]) == frozenset()
     assert api_source.oauth_private_hosts(token_url='https://sso.corp/token', base_url='https://kb.corp', allow_private_target=False, global_allowlist=['sso.corp:443']) == frozenset({'sso.corp:443'})
+
+
+def test_connection_test_reports_private_target_blocked_from_real_safe_fetch(monkeypatch):
+    # The real safe_fetch (only DNS faked): a non-public target yields the
+    # structured code, whatever safe_fetch's message wording is (902d6f7f).
+    monkeypatch.setattr(
+        socket, 'getaddrinfo', lambda host, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.5', 0))],
+    )
+    ok, detail, code = _client().test_connection()
+    assert not ok and code == 'private_target_blocked'
+    assert '10.0.0.5' not in detail
+
+
+def test_connection_test_other_failures_carry_no_code(fetch):
+    fetch.routes[('GET', f'{BASE}/')] = SafeFetchError('request timed out', transient=True)
+    ok, detail, code = _client().test_connection()
+    assert not ok and code is None and 'timed out' in detail
+    fetch.routes[('GET', f'{BASE}/')] = json_response({}, status=503)
+    ok, detail, code = _client().test_connection()
+    assert not ok and code is None and 'HTTP 503' in detail
 
 
 def test_fetch_context_and_unsupported_methods():

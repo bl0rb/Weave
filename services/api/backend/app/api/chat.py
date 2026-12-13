@@ -10,7 +10,9 @@ app/services/runtime_client.py for why each step is shaped the way it is):
    get_or_create_conversation).
 2. Persist the caller's own message and commit it immediately -- BEFORE
    calling Weave-Runtime, so it survives on disk even if that call then
-   fails.
+   fails. A retry of that unanswered turn (same text, still the newest
+   message) reuses it instead of storing it twice
+   (conversations.append_user_message_once).
 3. Build the `{role, content}` history to send alongside it.
 4. Call Weave-Runtime. `RuntimeUnavailable` (unreachable/5xx) -> 502, with
    NO assistant message ever created for that failed turn -- the message
@@ -106,9 +108,7 @@ def chat(
     except conversations_service.ConversationBotMismatch as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    user_message = conversations_service.append_message(
-        db, conversation, role=MessageRole.USER, content=body.message
-    )
+    user_message = conversations_service.append_user_message_once(db, conversation, body.message)
 
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
@@ -347,9 +347,7 @@ def chat_stream(
     except conversations_service.ConversationBotMismatch as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    user_message = conversations_service.append_message(
-        db, conversation, role=MessageRole.USER, content=body.message
-    )
+    user_message = conversations_service.append_user_message_once(db, conversation, body.message)
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
     # "Nur im Chat" spaces only for the browser chat session, never for an API token.

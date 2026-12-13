@@ -365,3 +365,30 @@ def test_webhook_connection_test_answers_429_when_probe_slots_are_busy() -> None
             import_routes._probe_semaphore.release()
     assert resp.status_code == 429, resp.text
     mock_send.assert_not_called()
+
+
+def test_send_still_returns_201_when_the_broker_refuses_the_message() -> None:
+    """P1-05: the row is committed before the enqueue, so a broker outage
+    must not turn into a 500 (the client would retry and queue a second
+    delivery). The reconciler sends the pending row after its grace window."""
+    user = create_test_user(username='wh_broker_down', email='wh_broker_down@example.com')
+    authed = login_as('wh_broker_down')
+    resp = authed.post(
+        '/api/v1/webhooks/connections',
+        json={'name': 'Broker down', 'url': 'https://n8n.example.com/webhook/x', 'events': ['job.finished']},
+    )
+    assert resp.status_code == 201, resp.text
+    connection_id = resp.json()['id']
+    job_id = _make_finished_job(user.id, 'broker-down.pdf')
+
+    with patch('app.api.webhook_routes.celery_app') as mock_celery:
+        mock_celery.send_task.side_effect = ConnectionError('broker unreachable')
+        resp = authed.post('/api/v1/webhooks/send', json={'connection_id': connection_id, 'job_id': job_id})
+
+    assert resp.status_code == 201, resp.text
+    assert resp.json()['status'] == 'pending'
+    db = TestingSessionLocal()
+    try:
+        assert db.get(WebhookDelivery, resp.json()['id']).status == 'pending'
+    finally:
+        db.close()

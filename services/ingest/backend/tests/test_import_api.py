@@ -386,7 +386,7 @@ def test_source_test_success_persists_detection_and_cooldown_429(monkeypatch):
     resp = client.post(f'/api/v1/import/sources/{source.id}/test')
     assert resp.status_code == 200, resp.text
     body = resp.json()
-    assert body == {'ok': True, 'detail': 'Connected (Confluence Cloud)', 'server_kind': 'cloud'}
+    assert body == {'ok': True, 'detail': 'Connected (Confluence Cloud)', 'server_kind': 'cloud', 'code': None}
     assert 'probe-secret-tok' not in resp.text
     # The decrypted credential reached the probe, and the allowlist was passed.
     assert calls[0]['credential'] == 'probe-secret-tok'
@@ -413,6 +413,23 @@ def test_source_test_success_persists_detection_and_cooldown_429(monkeypatch):
         db.close()
     assert client.post(f'/api/v1/import/sources/{source.id}/test').status_code == 200
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize('blocked_target, code', [(True, 'private_target_blocked'), (False, None)])
+def test_source_test_failure_carries_private_target_code(monkeypatch, blocked_target, code):
+    # The portal localizes a blocked internal Confluence host by this code
+    # (ConfluenceError.blocked_target from safe_fetch), never by the text.
+    user = _user('imp-test-priv')
+    source = _make_source(user.id, server_kind='', credential='probe-secret-tok')
+    client = login_as(user.username)
+
+    def fake_detect(base_url, **kwargs):
+        raise ConfluenceError('could not reach it: not an allowed target', blocked_target=blocked_target)
+
+    monkeypatch.setattr(import_routes, 'detect_server_kind', fake_detect)
+    resp = client.post(f'/api/v1/import/sources/{source.id}/test')
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {'ok': False, 'detail': 'could not reach it: not an allowed target', 'server_kind': None, 'code': code}
 
 
 def test_source_test_cooldown_claim_is_atomic_for_parallel_requests(monkeypatch):

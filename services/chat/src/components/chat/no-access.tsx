@@ -1,17 +1,31 @@
 'use client';
 
+import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { Lock, LogOut } from 'lucide-react';
+import { Lock, LogOut, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/i18n/provider';
 
 /** Shown instead of the chat when Weave-API answers 403 "No knowledge space
  * access": a non-admin without any knowledge-space grant may not use the chat
- * (backend/app/core/auth.py's has_knowledge_access). Logging out is the only
- * thing left to do here. */
-export function NoAccess() {
+ * (backend/app/core/auth.py's has_knowledge_access). A grant can arrive (or a
+ * short permission-sync gap end) while this shows, so `onRetry` re-runs the
+ * chat's initial load (chat-app.tsx's retryAccess); logging out is the other
+ * way out. */
+export function NoAccess({ onRetry }: { onRetry?: () => Promise<void> } = {}) {
   const { t } = useI18n();
   const router = useRouter();
+  const [retrying, setRetrying] = useState(false);
+
+  async function retry() {
+    if (!onRetry) return;
+    setRetrying(true);
+    try {
+      await onRetry();
+    } finally {
+      setRetrying(false);
+    }
+  }
 
   async function logout() {
     await fetch('/api/session/logout', { method: 'POST' }).catch(() => {});
@@ -28,10 +42,18 @@ export function NoAccess() {
         <Lock className="mx-auto h-8 w-8 text-[var(--muted)]" aria-hidden="true" />
         <h1 className="mt-4 text-lg font-semibold text-[var(--ink)]">{t('chat.noAccess.title')}</h1>
         <p className="mt-2 text-sm leading-relaxed text-[var(--muted)]">{t('chat.noAccess.text')}</p>
-        <Button type="button" variant="outline" className="mt-6 gap-2" onClick={() => void logout()}>
-          <LogOut className="h-4 w-4" aria-hidden="true" />
-          {t('chat.noAccess.logout')}
-        </Button>
+        <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+          {onRetry ? (
+            <Button type="button" className="gap-2" disabled={retrying} onClick={() => void retry()}>
+              <RefreshCw className={retrying ? 'h-4 w-4 animate-spin' : 'h-4 w-4'} aria-hidden="true" />
+              {t('chat.noAccess.retry')}
+            </Button>
+          ) : null}
+          <Button type="button" variant="outline" className="gap-2" onClick={() => void logout()}>
+            <LogOut className="h-4 w-4" aria-hidden="true" />
+            {t('chat.noAccess.logout')}
+          </Button>
+        </div>
       </div>
     </main>
   );

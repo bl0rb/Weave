@@ -10,7 +10,7 @@ import { accessSummary } from '@/lib/access-summary';
 import { hostOf, originOf, refreshIntervalOptions, sourceKind, type ApiEndpointConfig, type ApiPreset, type CrawlScope, type ImportSource, type ImportRun, type ImportSourceTestResponse } from '@/lib/imports';
 import { attachmentsProblem, initialEndpointConfig, loadApiPresets } from '@/lib/api-sources';
 import { loadSourceCatalog, type SourceCatalogEntry } from '@/lib/source-catalog';
-import { useImportSourceTest } from '@/lib/use-import-source-test';
+import { testFailureDetail, testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
 import { portalProfiles, type PortalProfile, type ProcessingProfile } from '@/lib/portal-profiles';
 import { UPLOAD_ACCEPT, mergePicked, type PickedFile } from '@/lib/upload-files';
 import { FileDrop } from '@/components/ui/file-drop';
@@ -47,7 +47,9 @@ function readDraft(): SourceDraft | null {
  * Confluence setup in the new knowledge space flow, or from a catalog card) and win over a saved draft. */
 export function SourceForm({ initialCollection = '', initialKind, initialSourceId, initialCatalogEntryId }: { initialCollection?: string; initialKind?: SourceFormKind; initialSourceId?: string; initialCatalogEntryId?: string }) {
   const { t, locale } = useI18n();
-  const advanced = Boolean(useAuth().user?.advanced_options_enabled);
+  const authUser = useAuth().user;
+  const advanced = Boolean(authUser?.advanced_options_enabled);
+  const isAdmin = authUser?.role === 'admin';
   const [spaces, setSpaces] = useState<KnowledgeSpace[] | null>(null);
   const [sources, setSources] = useState<ImportSource[]>([]);
   const [collectionId, setCollectionId] = useState(() => {
@@ -155,7 +157,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
       setSources(current => current.map(entry => entry.id === selectedSource.id ? { ...entry, server_kind: outcome.result.server_kind ?? entry.server_kind, last_validated_at: new Date().toISOString() } : entry));
       return;
     }
-    if (outcome.kind === 'result') setTestMessage(`${t('portal.connections.confluence.testFailed')}${outcome.result.detail ? `: ${outcome.result.detail}` : ''}`);
+    if (outcome.kind === 'result') setTestMessage(testFailureMessage(outcome.result, { isAdmin, source: selectedSource }, t));
     else setTestMessage(outcome.rateLimited ? portalError(outcome.error, locale) : `${t('portal.connections.confluence.testFailed')}: ${portalError(outcome.error, locale)}`);
   }
   // Someone choosing Confluence without a connection gets the setup right away -- once, not after every reload.
@@ -252,7 +254,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     }
     if (!source.server_kind) {
       const result = await apiJson<ImportSourceTestResponse>(`/api/v1/import/sources/${encodeURIComponent(source.id)}/test`, { method: 'POST' });
-      if (!result.ok) throw new Error(t('portal.sourceForm.connectionFailed', { detail: result.detail || '' }));
+      if (!result.ok) throw new Error(t('portal.sourceForm.connectionFailed', { detail: testFailureDetail(result, { isAdmin, source }, t) || '' }));
       source = { ...source, server_kind: result.server_kind || 'website' };
       setSources(current => current.map(entry => entry.id === source!.id ? source! : entry));
     }

@@ -622,7 +622,7 @@
     <div class="risks">
       <div class="risk-item">
         <span class="dot"></span>
-        <div class="txt"><strong>Eine Celery-Queue für alles</strong><span>Alle Tasks laufen heute über eine Default-Queue in Redis. Beim Split braucht jeder Service explizites Queue-Routing oder eigene Broker — sonst konsumieren sich die Worker gegenseitig die Tasks weg.</span></div>
+        <div class="txt"><strong>Eine Celery-Queue für alles</strong><span>Alle Tasks laufen heute über eine Default-Queue in Redis. Beim Split braucht jeder Service explizites Queue-Routing oder eigene Broker — sonst konsumieren sich die Worker gegenseitig die Tasks weg. Stand 2026-12-12: aufgelöst. Ingest routet die OCR auf <code>weave.ingest.ocr</code> und alles andere auf <code>weave.ingest.default</code> (Redis-DB 0), Knowledge nutzt <code>weave.knowledge.index</code> (Redis-DB 1).</span></div>
       </div>
       <div class="risk-item">
         <span class="dot"></span>

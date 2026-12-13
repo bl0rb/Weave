@@ -14,10 +14,9 @@ interface MessageListProps {
   /** Sends a clarification option's ready-made follow-up as the next user
    * message -- see `MessageBubble`'s own prop of the same name. */
   onClarifyOption?: (message: string) => void;
-  /** Follow-up chips and "Weitersuchen" of the latest answer -- see
-   * `MessageBubble`'s props of the same names. */
+  /** Follow-up chips of the latest answer -- see `MessageBubble`'s prop
+   * of the same name. */
   onFollowUp?: (question: string) => void;
-  onContinueSearch?: (question: string) => void;
   selectedSourceMessageId: string | null;
   onSelectForSourcesPanel: (id: string) => void;
   /** The bot's `show_sources` — see `MessageBubble`'s prop of the same name. */
@@ -33,7 +32,6 @@ export function MessageList({
   onResetScopeAndRetry,
   onClarifyOption,
   onFollowUp,
-  onContinueSearch,
   selectedSourceMessageId,
   onSelectForSourcesPanel,
   showSources,
@@ -70,7 +68,6 @@ export function MessageList({
           onClarifyOption={onClarifyOption}
           isLatestAnswer={message.id === latestAnswerId}
           onFollowUp={onFollowUp}
-          onContinueSearch={onContinueSearch}
           isSelectedForSourcesPanel={message.id === selectedSourceMessageId}
           onSelectForSourcesPanel={() => onSelectForSourcesPanel(message.id)}
           showSources={showSources}

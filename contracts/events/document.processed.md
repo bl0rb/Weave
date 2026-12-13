@@ -4,7 +4,7 @@
 
 ## Auslösebedingungen
 
-`document.processed` wird von `app/workers/tasks.py`s Job-Abschluss-Hook **zusätzlich zu** (nicht anstelle von) `job.finished` ausgelöst -- als zweiter, unabhängiger `dispatch_job_event`-Aufruf direkt nach dem für `job.finished`, mit eigenem Try/Except (ein Fehler beim einen Event kann den anderen nie verhindern oder maskieren). Es gilt dieselbe Opt-in-Logik wie für jedes andere Webhook-Event (siehe `app/workers/webhook_tasks.py`):
+`document.processed` wird von `app/workers/tasks.py`s Job-Abschluss-Hook **zusätzlich zu** (nicht anstelle von) `job.finished` ausgelöst -- als zweite, unabhängige Zustellungszeile neben der für `job.finished`, mit eigenem Try/Except (ein Fehler beim einen Event kann den anderen nie verhindern oder maskieren). Beide Zeilen werden im selben Commit wie der Status `FINISHED` geschrieben und erst danach eingereiht (Outbox, Stand 2026-12-13). Es gilt dieselbe Opt-in-Logik wie für jedes andere Webhook-Event (siehe `app/workers/webhook_tasks.py`):
 
 - Nur wenn `WEBHOOKS_ENABLED` aktiv ist
 - Nur für einen Job, der selbst eine `webhook_connection_id` trägt (`job.processing_info['settings']['webhook_connection_id']`, gesetzt bei `POST /upload` oder `POST /collections/{id}/start`) -- kein Fan-out an alle Verbindungen des Owners
@@ -12,7 +12,7 @@
 
 **Benchmark-Jobs** (`POST /benchmarks`, `app/api/benchmarks.py`) lösen `document.processed` **nie** aus -- nicht durch eine explizite Ausschlussregel, sondern strukturell: `create_benchmark` setzt für seine Variant-Jobs nie eine `webhook_connection_id`, weshalb der Opt-in oben schon fehlschlägt. Das ist exakt dieselbe Ausschlussmechanik, auf der `job.finished` für Benchmark-Jobs schon heute beruht.
 
-Für einen fehlgeschlagenen Job (`job.failed`) wird `document.processed` nie ausgelöst.
+Für einen fehlgeschlagenen Job (`job.failed`) wird `document.processed` nie ausgelöst. Dazu gehört ein PDF unter einem VL-Profil, dessen Seite der Endpunkt auch nach den Wiederholungen nicht liefert: Es endet `failed` und erzeugt kein `document.processed` mit `engine: pypdf-fallback` mehr.
 
 ## Webhook-Envelope
 
@@ -229,6 +229,8 @@ Webhooks werden mit **at-least-once-Semantik** versendet:
 - Bei Transport-/Netzwerkfehlern wird bis zu 5 Versuche mit exponentiellem Backoff unternommen (30s, 60s, 120s, 240s)
 - Transient-Fehler (5xx, Timeout, DNS-Fehler, Connection Reset) werden retryt; permanente Fehler (4xx) nicht
 - Eine Consumer-Endantwort-Idempotenz ist dennoch erforderlich
+- Zeile und Abschluss gehören zusammen (Stand 2026-12-13): Die Zustellungszeile entsteht in derselben Transaktion, die den Job auf `finished` setzt. Ein Job, der als `finished` in der Datenbank steht, hat also seine Zeile, auch wenn der Worker direkt nach dem Commit stirbt oder der Broker die Nachricht ablehnt. Nur solange die Datenbank hinter der Migration des Workers zurückliegt (falsche Rollout-Reihenfolge), wird das Event mit einer Warnung im Worker-Log ausgelassen.
+- Verlorene Nachrichten (Stand 2026-12-12): Eine Zustellung besteht aus einer `pending`-Zeile in `webhook_deliveries` und einer Celery-Nachricht. Geht die Nachricht verloren (z. B. Redis-Neustart ohne Persistenz, ein Fehler beim Einreihen oder ein beim Senden beendeter Worker), sendet der Ingest-Worker die Zeile etwa 3,5 Minuten nach ihrem fälligen Zeitpunkt erneut. Das setzt die laufende Tick-Kette des Ingest-Workers voraus; nach einem Redis-Verlust ohne Persistenz startet sie erst mit dem nächsten Worker-Start (siehe docs/betrieb.md). Eine Zeile, die länger als 24 h `pending` ist, endet als `failed` (`expired: queue message lost`) und zählt dann nicht mehr gegen `WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` (Standard 50). Ist diese Obergrenze erreicht, entsteht für ein neues Event eine Zeile mit Status `failed` und `pending-delivery cap reached`; gesendet wird sie nicht. Eine erneute Sendung kann ein Event doppelt zustellen; daher gilt die Deduplizierung unten.
 
 ### Konsumenten-Deduplication
 

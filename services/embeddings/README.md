@@ -122,7 +122,7 @@ Siehe `.env.example` fuer alle Variablen mit ausfuehrlicher Begruendung. Kurzfas
 | `EMBEDDINGS_MAX_INPUTS` | `256` | Max. Eintraege in `input`, sonst `413` |
 | `EMBEDDINGS_NORMALIZE` | `true` | Ob Vektoren L2-normalisiert zurueckgegeben werden |
 | `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | `1` | Max. gleichzeitige `encoder.encode()`-Aufrufe (OOM-Vorfall 2026-09-22) |
-| `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `90` | Max. Wartezeit auf einen freien Slot, danach `503` mit `Retry-After: 5` |
+| `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `90` | Max. Wartezeit auf einen freien Slot, danach `503` mit `Retry-After: 5`. Zeigen Weave-Knowledge und Weave-Retrieval auf diesen Dienst, warten Passagen-Batches und Query-Embeddings in derselben Warteschlange; Weave-Retrieval gibt selbst nach 2,5 s auf, sucht dann nur im Volltext (`trace.embedding_error`) und fragt den Provider 10 s lang nicht |
 
 ## Entwicklung
 

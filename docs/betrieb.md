@@ -25,7 +25,7 @@ wird, worauf es gebaut ist, und womit man sich bei ihm ausweist.
 
 | Dienst | Verwaltung | Technik | Ausweis am Dienst |
 |---|---|---|---|
-| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout, VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
+| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout (der Timeout wird derzeit nur am Auftrag vermerkt, nicht durchgesetzt; die Laufzeit eines Auftrags begrenzen die Celery-Zeitlimits, Vorgabe Soft 25 min, hart 30 min), VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
 | Weave-Knowledge | Keine Oberfläche, nur `deploy/.env`. Collections kommen per Registry-Sync aus Ingest, werden hier nie gepflegt | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 1) · pgvector | Zwei Eingänge, zwei Verfahren: der Webhook prüft HMAC-SHA256 über den **rohen** Rumpf (er nimmt Schreibzugriffe an — ein Bearer würde nichts darüber sagen, ob der Rumpf unterwegs verändert wurde), die Lese-Endpunkte verlangen `KNOWLEDGE_API_TOKEN` als Bearer. Ohne gesetzten Wert `503`. `/health` bleibt frei |
 | Weave-Retrieval | Keine Oberfläche, nur `deploy/.env` | FastAPI · SQLAlchemy auf einer reinen `SELECT`-Rolle · pgvector + tsvector · RRF · Cross-Encoder über HTTP | Dienst-Token `RETRIEVAL_API_TOKEN` als Bearer, konstante-Zeit-Vergleich, `503` wenn nicht gesetzt |
 | Weave-Runtime | **Zwei Quellen, eine Liste:** YAML-Dateien im Volume `runtime_bots`, bei jedem Aufruf frisch von der Platte gelesen, plus die in Ingest gepflegten n8n-Bots, bei jedem Aufruf frisch über `/api/v1/internal/bots` geholt. Gleiche `id` heißt: der zentrale Eintrag gewinnt. Eine Änderung wirkt auf beiden Wegen ohne Neustart. Eigene Oberfläche hat der Dienst keine; alles Übrige `deploy/.env` | FastAPI · httpx · SSE · PyYAML. Ohne Datenbank | `RUNTIME_API_TOKEN` als Bearer. Stellt seinerseits Delegations-Token aus: HMAC-SHA256, fünf Minuten, mit dem erlaubten Collection-Umfang darin |
@@ -87,7 +87,11 @@ docker compose -f docker-compose.weave.yml -f docker-compose.local.yml up -d --b
 ```
 
 Der OCR-Worker bringt PaddleOCR mit und ist mehrere GB groß; er hängt hinter
-einem Profil, damit der Rest in Minuten hochkommt:
+einem Profil, damit der Rest in Minuten hochkommt. In Compose ist er zugleich
+der einzige Ingest-Worker: Er bedient beide Queues (`weave.ingest.ocr` und
+`weave.ingest.default`) mit `INGEST_WORKER_CONCURRENCY` (Vorgabe 1) Plätzen.
+Ohne ihn laufen auch Importe, Freigaben an Knowledge und die Tick-Ketten
+nicht, und mit einem Platz wartet all das hinter einer laufenden OCR:
 
 ```bash
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
@@ -317,7 +321,7 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Dienst | Variable | Wofür |
 |---|---|---|
 | Ingest | `SECRET_KEY` | Verschlüsselt gespeicherte Zugangsdaten und signiert den OIDC-State. Immer Pflicht (mindestens 32 Zeichen, mindestens 8 verschiedene, kein Platzhalter), sonst startet Ingest nicht. Wechsel nur nach Abschnitt 12, „Schlüsselwechsel Ingest-SECRET_KEY“ |
-| Ingest | `REDIS_URL` | Celery-Broker für die OCR-Verarbeitung — logische DB `0` |
+| Ingest | `REDIS_URL` | Celery-Broker für alle Ingest-Hintergrundaufgaben (OCR, Importe, Freigaben, Webhooks, Tick-Ketten), dazu die Ratenbegrenzung — logische DB `0` |
 | Ingest | `CORS_ORIGINS` | Erlaubte Frontend-Herkunft, zugleich CSRF-Schutz |
 | Knowledge | `WEAVE_INGEST_BASE_URL` | Woher Markdown und Registry geholt werden |
 | Ingest | `KNOWLEDGE_INGEST_API_TOKEN` | Token von Knowledge: Registry, freigegebene Snapshots, Widerspruchsmeldungen, interne Steuerungsebene (Quelle `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
@@ -682,12 +686,13 @@ Die Migration bricht vor jeder Änderung ab und nennt die Zeilen.
 
 **Umstellung (ein Wartungsfenster, harter Schnitt, kein Parallelbetrieb):**
 
-1. Ingest-Worker und -Beat stoppen (keine Zustellung während des Fensters;
+1. Ingest-Worker stoppen (alle Pools; einen eigenen Beat-Prozess gibt es
+   nicht, die Tick-Ketten laufen im Worker — keine Zustellung während des Fensters;
    ein abgewiesenes Event wäre endgültig `failed`).
 2. Knowledge (API und Worker) aktualisieren. Die API braucht Redis
    (`REDIS_URL`, wie der Worker) für den Replay-Schutz; ohne Redis antwortet
    `/api/v1/events/ingest` mit `503`.
-3. Ingest (Backend, Worker, Beat) aktualisieren und starten.
+3. Ingest (Backend, Worker) aktualisieren und starten.
 4. Kontrolle: `SELECT lineage_id, coalesce(collection_slug,''), count(*) FROM
    documents WHERE status = 'INDEXED' GROUP BY 1, 2 HAVING count(*) > 1;`
    liefert keine Zeile. Wer S3 Vectors nutzt: `python -m app.cli s3vectors sync
@@ -881,8 +886,11 @@ Die Anzeige fragt alle 10 s nach, nur solange ein Lauf aktiv ist oder das
 Gedächtnis nachbaut (die Abfragen zählen gegen die gemeinsame Ratenbegrenzung
 von Ingest). Stirbt der Worker mitten im Lauf, gilt der Lauf nach
 `REINDEX_STALE_SECONDS` (Standard 300 s, für Knowledge-API und -Worker gleich
-setzen) ohne Herzschlag als verwaist: die erneut zugestellte Aufgabe übernimmt
-ihn dann von vorn, und die Anzeige erlaubt einen neuen Start.
+setzen) ohne Herzschlag als verwaist: die Anzeige erlaubt dann einen neuen
+Start, und die erneut zugestellte Aufgabe übernimmt ihn von vorn. Sofort
+erneut zugestellt wird sie nur, wenn allein ein Kindprozess starb. Endet der
+ganze Worker-Container, geschieht das erst nach dem Redis-`visibility_timeout`
+(Knowledge setzt keinen eigenen, es gilt die Kombu-Vorgabe von 3600 s).
 
 Knowledge-API und Knowledge-Worker dürfen in beliebiger Reihenfolge
 ausgerollt werden (Compose ersetzt erst die API, dann den Worker; Helm beide
@@ -934,7 +942,7 @@ läuft über einen anderen Unterbau:
 
 | Dienst | Modell | Unterbau (statt fastembed) | Dimension/Art | Gewichte | Grobe CPU-Laufzeit |
 |---|---|---|---|---|---|
-| weave-embeddings | `intfloat/multilingual-e5-small` | eigener ONNX-Export des Modells + `onnxruntime` | **384** | ~448 MiB (`onnx/model.onnx`) | ~1,3 ms/Satz (Batch 32) |
+| weave-embeddings | `intfloat/multilingual-e5-small` | eigener ONNX-Export des Modells + `onnxruntime` | **384** | ~448 MiB (`onnx/model.onnx`) | ~1,3 ms/Satz (Apple-Silicon-Laptop, 10 Threads, Batch 32 kurzer Sätze) |
 | weave-reranker | `Alibaba-NLP/gte-multilingual-reranker-base` (ONNX-Export `onnx-community/gte-multilingual-reranker-base`) | `onnxruntime` (CPU), wie weave-embeddings | Cross-Encoder | ~341 MB (`onnx/model_int8.onnx`) | ~43 ms/Dokument (4-vCPU-Sandbox, 20 Dokumente) |
 
 Volle Herleitung, Messmethode und die genaue Byte-Zahl in
@@ -1164,7 +1172,12 @@ ab:
   gleichzeitig kodieren: `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` (Vorgabe `1`)
   serialisiert Anfragen, `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` (Vorgabe `90`)
   begrenzt die Wartezeit auf einen freien Platz, danach `503` mit
-  `Retry-After`. Details: `services/embeddings/README.md`.
+  `Retry-After`. Suchanfragen von Weave-Retrieval konkurrieren um denselben
+  Platz wie die Passagen der Indizierung. Retrieval wartet aber höchstens
+  2,5 s, antwortet dann still nur aus dem Volltext (`trace.embedding_error`)
+  und fragt den Dienst 10 s lang nicht mehr an. Ein Indizierungs-Burst kann
+  die Vektorsuche so zeitweise abschalten. Details:
+  `services/embeddings/README.md`.
 - **`weave-knowledge`** begrenzt die Anzahl paralleler Celery-Worker-Prozesse
   über `CELERY_WORKER_CONCURRENCY` (Vorgabe `2`, siehe
   `docker-compose.weave.yml`/Helm-Chart) — bewusst ein anderer Variablenname
@@ -2503,7 +2516,7 @@ gleichwertig per CLI
 (`python -m app.cli backup export|import`, siehe `app/cli.py`).
 
 **Nicht enthalten:** Chat-Unterhaltungen (Weave-API), lokale, dateibasierte
-Bot-YAMLs, Modell-Caches, Redis-Inhalte (Ratenbegrenzung, Sitzungscache) und
+Bot-YAMLs, Modell-Caches, Redis-Inhalte (wartende Queue-Nachrichten, Ratenbegrenzung, Sperren, Replay-Schutz) und
 der Wissensindex selbst. Nach einer Wiederherstellung werden alle
 Veröffentlichungen ohne bestätigte Auslieferung automatisch erneut über die
 bestehende Publikations-Outbox eingereiht — die eigentliche Neuindizierung
@@ -2807,9 +2820,9 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 | Stellschraube | Wirkung |
 |---|---|
 | `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. |
-| `ingestWorkerIo` | Alles andere (Confluence-Import, Webhooks, Freigaben, Ticks) auf `weave.ingest.default`, `concurrency` 4. |
-| `autoscaling.<workload>` | HPA nach CPU (braucht `resources.requests.cpu`). |
-| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach wartenden (Redis) und laufenden (PostgreSQL) Aufträgen. Setzt den KEDA-Operator voraus; ohne ihn bricht das Rendern ab. |
+| `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 60. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min); ein Import-Chunk (bis `IMPORT_CHUNK_PAGES`, Standard 25 Seiten) belegt seinen Platz, bis er fertig ist. |
+| `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Braucht `resources.requests.cpu` — `resources` ist ab Werk bei allen Workloads leer (`{}`), ohne gesetzte Requests skaliert die HPA nicht. |
+| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach wartenden (Redis) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, maßgeblich ist der größere Wert. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator voraus; ohne ihn bricht das Rendern ab. |
 | `autoscaling.toolsMcp` | HPA für den MCP-Server; er läuft zustandslos, jede Replik beantwortet jeden Aufruf. |
 | `<workload>.dbPool` | Verbindungen je Prozess. |
 | `postgresql.maxConnections` | Standard 200; im Modus `bundled`/`cnpg` am Server gesetzt, bei `external` nur geprüft. |
@@ -2825,9 +2838,63 @@ Verbindung am Datenbankserver) oder einen Pooler.
 Mehrere Repliken von Backend, Knowledge und API dürfen gleichzeitig starten:
 Alembic nimmt vor dem Migrieren eine Advisory-Sperre, die übrigen warten.
 Mehrere Ingest-Worker sind sicher, weil jeder Auftrag ein Übernahme-Token
-mit Heartbeat trägt; ein beim Herunterskalieren abgebrochener Auftrag wird
-nach etwa zwei Minuten neu eingestellt (`terminationGracePeriodSeconds`
-des OCR-Pools: 120 s).
+mit Heartbeat trägt. Ein OCR-Auftrag, der beim Herunterskalieren oder Update
+nicht innerhalb von `terminationGracePeriodSeconds` (OCR-Pool: 120 s) fertig
+wird, wird danach hart beendet. Der Reaper stellt ihn neu ein, sobald sein
+letzter Heartbeat (alle 30 s, auch während der Frist) älter als
+`JOB_STALE_SECONDS` (120 s) ist. Er läuft beim Worker-Start und mit dem
+Publikations-Tick (alle `PUBLICATION_TICK_SECONDS`, 30 s, im I/O-Pool), also
+erst etwa 3,5 bis 4,5 Minuten nach dem Stopp-Signal. Der Auftrag beginnt
+dann von vorn (keine Zwischenstände), mit dem Profil aus seinen
+Einstellungen; ein VL-Auftrag (`vl:<id>`) läuft also wieder über
+`openai_vision` mit seiner VL-Verbindung. Der vierte Verlust in Folge
+(`JOB_MAX_RECOVERIES` = 3) beendet ihn als `failed`. Auf den schweren Profilen
+`ppocrv6_medium` und `ppocrv6_small` (auch `_structurev3`) endet er schon nach
+zwei Verlusten als `failed`, mit dem Hinweis, es mit einem kleineren Profil
+erneut zu versuchen.
+
+Ein Auftrag, der das Celery-Soft-Limit (Vorgabe 1500 s) überschreitet, endet
+als `failed` mit `execution.failure_kind` = `soft_time_limit` und einer
+Meldung, die das Limit in Sekunden nennt. Das gilt auch für PDF und XLS(X)
+und für Anhänge einer `.eml`. Der pypdf- bzw. Tabellen-Fallback (`engine`
+`pypdf-fallback`/`spreadsheet-fallback`, `used_fallback: true`) greift nur
+noch, wenn PaddleOCR fehlt oder die OCR-Erkennung scheitert, etwa bei PDFs
+über 1000 Seiten, sowie für Tabellen unter einem VL-Profil. Jeder Fallback
+schreibt eine WARNING mit Datei, Profil und Grund ins Worker-Log
+(`/admin/verarbeitung` → Worker-Logs).
+
+Scheitert bei einem PDF unter einem VL-Profil (VL-Verbindung oder
+`openai_vision`) der Endpunkt oder fehlt die VL-Konfiguration, fällt es nicht
+mehr auf pypdf zurück; PDFs über 1000 Seiten und nicht lesbare PDFs weiterhin
+schon. Jede Seite ist eine Anfrage mit höchstens 120 s Laufzeit.
+HTTP 429, 502, 503, 504 und Netzwerkfehler wiederholt der Worker je Seite
+zweimal, einen Timeout einmal, weil der Endpunkt die Seite schon abgerechnet
+haben kann. Die Wartezeit folgt `Retry-After` (höchstens 30 s), sonst 5 s,
+dann 10 s. Scheitert eine Seite danach weiter, endet der Auftrag als `failed`
+mit `failure_kind` = `vl_extraction`. In `execution` stehen dann
+`vl_pages_done`, `vl_pages_total` und `vl_failed_page`. Bezahlte Seiten vor
+dem Fehler sind verloren, der Auftrag beginnt bei einem Neustart von vorn.
+Eine Seite kann so bis zu etwa 7 Minuten brauchen (3 × 120 s plus
+Wartezeiten). Das Soft-Limit gilt für den ganzen Auftrag; stoppt es ein
+VL-PDF, stehen dieselben Seitenzähler neben `failure_kind` =
+`soft_time_limit`.
+
+Damit es dazu selten kommt, misst der Worker jede VL-Seite (Rendern, Anfrage,
+Wartezeiten) und rechnet ab der dritten Seite nach jeder Seite hoch: bisherige
+Zeit plus die restlichen Seiten mit dem Median der letzten drei Seitenzeiten.
+Eine einzelne langsame Seite (kaltes Modell, eine `Retry-After`-Pause) stoppt
+so kein gesundes Dokument. Liegt die Hochrechnung über 80 % des Soft-Limits
+(Vorgabe 1500 s, also 1200 s), stoppt der Auftrag sofort als `failed` mit
+`failure_kind` = `vl_time_budget`; die Meldung nennt die Hochrechnung. Eine
+Wiederholung, die vor 95 % des Soft-Limits nicht mehr fertig würde, unterbleibt
+und stoppt den Auftrag ebenso. Es gibt keine feste Seitengrenze: Das
+Budget wächst mit dem Soft-Limit (`CELERY_TASK_SOFT_TIME_LIMIT_SECONDS` am
+Worker; in `weave.yaml` und im Weave-Chart ist das kein deklarierter
+Schalter, nur im Altchart `worker.celery.taskSoftTimeLimitSeconds`). Jeder fertige
+VL-Auftrag trägt `vl_timing` (`pages`, `seconds_total`, `seconds_max`) in
+`execution`; daraus lässt sich die Seitenzeit je Verbindung messen. Das
+Budget gilt je Dokument: Mehrere große VL-PDFs als Anhänge einer `.eml` teilen
+sich das Soft-Limit des Auftrags ohne gemeinsame Hochrechnung.
 
 Confluence-Import-Runs starten ebenfalls von selbst neu: Ein Run, dessen
 Worker starb oder dessen Fortsetzungs-Nachricht verloren ging, gilt nach
@@ -2845,3 +2912,45 @@ einem Queue-Stau wartet, bleibt unberührt) und die Backoff-Versuche;
 darüber hinaus endet der Run mit einer entsprechenden Meldung samt letztem
 Fehler. Ein hängender Run zählt weiterhin gegen das Limit aktiver Runs eines
 Nutzers, bis der Reaper ihn fortsetzt oder er abgebrochen wird.
+
+Nutzer-Webhooks (`webhook_deliveries`) holen sich verlorene Nachrichten
+ebenfalls zurück. Ein Worker beansprucht eine Zustellung mit einer Lease von
+120 s; eine zweite Nachricht für dieselbe Zeile tut in dieser Zeit nichts,
+und ein beim Senden hart beendeter Worker gibt die Zeile mit dem Ablauf der
+Lease frei. Der Publikations-Tick sendet eine `pending`-Zeile ohne Lease neu,
+wenn ihr fälliger Zeitpunkt (der geplante Retry, bei einer nie versuchten
+Zeile die Anlage) mehr als 180 s zurückliegt, je Zeile höchstens einmal pro
+180 s. Eine verlorene Zustellung geht also etwa 3,5 Minuten nach ihrem
+fälligen Zeitpunkt erneut hinaus, solange die Tick-Kette läuft. Die Kette ist
+selbst eine Nachricht im Broker: Verliert Redis seine Daten (Neustart ohne
+Persistenz), endet sie mit `SH-01: publication tick chain ended` im
+Worker-Log und startet erst mit dem nächsten Start eines Ingest-Workers neu.
+Danach die I/O-Worker neu starten, sonst bleiben verlorene Zustellungen
+liegen und laufen nach 24 h ab. Ein Fehler beim Einreihen gibt bei
+`POST /webhooks/send` trotzdem `201`; die Zeile wartet auf den Abgleich.
+Zeilen, die länger als 24 h `pending` sind, enden als `failed` mit
+`expired: queue message lost` und zählen nicht mehr gegen
+`WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER`. Lease, Wartezeit und Höchstalter
+sind Code-Vorgaben (`WEBHOOK_DELIVERY_LEASE_SECONDS`,
+`WEBHOOK_RECONCILE_GRACE_SECONDS`, `WEBHOOK_PENDING_MAX_AGE_SECONDS` am
+Worker), in `weave.yaml` nicht deklariert. Mit `WEBHOOKS_ENABLED=false` ruht
+der Abgleich. Die Zustellung bleibt at-least-once: Ein Empfänger kann ein
+Event doppelt sehen. Zur Überwachung:
+`SELECT count(*) FROM webhook_deliveries WHERE status = 'pending' AND
+updated_at < now() - interval '15 minutes'` bleibt 0, solange Worker die
+Zustellungen abarbeiten; der Abgleich selbst ändert `updated_at` nicht.
+Die Zustellungszeile entsteht im selben Commit wie der Abschluss (Job
+`finished`/`failed`, Import-Lauf `finished`, Prüferinnerung als gesendet
+markiert) und wird erst danach eingereiht. Stirbt der Worker dazwischen oder
+lehnt der Broker ab, bleibt eine `pending`-Zeile für den Abgleich; ein
+abgeschlossener Job ohne Zustellungszeile kommt nicht mehr vor. Ist
+`WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` erreicht, entsteht eine Zeile mit
+Status `failed` und `pending-delivery cap reached`, die nicht gesendet wird.
+Migration `0077_webhook_delivery_lease` muss laufen, bevor die neuen Worker
+Zustellungen anlegen. Solange die Datenbank hinter der Migration des Workers
+liegt, lässt der Worker das Event aus (Warnung `skipping the delivery until
+the backend has migrated` im Worker-Log); Job und Import-Lauf enden normal.
+Prüferinnerungen (`document.review_due`) bleiben in dieser Zeit offen und
+gehen mit dem ersten Tick nach der Migration hinaus. Wird eine Verbindung
+gelöscht, während ein Worker gerade einen Job abschließt, wartet das Löschen
+auf diesen Commit, statt den Abschluss scheitern zu lassen.

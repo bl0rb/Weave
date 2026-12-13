@@ -220,7 +220,7 @@ def build_document_processed_payload(job: 'Job') -> dict:
 
     Dispatched alongside 'job.finished' -- never on its own, never for
     job.failed -- by app/workers/tasks.py's completion hook, via
-    app/workers/webhook_tasks.dispatch_job_event(db, job, 'document.processed')
+    app/workers/webhook_tasks.stage_job_event(db, job, 'document.processed')
     (same per-task opt-in / same WebhookConnection.events filter / same
     WebhookDelivery audit row as every other event); this function is only
     ever called from app/workers/webhook_tasks.deliver_webhook once a

@@ -30,6 +30,8 @@ import { loadWritableSpaces, type KnowledgeSpace } from '@/lib/portal';
 import { listWebhookConnections, type WebhookConnection } from '@/lib/webhooks';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
+import { useAuth } from '@/lib/auth-context';
+import { testFailureDetail } from '@/lib/use-import-source-test';
 import { ProfileChoices } from '@/components/ui/profile-choices';
 
 function wizardSteps(t: (key: MessageKey) => string) {
@@ -63,6 +65,7 @@ export default function NewImportPage() {
 
 function NewImportPageInner() {
   const { t, locale } = useI18n();
+  const { user } = useAuth();
   const router = useRouter();
   const searchParams = useSearchParams();
   const prefillFromRunId = searchParams.get('from');
@@ -712,7 +715,9 @@ function NewImportPageInner() {
                             }`}
                           >
                             {testResult.ok ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
-                            {testResult.detail ?? (testResult.ok ? t('portal.importWizard.connected') : t('portal.importWizard.connectionFailed'))}
+                            {(testResult.ok
+                              ? testResult.detail
+                              : testFailureDetail(testResult, { isAdmin: user?.role === 'admin', source: selectedSource }, t)) ?? (testResult.ok ? t('portal.importWizard.connected') : t('portal.importWizard.connectionFailed'))}
                           </span>
                         )}
                       </div>

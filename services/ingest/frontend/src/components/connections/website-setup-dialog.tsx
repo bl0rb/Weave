@@ -8,7 +8,7 @@ import { apiJson } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { ErrorNotice, errorMessage, Field, inputClass, Modal } from '@/components/admin/admin-shared';
 import type { ImportAuthType, ImportSource } from '@/lib/imports';
-import { useImportSourceTest } from '@/lib/use-import-source-test';
+import { releasePrivateTarget, testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 
 type WebsiteAuthType = Extract<ImportAuthType, 'none' | 'http_basic' | 'bearer'>;
@@ -37,20 +37,44 @@ export function WebsiteSetupDialog({ onClose, onCreated, initialBaseUrl = '', in
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [created, setCreated] = useState<ImportSource | null>(null);
+  // The last test failed on a blocked internal target: an admin gets a one-step release.
+  const [privateBlocked, setPrivateBlocked] = useState(false);
+  const [releasing, setReleasing] = useState(false);
   const { test, testingId, cooldownSecondsFor } = useImportSourceTest();
   const testing = testingId !== null;
   const cooldownSeconds = created ? cooldownSecondsFor(created.id) : 0;
 
   async function testCreated(source: ImportSource) {
     setError(null);
+    setPrivateBlocked(false);
     const outcome = await test(source.id);
     if (outcome.kind === 'result' && outcome.result.ok) {
       await onCreated({ ...source, server_kind: outcome.result.server_kind ?? source.server_kind, last_validated_at: new Date().toISOString() });
       return;
     }
-    if (outcome.kind === 'result') setError(`${t('portal.connections.confluence.testFailed')}${outcome.result.detail ? `: ${outcome.result.detail}` : ''}`);
-    else setError(outcome.rateLimited ? errorMessage(outcome.error) : `${t('portal.connections.confluence.testFailed')}: ${errorMessage(outcome.error)}`);
+    if (outcome.kind === 'result') {
+      setError(testFailureMessage(outcome.result, { isAdmin, source }, t));
+      setPrivateBlocked(outcome.result.code === 'private_target_blocked');
+    } else setError(outcome.rateLimited ? errorMessage(outcome.error) : `${t('portal.connections.confluence.testFailed')}: ${errorMessage(outcome.error)}`);
   }
+
+  // Admins release their own new connection here (the backend refuses it for anyone else),
+  // then test again once the per-source test cooldown allows it.
+  async function releaseAndRetest(source: ImportSource) {
+    setReleasing(true);
+    setError(null);
+    try {
+      const released = await releasePrivateTarget(source.id);
+      setCreated(released);
+      setAllowPrivate(Boolean(released.allow_private_target));
+      setReleasing(false);
+      await testCreated(released);
+    } catch (err) {
+      setError(errorMessage(err));
+      setReleasing(false);
+    }
+  }
+  const offerRelease = isAdmin && privateBlocked && created !== null && !created.allow_private_target;
 
   const selectAuthType = (next: WebsiteAuthType) => {
     if (next !== authType) setCredential('');
@@ -129,8 +153,14 @@ export function WebsiteSetupDialog({ onClose, onCreated, initialBaseUrl = '', in
         )}
         {created ? (
           <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="outline" size="sm" onClick={() => void onCreated(created)} disabled={testing}>{t('portal.connections.confluence.keepUntested')}</Button>
-            <Button type="button" size="sm" onClick={() => void testCreated(created)} disabled={testing || cooldownSeconds > 0}>
+            <Button type="button" variant="outline" size="sm" onClick={() => void onCreated(created)} disabled={testing || releasing}>{t('portal.connections.confluence.keepUntested')}</Button>
+            {offerRelease && (
+              <Button type="button" variant="outline" size="sm" onClick={() => void releaseAndRetest(created)} disabled={testing || releasing || cooldownSeconds > 0}>
+                {releasing && <LoaderCircle className="h-4 w-4 animate-spin" />}
+                {cooldownSeconds > 0 ? t('portal.connections.privateTarget.releaseAndRetestWithCooldown', { seconds: cooldownSeconds }) : t('portal.connections.privateTarget.releaseAndRetest')}
+              </Button>
+            )}
+            <Button type="button" size="sm" onClick={() => void testCreated(created)} disabled={testing || releasing || cooldownSeconds > 0}>
               {testing && <LoaderCircle className="h-4 w-4 animate-spin" />}
               {cooldownSeconds > 0 ? t('portal.connections.confluence.testWithCooldown', { seconds: cooldownSeconds }) : t('portal.connections.confluence.test')}
             </Button>

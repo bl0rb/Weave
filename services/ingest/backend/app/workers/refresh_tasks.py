@@ -21,7 +21,9 @@ winning token is threaded through the self-re-enqueue chain (the same way
 import_confluence threads `chunk_seq`) and renewed once per tick
 (_renew_refresh_lock, mirroring import_tasks._commit_owned's lease-guard: a
 failed renewal means this execution was superseded, or the lock lapsed with
-nobody holding it, and it must stop re-enqueuing itself either way). Every
+nobody holding it; _acquire_or_renew then tries a fresh NX acquisition and
+the execution stops re-enqueuing itself only if another chain holds the
+lock). Every
 `confluence_refresh_tick()` call -- both the token-less kickstart from
 worker_ready and every self-re-enqueued continuation -- goes through the
 same acquire-or-renew check, so a redundant kickstart from a simultaneous
@@ -106,8 +108,9 @@ def _renew_refresh_lock(token: str) -> bool:
     import_tasks._commit_owned's lease-guard: only extends the TTL while
     `token` is still the current holder. False means this execution was
     superseded (the lock lapsed and either nobody or a newer chain took
-    over) -- the caller must stop re-enqueuing so at most one chain ever
-    survives."""
+    over) -- the caller (_acquire_or_renew) then tries a fresh acquisition
+    and stands down only if a newer chain holds the lock, so at most one
+    chain ever survives."""
     client = Redis.from_url(settings.redis_url, decode_responses=True)
     if client.get(_REFRESH_LOCK_KEY) != token:
         return False

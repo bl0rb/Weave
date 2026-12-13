@@ -237,7 +237,7 @@ Create personal API tokens for programmatic access. Tokens are shown exactly onc
 
 ### Admin Console (`/admin`)
 
-Tabs: **Knowledge Areas** (all collections including other owners' and empty ones), **Users** (roles, teams, activation, password resets, assigning legacy ownerless jobs), **Teams**, **Bots** (n8n-backed bots and agent-mode subagents), **Technical Identities** (standalone MCP/REST credentials — granted collections, one-time token, rotation, revocation, audit log), **Identity Providers**, **Chat & LLM** (the central chat-provider configuration Weave Runtime reads, ADR-0007), **Search & Models** (embedding/reranker provider, the lexical/semantic slider, and **Index Maintenance** — re-embed everything or rebuild the index from stored releases), **Logs**, **VL Connections**, **Paddle** (default OCR profile and timeout), **Backup & Restore** (disaster-recovery export/import as a download or to S3, see `docs/betrieb.md` section 12), **Configuration** (running settings with secrets masked, UI-managed settings, checks for database/Redis/S3/backup directory, an S3 test with a copyable env block, `.env`/JSON export; see `docs/betrieb.md` section 11.1), and **Tools**.
+Tabs: **Knowledge Areas** (all collections including other owners' and empty ones), **Users** (roles, teams, activation, password resets, assigning legacy ownerless jobs), **Teams**, **Bots** (n8n-backed bots and agent-mode subagents), **Technical Identities** (standalone MCP/REST credentials — granted collections, one-time token, rotation, revocation, audit log), **Identity Providers**, **Chat & LLM** (the central chat-provider configuration Weave Runtime reads, ADR-0007), **Search & Models** (embedding/reranker provider, the lexical/semantic slider, and **Index Maintenance** — re-embed everything or rebuild the index from stored releases), **Logs**, **VL Connections**, **Paddle** (default OCR profile and a timeout value that is only recorded with each job, not enforced — the Celery task limits, by default 1500/1800 s, apply), **Backup & Restore** (disaster-recovery export/import as a download or to S3, see `docs/betrieb.md` section 12), **Configuration** (running settings with secrets masked, UI-managed settings, checks for database/Redis/S3/backup directory, an S3 test with a copyable env block, `.env`/JSON export; see `docs/betrieb.md` section 11.1), and **Tools**.
 
 **Registering an OIDC provider (Keycloak, Microsoft Entra ID, ...):** add it under **Admin → Identity Providers** with the issuer URL, client ID/secret and scopes from your IdP. In the IdP's app registration, set the redirect URI / callback URL to:
 
@@ -249,7 +249,7 @@ Tabs: **Knowledge Areas** (all collections including other owners' and empty one
 
 For IdPs like Microsoft Entra ID whose `preferred_username` is a UPN rather than an email, a per-provider **"Use email as username"** switch makes the claimed email the account's username at provisioning (and renames existing accounts on their next login, skipped safely on a collision). Claim resolution itself falls back through `email`, `upn`, `unique_name`, and `preferred_username`, then queries the userinfo endpoint as a last resort — best effort, never blocking the login.
 
-**VL Connections** hold OpenAI-compatible vision endpoints: base URL, model, API key (encrypted at rest, never displayed again), and a per-connection system prompt — with a test button that reports latency. Internal endpoints (vLLM, LiteLLM, Ollama) are first-class citizens. Every enabled connection is usable both from the VL Benchmark and, since 1.3.3, as a normal processing profile (`VL: <name>`) in the File Task wizard, re-run dialogs, mail ingestion, and Confluence attachment OCR.
+**VL Connections** hold OpenAI-compatible vision endpoints: base URL, model, API key (encrypted at rest, never displayed again), and a per-connection system prompt — with a test button that reports latency. Internal endpoints (vLLM, LiteLLM, Ollama) are first-class citizens. Since 1.3.3, every enabled connection is usable as a normal processing profile (`VL: <name>`) in the File Task wizard, re-run dialogs, mail ingestion, Confluence attachment OCR and a portal document's profile comparison (the separate VL Benchmark has been removed).
 
 **Logs** covers both worker output and sign-ins: worker logs stream the processing containers' output — level/worker/text filtering, auto-refresh, expandable tracebacks, identical under Docker Compose and Kubernetes (persisted via the database, no docker.sock required) — and sign-in events (OIDC and local logins, account provisioning, username/email syncs, failures and lockouts) are logged alongside them, with an OIDC claim diagnostic and no tokens, passwords, or full subject identifiers in the message text.
 
@@ -353,7 +353,7 @@ flowchart LR
 
 Runtime first resolves the intersection of user permissions, bot scope, and the optional per-request filter. It signs exactly that result into a short-lived Delegations-Token. n8n can then call Weave-Tools over MCP or REST, but it cannot widen the signed Collection scope. Runtime validates the sources reported by n8n against the same scope before returning an answer to the chat. See [`contracts/n8n-flow.md`](../../contracts/n8n-flow.md).
 
-Generic user-managed webhooks remain available as an optional export adapter for explicitly selected jobs and import runs. They do not receive Collection ACL changes and are not required for the platform's indexing or chat flow.
+Generic user-managed webhooks remain available as an optional export adapter for explicitly selected jobs and import runs. They do not receive Collection ACL changes and are not required for the platform's indexing or chat flow. A job's or import run's delivery row is written in the same commit as its final status and enqueued only after it (outbox); a pending row whose message was lost is re-sent by the publication tick. Over the per-user pending cap an event leaves a `failed` row with `pending-delivery cap reached`.
 
 Portal-backed RAG ingestion still requires an explicit manual `document.released` snapshot after processing. Downloading an export or receiving `document.processed` does not grant publication.
 
@@ -409,7 +409,7 @@ redis     (queue/broker)
 worker    (Celery worker; mirrors its logs into Postgres for the admin console)
 ```
 
-Migrations run automatically on backend startup (Alembic, currently `0001` … `0012`).
+Migrations run automatically on backend startup (Alembic, currently `0001` … `0076`).
 
 ### GPU Runtime (Windows + NVIDIA)
 
@@ -456,7 +456,7 @@ Worker log capture (admin console): `WORKER_LOG_CAPTURE_LEVEL` (default `INFO`, 
 
 Two ways to use vision-language models:
 
-**1. VL connections (recommended)** — admins add any number of OpenAI-compatible endpoints under Admin → VL Connections (base URL, model, encrypted API key, per-connection system prompt) and test them from the UI. Every enabled connection is usable both from the VL Benchmark and as a regular processing profile (`VL: <name>`) in the File Task wizard, re-run dialogs, mail ingestion, and Confluence attachment OCR — key decryption stays strictly inside the worker either way. Internal endpoints like vLLM/LiteLLM/Ollama work out of the box. The connection appends `/v1/chat/completions` to the base URL.
+**1. VL connections (recommended)** — admins add any number of OpenAI-compatible endpoints under Admin → VL Connections (base URL, model, encrypted API key, per-connection system prompt) and test them from the UI. Every enabled connection is usable as a regular processing profile (`VL: <name>`) in the File Task wizard, re-run dialogs, mail ingestion, Confluence attachment OCR and a portal document's profile comparison — key decryption stays strictly inside the worker either way. Internal endpoints like vLLM/LiteLLM/Ollama work out of the box. The connection appends `/v1/chat/completions` to the base URL.
 
 **2. `openai_vision` profile (env-based)** — a single global endpoint for regular processing:
 
@@ -477,6 +477,34 @@ Apply env changes without rebuilding images (pass the same `-f` file list your d
 ```bash
 docker compose up -d --no-deps backend worker
 ```
+
+**Errors and retries.** Each page is one request, bounded to 120 s in total. HTTP 429, 502, 503
+and 504 and network errors are retried twice per page, a timeout once (the endpoint may already
+have billed the page); the wait follows `Retry-After` (seconds or an HTTP date, at most 30 s),
+otherwise 5 s and then 10 s. Any other error fails the page at once. When a page still fails, a
+PDF ends `FAILED` with the endpoint's label and the page number in the message and
+`execution.failure_kind: vl_extraction`, `vl_pages_done`, `vl_pages_total` and `vl_failed_page`
+in its processing details; there is no pypdf fallback for these endpoint errors (PDFs over the
+1000-page budget and unreadable PDFs still use it). The same holds for a missing
+`OPENAI_API_BASE_URL`/`OPENAI_API_BEARER_TOKEN` on the env-based profile. Spreadsheets under a VL
+profile keep their spreadsheet fallback. A PDF attached to an `.eml` is the exception: its failure
+marks that attachment `(skipped: …)` and the mail still finishes. If the soft time limit stops a
+VL PDF, the same page counters are recorded next to `failure_kind: soft_time_limit`.
+
+**Time budget.** Each page is timed (rendering, request and retry waits); a finished VL job carries
+`vl_timing` (`pages`, `seconds_total`, `seconds_max`) in its processing details. From the third
+page on, and again after every page, the time so far plus the remaining pages at the median of
+the last three page times is the projection. If it exceeds 80 % of the Celery soft time limit
+(default 1500 s, so 1200 s), the PDF stops right away and ends `FAILED` with
+`failure_kind: vl_time_budget`, the projection in the message, and the page counters and
+`vl_timing` so far. A document that is too slow from the start stops after three paid pages; a
+later slowdown stops it after the page whose projection crosses the budget; one slow page (a cold
+model, one `Retry-After` wait) does not. A retry that could not finish before 95 % of the soft
+limit is not attempted either and stops the PDF the same way. The budget follows the worker's
+`CELERY_TASK_SOFT_TIME_LIMIT_SECONDS` (not a declared switch in `weave.yaml` or the Weave chart;
+the legacy chart sets it via `worker.celery.taskSoftTimeLimitSeconds`); there is no fixed page cap
+below the 1000-page OCR budget. The budget is per document: several large VL PDFs attached to one
+`.eml` share the task's soft limit without a joint projection.
 
 ## Security
 

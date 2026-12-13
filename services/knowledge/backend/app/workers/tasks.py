@@ -484,9 +484,11 @@ def _index_document_unlocked(self, document_id: str, *, reindex: bool = False) -
     (exhausted) transient case end in a committed status='failed', and a
     still-retryable transient failure re-enqueues itself and returns
     normally -- so a worker restart / task redelivery never sees this task
-    as crash-looping. Any other unexpected failure (an embedding-provider
-    error, a bug) is still caught here and also ends in status='failed',
-    same defensive outer catch-all as Weave-Ingest's own deliver_webhook.
+    as crash-looping. Embedding-provider errors are handled in _run_pipeline
+    (transient: retried with backoff up to EMBEDDING_MAX_ATTEMPTS; otherwise
+    status='failed'). Any other unexpected failure (a bug) is still caught
+    here and also ends in status='failed', same defensive outer catch-all as
+    Weave-Ingest's own deliver_webhook.
     """
     db = SessionLocal()
     try:

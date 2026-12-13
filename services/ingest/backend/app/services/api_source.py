@@ -55,7 +55,14 @@ from pydantic import ValidationError
 from app.models.models import ImportAuthType
 from app.schemas.import_ import ApiConnectionConfig, ApiEndpointConfig, ApiRequest, rel_path_query_names
 from app.services import json_path
-from app.services.confluence import TRANSIENT_STATUS_CODES, AttachmentMeta, ConfluenceError, Page, PageContext
+from app.services.confluence import (
+    PRIVATE_TARGET_BLOCKED,
+    TRANSIENT_STATUS_CODES,
+    AttachmentMeta,
+    ConfluenceError,
+    Page,
+    PageContext,
+)
 from app.services.confluence_markdown import ConversionResult, html_to_markdown, render_frontmatter
 from app.services.safe_fetch import DEFAULT_TOTAL_TIMEOUT_SECONDS, SafeFetchError, SafeFetchResponse, safe_fetch
 from app.services.safe_fetch import _display_url as display_url
@@ -528,7 +535,9 @@ class ApiClient:
             reason = str(exc).replace(display_url(url), safe_display)
             if redirect_error and 'exceeded max_redirects' in reason:
                 raise ApiAuthError(redirect_error) from None
-            raise ConfluenceError(self._scrub(f'{label}: {reason}'), transient=exc.transient) from None
+            raise ConfluenceError(
+                self._scrub(f'{label}: {reason}'), transient=exc.transient, blocked_target=exc.blocked_target
+            ) from None
         except (ValueError, UnicodeError):
             # Header values were checked above; anything else (e.g. a redirect
             # Location with an invalid port, an IDNA error). The exception
@@ -762,23 +771,30 @@ class ApiClient:
 
     # --- connection test ---------------------------------------------------------
 
-    def test_connection(self) -> tuple[bool, str]:
+    def test_connection(self) -> tuple[bool, str, str | None]:
         """Authenticate (login/OAuth when needed) and run the connection's
         test request: 2xx required, and JSON when a test request is
-        configured. Returns (ok, detail without any secret)."""
+        configured. Returns (ok, detail without any secret, error code); the
+        code is 'private_target_blocked' for a non-public target that is not
+        released (see website.probe), else None."""
         request = self.connection.test_request or ApiRequest(path='/')
         try:
             response, _url = self._request(request, label='Verbindungstest')
             if not 200 <= response.status_code < 300:
-                return False, f'Verbindungstest: HTTP {response.status_code} ({_explain_status(response.status_code)})'
+                return False, f'Verbindungstest: HTTP {response.status_code} ({_explain_status(response.status_code)})', None
             if self.connection.test_request is not None:
                 self._decode_json(response, 'Verbindungstest')
         except ConfluenceError as exc:
-            message = str(exc)
-            if 'private' in message or 'blocked' in message or 'loopback' in message or 'link-local' in message:
-                message += ' -- eine interne Adresse muss von einem Administrator für die Verbindung freigegeben werden'
-            return False, message
-        return True, f'Verbunden (HTTP {response.status_code})'
+            # The structured flag, never the message text (safe_fetch's
+            # wording changes; see website.probe).
+            if exc.blocked_target:
+                return (
+                    False,
+                    f'{exc} -- eine interne Adresse muss von der Administration freigegeben werden',
+                    PRIVATE_TARGET_BLOCKED,
+                )
+            return False, str(exc), None
+        return True, f'Verbunden (HTTP {response.status_code})', None
 
     # --- enumeration -----------------------------------------------------------------
 

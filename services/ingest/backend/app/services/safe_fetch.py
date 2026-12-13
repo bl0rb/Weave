@@ -87,11 +87,21 @@ class SafeFetchError(Exception):
     scheme, DNS resolution failure, a blocked/private target address, too
     many redirects, a response over the size cap, or a network error.
     `transient` marks the failures a later retry may well succeed at (DNS
-    lookup or socket-level errors), as opposed to policy rejections."""
+    lookup or socket-level errors), as opposed to policy rejections.
+    `blocked_target` marks the policy rejection of a non-public (private,
+    loopback, link-local, ULA or cloud-metadata) target address, so callers
+    can map it to a stable error code instead of matching message text.
+    `timed_out` marks a transient failure that was a timeout (per operation
+    or the total deadline): the server may have done -- and billed -- the
+    work, so callers retry it more sparingly."""
 
-    def __init__(self, message: str, *, transient: bool = False) -> None:
+    def __init__(
+        self, message: str, *, transient: bool = False, blocked_target: bool = False, timed_out: bool = False,
+    ) -> None:
         super().__init__(message)
         self.transient = transient
+        self.blocked_target = blocked_target
+        self.timed_out = timed_out
 
 
 @dataclass
@@ -259,7 +269,11 @@ def resolve_and_pin(
                 f'{hostname!r} is not an allowed target: non-public addresses are rejected by '
                 'default. To allow this specific host and port, add `host:port` to the '
                 'integration\'s *_PRIVATE_HOST_ALLOWLIST setting (or Helm value) and restart '
-                'the backend and worker.'
+                'the backend and worker.',
+                # Cloud-metadata addresses stay blocked unconditionally: no
+                # release or allowlist can lift that, so they are not
+                # reported as a releasable internal target.
+                blocked_target=not _is_metadata_ip(ip),
             )
 
     return resolved_ips[0]
@@ -400,7 +414,7 @@ def _single_request(
     deadline: float | None = None,
 ) -> tuple[int, dict[str, str], bytes, str | None]:
     if deadline is not None and time.monotonic() >= deadline:
-        raise SafeFetchError(f'request to {_display_url(url)!r} timed out', transient=True)
+        raise SafeFetchError(f'request to {_display_url(url)!r} timed out', transient=True, timed_out=True)
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
     if scheme not in _ALLOWED_SCHEMES:
@@ -442,7 +456,9 @@ def _single_request(
         location = response_headers.get('Location') or response_headers.get('location')
     except (OSError, http.client.HTTPException) as exc:
         logger.info('safe_fetch: request to %r failed: %s', _display_url(url), exc)
-        raise SafeFetchError(f'request to {_display_url(url)!r} failed', transient=True) from exc
+        raise SafeFetchError(
+            f'request to {_display_url(url)!r} failed', transient=True, timed_out=isinstance(exc, TimeoutError),
+        ) from exc
     finally:
         conn.close()
 

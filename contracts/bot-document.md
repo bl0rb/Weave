@@ -35,12 +35,18 @@ JSON Schema ist daraus erzeugt. Konsument ist `services/ingest`
   Klassifikation bei `ROUTER_MODE=llm`, Stichwörter immer) erhalten den festen
   Text ohne Retrieval und ohne Antwort-LLM.
   `suggestions` (`bool | null`, Default `null` = Runtime-Schalter
-  `CHAT_SUGGESTIONS_DEFAULT`, Default an): nach einer belegten Antwort schlägt
-  der Bot Folgefragen vor und nennt offene Teilfragen zum Weitersuchen (ein
-  zusätzlicher LLM-Aufruf; nie für n8n-Bots). `retrieval.query_rewrite`
+  `CHAT_SUGGESTIONS_DEFAULT`, Default aus): nach einer belegten Antwort schlägt
+  der Bot Folgefragen vor, deren Antwort in den gefundenen Quellenauszügen
+  steht (ein zusätzlicher LLM-Aufruf; nie für n8n-Bots). Offene Teilfragen
+  zum Weitersuchen gibt es nicht mehr. `retrieval.query_rewrite`
   (`bool | null`, Default `null` = `RETRIEVAL_QUERY_REWRITE_DEFAULT`, Default
   an) formuliert eine Folgefrage vor der Suche anhand des Verlaufs zu einer
   eigenständigen Suchanfrage um; `false` schaltet das ab.
+  `answer_max_words` (`int | null`, 30–2000, Default `null` = keine Vorgabe)
+  gibt dem Antwort-LLM einen Richtwert für die Länge („höchstens etwa N
+  Wörter“); Antworten werden nicht abgeschnitten. Gilt auch, wenn der
+  Runtime-Schalter `CHAT_ANSWER_FORMAT_DEFAULT` (Antwortformat: kurze
+  Antwort zuerst, dann Absätze oder Aufzählungen) aus ist; nie für n8n-Bots.
   `retrieval.top_k` und `retrieval.final_k` sind je optional (Default
   `null`): ein leerer Wert wird nicht an Weave-Retrieval geschickt, das dann
   den zentralen Wert nutzt (Ingest-Admin „Suche und Modelle > Trefferzahl“,

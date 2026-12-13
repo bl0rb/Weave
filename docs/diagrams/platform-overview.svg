@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <svg viewBox="0 0 920 604" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="platform-overview-title platform-overview-desc">
 <title id="platform-overview-title">Nine services, one flat network</title>
-<desc id="platform-overview-desc">Weave-Ingest releases documents to Weave-Knowledge, which embeds them into a Postgres chunk store; Chat UI and Weave-Tools both reach that store only through Weave-API/Weave-Runtime and Weave-Retrieval, which alone owns read access, while Weave-Embeddings and Weave-Reranker serve both the offline indexing path and the online search path as stateless model services.</desc>
+<desc id="platform-overview-desc">Weave-Ingest releases documents to Weave-Knowledge, which embeds them into a Postgres chunk store; Chat UI and Weave-Tools both reach that store only through Weave-API/Weave-Runtime and Weave-Retrieval, which alone owns read access, while the stateless model services serve the two paths differently: Weave-Embeddings serves both the offline indexing path and the online search path, Weave-Reranker only the online search path.</desc>
 
 <defs>
   <style>@import url('https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&amp;family=Inter:wght@400;500;600&amp;family=Geist+Mono:wght@400;500;600&amp;display=swap');</style>

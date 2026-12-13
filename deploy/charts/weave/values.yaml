@@ -256,9 +256,15 @@ ingestWorker:
     pullPolicy: ""
   replicas: 1
   # Wie lange Kubernetes beim Herunterskalieren/Update auf den Abschluss
-  # eines laufenden Auftrags wartet. Was danach noch laeuft, wird beendet
-  # und vom Reaper (Heartbeat in der Datenbank) binnen ca. zwei Minuten
-  # neu eingestellt -- laenger zu warten verzoegert nur das Rollout.
+  # eines laufenden Auftrags wartet; der Heartbeat (in der Datenbank) laeuft
+  # bis dahin weiter. Was danach noch laeuft, wird hart beendet. Der Reaper
+  # (auf der publication_tick-Kette im IO-Pool, alle 30 s) stellt den
+  # Auftrag job_stale_seconds (120 s) nach dem letzten Heartbeat neu ein --
+  # insgesamt ca. 3,5 bis 4,5 Minuten nach SIGTERM. Der Auftrag beginnt dann
+  # von vorn; schwere Profile (ppocrv6 medium/small) enden nach zwei solchen
+  # Verlusten als FAILED mit Hinweis auf ein kleineres Profil. Laenger zu
+  # warten laesst laufende Auftraege eher fertig werden, verzoegert aber
+  # das Rollout.
   terminationGracePeriodSeconds: 120
   # Verbindungen je Celery-Kindprozess: Hauptsitzung + Heartbeat. Dazu je
   # Prozess eine Verbindung der Log-Spiegelung (WORKER_LOG_DB_POOL_SIZE).
@@ -326,7 +332,9 @@ ingestWorkerIo:
     tag: ""
     pullPolicy: ""
   replicas: 1
-  # Celery-Concurrency dieses Pools. Kurze, meist I/O-gebundene Auftraege.
+  # Celery-Concurrency dieses Pools. Meist kurze, I/O-gebundene Auftraege;
+  # ein Import-Chunk (bis zu import_chunk_pages Seiten) kann einen Platz
+  # aber bis zum Soft-Limit (1500 s) belegen.
   concurrency: 4
   terminationGracePeriodSeconds: 60
   dbPool:
@@ -494,7 +502,8 @@ knowledgeWorker:
       # this container opens no port, so an httpGet probe cannot apply
       # here; see the template's own comment for why. Timing is
       # conservative on purpose: `inspect ping` waits on the worker's
-      # event loop, and a false positive restarts an in-progress OCR job.
+      # event loop, and a false positive restarts the worker in the middle
+      # of an index, reindex or memory-build task (this worker runs no OCR).
       enabled: true
       initialDelaySeconds: 60
       periodSeconds: 60
@@ -1271,9 +1280,11 @@ redis:
     host: ""
     port: 6379
   bundled:
-    # Auch das ist ein Evaluierungspfad: eine Replik, keine Persistenz-
-    # Garantie ueber einen Pod-Neustart hinaus. Ein verlorener Broker-Zustand
-    # bedeutet verlorene, noch nicht abgeholte Celery-Auftraege.
+    # Auch das ist ein Evaluierungspfad: eine Replik. Per Vorgabe
+    # (persistence.enabled: false) keine Persistenz ueber einen Pod-Neustart
+    # hinaus; mit persistence.enabled RDB-Schnappschuss plus AOF (everysec)
+    # auf einem PVC. Ein verlorener Broker-Zustand bedeutet verlorene, noch
+    # nicht abgeholte Celery-Auftraege.
     image:
       repository: redis
       tag: "7"
@@ -1338,9 +1349,12 @@ autoscaling:
   #   hpa   die eingebaute HorizontalPodAutoscaler nach CPU (Vorgabe).
   #   keda  ein KEDA-ScaledObject (templates/keda-scaledobject.yaml) nach
   #         Arbeit statt CPU: wartende Nachrichten in der Redis-Queue
-  #         weave.ingest.ocr UND laufende Auftraege in der Datenbank. Die
-  #         laufenden zaehlen mit, damit KEDA keinen Worker abbaut, der
-  #         gerade OCR macht. SETZT VORAUS, dass KEDA im Cluster
+  #         weave.ingest.ocr bzw. laufende Auftraege in der Datenbank (KEDA
+  #         nimmt den groesseren der beiden Werte, nicht die Summe). Die
+  #         laufenden zaehlen mit, damit KEDA die Replikenzahl nicht unter
+  #         den Bedarf der laufenden Auftraege senkt; welcher Pod beim Abbau
+  #         endet, waehlt Kubernetes aber selbst -- auch einer mitten in
+  #         einer OCR. SETZT VORAUS, dass KEDA im Cluster
   #         installiert ist (CRD keda.sh/v1alpha1); sonst bricht das
   #         Rendern ab.
   ingestWorker:

@@ -111,8 +111,11 @@ Seit v0.7.0 hält kein Dienst mehr Zustand, den nur er kennt. Ingest legt
 Originale, Ergebnisse und Bilder in seiner PostgreSQL-Datenbank ab statt auf
 einem gemeinsamen Dateivolume; Backend- und Worker-Pods teilen sich keine
 Dateien mehr, jeder hat nur ein flüchtiges Arbeitsverzeichnis. Damit lässt sich
-jeder Dienst im Helm-Chart auf mehrere Repliken stellen, per HPA oder — für den
-OCR-Pool, als Schalter — per KEDA nach Länge der Warteschlange.
+jeder Dienst im Helm-Chart auf mehrere Repliken stellen, per HPA nach CPU oder
+— für den OCR-Pool, als Schalter — per KEDA nach wartenden und laufenden
+OCR-Aufträgen. Ab Werk ist jedes Autoscaling aus, und eine CPU-HPA skaliert
+erst, wenn der Dienst `resources.requests.cpu` gesetzt hat (Vorgabe
+`resources: {}`).
 
 Drei Dinge, die man dazu wissen sollte:
 
@@ -120,17 +123,34 @@ Drei Dinge, die man dazu wissen sollte:
   Queue `weave.ingest.ocr`; Confluence-Import, Webhooks und Freigaben auf
   `weave.ingest.default` in einem zweiten Pool. Ein Import wartet so nie
   hinter einem Scan. Im Compose-Stack bedient der eine Worker weiter beide
-  Queues.
+  Queues, ab Werk mit einem Platz (`INGEST_WORKER_CONCURRENCY`, Standard 1);
+  dort warten Importe, Freigaben und Webhooks also doch hinter einem
+  laufenden Scan.
 - **Abgebrochene Aufträge kommen von selbst wieder.** Jeder laufende Auftrag
-  meldet sich alle 30 Sekunden in der Datenbank. Verschwindet ein Pod —
-  Absturz, Herunterskalieren, Knotenwechsel —, stellt Weave den Auftrag nach
-  etwa zwei Minuten neu ein. Geht derselbe Auftrag mehr als dreimal
-  hintereinander verloren, gilt er als fehlgeschlagen.
-- **Das Chart rechnet die Datenbankverbindungen nach.** Repliken mal
-  Verbindungen je Pod, summiert über alle Dienste, muss unter
-  `postgresql.maxConnections` (Standard 200) bleiben. Sonst bricht schon
-  `helm template` mit einer Aufstellung je Dienst ab, statt dass im Betrieb
-  später Verbindungen fehlen.
+  meldet sich alle 30 Sekunden in der Datenbank. Bleibt das Lebenszeichen zwei
+  Minuten aus, stellt der Reaper den Auftrag beim nächsten Publication-Tick
+  (alle 30 Sekunden) neu ein — nach einem Absturz also nach etwa zwei Minuten.
+  Beim Herunterskalieren oder Update kommt die Abschaltfrist des OCR-Pools
+  (120 Sekunden) dazu, in der der Auftrag weiter Lebenszeichen sendet; dann
+  sind es etwa dreieinhalb bis viereinhalb Minuten. Der Auftrag beginnt von
+  vorn, mit demselben Profil, auch über eine VL-Verbindung. Geht derselbe
+  Auftrag mehr als dreimal hintereinander verloren, gilt er als
+  fehlgeschlagen; auf den schweren Profilen (`ppocrv6_medium…`,
+  `ppocrv6_small…`) schon beim zweiten Verlust, mit dem Hinweis, es mit einem
+  kleineren Profil erneut zu versuchen.
+- **Zu lange Aufträge scheitern sichtbar.** Braucht ein Auftrag länger als das
+  Zeitlimit (Vorgabe 25 Minuten), endet er als fehlgeschlagen, mit dem Limit
+  in der Meldung. Ein PDF wird dann nicht mehr still als einfacher Text ohne
+  Layout fertig. Diesen Ersatzweg (pypdf) nimmt Weave nur noch, wenn die
+  Texterkennung selbst scheitert, und vermerkt das jedes Mal als Warnung im
+  Worker-Log.
+- **Das Chart rechnet die Datenbankverbindungen nach.** Maximale Repliken
+  (bei Autoscaling `maxReplicas`) mal Verbindungen je Pod, summiert über
+  Ingest, Knowledge, Retrieval und API, plus `postgresql.reservedConnections`
+  (Standard 15) darf `postgresql.maxConnections` (Standard 200) nicht
+  überschreiten. Sonst bricht schon `helm template` ab und nennt die
+  mitgezählten Dienste (ohne Zahlen), statt dass im Betrieb später
+  Verbindungen fehlen.
 
 Diese Chart-Version ist für **neue Installationen** gedacht: Dateien, die eine
 ältere Version auf ihrem Volume abgelegt hat, werden nicht übernommen.
@@ -186,8 +206,9 @@ die fachliche Seite auf [[Was-ist-neu]].
   `SELF_SERVICE_API_TOKENS_ENABLED` in Weave-API schaltet „API-Zugang“ im
   Chat wieder frei. Vorher ausgestellte Tokens bleiben gültig.
 - **Confluence-Importe laufen von selbst weiter** (v0.7.12): ein Lauf, dessen
-  Worker gestorben ist, wird vom Stale-Run-Reaper bei jedem Publication-Tick
-  erneut eingereiht und ab seinem gespeicherten Stand fortgesetzt;
+  Worker gestorben ist, wird vom Stale-Run-Reaper im Publication-Tick erneut
+  eingereiht, sobald er zehn Minuten keinen Fortschritt gemeldet hat, und ab
+  seinem gespeicherten Stand fortgesetzt;
   vorübergehende Confluence-Fehler (429, 5xx, Netz) werden mit Backoff
   wiederholt. `IMPORT_MAX_RECOVERIES` (Standard 5) begrenzt das je Lauf.
 - **Website-Quellen** (v0.7.17) laufen über denselben SSRF-geschützten

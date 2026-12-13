@@ -1288,7 +1288,7 @@ def test_call_vision_chat_api_unreachable_omits_api_base_uses_connection_label(m
             )
 
     message = str(exc_info.value)
-    assert message == 'VL endpoint "Prod VL Connection" unreachable'
+    assert message == 'VL endpoint "Prod VL Connection" unreachable for page 1'
     assert secret_host not in message
 
     # The URL stays out of the log stream as well; the label identifies the connection.
@@ -1438,7 +1438,7 @@ def test_convert_to_markdown_ignores_vl_override_for_non_vl_profile(monkeypatch,
 def _fake_safe_fetch(monkeypatch, *, status=200, body=b'{"choices": []}', captured=None, raises=None):
     """Replace safe_fetch with a stub; record what it was called with."""
     def fake(url, *, method='GET', headers=None, body=None, timeout=5.0, max_redirects=5,
-             max_bytes=2 * 1024 * 1024, allowed_private_hosts=None):
+             max_bytes=2 * 1024 * 1024, allowed_private_hosts=None, **kwargs):
         if captured is not None:
             captured['url'] = url
             captured['method'] = method
@@ -2070,3 +2070,581 @@ def test_image_over_the_pixel_limit_fails_before_ocr(monkeypatch, tmp_path):
     ))
     markdown, _ = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
     assert 'scan text' in markdown
+
+
+# --- Soft time limit never ends in the pypdf/spreadsheet fallback ------------
+#
+# Celery raises SoftTimeLimitExceeded (an Exception subclass) inside the
+# conversion. The broad except blocks around the conversion used to turn it
+# into pypdf text (FINISHED with degraded output), a skipped attachment or a
+# RuntimeError; it must reach process_job unchanged instead.
+
+
+def _ocr_raises(monkeypatch, exc: Exception) -> list:
+    _paddle_settings(monkeypatch)
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+
+    def boom(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(paddle_service, '_paddleocr_to_structure', boom)
+    monkeypatch.setattr(paddle_service, '_check_spreadsheet_budget', lambda _source: None)
+    fallbacks: list = []
+    monkeypatch.setattr(
+        paddle_service, '_fallback_convert_with_frontmatter',
+        lambda *args, **kwargs: fallbacks.append(args) or ('# fallback', {'used_fallback': True}),
+    )
+    return fallbacks
+
+
+@pytest.mark.parametrize('suffix', ['.pdf', '.xlsx'])
+def test_soft_time_limit_on_pdf_is_not_turned_into_pypdf_fallback(monkeypatch, tmp_path, suffix):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    source = tmp_path / f'long{suffix}'
+    source.write_bytes(b'%PDF-1.4 placeholder')
+    fallbacks = _ocr_raises(monkeypatch, SoftTimeLimitExceeded())
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+
+    assert fallbacks == []
+
+
+def _soft_limit_for_pdf_attachments(monkeypatch):
+    """Attachment PDFs hit the soft limit; .eml files convert for real."""
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    original_convert = paddle_service.convert_to_markdown_with_details
+
+    def convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            raise SoftTimeLimitExceeded()
+        return original_convert(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', convert)
+    _paddle_settings(monkeypatch)
+
+
+def test_eml_attachment_conversion_does_not_swallow_soft_time_limit(monkeypatch, tmp_path):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    source = tmp_path / 'mail.eml'
+    source.write_bytes(_mail_with_attachments('Mail with a long PDF', [('scan.pdf', b'%PDF-1.4 x')]))
+    _soft_limit_for_pdf_attachments(monkeypatch)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert paddle_service._eml_budget.get() is None
+
+
+def test_nested_eml_does_not_swallow_soft_time_limit(monkeypatch, tmp_path):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    inner = _mail_with_attachments('Inner mail', [('scan.pdf', b'%PDF-1.4 x')])
+    source = tmp_path / 'outer.eml'
+    source.write_bytes(_mail_with_attachments('Outer mail', [('inner.eml', inner)]))
+    _soft_limit_for_pdf_attachments(monkeypatch)
+
+    # Not wrapped into 'Failed to convert .eml file' by the inner mail's
+    # conversion and then skipped by the outer one.
+    with pytest.raises(SoftTimeLimitExceeded):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert paddle_service._eml_budget.get() is None
+
+
+def test_text_document_conversion_does_not_wrap_soft_time_limit(monkeypatch, tmp_path):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    source = tmp_path / 'notes.md'
+    source.write_text('# Notes\n', encoding='utf-8')
+    _paddle_settings(monkeypatch)
+
+    def slow(*args, **kwargs):
+        raise SoftTimeLimitExceeded()
+
+    monkeypatch.setattr(paddle_service, '_text_document_to_markdown', slow)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+
+
+def test_page_budget_overflow_still_falls_back_to_pypdf(monkeypatch, tmp_path):
+    """The deliberate fallback for documents over the OCR page budget stays."""
+    source = tmp_path / 'huge.pdf'
+    source.write_bytes(b'%PDF-1.4 placeholder')
+    _paddle_settings(monkeypatch)
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+
+    def over_budget(*args, **kwargs):
+        paddle_service._check_page_budget(paddle_service._MAX_PDF_PAGES + 1)
+
+    monkeypatch.setattr(paddle_service, '_paddleocr_to_structure', over_budget)
+    monkeypatch.setattr(paddle_service, '_fallback_pdf_to_markdown', lambda _source: 'pypdf text')
+    monkeypatch.setattr(paddle_service, '_pdf_page_count', lambda _source: 1001)
+
+    markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+
+    assert 'pypdf text' in markdown
+    assert details['engine'] == 'pypdf-fallback'
+    assert details['used_fallback'] is True
+    assert 'OCR is limited to' in details['fallback_reason']
+
+
+def test_paddle_failure_fallback_logs_warning(monkeypatch, tmp_path, caplog):
+    """Every remaining fallback leaves a WARNING naming profile and reason in
+    the worker log (and so in the admin Logs tab)."""
+    import logging
+
+    source = tmp_path / 'broken.pdf'
+    source.write_bytes(b'%PDF-1.4 placeholder')
+    _paddle_settings(monkeypatch)
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('PP-StructureV3 produced no results')
+
+    monkeypatch.setattr(paddle_service, '_paddleocr_to_structure', broken)
+    monkeypatch.setattr(paddle_service, '_fallback_pdf_to_markdown', lambda _source: 'pypdf text')
+    monkeypatch.setattr(paddle_service, '_pdf_page_count', lambda _source: 1)
+
+    with caplog.at_level(logging.WARNING, logger=paddle_service.logger.name):
+        _markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+
+    assert details['fallback_reason'] == 'PP-StructureV3 produced no results'
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == paddle_service.logger.name]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert 'pypdf-fallback' in message
+    assert 'ppocrv6_tiny' in message
+    assert 'PP-StructureV3 produced no results' in message
+
+
+@pytest.mark.parametrize('failing_parse', [1, 2], ids=['outer-mail', 'nested-mail'])
+def test_soft_time_limit_while_parsing_a_mail_is_not_wrapped_or_skipped(monkeypatch, tmp_path, failing_parse):
+    """mail_ingest (Celery-free) wraps any parser error in MailParseError; a
+    soft limit that fires mid-parse must still leave the conversion as
+    SoftTimeLimitExceeded, not 'Failed to convert .eml file' or a skipped
+    nested mail."""
+    from celery.exceptions import SoftTimeLimitExceeded
+    from app.services import mail_ingest
+
+    inner = _mail_with_attachments('Inner mail', [])
+    source = tmp_path / 'outer.eml'
+    source.write_bytes(_mail_with_attachments('Outer mail', [('inner.eml', inner)]))
+    _paddle_settings(monkeypatch)
+
+    real_parser = mail_ingest.BytesParser
+    calls = {'n': 0}
+
+    class SlowParser:
+        def __init__(self, *args, **kwargs):
+            self._parser = real_parser(*args, **kwargs)
+
+        def parsebytes(self, raw):
+            calls['n'] += 1
+            if calls['n'] == failing_parse:
+                raise SoftTimeLimitExceeded()
+            return self._parser.parsebytes(raw)
+
+    monkeypatch.setattr(mail_ingest, 'BytesParser', SlowParser)
+
+    with pytest.raises(SoftTimeLimitExceeded):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert paddle_service._eml_budget.get() is None
+
+
+# --- VL page errors: bounded retries, then FAILED (PDF) with progress -------
+
+
+def _vl_responses(monkeypatch, responses, *, captured=None):
+    """safe_fetch stub serving `responses` in order (the last one repeats).
+    An entry is (status, headers) or an exception instance to raise."""
+    served = {'n': 0}
+
+    def fake(url, **kwargs):
+        if captured is not None:
+            captured.append(kwargs)
+        entry = responses[min(served['n'], len(responses) - 1)]
+        served['n'] += 1
+        if isinstance(entry, BaseException):
+            raise entry
+        status, headers = entry
+        body = b'{"choices": [{"message": {"content": "page text"}}]}' if status < 400 else b'busy'
+        return paddle_service.safe_fetch_module.SafeFetchResponse(
+            status_code=status, headers=headers, body=body, final_url=url,
+        )
+
+    monkeypatch.setattr(paddle_service.safe_fetch_module, 'safe_fetch', fake)
+    return served
+
+
+def _record_sleeps(monkeypatch) -> list:
+    sleeps: list = []
+    monkeypatch.setattr(paddle_service, '_sleep', sleeps.append)
+    return sleeps
+
+
+def _call_page(page_num: int = 2) -> str:
+    return paddle_service._call_vision_chat_api(
+        api_base='https://vl.example.com', bearer_token='t', model_name='m', system_prompt='p',
+        image_b64='aGk=', page_num=page_num, connection_label='Prod VL',
+    )
+
+
+def test_call_vision_chat_api_retries_429_honouring_retry_after(monkeypatch):
+    captured: list = []
+    served = _vl_responses(monkeypatch, [(429, {'retry-after': '7'}), (200, {})], captured=captured)
+    sleeps = _record_sleeps(monkeypatch)
+
+    assert _call_page() == 'page text'
+
+    assert served['n'] == 2
+    assert sleeps == [7.0]
+    # The whole call is bounded, not only each socket operation.
+    assert all(kwargs.get('total_timeout') == 120 for kwargs in captured)
+
+
+def test_call_vision_chat_api_gives_up_after_two_retries_on_503(monkeypatch):
+    served = _vl_responses(monkeypatch, [(503, {})])
+    sleeps = _record_sleeps(monkeypatch)
+
+    with pytest.raises(paddle_service.VlExtractionError) as exc_info:
+        _call_page(page_num=2)
+
+    assert isinstance(exc_info.value, RuntimeError)
+    assert str(exc_info.value) == 'VL endpoint "Prod VL" returned HTTP 503 for page 2'
+    assert served['n'] == 3
+    assert sleeps == [5.0, 10.0]
+
+
+def test_call_vision_chat_api_does_not_retry_401_and_caps_retry_after(monkeypatch):
+    served = _vl_responses(monkeypatch, [(401, {})])
+    sleeps = _record_sleeps(monkeypatch)
+    with pytest.raises(paddle_service.VlExtractionError, match='returned HTTP 401 for page 2'):
+        _call_page()
+    assert served['n'] == 1
+    assert sleeps == []
+
+    # 500 is a server bug, not a busy endpoint: no retry either.
+    served = _vl_responses(monkeypatch, [(500, {})])
+    with pytest.raises(paddle_service.VlExtractionError, match='returned HTTP 500 for page 2'):
+        _call_page()
+    assert served['n'] == 1
+    assert sleeps == []
+
+    _vl_responses(monkeypatch, [(429, {'Retry-After': '3600'}), (200, {})])
+    sleeps = _record_sleeps(monkeypatch)
+    assert _call_page() == 'page text'
+    assert sleeps == [paddle_service._VL_RETRY_MAX_DELAY_SECONDS]
+
+
+def test_call_vision_chat_api_retries_network_errors_twice_and_timeouts_once(monkeypatch):
+    SafeFetchError = paddle_service.safe_fetch_module.SafeFetchError
+
+    served = _vl_responses(monkeypatch, [SafeFetchError('request failed', transient=True)])
+    sleeps = _record_sleeps(monkeypatch)
+    with pytest.raises(paddle_service.VlExtractionError, match='unreachable for page 2'):
+        _call_page()
+    assert served['n'] == 3
+    assert sleeps == [5.0, 10.0]
+
+    # A page that timed out may already be billed: one more try only.
+    served = _vl_responses(monkeypatch, [SafeFetchError('request timed out', transient=True, timed_out=True)])
+    with pytest.raises(paddle_service.VlExtractionError, match='timed out for page 2'):
+        _call_page()
+    assert served['n'] == 2
+
+    # Policy rejections (blocked target, size cap) never succeed on retry.
+    served = _vl_responses(monkeypatch, [SafeFetchError('blocked private address')])
+    with pytest.raises(paddle_service.VlExtractionError, match='unreachable for page 2'):
+        _call_page()
+    assert served['n'] == 1
+
+
+def test_retry_after_parses_seconds_and_http_dates_and_falls_back_to_default():
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    retry_after = paddle_service._retry_after_seconds
+    assert retry_after({'Retry-After': '12'}, default=5.0) == 12.0
+    future = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=20), usegmt=True)
+    assert 15.0 <= retry_after({'retry-after': future}, default=5.0) <= 20.0
+    past = format_datetime(datetime.now(timezone.utc) - timedelta(seconds=20), usegmt=True)
+    assert retry_after({'Retry-After': past}, default=5.0) == 0.0
+    assert retry_after({'Retry-After': 'soon'}, default=5.0) == 5.0
+    assert retry_after({'Retry-After': '-3'}, default=5.0) == 5.0
+    # http.client decodes headers as Latin-1; '\xb2'.isdigit() is True.
+    assert retry_after({'Retry-After': '\xb2'}, default=5.0) == 5.0
+    assert retry_after({}, default=5.0) == 5.0
+
+
+def _vl_pdf_conversion(monkeypatch, tmp_path, pages: int) -> tuple[Path, list]:
+    """A real `pages`-page PDF through the openai_vision profile, with page
+    rendering stubbed and the pypdf/spreadsheet fallback recorded."""
+    _install_fake_pypdfium2(monkeypatch)
+
+    class FakeDocument:
+        def __init__(self, path):
+            pass
+
+        def close(self):
+            pass
+
+    sys.modules['pypdfium2'].PdfDocument = FakeDocument
+    monkeypatch.setattr(paddle_service, '_page_to_base64_png', lambda *args: 'aGk=')
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_base_url', 'https://api.example.com')
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_bearer_token', 'env-token')
+    _paddle_settings(monkeypatch)
+    fallbacks: list = []
+    monkeypatch.setattr(
+        paddle_service, '_fallback_convert_with_frontmatter',
+        lambda *args, **kwargs: fallbacks.append(args) or ('# fallback', {'used_fallback': True}),
+    )
+    source = tmp_path / 'scan.pdf'
+    _blank_pdf(source, pages)
+    return source, fallbacks
+
+
+def test_vl_page_error_on_pdf_fails_instead_of_pypdf_fallback(monkeypatch, tmp_path):
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=3)
+    # Page 1 succeeds, page 2 answers 503 on every try.
+    _vl_responses(monkeypatch, [(200, {}), (503, {})])
+    sleeps = _record_sleeps(monkeypatch)
+
+    with pytest.raises(paddle_service.VlExtractionError) as exc_info:
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert fallbacks == []
+    assert len(sleeps) == 2
+    progress = exc_info.value.progress
+    assert {k: progress[k] for k in ('vl_pages_done', 'vl_pages_total', 'vl_failed_page')} == {
+        'vl_pages_done': 1, 'vl_pages_total': 3, 'vl_failed_page': 2,
+    }
+    assert progress['vl_timing']['pages'] == 1
+    assert 'for page 2' in str(exc_info.value)
+
+
+def test_soft_time_limit_in_a_vl_page_records_how_far_the_pdf_got(monkeypatch, tmp_path):
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=3)
+    _vl_responses(monkeypatch, [(200, {}), (200, {}), SoftTimeLimitExceeded()])
+    _record_sleeps(monkeypatch)
+
+    with pytest.raises(SoftTimeLimitExceeded) as exc_info:
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert fallbacks == []
+    progress = exc_info.value.progress
+    assert {k: progress[k] for k in ('vl_pages_done', 'vl_pages_total', 'vl_failed_page')} == {
+        'vl_pages_done': 2, 'vl_pages_total': 3, 'vl_failed_page': 3,
+    }
+    assert progress['vl_timing']['pages'] == 2
+
+
+def test_vl_single_429_on_a_pdf_is_bridged_without_fallback(monkeypatch, tmp_path):
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=2)
+    _vl_responses(monkeypatch, [(200, {}), (429, {'Retry-After': '2'}), (200, {})])
+    sleeps = _record_sleeps(monkeypatch)
+
+    markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert fallbacks == []
+    assert sleeps == [2.0]
+    assert details['used_fallback'] is False
+    assert markdown.count('page text') == 2
+
+
+def test_vl_missing_env_configuration_fails_a_pdf_instead_of_fallback(monkeypatch, tmp_path):
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=1)
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_base_url', '')
+
+    with pytest.raises(paddle_service.VlExtractionError, match='OPENAI_API_BASE_URL is not configured'):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+    assert fallbacks == []
+
+
+def test_vl_profile_xlsx_still_uses_spreadsheet_fallback(monkeypatch, tmp_path):
+    """The VL pipeline sends non-PDF files as one image; a spreadsheet then
+    fails at the endpoint and keeps its spreadsheet fallback."""
+    _source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=1)
+    sheet = tmp_path / 'table.xlsx'
+    sheet.write_bytes(b'PK\x03\x04 not really a workbook')
+    _vl_responses(monkeypatch, [(400, {})])
+    _record_sleeps(monkeypatch)
+
+    markdown, details = paddle_service.convert_to_markdown_with_details(str(sheet), profile_id='openai_vision')
+
+    assert markdown == '# fallback'
+    assert len(fallbacks) == 1
+
+
+# --- VL time budget: per-page timing and early stop by projection ----------
+
+
+def _clocked_vl_pages(monkeypatch, seconds_per_page, *, deadlines=None) -> list:
+    """Each vision call advances a fake clock by the next value of
+    `seconds_per_page` (the last value repeats); returns the call log.
+    Rendering a page costs 1 s on the same clock."""
+    clock = {'now': 1000.0}
+    calls: list = []
+    monkeypatch.setattr(paddle_service, '_monotonic', lambda: clock['now'])
+
+    def render(*args):
+        clock['now'] += 1.0
+        return 'aGk='
+
+    monkeypatch.setattr(paddle_service, '_page_to_base64_png', render)
+
+    def fake_call(**kwargs):
+        if deadlines is not None:
+            deadlines.append(kwargs.get('deadline'))
+        calls.append(kwargs['page_num'])
+        clock['now'] += seconds_per_page[min(len(calls), len(seconds_per_page)) - 1]
+        return f'page {kwargs["page_num"]}'
+
+    monkeypatch.setattr(paddle_service, '_call_vision_chat_api', fake_call)
+    return calls
+
+
+def test_openai_vision_records_per_page_timing(monkeypatch, tmp_path):
+    _install_fake_pypdfium2(monkeypatch)
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=3)
+    calls = _clocked_vl_pages(monkeypatch, [2.0, 5.0, 3.0])
+
+    _markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert calls == [1, 2, 3]
+    assert fallbacks == []
+    # Page time includes rendering (1 s each on the fake clock).
+    assert details['vl_timing'] == {'pages': 3, 'seconds_total': 13.0, 'seconds_max': 6.0}
+
+
+def test_vl_aborts_when_projection_exceeds_time_budget(monkeypatch, tmp_path):
+    """100 pages at 21 s each (1 s render + 20 s call) project to 2100 s, over
+    80 % of the 1500 s soft limit: stop after the third paid page instead of
+    running into the limit."""
+    monkeypatch.setattr(paddle_service.settings, 'celery_task_soft_time_limit_seconds', 1500)
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=100)
+    calls = _clocked_vl_pages(monkeypatch, [20.0])
+
+    with pytest.raises(paddle_service.VlExtractionError) as exc_info:
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert calls == [1, 2, 3]
+    assert fallbacks == []
+    exc = exc_info.value
+    assert exc.kind == 'vl_time_budget'
+    assert 'projected' in str(exc) and '2100 s' in str(exc) and '1200 s' in str(exc)
+    assert exc.progress['vl_pages_done'] == 3
+    assert exc.progress['vl_pages_total'] == 100
+    assert exc.progress['vl_timing'] == {'pages': 3, 'seconds_total': 63.0, 'seconds_max': 21.0}
+
+
+def test_vl_projection_follows_the_configured_soft_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(paddle_service.settings, 'celery_task_soft_time_limit_seconds', 3000)
+    source, _fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=100)
+    calls = _clocked_vl_pages(monkeypatch, [20.0])
+
+    _markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert len(calls) == 100
+    assert details['vl_timing']['pages'] == 100
+
+
+def test_vl_projection_is_rechecked_when_later_pages_slow_down(monkeypatch, tmp_path):
+    """Fast first pages, then an endpoint that starts throttling (retry waits
+    count as page time): the projection catches it on a later page."""
+    monkeypatch.setattr(paddle_service.settings, 'celery_task_soft_time_limit_seconds', 1500)
+    source, _fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=40)
+    calls = _clocked_vl_pages(monkeypatch, [5.0] * 10 + [90.0])
+
+    with pytest.raises(paddle_service.VlExtractionError) as exc_info:
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    # Projection = time so far + median of the last 3 pages * pages left
+    # (1 s render per page included). After page 11: 151 + 6 * 29 = 325 s;
+    # after page 12: 242 + 91 * 28 = 2790 s > 1200 s.
+    assert calls == list(range(1, 13))
+    assert exc_info.value.progress['vl_pages_done'] == 12
+
+
+def test_vl_short_pdf_is_never_projected(monkeypatch, tmp_path):
+    monkeypatch.setattr(paddle_service.settings, 'celery_task_soft_time_limit_seconds', 1500)
+    source, _fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=3)
+    calls = _clocked_vl_pages(monkeypatch, [500.0])
+
+    _markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert calls == [1, 2, 3]
+    assert details['vl_timing']['seconds_total'] == 1503.0
+
+
+@pytest.mark.parametrize('seconds_per_page', [
+    [60.0] + [8.0],                  # cold model: the first page is slow
+    [10.0, 90.0] + [10.0],           # one page with Retry-After waits
+], ids=['cold-first-page', 'one-retry-outlier'])
+def test_vl_one_slow_early_page_does_not_stop_a_healthy_document(monkeypatch, tmp_path, seconds_per_page):
+    """The projection uses the median of recent pages, so one outlier among
+    the first three does not extrapolate onto the whole document."""
+    monkeypatch.setattr(paddle_service.settings, 'celery_task_soft_time_limit_seconds', 1500)
+    source, _fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=100 if seconds_per_page[0] == 10.0 else 50)
+    calls = _clocked_vl_pages(monkeypatch, seconds_per_page)
+
+    _markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    assert len(calls) == details['vl_timing']['pages']
+    assert details['vl_timing']['seconds_total'] < 1200
+
+
+def test_vl_pdf_pages_get_a_retry_deadline_from_the_soft_limit(monkeypatch, tmp_path):
+    monkeypatch.setattr(paddle_service.settings, 'celery_task_soft_time_limit_seconds', 1500)
+    source, _fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=2)
+    deadlines: list = []
+    _clocked_vl_pages(monkeypatch, [1.0], deadlines=deadlines)
+
+    paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision')
+
+    # Fake clock starts at 1000; 95 % of 1500 s.
+    assert deadlines == [1000.0 + 1425.0, 1000.0 + 1425.0]
+
+
+def test_call_vision_chat_api_skips_a_retry_that_cannot_finish_before_the_deadline(monkeypatch):
+    clock = {'now': 1000.0}
+    monkeypatch.setattr(paddle_service, '_monotonic', lambda: clock['now'])
+    served = _vl_responses(monkeypatch, [(503, {})])
+    sleeps = _record_sleeps(monkeypatch)
+
+    # 1000 + 5 s wait + 120 s request > 1100: no retry, stop as a budget stop.
+    with pytest.raises(paddle_service.VlExtractionError) as exc_info:
+        paddle_service._call_vision_chat_api(
+            api_base='https://vl.example.com', bearer_token='t', model_name='m', system_prompt='p',
+            image_b64='aGk=', page_num=7, connection_label='Prod VL', deadline=1100.0,
+        )
+    assert exc_info.value.kind == 'vl_time_budget'
+    assert 'returned HTTP 503 for page 7' in str(exc_info.value)
+    assert served['n'] == 1
+    assert sleeps == []
+
+    # Enough time left: the normal retries run.
+    served = _vl_responses(monkeypatch, [(503, {}), (200, {})])
+    assert paddle_service._call_vision_chat_api(
+        api_base='https://vl.example.com', bearer_token='t', model_name='m', system_prompt='p',
+        image_b64='aGk=', page_num=7, connection_label='Prod VL', deadline=2000.0,
+    ) == 'page text'
+    assert served['n'] == 2
+
+
+def test_openai_vision_records_timing_for_a_single_image(monkeypatch, tmp_path):
+    _install_fake_pypdfium2(monkeypatch)
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_base_url', 'https://api.example.com')
+    monkeypatch.setattr(paddle_service.settings, 'openai_api_bearer_token', 'env-token')
+    source = tmp_path / 'scan.png'
+    source.write_bytes(b'\x89PNG\r\n\x1a\nfakepng')
+    _clocked_vl_pages(monkeypatch, [7.0])
+
+    _structures, meta = paddle_service._openai_vision_to_structure(source, {}, vl_override=None)
+
+    assert meta['vl_timing'] == {'pages': 1, 'seconds_total': 7.0, 'seconds_max': 7.0}

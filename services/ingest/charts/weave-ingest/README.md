@@ -160,7 +160,10 @@ This chart supports two scaling modes for backend and worker:
 2. HPA-managed replicas:
   - Set `autoscaling.backend.enabled=true` and/or `autoscaling.worker.enabled=true`
   - Deployments start at `minReplicas`
-  - HPA scales up to `maxReplicas` based on CPU target
+  - HPA scales up to `maxReplicas` based on CPU target — this needs
+    `resources.requests.cpu` on the deployment; the chart defaults and
+    `examples/weave-ingest-ha-queue-oss.yaml` leave `resources: {}`, and
+    without a request the HPA has no utilization to act on
 
 When HPA is enabled, deployment `replicas` is automatically aligned to `minReplicas`.
 
@@ -350,8 +353,14 @@ access path). Wiring:
 `worker.celery.taskSoftTimeLimitSeconds` / `worker.celery.taskTimeLimitSeconds`
 (defaults 1500s/1800s) bound how long a single OCR task may run before Celery
 raises `SoftTimeLimitExceeded` inside it (soft) or SIGKILLs the worker child
-(hard) — the job is then marked `FAILED` rather than hanging a worker slot
-indefinitely. `worker.celery.visibilityTimeoutSeconds` (default 1800s) is the
+(hard), so no task hangs a worker slot indefinitely. After the soft limit the
+job is marked `FAILED` with `processing_info.execution.failure_kind:
+soft_time_limit` and a message naming the limit, for PDF/XLS/XLSX and `.eml`
+attachments too (no pypdf/spreadsheet fallback). After the hard kill the
+job stays `RUNNING` until the stale-job reaper (no heartbeat for 120s)
+requeues it to start over; the fourth loss in a row marks it `FAILED` (the
+heavy `ppocrv6_medium`/`ppocrv6_small` profiles already after the second).
+`worker.celery.visibilityTimeoutSeconds` (default 1800s) is the
 matching Redis broker `visibility_timeout`; it must stay `>=` the hard limit
 so a still-running long task isn't considered lost and redelivered to another
 worker before its own hard limit fires (`app/workers/celery_app.py` also

@@ -304,6 +304,8 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
             "S3_SECRET_ACCESS_KEY",
             "S3_SSE",
             "WEBHOOK_PRIVATE_HOST_ALLOWLIST",
+            # Private Importziele: nur Backend (Verbindungstest) und Worker (Import).
+            "IMPORT_PRIVATE_HOST_ALLOWLIST",
             "SYSTEM_STATUS_TARGETS",
             # Aus dem chat-Block: die liest die Chat-Oberflaeche selbst.
             "CHAT_APP_BASE_URL",

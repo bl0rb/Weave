@@ -104,7 +104,9 @@ Derselbe Aufruf noch einmal, nur endet er auf
 Der Worker bringt PaddleOCR mit und ist mehrere Gigabyte groß. Er hängt hinter
 einem eigenen Profil, damit der übrige Stack in Minuten hochkommt. Ohne ihn
 bleiben hochgeladene Aufträge in `PENDING` stehen — auch das ohne
-Fehlermeldung.
+Fehlermeldung. Er ist im Compose-Stack zugleich der einzige Worker für alle
+übrigen Hintergrundaufgaben von Ingest: ohne ihn laufen auch keine Importe,
+und Freigaben erreichen Knowledge erst, wenn er gestartet ist.
 
 ## 4. Ersten Administrator anlegen
 
@@ -189,7 +191,8 @@ Zwei Erwartungen sind hier wichtig:
   nicht auf einen Defekt.
 - **Antworten, die mit `[fake-llm]` beginnen, sind korrekt und erwartbar.**
   `LLM_PROVIDER` steht bis zur Umstellung auf `fake`, ebenso arbeiten
-  Embeddings und Reranking zunächst mit Attrappen. Der erste Durchlauf zeigt
+  Embeddings zunächst mit einer Attrappe; Reranking ist aus
+  (`RERANK_PROVIDER=none`). Der erste Durchlauf zeigt
   damit den vollständigen Weg vom Dokument bis zur Antwort, ohne dass Daten
   oder Budget das Haus verlassen. Wie man auf echte Modelle umstellt — und
   warum eine Umstellung der Embeddings bei bereits gefüllter Datenbank eine

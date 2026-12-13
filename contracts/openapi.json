@@ -2014,8 +2014,21 @@
       },
       "BotConfigExtras": {
         "additionalProperties": false,
-        "description": "Runtime `BotConfig` settings that have no column of their own\n(`ManagedBot.config_extras`): the clarify fields of `GuardConfig` and\nthe top-level `suggestions` switch. Every one optional, an omitted key\nmeans \"Runtime default\" and is not projected at all.",
+        "description": "Runtime `BotConfig` settings that have no column of their own\n(`ManagedBot.config_extras`): the clarify fields of `GuardConfig`, the\ntop-level `suggestions` switch and `answer_max_words`. Every one\noptional, an omitted key means \"Runtime default\" and is not projected\nat all.",
         "properties": {
+          "answer_max_words": {
+            "anyOf": [
+              {
+                "maximum": 2000.0,
+                "minimum": 30.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Max Words"
+          },
           "clarify_ambiguous_margin": {
             "anyOf": [
               {
@@ -6121,6 +6134,18 @@
       },
       "ImportSourceTestResponse": {
         "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "const": "private_target_blocked",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Code"
+          },
           "detail": {
             "anyOf": [
               {
@@ -8782,6 +8807,17 @@
               }
             ],
             "title": "Agent"
+          },
+          "answer_max_words": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Max Words"
           },
           "auth_token": {
             "default": "",

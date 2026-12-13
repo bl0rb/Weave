@@ -64,7 +64,7 @@
     <figcaption>
       <span class="n">Abbildung 1 · Architektur</span>
       <h2>Drei Zonen, eine geteilte Mitte</h2>
-      <p>Oben wird kompiliert, unten geantwortet — und beide greifen auf dieselbe Mitte zu. Weave-Knowledge schreibt in Postgres, Weave-Retrieval liest dieselbe Datenbank nur lesend, weil pgvector-Ähnlichkeit und Volltext-Ranking als SQL <em>in</em> der Datenbank laufen müssen. Die beiden Modelldienste bedienen beide Pipelines: einmal für Passagen beim Indizieren, einmal für die Suchanfrage.</p>
+      <p>Oben wird kompiliert, unten geantwortet — und beide greifen auf dieselbe Mitte zu. Weave-Knowledge schreibt in Postgres, Weave-Retrieval liest dieselbe Datenbank nur lesend, weil pgvector-Ähnlichkeit und Volltext-Ranking als SQL <em>in</em> der Datenbank laufen müssen. Der Embedding-Dienst bedient beide Pipelines: einmal für Passagen beim Indizieren, einmal für die Suchanfrage. Der Reranker arbeitet nur in der Suche.</p>
     </figcaption>
     <div class="frame">
       <svg viewBox="0 0 1560 964" xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="arch-title arch-desc">
@@ -260,7 +260,7 @@
     <div class="card">
       <h3><span class="dot" style="background:var(--accent)"></span>Was oben passiert</h3>
       <ul>
-        <li>Der OCR-Worker macht aus PDF, Mail und Confluence strukturiertes Markdown mit Metadaten</li>
+        <li>Der OCR-Worker macht aus PDF und Mail strukturiertes Markdown mit Metadaten. Confluence-Seiten wandelt der Import-Auftrag auf der Default-Queue selbst um, nur ihre Anhänge laufen durch die OCR</li>
         <li>Indiziert wird erst nach manueller Freigabe: sie erzeugt den unveränderlichen Snapshot und das signierte <code>document.released</code>-Event</li>
         <li>Der Index-Worker chunkt strukturbewusst und lässt jede Passage einbetten</li>
         <li>Eine neue Version ersetzt die Chunks der alten in derselben Transaktion</li>

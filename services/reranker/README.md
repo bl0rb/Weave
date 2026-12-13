@@ -40,9 +40,10 @@ veraendert -- das folgende ist Feld fuer Feld daraus uebernommen:
   Aufgabe) und bei Standard-`top_n` (= `len(documents)`) exakt einen
   Treffer pro Dokument, damit das Invariant von `HttpReranker` nie verletzt
   wird.
-- **Fehlerverhalten, das `HttpReranker` erwartet**: ein 429 oder 5xx wird
-  von IHM mit Backoff wiederholt (bis zu 3 Versuche gesamt), jeder andere
-  4xx sofort als `RerankError` durchgereicht. Dieser Server haelt sich
+- **Fehlerverhalten, das `HttpReranker` erwartet**: ein 429, 5xx oder
+  Transportfehler wird von IHM nach kurzer Pause (0,2 s) hoechstens einmal
+  wiederholt (hoechstens 2 Versuche, zusammen in einem festen Budget von
+  3,5 s je Suche), jeder andere 4xx sofort als `RerankError` durchgereicht. Dieser Server haelt sich
   daran: 401/413/422 sind absichtlich NICHT retryable (der Request aendert
   sich beim Wiederholen nicht), 503 ("Modell laedt noch" oder "Service
   nicht konfiguriert") faellt unter die generischen 5xx-Klasse und darf

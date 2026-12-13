@@ -100,8 +100,14 @@ def _install_fake_transport(
 def test_resolve_and_pin_rejects_private_and_metadata_addresses(monkeypatch: pytest.MonkeyPatch, ip: str) -> None:
     monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'evil.example': ip}))
 
-    with pytest.raises(SafeFetchError):
+    with pytest.raises(SafeFetchError) as info:
         resolve_and_pin('evil.example')
+    # The structured flag connection tests map to 'private_target_blocked'
+    # (website.probe, ApiClient.test_connection), independent of the wording.
+    # Cloud-metadata addresses cannot be released, so they never carry it.
+    is_metadata = ip in {'169.254.169.254', '100.100.100.200', 'fd00:ec2::254'}
+    assert info.value.blocked_target is not is_metadata
+    assert info.value.transient is False
 
 
 @pytest.mark.parametrize('ip', ['8.8.8.8', '93.184.216.34', '2001:4860:4860::8888'])
@@ -133,8 +139,9 @@ def test_resolve_and_pin_raises_on_dns_failure(monkeypatch: pytest.MonkeyPatch) 
 
     monkeypatch.setattr(socket, 'getaddrinfo', fake)
 
-    with pytest.raises(SafeFetchError):
+    with pytest.raises(SafeFetchError) as info:
         resolve_and_pin('does-not-resolve.example')
+    assert info.value.blocked_target is False
 
 
 def test_fetch_public_host_succeeds_and_pins_resolved_ip(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,13 +211,15 @@ def test_redirect_from_allowlisted_to_non_allowlisted_private_host_raises(monkey
         {'wiki.corp.internal:80/start': (302, {'Location': 'http://db.corp.internal:5432/'}, b'')},
     )
 
-    with pytest.raises(SafeFetchError):
+    with pytest.raises(SafeFetchError) as info:
         safe_fetch(
             'http://wiki.corp.internal/start',
             allowed_private_hosts=frozenset({'wiki.corp.internal:80'}),
         )
 
     assert made == [('wiki.corp.internal:80/start', '10.0.0.5')]
+    # A blocked redirect hop is reported like a blocked start host.
+    assert info.value.blocked_target is True
 
 
 def test_redirect_between_allowlisted_private_hosts_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -408,8 +417,9 @@ def test_allowlist_entries_must_name_one_port(entry: str, parsed) -> None:
 
 @pytest.mark.parametrize('url', ['http://wiki.example:99999/x', 'http://wiki.example:abc/x', 'http://wiki.example:0/x', 'http://wiki.example:/x'])
 def test_invalid_port_is_a_safe_fetch_error_not_a_crash(url: str) -> None:
-    with pytest.raises(SafeFetchError, match='invalid port'):
+    with pytest.raises(SafeFetchError, match='invalid port') as info:
         safe_fetch(url)
+    assert info.value.blocked_target is False
 
 
 def test_rejections_do_not_reveal_resolved_addresses_or_socket_errors(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -435,6 +445,7 @@ def test_rejections_do_not_reveal_resolved_addresses_or_socket_errors(monkeypatc
     monkeypatch.setattr(safe_fetch_module, '_PinnedHTTPSConnection', RefusedConnection)
     with pytest.raises(SafeFetchError) as refused:
         safe_fetch('https://api.example/x')
+    assert refused.value.blocked_target is False
     assert 'refused' not in str(refused.value).lower()
     assert '93.184.216.34' not in str(refused.value)
 
@@ -610,6 +621,17 @@ def test_error_messages_never_carry_the_query_string(monkeypatch: pytest.MonkeyP
         safe_fetch('https://api.example/fm/resource/download?token=JWT-SECRET')
     assert 'JWT-SECRET' not in str(network_error.value)
     assert network_error.value.transient is True
+    assert network_error.value.timed_out is False
+
+    class StalledConnection(BrokenConnection):
+        def request(self, *args, **kwargs):
+            raise TimeoutError('timed out')
+
+    monkeypatch.setattr(safe_fetch_module, '_PinnedHTTPSConnection', StalledConnection)
+    with pytest.raises(SafeFetchError) as timeout_error:
+        safe_fetch('https://api.example/slow')
+    assert timeout_error.value.transient is True
+    assert timeout_error.value.timed_out is True
     assert safe_fetch_module._display_url('https://u:p@h.example:8443/a/b?x=1#f') == 'https://h.example:8443/a/b'
 
 
@@ -657,3 +679,14 @@ def test_slow_drip_server_is_cut_off_at_total_deadline(phase: str) -> None:
     # The full drip would take > 4 s; per-op timeout alone never fires.
     assert elapsed < 1.5, elapsed
     assert error.value.transient is True
+    assert error.value.timed_out is True
+
+
+def test_total_deadline_check_marks_the_error_as_timed_out() -> None:
+    with pytest.raises(SafeFetchError) as error:
+        safe_fetch_module._single_request(
+            'https://api.example/x', method='GET', headers={}, timeout=1.0, max_bytes=10,
+            deadline=time.monotonic() - 1,
+        )
+    assert error.value.transient is True
+    assert error.value.timed_out is True

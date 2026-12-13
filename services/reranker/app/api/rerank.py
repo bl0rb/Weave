@@ -24,11 +24,11 @@ router = APIRouter()
 # 503 here loses nothing but the reranking itself -- Weave-Retrieval
 # catches the failure and answers with the untouched RRF order (see its
 # reranker.py docstring). Waiting longer only makes that fallback slower.
-# It compounds, too: HttpReranker retries a 503 up to three times with
-# backoff, so every second spent blocking here is multiplied before the
-# search finally gives up. A short wait still covers the one case worth
-# covering -- a request arriving in the moment right after startup while
-# the model is a heartbeat away from ready. The cold start itself (a
+# It compounds, too: HttpReranker retries a 503 once (two attempts in
+# all) after a short pause, so every second spent blocking here is
+# multiplied before the search finally gives up. A short wait still
+# covers the one case worth covering -- a request arriving in the moment
+# right after startup while the model is a heartbeat away from ready. The cold start itself (a
 # cold weight download) is the healthcheck's job, not a request's.
 _MODEL_WAIT_SECONDS = 1.0
 

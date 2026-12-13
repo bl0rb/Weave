@@ -196,13 +196,18 @@ images in PostgreSQL instead of on a shared file volume, so backend and
 worker pods share no files; the Helm chart no longer creates the
 `ingest-storage` PVC. In the chart, OCR runs in its own worker pool on the
 queue `weave.ingest.ocr`; imports, webhooks and releases run in a second pool on
-`weave.ingest.default` and never wait behind an OCR job. Each job carries a
+`weave.ingest.default` and never wait behind an OCR job. In Compose, the
+`weave-ingest-worker` consumes both queues (concurrency 1 by default), so an
+OCR job there does delay the other tasks. Each job carries a
 claim token with a heartbeat, so a job interrupted by a crash or a scale-down
-is requeued automatically. Pools scale through an HPA or, as a Helm switch,
-through KEDA by queue length. The chart computes the PostgreSQL connection
+is requeued automatically and starts over. Autoscaling is off by default; when
+enabled, the pools scale through a CPU HPA (it needs CPU `requests`, which the
+chart leaves unset) or, for the OCR pool only, through KEDA by queue length
+and running jobs. The chart computes the PostgreSQL connection
 budget at render time and refuses to deploy when the replicas would exceed
-`postgresql.maxConnections` (default 200). Rate limits, runtime settings and
-migration locks live in the database, so no replica holds state of its own
+`postgresql.maxConnections` (default 200). Rate limits (Weave-API in the
+database, Weave-Ingest in Redis), runtime settings and
+migration locks live in shared stores, so no replica holds state of its own
 ([docs/betrieb.md](docs/betrieb.md) section 13). This chart version is meant
 for new installations: files stored on disk by earlier versions are not
 migrated.
@@ -411,10 +416,11 @@ matrix lives in [contracts/technical-identities.md](contracts/technical-identiti
 
 Three databases share one PostgreSQL cluster (ADR-0004): `weave_ingest`,
 `weave_knowledge`, and `weave_api`. Ingest, Knowledge, and Weave-API each
-connect with the same superuser, so the separation between them is a database
-boundary, not a privilege boundary. The single real privilege boundary is
-`weave_retrieval_ro`: Retrieval reads Knowledge's database directly through a
-`SELECT`-only role, because pgvector similarity and tsvector ranking have to run
+connect with their own non-superuser role (`weave_ingest`, `weave_knowledge`,
+`weave_api`) that owns only its own database; `PUBLIC` has no `CONNECT` on
+them ([deploy/README.md](deploy/README.md), "Database roles"). Retrieval
+reads Knowledge's database directly through the
+`SELECT`-only role `weave_retrieval_ro`, because pgvector similarity and tsvector ranking have to run
 as SQL *inside* the database (ADR-0005). The schema is therefore a contract —
 [contracts/chunk-store.md](contracts/chunk-store.md).
 
@@ -422,7 +428,8 @@ Ingest stores uploaded originals, conversion results and extracted images in
 `weave_ingest` itself, split into 4 MiB chunks; unreferenced objects are
 garbage-collected. No service needs a shared file volume, and a worker copies
 a job's original into a per-task temporary directory that it deletes
-afterwards. The only Ingest volume left in Compose holds backup archives
+afterwards. Apart from the OCR worker's model cache (`paddlex_models`), the
+only Ingest volume left in Compose holds backup archives
 uploaded for a restore.
 
 Redis is split by logical database only: `0` for Ingest, `1` for Knowledge

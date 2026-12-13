@@ -186,12 +186,8 @@ export const chat: Record<keyof typeof de, string> = {
   // components/chat/message-bubble.tsx (clarification chips)
   'clarification.optionsLabel': 'Possible documents',
   'clarification.intakeOptionsLabel': 'Answer options',
-  // components/chat/message-bubble.tsx (follow-ups and "Search further" under the latest answer)
+  // components/chat/message-bubble.tsx (follow-ups under the latest answer)
   'suggestions.followUpsLabel': 'Suggested follow-up questions',
-  'suggestions.openQuestionsLabel': 'Unanswered parts of the question',
-  'suggestions.openQuestion': 'Open: {question}',
-  'suggestions.continueSearch': 'Search further',
-  'suggestions.continueSearchHint': 'Searches all sources released for this assistant for: {question}',
   'guard.reason.noContext': 'No matching evidence was found in the searchable collections.',
   'guard.reason.noCollections':
     'No collection is available for this request that this assistant is allowed to search.',
@@ -274,4 +270,5 @@ export const chat: Record<keyof typeof de, string> = {
   'noAccess.title': 'No access to knowledge spaces',
   'noAccess.text': 'Your account has not been granted access to any knowledge space yet. Please ask an administrator to grant you access to a knowledge space.',
   'noAccess.logout': 'Log out',
+  'noAccess.retry': 'Check again',
 };

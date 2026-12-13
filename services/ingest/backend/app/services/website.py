@@ -39,7 +39,7 @@ from urllib.robotparser import RobotFileParser
 from bs4 import BeautifulSoup
 
 from app.models.models import ImportAuthType
-from app.services.confluence import AttachmentMeta, ConfluenceError, Page, PageContext
+from app.services.confluence import PRIVATE_TARGET_BLOCKED, AttachmentMeta, ConfluenceError, Page, PageContext
 from app.services.confluence_markdown import ConversionResult, html_to_markdown, render_frontmatter
 from app.services.safe_fetch import SafeFetchError, safe_fetch
 
@@ -345,7 +345,9 @@ class WebsiteClient:
         except SafeFetchError as exc:
             # SafeFetchError messages carry the URL and the policy reason,
             # never request headers.
-            raise ConfluenceError(f'fetching {url} failed: {exc}', transient=exc.transient) from exc
+            raise ConfluenceError(
+                f'fetching {url} failed: {exc}', transient=exc.transient, blocked_target=exc.blocked_target
+            ) from exc
 
     def _robots_allows(self, url: str) -> bool:
         if not self.respect_robots:
@@ -488,9 +490,12 @@ def probe(
     allowed_private_hosts: frozenset[str],
     timeout: float,
     max_bytes: int,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, str | None]:
     """Connection test for a website source: one GET of the base URL. Returns
-    (ok, human-readable detail without any credential)."""
+    (ok, human-readable detail without any credential, error code). The code
+    is 'private_target_blocked' when the host (or a redirect target)
+    resolves to a non-public address that is not released for this source
+    (ImportSourceTestResponse.code; the portal localizes it), else None."""
     try:
         client = WebsiteClient(
             base_url=base_url, start_url=base_url, crawl_scope='page', auth_type=auth_type,
@@ -499,16 +504,17 @@ def probe(
         )
         response = client._fetch(client.start_url, accept='text/html,*/*;q=0.5', max_bytes=max_bytes)
     except ConfluenceError as exc:
-        message = str(exc)
-        if 'private' in message or 'blocked' in message or 'loopback' in message or 'link-local' in message:
-            message += ' -- an internal address must be released by an administrator on the connection'
-        return False, message
+        # The structured flag, never the message text: safe_fetch's wording
+        # changes (a substring match here broke silently with 902d6f7f).
+        if exc.blocked_target:
+            return False, f'{exc} -- an internal address must be released by an administrator', PRIVATE_TARGET_BLOCKED
+        return False, str(exc), None
     if response.status_code >= 400:
-        return False, f'{base_url} returned HTTP {response.status_code} ({_explain_status(response.status_code)})'
+        return False, f'{base_url} returned HTTP {response.status_code} ({_explain_status(response.status_code)})', None
     content_type = (response.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
     if content_type and content_type not in _HTML_CONTENT_TYPES:
-        return True, f'Reachable (HTTP {response.status_code}); note: the base address is not an HTML page ({content_type})'
-    return True, f'Reachable (HTTP {response.status_code})'
+        return True, f'Reachable (HTTP {response.status_code}); note: the base address is not an HTML page ({content_type})', None
+    return True, f'Reachable (HTTP {response.status_code})', None
 
 
 def convert_web_page(

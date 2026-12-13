@@ -219,6 +219,68 @@ def test_collections_explicit_returns_only_spaces_naming_the_caller():
         _cleanup()
 
 
+# --- stale permission mirror -----------------------------------------------------
+
+
+def _stale_at():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.collections import MIRROR_MAX_AGE
+
+    return datetime.now(timezone.utc) - MIRROR_MAX_AGE - timedelta(minutes=1)
+
+
+def test_collections_explicit_on_a_stale_mirror_is_503_not_an_empty_list():
+    """A lagging Weave-Knowledge sync must not read as "no grant": the
+    caller's grant sits on a stale row (dropped, fail closed), so the
+    explicit lookup answers 503 and Weave-API reports "authority
+    unavailable" instead of its 403 "no knowledge access"."""
+    _seed(
+        make_collection(
+            slug='eng-docs', name='Eng Docs', visibility='restricted', read_teams=['Engineering'], synced_at=_stale_at()
+        )
+    )
+    try:
+        resp = client.get(
+            '/api/v1/collections', params={'team': 'Engineering', 'explicit': 'true'}, headers=AUTH_HEADERS
+        )
+        assert resp.status_code == 503
+        assert resp.json()['detail'] == 'Collection registry mirror is stale'
+
+        # Non-explicit reads stay fail-closed and keep answering 200 [].
+        resp = client.get('/api/v1/collections', params={'team': 'Engineering'}, headers=AUTH_HEADERS)
+        assert resp.status_code == 200
+        assert resp.json() == []
+    finally:
+        _cleanup()
+
+
+def test_collections_explicit_on_a_fresh_mirror_keeps_answering_200():
+    _seed(make_collection(slug='eng-docs', name='Eng Docs', visibility='restricted', read_teams=['Engineering']))
+    try:
+        resp = client.get(
+            '/api/v1/collections', params={'team': 'Engineering', 'explicit': 'true'}, headers=AUTH_HEADERS
+        )
+        assert resp.status_code == 200
+        assert [c['slug'] for c in resp.json()] == ['eng-docs']
+
+        # Fresh mirror, no grant naming the caller: a real "no access".
+        resp = client.get('/api/v1/collections', params={'team': 'Nobody', 'explicit': 'true'}, headers=AUTH_HEADERS)
+        assert resp.status_code == 200
+        assert resp.json() == []
+    finally:
+        _cleanup()
+
+
+def test_collections_explicit_on_an_empty_mirror_is_an_empty_list():
+    """A fresh install with no spaces is not a stale mirror: the empty
+    answer stays, so Weave-API keeps its legitimate 403."""
+    _cleanup()
+    resp = client.get('/api/v1/collections', params={'team': 'Engineering', 'explicit': 'true'}, headers=AUTH_HEADERS)
+    assert resp.status_code == 200
+    assert resp.json() == []
+
+
 def test_collections_leave_chat_only_spaces_out_unless_asked():
     """"Nur im Chat": a chat-only space is never listed for the search API,
     MCP or tool REST (no `include_chat_only`), even to a caller holding a

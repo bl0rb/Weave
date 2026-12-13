@@ -13,6 +13,7 @@ import json
 import pytest
 
 from app import eval_cli
+from app.core.config import settings
 from app.schemas.chat import ChatResponse, ChatTrace, ChatUser, GuardTrace, Source
 from app.services import answer_eval
 from app.services import llm as llm_service
@@ -327,7 +328,9 @@ def test_judge_faithfulness_is_the_claim_support_ratio():
 # --- end to end through handle_chat --------------------------------------------------------
 
 
-def test_evaluate_answers_runs_the_real_pipeline_and_scores_every_group(pipeline):
+def test_evaluate_answers_runs_the_real_pipeline_and_scores_every_group(pipeline, monkeypatch):
+    # Suggestions are off by default; switched on, their call counts too.
+    monkeypatch.setattr(settings, 'chat_suggestions_default', True)
     evaluation = answer_eval.evaluate_answers(GOLDEN, bot_id='legal-support', user=LEGAL_USER)
 
     assert evaluation.models == ['default']
@@ -382,8 +385,8 @@ def test_evaluate_answers_with_judge_uses_it_for_correctness_and_faithfulness(pi
     assert result.metrics['faithfulness'] == 1.0 and result.faithfulness_method == 'judge'
     assert evaluation.judge == 'judge-ep'
     # The judge's own calls are never counted as the turn's token usage
-    # (the two are the answer and the suggestions call).
-    assert result.llm_calls == 2
+    # (the one is the answer; suggestions are off by default).
+    assert result.llm_calls == 1
 
 
 def test_evaluate_answers_compares_endpoints_and_passes_them_to_the_pipeline():

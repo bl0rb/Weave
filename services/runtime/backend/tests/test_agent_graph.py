@@ -136,6 +136,9 @@ def test_two_subagents_run_and_merge_into_one_sourced_answer():
     assert outcome.agent_trace.plan == [
         {'agent_id': 'it', 'subquestion': 'IT question'}, {'agent_id': 'hr', 'subquestion': 'HR question'}
     ]
+    # The facts block the answer was written from, for bot_graph.py's follow-ups.
+    assert '[source 1]' in outcome.answer_context and '[source 2]' in outcome.answer_context
+    assert 'IT fact.' in outcome.answer_context and 'HR fact.' in outcome.answer_context
 
 
 # --- one subagent fails: answer still names the gap --------------------------
@@ -186,6 +189,7 @@ def test_all_subagents_failing_triggers_the_require_sources_guard():
     assert outcome.guard_triggered
     assert outcome.sources == []
     assert outcome.final_answer == 'Nichts gefunden.'
+    assert outcome.answer_context == ''
 
 
 # --- shared budget exhaustion -------------------------------------------------

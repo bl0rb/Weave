@@ -12,6 +12,7 @@ import {
   Settings,
   LogOut,
   MessageSquare,
+  MessageSquareText,
   ArrowLeft,
   ArrowUpRight,
   FileText,
@@ -46,6 +47,8 @@ function portalNav(t: T, ownsBots: boolean, reviewsTasks: boolean): Omit<NavItem
     { href: '/documents', label: t('portal.nav.documents'), icon: FileText },
     // Prüfaufgaben: only for admins and owners/members of a space (the people who see tasks).
     ...(reviewsTasks ? [{ href: '/pruefaufgaben', label: t('portal.nav.reviewTasks'), icon: ListChecks }] : []),
+    // Feedbacks: the anonymous chat ratings (components/portal/review-tasks.tsx FeedbackPage), same audience as Prüfaufgaben.
+    ...(reviewsTasks ? [{ href: '/rueckmeldungen', label: t('portal.nav.feedback'), icon: MessageSquareText }] : []),
     // Änderungen: everybody may follow changes in the spaces they can read.
     { href: '/aenderungen', label: t('portal.nav.changes'), icon: GitCompare },
     { href: '/knowledge', label: t('portal.nav.knowledgeSpaces'), icon: FolderOpen },

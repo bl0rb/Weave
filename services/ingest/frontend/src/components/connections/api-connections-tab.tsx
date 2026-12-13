@@ -8,7 +8,8 @@ import { apiJson } from '@/lib/api';
 import { Badge, ConfirmDialog, ErrorNotice, errorMessage, LoadingState, SectionCard, apiSend } from '@/components/admin/admin-shared';
 import { sourceKind, type ApiPreset, type ImportAuthType, type ImportSource, type ImportSourceListResponse, type ImportSourceTestResponse, type ImportSync, type ImportSyncListResponse } from '@/lib/imports';
 import { loadApiPresets } from '@/lib/api-sources';
-import { useImportSourceTest } from '@/lib/use-import-source-test';
+import { useAuth } from '@/lib/auth-context';
+import { testFailureDetail, useImportSourceTest } from '@/lib/use-import-source-test';
 import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { ApiSetupDialog } from './api-setup-dialog';
@@ -31,6 +32,8 @@ const presetsOrEmpty = () => loadApiPresets().catch(() => [] as ApiPreset[]);
  * them. Which records go where is decided in "add source". */
 export function ApiConnectionsTab() {
   const { t } = useI18n();
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'admin';
   const [sources, setSources] = useState<ImportSource[]>([]);
   const [presets, setPresets] = useState<ApiPreset[]>([]);
   const [syncs, setSyncs] = useState<ImportSync[]>([]);
@@ -155,7 +158,7 @@ export function ApiConnectionsTab() {
                       {testResults[source.id].ok ? <CircleCheck className="h-4 w-4 flex-shrink-0" /> : <CircleX className="h-4 w-4 flex-shrink-0" />}
                       {testResults[source.id].ok ? t('portal.connections.confluence.testSuccess') : t('portal.connections.confluence.testFailed')}
                     </div>
-                    {testResults[source.id].detail && <p className="mt-1 text-xs">{testResults[source.id].detail}</p>}
+                    {testFailureDetail(testResults[source.id], { isAdmin, source }, t) && <p className="mt-1 text-xs">{testFailureDetail(testResults[source.id], { isAdmin, source }, t)}</p>}
                   </div>
                 )}
                 <ConfluenceSyncs kind="api" sourceId={source.id} syncs={syncs.filter(sync => sync.source_id === source.id)} onChanged={reload} />

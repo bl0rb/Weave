@@ -9,6 +9,7 @@ Grundlage ist die Skalierbarkeitsanalyse vom selben Tag (API-Prozesse, Celery-Wo
 - **PostgreSQL ist die einzige dauerhafte Ablage** für Originale, Markdown, Bilder/Anhänge, Editor-Versionen, Freigabe-Snapshots und Laufzeitkonfiguration.
 - **Kein gemeinsames Dateivolume.** Jeder API- und Worker-Pod hat nur ein eigenes `emptyDir` für temporäre Dateien.
 - **Redis bleibt flüchtig:** Broker, kurzlebige Sperren, Ratelimit. Ein Verlust von Redis kostet keine Fachdaten.
+  - Stand 2026-12-12: Wartende Queue-Nachrichten gehen dabei verloren. PENDING-Jobs ohne Nachricht stellt nichts automatisch neu ein. Ausnahme sind Anhang-Jobs von Import-Läufen: Der Abschluss eines Laufs sendet seine noch wartenden Kinder erneut, der Worker-Start die Kinder bereits beendeter Läufe; sonst hilft nur `POST /api/v1/jobs/restart-pending`. Die Tick-Ketten stößt nur ein Worker-Start wieder an. Compose betreibt Redis mit AOF, im Helm-Chart ist Persistenz zuschaltbar (`redis.bundled.persistence.enabled`, Standard aus).
 - **Jede Replika kann jede Anfrage und jeden Job übernehmen.** Korrektheit kommt aus Datenbank-Claims mit Token, nicht aus Prozesszustand oder `celery inspect`.
 - **Nur neue Deployments:**
   - keine Datenmigration und kein Dual-Read
@@ -147,6 +148,7 @@ SELECT claim_token FROM jobs WHERE id = :job_id FOR UPDATE;
 - `weave.ingest.default` für Confluence-Import, Webhooks, Release-Zustellung, Ticks und Rücknahmen.
 - Zwei Worker-Deployments: OCR (schwer, Concurrency 1, skaliert nach Queue-Länge) und I/O (leicht, Concurrency 4–8).
 - Damit blockiert eine 30-min-OCR keine Webhooks und keine Freigaben mehr (`docs/adr/0001-queue-topologie.md`).
+- Stand 2026-12-12: So umgesetzt nur im Helm-Chart. Der OCR-Pool skaliert ab Werk nicht (`autoscaling.ingestWorker.enabled: false`). Eingeschaltet skaliert die Standard-Engine `hpa` nach CPU, nach Queue-Länge nur mit dem optionalen KEDA (E7). Der I/O-Pool hat Concurrency 4. Ein Import-Chunk (bis `import_chunk_pages` = 25 Seiten) belegt dort einen Platz, in der Seitenschleife ohne Zeitbudget bis höchstens zum Soft-Limit (1500 s). Ein Zeitbudget gibt es nur bei der API-Enumeration. In Compose bedient ein Worker beide Queues mit Concurrency 1 (`INGEST_WORKER_CONCURRENCY`), dort wartet alles hinter einer laufenden OCR.
 
 ### E5 Migrationen
 
@@ -226,6 +228,11 @@ Template-Regeln (`templates/hpa.yaml`, neu `templates/keda-scaledobject.yaml`):
 - **Zugangsdaten:** über `TriggerAuthentication` aus dem vorhandenen Chart-Secret (`POSTGRES_PASSWORD`), also kein Passwort im Manifest. Später eine eigene Lese-Rolle (6.2).
 - **Scale-to-zero:** `minReplicas: 0` ist möglich, aber nicht Standard. Ohne persistenten Modell-Cache lädt jeder Kaltstart die Paddle-Modelle neu (`values.yaml:257-271`).
 - **Knowledge:** Dasselbe Muster ist später auch für `knowledgeWorker` möglich (`documents` im Status `pending`).
+- Stand 2026-12-12, Abweichungen der Umsetzung:
+  - Bei aktivem Autoscaling lässt das Worker-Deployment `replicas` ganz weg; Kubernetes legt beim ersten Anlegen 1 an.
+  - Der Postgres-Trigger meldet sich als eigene Rolle `weave_keda_ro` mit `KEDA_DB_PASSWORD` an (nur `SELECT` auf `jobs.status`, Migration `0070`), nicht mit `POSTGRES_PASSWORD`.
+  - Der RUNNING-Trigger hält nur die Replikazahl. Welcher Pod beim Abbau endet, wählt der ReplicaSet-Controller (keine `pod-deletion-cost`), es kann also auch ein Pod mit laufender OCR sein.
+  - Die Abfrage zählt auch RUNNING-Jobs mit veraltetem Heartbeat.
 
 ## 4. Umsetzungsschritte
 
@@ -249,10 +256,10 @@ Aufwand: S ≤ 2 Tage, M ≤ 1 Woche (Schätzung). Die Schritte bauen aufeinande
 |---|---|---|
 | 2.1 | Migration `0043` nach E1: Tabellen anlegen, Referenzen anlegen, Blob- und Pfadspalten entfernen | `models/models.py`, `alembic/versions/` |
 | 2.2 | `object_store.py` mit Backend `db` | `services/object_store.py` (neu) |
-| 2.3 | Schreibpfade; Ablauf beim Upload:<br>1. Datei aus dem Puffer lesen<br>2. Größe und SHA-256 im ersten Durchlauf prüfen<br>3. Advisory-Lock setzen, Duplikat prüfen<br>4. Chunks und Job in **einer** Transaktion schreiben, Commit, Task senden | `services/storage.py`, `api/routes.py:951-1031`, `workers/import_tasks.py:638-665`, `:962`, Mail-Ingest, `api/portal.py:362-368`, `api/benchmarks.py` |
+| 2.3 | Schreibpfade; Ablauf beim Upload:<br>1. Datei aus dem Puffer lesen<br>2. Größe und SHA-256 im ersten Durchlauf prüfen<br>3. Advisory-Lock setzen, Duplikat prüfen<br>4. Chunks und Job in **einer** Transaktion schreiben, Commit, Task senden | `services/storage.py`, `api/routes.py:951-1031`, `workers/import_tasks.py:638-665`, `:962`, Mail-Ingest, `api/portal.py:362-368`, `api/benchmarks.py` (inzwischen entfernt; Benchmark-Varianten heute in `api/portal_benchmark.py`) |
 | 2.4 | Lesepfade: Worker per `copy_to_path` ins Task-Verzeichnis (E3); Artefakt- und Mail-Downloads streamen | `workers/tasks.py:66-84`, `api/routes.py` (Artefakt-Endpunkte), `api/portal.py:1336-1370` |
 | 2.5 | Temporäre Verzeichnisse im Worker nach E3; keine `.md`-Datei, kein Überschreiben von `upload_path` | `workers/tasks.py:470-531`, `services/paddle_service.py:1721` |
-| 2.6 | Plattenzugriffe entfernen: Fallbacks, Löschen von Dateien, Ordner-`mkdir`/`rmtree`, ZIP-Download des Speichers, Orphan-Report, `ensure_storage_dirs`, Mountpoint-Workarounds | `api/routes.py:660-677`, `:783-834`, `:2212-2229`, `:2648-2694`, `:2737-2743`, `:2810`; `services/storage.py:90-229`; `services/publications.py:86-95`; `api/benchmarks.py:482`; `api/auth.py:1766`; `main.py:44`, `:59` |
+| 2.6 | Plattenzugriffe entfernen: Fallbacks, Löschen von Dateien, Ordner-`mkdir`/`rmtree`, ZIP-Download des Speichers, Orphan-Report, `ensure_storage_dirs`, Mountpoint-Workarounds | `api/routes.py:660-677`, `:783-834`, `:2212-2229`, `:2648-2694`, `:2737-2743`, `:2810`; `services/storage.py:90-229`; `services/publications.py:86-95`; `api/benchmarks.py:482` (Datei inzwischen entfernt); `api/auth.py:1766`; `main.py:44`, `:59` |
 | 2.7 | `uploads_dir`/`results_dir` durch `worker_tmp_dir` und `object_chunk_bytes` ersetzen | `core/config.py:38-39` |
 | 2.8 | Objekt-GC im Reaper-Tick: Objekte älter als 1 h ohne Referenz, 100 pro Lauf | `workers/publication_tasks.py` |
 | 2.9 | Backup-Engine: Export und Restore der Speicherdateien entfernen; Blobs kommen über `stored_object_chunks` mit (zusammengesetzter Primärschlüssel prüfen) | `services/backup.py:200-230`, `:582-626` |
@@ -284,9 +291,10 @@ Umgesetzt im Chart (`deploy/charts/weave`), in `deploy/docker-compose.weave.yml`
 - `Recreate` galt schon vorher nur bei einem RWO-PVC als Modell-Cache; daran ändert sich nichts.
 - Queues: `process_job` → `weave.ingest.ocr`, alles andere → `weave.ingest.default` (`app/workers/celery_app.py`). Das Image wählt sie über `CELERY_QUEUES`; ohne Angabe bedient ein Worker beide (Compose).
 - Zweiter Pool `ingestWorkerIo` (Concurrency 4) im selben Template wie der OCR-Pool.
-- Verbindungen: `<workload>.dbPool` je Dienst, Log-Spiegelung 1 + 0 (`WORKER_LOG_DB_POOL_SIZE`/`WORKER_LOG_DB_MAX_OVERFLOW`), der Celery-Hauptprozess gibt seine Verbindung nach der Startwiederherstellung zurück. `weave.requireDbBudget` bricht das Rendern bei Überschreitung mit einer Aufstellung ab.
+- Verbindungen: `<workload>.dbPool` je Dienst, Log-Spiegelung 1 + 0 (`WORKER_LOG_DB_POOL_SIZE`/`WORKER_LOG_DB_MAX_OVERFLOW`), der Celery-Hauptprozess gibt seine Verbindung nach der Startwiederherstellung zurück. `weave.requireDbBudget` bricht das Rendern bei Überschreitung mit einer Aufstellung ab. Die Pool-Werte der Tabelle in E6 gelten nur im Helm-Chart; ohne Chart (etwa in Compose, das `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` nicht setzt) gelten die Code-Vorgaben 10 + 10 je Prozess.
 - `postgresql.maxConnections` (200) und `postgresql.reservedConnections` (15).
 - HPA für `tools-mcp` (nutzbar, seit der MCP-Server mit 4.1 zustandslos läuft).
+- Stand 2026-12-12: Alle Autoscaler sind ab Werk aus (`autoscaling.*.enabled: false`), und alle `resources` sind leer (`{}`). Eine eingeschaltete CPU-HPA ohne `resources.requests.cpu` meldet „missing request for cpu“ und skaliert nie. `ingestWorkerIo` hat eine Stop-Frist von 60 s statt 120 s. Nach der Frist stellen Reaper bzw. Lease OCR-Jobs, Importe, Freigaben und Nutzer-Webhooks wieder her (Webhooks per Lease und Abgleich im Publikations-Tick).
 - Admin-Backup-Archive liegen im Helm-Pfad auf dem flüchtigen `/scratch` des Backends (bis 4.5), in Compose auf dem Volume `backups`.
 - Die eigenständigen Compose-Dateien unter `services/ingest/` (Entwicklung) behalten ihr `storage`-Volume; es schadet nicht, wird aber nur noch für Backups genutzt.
 - `scripts/check_chart_env.py` kennt die neuen Chart-Variablen; Render-Tests in `scripts/tests/test_chart_render.py`.
@@ -326,6 +334,7 @@ Abweichungen und Ergänzungen:
   - `process_job` zweimal parallel für denselben Job, `convert` gemockt mit 2 s Laufzeit: genau ein Convert, ein Webhook, Status FINISHED.
   - Veraltete Übernahme: Worker A hält den Claim, `heartbeat_at` wird künstlich gealtert, Worker B übernimmt, A beendet zuletzt. Das Ergebnis von A wird verworfen; heute schlägt dieser Test fehl.
   - Zwei parallele Uploads gleichen Namens ergeben Version 1 und 2, nicht zweimal 2.
+  - Stand 2026-12-12: Diese parallelen Tests gibt es nicht. Die Claim-Fälle (Doppelzustellung, veraltete Übernahme, verworfenes Ergebnis, Reaper) prüfen sequentielle SQLite-Tests in `services/ingest/backend/tests/test_job_claims.py`.
 - E2E Compose mit zwei Workern (`--scale weave-ingest-worker=2`), ohne Volume, 20 PDFs:
   - Alle Jobs FINISHED.
   - `recovery_count = 0` nach Abschluss; kein Job lief doppelt.
@@ -360,7 +369,7 @@ Abweichungen und Ergänzungen:
 
 ### 5.5 Autoscaling-Schalter (Helm)
 
-- Standardwerte: `helm template` erzeugt eine HPA und kein `ScaledObject`.
+- Standardwerte: `helm template` erzeugt eine HPA und kein `ScaledObject`. Stand 2026-12-12: Ab Werk ist `autoscaling.ingestWorker.enabled: false`; mit Standardwerten entsteht weder HPA noch `ScaledObject`, erst mit `enabled: true` (Engine `hpa`) die HPA.
 - `engine: keda` ohne KEDA-API: Rendering bricht mit verständlicher Meldung ab.
 - `engine: keda` mit `--api-versions keda.sh/v1alpha1`: `ScaledObject` und `TriggerAuthentication` werden erzeugt, keine HPA; das Passwort kommt aus dem Secret und steht nicht im Manifest.
 - `maxReplicas` über dem Verbindungsbudget: Rendering bricht ab.

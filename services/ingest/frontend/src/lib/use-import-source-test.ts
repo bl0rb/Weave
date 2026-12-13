@@ -2,11 +2,60 @@
 
 import { useEffect, useState } from 'react';
 import { ApiError, apiJson } from '@/lib/api';
-import { TEST_COOLDOWN_FALLBACK_MS, type ImportSourceTestResponse } from '@/lib/imports';
+import { sourceKind, TEST_COOLDOWN_FALLBACK_MS, type ImportSource, type ImportSourceTestResponse } from '@/lib/imports';
+import type { MessageKey, MessageVars } from '@/i18n/messages';
 
 export type ImportSourceTestOutcome =
   | { kind: 'result'; result: ImportSourceTestResponse }
   | { kind: 'error'; error: unknown; rateLimited: boolean };
+
+type Translate = (key: MessageKey, vars?: MessageVars) => string;
+
+/** Website and API connections carry a per-connection private-target release (admin only);
+ * Confluence connections are released through IMPORT_PRIVATE_HOST_ALLOWLIST alone. */
+export function canReleasePrivateTarget(source: Pick<ImportSource, 'kind'>): boolean {
+  const kind = sourceKind(source);
+  return kind === 'website' || kind === 'api';
+}
+
+/**
+ * The detail line of a failed connection test. A blocked internal target
+ * (code 'private_target_blocked', backend app/services/safe_fetch.py) gets a
+ * localized explanation for the viewer's role instead of the backend's
+ * English operator text: a released connection that is still blocked
+ * redirects to another internal host or port; an admin can release this
+ * connection or allowlist the host; everyone else has to ask the
+ * administration (a release on another user's connection does not exist).
+ * Any other failure keeps the backend detail.
+ */
+export function testFailureDetail(
+  result: ImportSourceTestResponse,
+  { isAdmin, source }: { isAdmin: boolean; source: Pick<ImportSource, 'kind' | 'allow_private_target'> },
+  t: Translate,
+): string | null {
+  if (result.code !== 'private_target_blocked') return result.detail;
+  // Operator wording (allowlist, redirects) is for admins only.
+  if (!isAdmin) return t('portal.connections.privateTarget.blockedUser');
+  if (source.allow_private_target) return t('portal.connections.privateTarget.blockedReleased');
+  return t(canReleasePrivateTarget(source) ? 'portal.connections.privateTarget.blockedAdmin' : 'portal.connections.privateTarget.blockedAdminGlobal');
+}
+
+/** "Verbindung fehlgeschlagen: …" for the setup dialogs' error notice (see testFailureDetail). */
+export function testFailureMessage(...args: Parameters<typeof testFailureDetail>): string {
+  const detail = testFailureDetail(...args);
+  const t = args[2];
+  return `${t('portal.connections.confluence.testFailed')}${detail ? `: ${detail}` : ''}`;
+}
+
+/** PATCH that releases the internal target on an admin's own website/API connection
+ * (import_routes.py update_import_source; owner-private, so never someone else's). */
+export function releasePrivateTarget(id: string): Promise<ImportSource> {
+  return apiJson<ImportSource>(`/api/v1/import/sources/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ allow_private_target: true }),
+  });
+}
 
 /**
  * POST /api/v1/import/sources/{id}/test plus the client-side cooldown every

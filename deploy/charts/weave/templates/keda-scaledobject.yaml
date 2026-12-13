@@ -4,17 +4,23 @@ KEDA fuer den OCR-Pool (ingest-worker) -- nur mit
 autoscaling.ingestWorker.enabled=true UND autoscaling.ingestWorker.engine=keda.
 
 WARUM NICHT NACH CPU
-Eine CPU-HPA skaliert erst, wenn schon gerechnet wird, und baut beim
-Herunterskalieren beliebige Pods ab -- auch einen, der gerade eine OCR
-macht. KEDA skaliert hier nach Arbeit, mit zwei Triggern (KEDA nimmt den
-groesseren Wert):
+Eine CPU-HPA skaliert erst, wenn schon gerechnet wird. KEDA skaliert hier
+nach Arbeit, mit zwei Triggern (KEDA nimmt den groesseren Wert, nicht die
+Summe):
 
   redis       wartende Nachrichten in der Liste weave.ingest.ocr
               (Celery/Kombu legt je Queue eine Redis-Liste dieses Namens an).
-  postgresql  laufende Auftraege (jobs.status = RUNNING). Die Redis-Liste
-              enthaelt nur WARTENDE Nachrichten -- ohne diesen Trigger saehe
-              KEDA bei leerer Queue keine Arbeit mehr und baute Worker ab,
-              die gerade OCR machen.
+  postgresql  laufende Auftraege (jobs.status = RUNNING -- auch solche,
+              deren Worker schon weg ist, bis der Reaper sie umstellt). Die
+              Redis-Liste enthaelt nur WARTENDE Nachrichten -- ohne diesen
+              Trigger saehe KEDA bei leerer Queue keine Arbeit mehr und
+              senkte die Replikenzahl unter den Bedarf der laufenden
+              Auftraege.
+
+Der Trigger haelt nur die Replikenzahl. Welcher Pod beim Herunterskalieren
+endet, waehlt der ReplicaSet-Controller (keine pod-deletion-cost) -- das
+kann auch einer mitten in einer OCR sein; dessen Auftrag stellt der Reaper
+nach der Grace-Frist und job_stale_seconds neu ein, er beginnt von vorn.
 
 PENDING-Jobs in der Datenbank zaehlen bewusst NICHT: manche warten auf einen
 manuellen Start (Uploads in eine Collection) und haben noch keine Nachricht

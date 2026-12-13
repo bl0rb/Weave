@@ -671,6 +671,12 @@ class ImportSourceTestResponse(BaseModel):
     ok: bool
     detail: str | None = None
     server_kind: str | None = None
+    # Machine-readable failure reason the portal localizes; `detail` stays
+    # the English/technical text for logs and API clients.
+    # 'private_target_blocked': the host (or a redirect target) resolves to a
+    # non-public address that is neither released on the connection nor in
+    # IMPORT_PRIVATE_HOST_ALLOWLIST (app/services/safe_fetch.py).
+    code: Literal['private_target_blocked'] | None = None
 
 
 # --- Runs ---------------------------------------------------------------------
@@ -712,7 +718,7 @@ class ImportRunOptions(BaseModel):
     # Delivery target for this run's 'import_run.finished' event; None = no
     # webhook. Validated against the caller's own enabled connections at
     # create time (app/api/import_routes.py's create_import_run) -- see
-    # app/workers/webhook_tasks.py's dispatch_run_event for the consumer.
+    # app/workers/webhook_tasks.py's stage_run_event for the consumer.
     webhook_connection_id: str | None = None
     # --- Website sources only (ignored for Confluence) ---
     # 'page' = the start page only, 'prefix' = pages under the start page's

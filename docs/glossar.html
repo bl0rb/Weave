@@ -804,17 +804,17 @@
           <tr>
             <td class="c-term"><span class="term">Celery, Broker, Queue</span></td>
             <td class="c-def">Arbeit, die zu lange für eine HTTP-Antwort dauert, wandert als Auftrag in eine Warteschlange (den Broker, hier Redis) und wird von Worker-Prozessen abgearbeitet.
-              <span class="weave"><b>In Weave</b>OCR und Indexierung laufen so. Jeder Dienst hat eine eigene benannte Queue — sonst würden sich die Worker gegenseitig die Aufträge wegnehmen.</span></td>
+              <span class="weave"><b>In Weave</b>OCR, Importe, Freigabe-Zustellung und Indexierung laufen so, ebenso die periodischen Abgleiche als Tick-Aufträge, die sich selbst neu einreihen (kein Celery Beat). Jeder Dienst hat eigene benannte Queues in einer eigenen Redis-Datenbank: Ingest <code>weave.ingest.ocr</code> für die OCR und <code>weave.ingest.default</code> für alles andere, Knowledge <code>weave.knowledge.index</code>. Sonst würden sich die Worker gegenseitig die Aufträge wegnehmen.</span></td>
           </tr>
           <tr>
             <td class="c-term"><span class="term">OCR-Profil</span><span class="form">--profile ocr</span></td>
             <td class="c-def">Ein Compose-Profil, hinter dem der mehrere Gigabyte große PaddleOCR-Worker hängt, damit der Rest des Stacks in Minuten statt erst nach dessen Download startet.
-              <span class="weave"><b>In Weave</b>Ohne dieses Profil bleiben Aufträge auf <code>PENDING</code> stehen, und die Logs-Ansicht bleibt leer, weil erst der Worker sie füllt.</span></td>
+              <span class="weave"><b>In Weave</b>Der Worker hinter dem Profil ist lokal der einzige Ingest-Worker und bedient beide Ingest-Queues. Ohne dieses Profil bleiben Aufträge auf <code>PENDING</code> stehen, Importe und die Zustellung von Freigaben an Knowledge warten in der Queue, und die Logs-Ansicht bleibt leer, weil erst der Worker sie füllt.</span></td>
           </tr>
           <tr>
             <td class="c-term"><span class="term">Idempotenz</span></td>
             <td class="c-def">Dieselbe Aktion mehrfach ausführen, ohne dass mehr passiert als beim ersten Mal.
-              <span class="weave"><b>In Weave</b>Über den Schlüssel <code>job_id:content_sha256</code>: ein doppelt zugestelltes Event erzeugt kein zweites Dokument, sondern wird als Wiederholung erkannt.</span></td>
+              <span class="weave"><b>In Weave</b>Knowledge vermerkt jede Freigabe unter dem Schlüssel <code>release:&lt;release_id&gt;</code> und jede Rücknahme unter <code>withdrawn:&lt;job_id&gt;</code>, in derselben Transaktion wie das Dokument. Ein doppelt zugestelltes Event erzeugt kein zweites Dokument, sondern wird als Wiederholung erkannt.</span></td>
           </tr>
           <tr>
             <td class="c-term"><span class="term">At-least-once</span></td>
@@ -844,7 +844,7 @@
           <tr>
             <td class="c-term"><span class="term">Webhook</span></td>
             <td class="c-def">Statt regelmäßig nachzufragen, ruft der Sender bei einem Ereignis von sich aus eine hinterlegte Adresse auf.
-              <span class="weave"><b>In Weave</b>Trägt <code>document.released</code>, <code>document.processed</code> und <code>collection.updated</code> — signiert, mit Wiederholung bei Fehlern und einem Auslieferungsprotokoll. Indexiert wird nur die Freigabe.</span></td>
+              <span class="weave"><b>In Weave</b>Es gibt zwei Wege. Der interne, signierte Veröffentlichungskanal von Ingest an Knowledge trägt <code>document.released</code>, <code>document.withdrawn</code> und <code>collection.updated</code>. Freigaben und Rücknahmen liegen als Zeilen in der Datenbank, werden mit Backoff wiederholt und alle 30 s abgeglichen. <code>collection.updated</code> ist nur ein Hinweis; als Rückfall gleicht Knowledge die Registry alle 60 s ab. Nutzer-Webhooks unter <code>/connections</code> tragen <code>job.finished</code>, <code>job.failed</code>, <code>import_run.finished</code>, <code>document.processed</code> und <code>document.review_due</code>, optional signiert, mit bis zu fünf Versuchen und einem Auslieferungsprotokoll. Indexiert wird nur die Freigabe.</span></td>
           </tr>
           <tr>
             <td class="c-term"><span class="term">OpenAI-kompatibler Shim</span></td>

@@ -142,14 +142,30 @@ class ConfluenceError(Exception):
     response, malformed JSON, unexpected response shape, or a response URL
     pointing off the source's host. Wraps SafeFetchError for network/SSRF
     rejections. `status_code` carries the HTTP status when one was
-    received (None for network-level failures)."""
+    received (None for network-level failures). `blocked_target` carries
+    SafeFetchError.blocked_target: the host resolves to a non-public address
+    that is not released for this source (connection tests map it to the
+    'private_target_blocked' code)."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, transient: bool = False) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        transient: bool = False,
+        blocked_target: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        self.blocked_target = blocked_target
         # True for failures a later retry may succeed at (rate limiting,
         # server errors, network-level errors) -- see `is_transient`.
         self.transient = transient or status_code in TRANSIENT_STATUS_CODES
+
+
+# Error code of a connection test that failed because the target resolves to
+# a non-public address that is not released (ImportSourceTestResponse.code).
+PRIVATE_TARGET_BLOCKED = 'private_target_blocked'
 
 
 # Confluence responses that signal a temporary condition, never a broken
@@ -356,7 +372,9 @@ class _ConfluenceClientBase:
                 allowed_private_hosts=self._allowed_private_hosts,
             )
         except SafeFetchError as exc:
-            raise ConfluenceError(f'Confluence request failed: {exc}', transient=exc.transient) from exc
+            raise ConfluenceError(
+                f'Confluence request failed: {exc}', transient=exc.transient, blocked_target=exc.blocked_target
+            ) from exc
 
     def _http_error(self, url: str, response, *, context: str) -> ConfluenceError:
         """Build the ConfluenceError for a non-200 response, logging a
@@ -802,7 +820,7 @@ def detect_server_kind(
             allowed_private_hosts=allowed_private_hosts,
         )
     except SafeFetchError as exc:
-        raise ConfluenceError(f'could not reach {base_url}: {exc}') from exc
+        raise ConfluenceError(f'could not reach {base_url}: {exc}', blocked_target=exc.blocked_target) from exc
     if v2_ok:
         return SERVER_KIND_CLOUD, API_BASE_PATH_CLOUD
 
@@ -815,7 +833,7 @@ def detect_server_kind(
             allowed_private_hosts=allowed_private_hosts,
         )
     except SafeFetchError as exc:
-        raise ConfluenceError(f'could not reach {base_url}: {exc}') from exc
+        raise ConfluenceError(f'could not reach {base_url}: {exc}', blocked_target=exc.blocked_target) from exc
     if v1_ok:
         return SERVER_KIND_DATACENTER, API_BASE_PATH_DATACENTER
 

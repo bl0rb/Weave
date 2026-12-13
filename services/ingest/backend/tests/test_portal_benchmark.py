@@ -317,7 +317,8 @@ def test_adopt_replaces_the_complete_extraction(dispatched):
 def test_adopt_writes_the_document_identity_and_notifies(monkeypatch, dispatched):
     events: list[tuple[str, str]] = []
     monkeypatch.setattr(
-        'app.api.portal_benchmark.webhook_tasks.dispatch_job_event', lambda db, job, event: events.append((job.id, event))
+        'app.api.portal_benchmark.webhook_tasks.stage_job_event',
+        lambda db, job, event: events.append((job.id, event)) or [],
     )
     user = _user('bench-identity')
     collection = _collection(user.id)
@@ -358,6 +359,73 @@ def test_adopt_writes_the_document_identity_and_notifies(monkeypatch, dispatched
         assert 'engine: paddleocr' in markdown and markdown.endswith('---\n# Neu\n\nText.\n')
     # Like the end of a reprocess: the document's webhook subscription hears of it.
     assert events == [(job.id, 'job.finished'), (job.id, 'document.processed')]
+
+
+def test_adopt_commits_its_deliveries_with_the_adoption_and_enqueues_after(monkeypatch, dispatched):
+    from app.models.models import WebhookConnection, WebhookDelivery
+
+    user = _user('bench-outbox')
+    collection = _collection(user.id)
+    job = _job(user.id, collection)
+    with _db() as db:
+        connection = WebhookConnection(
+            owner_id=user.id, name='n8n', url='https://n8n.example.com/webhook/adopt',
+            events=['job.finished', 'document.processed'], enabled=True,
+        )
+        db.add(connection)
+        db.flush()
+        stored = db.get(Job, job.id)
+        stored.processing_info = {
+            'settings': {
+                'collection_id': collection.id, 'collection_slug': collection.slug, 'collection_name': collection.name,
+                'profile_id': 'ppocrv6_tiny_structurev3', 'mode': 'single', 'webhook_connection_id': connection.id,
+            },
+            'execution': {'quality_gate': {'grade': 'A', 'recommendation': 'allow'}},
+        }
+        db.commit()
+    client = login_as(user.username)
+    sha = _preview(client, job.id)['markdown_sha256']
+    run_id = _start(client, job.id, sha).json()['id']
+    variant = _variants(run_id)[0]
+    _finish(variant.id, '# Neu\n\nText.\n')
+    seen: list[tuple] = []
+
+    def _send_task(name, args=None, **kwargs):
+        # What a worker picking the message up right away would read.
+        with _db() as probe:
+            delivery = probe.get(WebhookDelivery, args[0])
+            seen.append((delivery.event, delivery.status, probe.get(BenchmarkRun, run_id).adopted_at is not None))
+        raise ConnectionError('broker unreachable')  # the adoption must stand anyway
+
+    monkeypatch.setattr('app.api.portal_benchmark.webhook_tasks.celery_app.send_task', _send_task)
+    from sqlalchemy import event as sa_event
+
+    from tests.conftest import TestingSessionLocal
+
+    snapshots: list[tuple] = []
+
+    def _after_commit(_session) -> None:
+        with _db() as probe:
+            adopted = probe.get(BenchmarkRun, run_id).adopted_at is not None
+            events = sorted(probe.scalars(select(WebhookDelivery.event).where(WebhookDelivery.job_id == job.id)))
+        snapshots.append((adopted, events))
+
+    sa_event.listen(TestingSessionLocal, 'after_commit', _after_commit)
+    try:
+        response = client.post(
+            f'/api/v1/portal/documents/{job.id}/benchmark/adopt',
+            json={'variant_job_id': variant.id, 'markdown_sha256': sha},
+        )
+    finally:
+        sa_event.remove(TestingSessionLocal, 'after_commit', _after_commit)
+
+    assert response.status_code == 200, response.text
+    # The deliveries are part of the adoption's own commit.
+    assert next(events for adopted, events in snapshots if adopted) == ['document.processed', 'job.finished']
+    assert sorted(seen) == [('document.processed', 'pending', True), ('job.finished', 'pending', True)]
+    with _db() as db:
+        rows = db.query(WebhookDelivery).filter(WebhookDelivery.job_id == job.id).all()
+        assert sorted((d.event, d.status) for d in rows) == [('document.processed', 'pending'), ('job.finished', 'pending')]
 
 
 def _stored_markdown(job_id: str) -> str:

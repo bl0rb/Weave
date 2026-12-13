@@ -2020,7 +2020,8 @@ def test_process_job_works_in_a_private_scratch_dir_and_removes_it(monkeypatch, 
     db.close()
 
 
-def test_process_job_with_vl_settings_shape_forwards_vl_override(monkeypatch, tmp_path):
+@pytest.mark.parametrize('dispatched', ['openai_vision', 'vl'])
+def test_process_job_with_vl_settings_shape_forwards_vl_override(monkeypatch, tmp_path, dispatched):
     """Worker-integration slice for the 'vl:<connection_id>' profile
     contract (AUFGABE 5d): a job whose settings carry the shape
     upload_document/restart_job now write (vl_connection_id, dispatched
@@ -2028,6 +2029,10 @@ def test_process_job_with_vl_settings_shape_forwards_vl_override(monkeypatch, tm
     paddle_service.effective_pipeline_profile_id) reaches
     convert_to_markdown_with_details with the same vl_override shape the
     benchmark variant path already exercises (tasks.py ~335), unmodified.
+
+    'vl' dispatches the raw 'vl:<connection_id>' selection instead, as an old
+    broker message or a caller that skipped the translation would: the
+    worker must still run the real pipeline 'openai_vision'.
     """
     from app.core.config import settings
     from app.workers import tasks
@@ -2071,9 +2076,11 @@ def test_process_job_with_vl_settings_shape_forwards_vl_override(monkeypatch, tm
 
     # Real pipeline id, as effective_pipeline_profile_id / the benchmark
     # variant spec would dispatch -- never the raw 'vl:<connection_id>'.
-    tasks.process_job('job-vl-single', 'openai_vision', 'single', '', None)
+    dispatched_profile = 'openai_vision' if dispatched == 'openai_vision' else f'vl:{connection.id}'
+    tasks.process_job('job-vl-single', dispatched_profile, 'single', '', None)
 
     assert len(seen_calls) == 1
+    assert seen_calls[0]['profile_id'] == 'openai_vision'
     vl_override = seen_calls[0]['vl_override']
     assert vl_override['name'] == 'Worker Path Vision'
     assert vl_override['base_url'] == connection.base_url

@@ -83,4 +83,9 @@ USER weave-ingest
 # this user) and every model download would fail.
 ENV HOME=/home/weave-ingest
 
-CMD ["sh", "-c", "celery -A app.workers.tasks worker --loglevel=${CELERY_LOG_LEVEL:-info} --pool=${CELERY_WORKER_POOL:-prefork} --queues=${CELERY_QUEUES:-weave.ingest.ocr,weave.ingest.default} --concurrency=${CELERY_WORKER_CONCURRENCY:-1} --prefetch-multiplier=${CELERY_PREFETCH_MULTIPLIER:-1} -Ofair --max-tasks-per-child=${CELERY_MAX_TASKS_PER_CHILD:-5}"]
+# exec: celery replaces the shell as PID 1, so it receives the SIGTERM of a
+# pod deletion or `docker stop` itself and runs its warm shutdown (finish the
+# running task, then exit) within terminationGracePeriodSeconds /
+# stop_grace_period. Without exec, whether sh forwards the signal is not
+# guaranteed.
+CMD ["sh", "-c", "exec celery -A app.workers.tasks worker --loglevel=${CELERY_LOG_LEVEL:-info} --pool=${CELERY_WORKER_POOL:-prefork} --queues=${CELERY_QUEUES:-weave.ingest.ocr,weave.ingest.default} --concurrency=${CELERY_WORKER_CONCURRENCY:-1} --prefetch-multiplier=${CELERY_PREFETCH_MULTIPLIER:-1} -Ofair --max-tasks-per-child=${CELERY_MAX_TASKS_PER_CHILD:-5}"]

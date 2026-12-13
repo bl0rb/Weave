@@ -84,6 +84,8 @@ class Settings(BaseSettings):
     # Where backup archives are written (app/services/backup.py).
     backup_dir: Path = Path('backend/storage/backups')
     paddle_default_profile: str = 'ppocrv6_tiny'
+    # Recorded only (processing_info.settings.timeout_seconds, admin runtime
+    # settings); nothing enforces it -- the Celery limits below apply.
     paddle_timeout_seconds: int = 300
     worker_concurrency: int = 1
     service_name: str = 'ingest-worker'
@@ -91,8 +93,11 @@ class Settings(BaseSettings):
     # Celery task hard/soft time limits. Long OCR jobs on CPU can legitimately
     # run for many minutes, but a hung/stuck task (e.g. a wedged onnxruntime
     # call) should eventually be killed rather than block a worker slot
-    # forever. Soft raises SoftTimeLimitExceeded inside the task (catchable
-    # for cleanup); hard SIGKILLs the worker child. Defaults: 25min/30min.
+    # forever. Soft raises SoftTimeLimitExceeded inside the task (catchable:
+    # import_tasks.py hands the run to a continuation; process_job fails the
+    # job with failure_kind 'soft_time_limit' -- paddle_service's
+    # _NEVER_FALLBACK keeps it out of the pypdf/spreadsheet fallback);
+    # hard SIGKILLs the worker child. Defaults: 25min/30min.
     celery_task_soft_time_limit_seconds: int = 1500
     celery_task_time_limit_seconds: int = 1800
     # Redis broker visibility_timeout: how long a task can be "invisible"
@@ -109,7 +114,10 @@ class Settings(BaseSettings):
     job_heartbeat_seconds: int = 30
     job_stale_seconds: int = 120
     # Consecutive lost-worker recoveries before the reaper fails a job
-    # instead of requeueing it again (poison documents, OOM loops).
+    # instead of requeueing it again (poison documents, OOM loops): the
+    # (job_max_recoveries + 1)th loss fails it. Heavy ppocrv6 medium/small
+    # profiles stop earlier, after 2 losses (tasks.py
+    # _PROFILE_DOWNGRADE_AFTER_RECOVERIES).
     job_max_recoveries: int = 3
     openai_api_base_url: str = ''
     openai_api_bearer_token: str = ''
@@ -266,8 +274,11 @@ class Settings(BaseSettings):
     import_private_host_allowlist: list[str] = []
     import_max_pages: int = 200
     import_max_depth: int = 10
-    # Pages processed per chunked task execution before re-enqueueing, so
-    # queued OCR jobs can interleave with a long crawl.
+    # Pages processed per chunked task execution before re-enqueueing, so a
+    # long crawl never holds one worker slot for the whole run (where one
+    # worker consumes both queues, as in compose, queued OCR jobs interleave).
+    # No time budget per chunk beyond this; one that hits the soft time limit
+    # hands over to a continuation.
     import_chunk_pages: int = 25
     import_fetch_timeout_seconds: int = 30
     # safe_fetch max_bytes for JSON/HTML responses.
@@ -321,6 +332,16 @@ class Settings(BaseSettings):
     # Cap on pending WebhookDelivery rows per user, enforced by POST
     # /webhooks/send so one unreachable receiver cannot queue unbounded work.
     webhook_max_pending_deliveries_per_user: int = 50
+    # Delivery lease and reconciler (app/workers/webhook_tasks.py). Code
+    # defaults only, not declared in weave.yaml. The lease must outlive one
+    # send (safe_fetch total timeout 30 s); the publication tick's
+    # housekeeping re-sends a pending row whose message was lost once its
+    # due time (scheduled retry, or creation) is older than the grace, at
+    # most once per grace window, and fails rows pending longer than the
+    # max age as 'expired: queue message lost'.
+    webhook_delivery_lease_seconds: int = 120
+    webhook_reconcile_grace_seconds: int = 180
+    webhook_pending_max_age_seconds: int = 86400
     # `host:port` entries of private-network webhook receivers
     # outbound deliveries may reach. Passed into safe_fetch as
     # allowed_private_hosts and re-checked per redirect hop; cloud-metadata

@@ -319,9 +319,9 @@ export interface ChatTrace {
 
 /** Weave-Runtime's `ChatTrace.suggestions`. Every entry is a standalone
  * question the UI sends verbatim as the next user message: `follow_ups`
- * dig into a concrete statement of the answer, `open_questions` are the
- * parts of the question the answer could not answer — offered for
- * "Weitersuchen" across all of the bot's sources (`continue_search`). */
+ * are answered by the passages the turn retrieved but not yet by the
+ * answer. `open_questions` is always empty now and never shown (kept for
+ * API compatibility; older stored traces may still carry entries). */
 export interface Suggestions {
   follow_ups: string[];
   open_questions: string[];

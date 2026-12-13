@@ -23,9 +23,9 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
   Integratoren (Chat, OpenAI-kompatibler Zugang, Suche für Agenten, Wissensbereiche
   und Dokumente) mit Beispielen in curl und Python. Vorlage für die Referenz auf
   werkworks.de.
-- **[adr/](adr/)** — sieben Architekturentscheidungen mit Kontext, Konsequenzen und
-  verworfenen Alternativen, zuletzt 0006 (föderierte Anmeldung) und 0007
-  (zentrale Chat-Provider-Konfiguration). Sie beantworten die Frage, die in einem Jahr am
+- **[adr/](adr/)** — zehn Architekturentscheidungen mit Kontext, Konsequenzen und
+  verworfenen Alternativen, zuletzt 0009 (Wissensgedächtnis) und 0010
+  (S3 Vectors als optionaler Vektorindex). Sie beantworten die Frage, die in einem Jahr am
   teuersten wird: „Warum eigentlich so?"
 - **[firewall-requirements.md](firewall-requirements.md)** — aus dem
   PaddleDoc-Erbe, betrifft weiterhin den Ingest-Dienst.
@@ -69,6 +69,10 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
   und Rechte, Vorlage, Filter, Anhänge, Änderungserkennung und offene Punkte.
 - **[integrations/vscode-mcp-sso.md](integrations/vscode-mcp-sso.md)** — VS Code
   und Claude Code per SSO (Entra ID oder Keycloak, OAuth mit PKCE) mit Weave-MCP verbinden.
+- **[plan-aufgaben-pods.md](plan-aufgaben-pods.md)** — Umsetzungsplan
+  (Stand 2026-12-12) für Aufgabenschnitt und Pod-Ausführung: 67 PRs in fünf
+  Phasen (Korrektheit, sicheres Skalieren, Robustheit, Messgrundlagen,
+  messabhängige Schritte) mit Tests, Migrationen und Erfolgskriterien.
 - **[plan-skalierung-datenbank.md](plan-skalierung-datenbank.md)** — wie Weave
   über PostgreSQL horizontal skaliert (v0.7.0): Objektspeicher, Auftrags-
   Übernahme mit Heartbeat, zwei Worker-Pools, Verbindungsbudget, KEDA-Schalter;

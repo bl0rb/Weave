@@ -190,12 +190,8 @@ export const chat = {
   // components/chat/message-bubble.tsx (Rückfrage-Chips)
   'clarification.optionsLabel': 'Mögliche Dokumente',
   'clarification.intakeOptionsLabel': 'Antwortmöglichkeiten',
-  // components/chat/message-bubble.tsx (Folgefragen und Weitersuchen unter der letzten Antwort)
+  // components/chat/message-bubble.tsx (Folgefragen unter der letzten Antwort)
   'suggestions.followUpsLabel': 'Mögliche Folgefragen',
-  'suggestions.openQuestionsLabel': 'Nicht beantwortete Teilfragen',
-  'suggestions.openQuestion': 'Offen: {question}',
-  'suggestions.continueSearch': 'Weitersuchen',
-  'suggestions.continueSearchHint': 'Sucht in allen für diesen Assistenten freigegebenen Quellen nach: {question}',
   'guard.reason.noContext': 'Es wurden keine passenden Belege in den durchsuchbaren Collections gefunden.',
   'guard.reason.noCollections':
     'Für diese Anfrage steht keine Collection zur Verfügung, die dieser Bot durchsuchen darf.',
@@ -281,4 +277,5 @@ export const chat = {
   'noAccess.title': 'Kein Zugriff auf Wissensbereiche',
   'noAccess.text': 'Dein Konto hat noch keine Freigabe für einen Wissensbereich. Bitte wende dich an eine Administratorin oder einen Administrator, damit du für einen Wissensbereich freigeschaltet wirst.',
   'noAccess.logout': 'Abmelden',
+  'noAccess.retry': 'Erneut prüfen',
 } as const;

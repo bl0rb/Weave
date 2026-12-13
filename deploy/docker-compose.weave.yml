@@ -423,6 +423,8 @@ services:
       CHAT_LLM_PRIVATE_HOST_ALLOWLIST: '${CHAT_LLM_PRIVATE_HOST_ALLOWLIST:-[]}'
       SYSTEM_STATUS_TARGETS: '${SYSTEM_STATUS_TARGETS:-["ingest-frontend=http://weave-ingest-frontend:3000","knowledge=http://weave-knowledge:8000","embeddings=http://weave-embeddings:8000","retrieval=http://weave-retrieval:8000","reranker=http://weave-reranker:8000","runtime=http://weave-runtime:8000","api=http://weave-api:8000","tools=http://weave-tools-backend:8000","tools-mcp=http://weave-tools-mcp:8000","chat=http://weave-tools-frontend:3000"]}'
       WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
+      # Private import targets (`host:port`); the worker below needs the same list.
+      IMPORT_PRIVATE_HOST_ALLOWLIST: '${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}'
     volumes:
       # Only archives uploaded for a restore (BACKUP_DIR's default) --
       # exports are streamed, never stored. Uploads, results and images
@@ -493,6 +495,7 @@ services:
       PORTAL_KNOWLEDGE_BASE_URL: ${PORTAL_KNOWLEDGE_BASE_URL:-http://weave-knowledge:8000}
       PORTAL_KNOWLEDGE_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:-}
       WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
+      IMPORT_PRIVATE_HOST_ALLOWLIST: '${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}'
     volumes:
       # No shared storage with the backend: the worker copies each job's
       # original from PostgreSQL into its own per-task temp directory.
@@ -973,6 +976,11 @@ services:
       # 'rules': deterministic keyword/heuristic intent router. 'llm':
       # delegates classification to LLM_PROVIDER above.
       ROUTER_MODE: ${ROUTER_MODE:-rules}
+      # Default for bots that leave `suggestions` unset: grounded follow-up
+      # questions after a sourced answer (one extra LLM call). Off by default.
+      CHAT_SUGGESTIONS_DEFAULT: ${CHAT_SUGGESTIONS_DEFAULT:-false}
+      # Answer-format guidance appended to every non-n8n bot's system prompt.
+      CHAT_ANSWER_FORMAT_DEFAULT: ${CHAT_ANSWER_FORMAT_DEFAULT:-true}
       # ADR-0009: anything but 'off' answers overview questions from the
       # knowledge memory (same value as weave-knowledge-worker).
       KNOWLEDGE_MEMORY_MODE: ${KNOWLEDGE_MEMORY_MODE:-off}

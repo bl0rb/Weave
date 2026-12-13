@@ -600,6 +600,81 @@ def test_chat_stream_upstream_error_event_persists_no_assistant_message(db_sessi
     assert messages[0].role == MessageRole.USER
 
 
+def _stored_turns(db_session, conversation_id) -> list[tuple[MessageRole, str]]:
+    db_session.expire_all()
+    rows = db_session.query(Message).filter(Message.conversation_id == conversation_id).order_by(Message.id).all()
+    return [(m.role, m.content) for m in rows]
+
+
+def test_chat_stream_retry_reuses_the_unanswered_user_message(db_session, runtime):
+    user, raw_token = make_user_with_token(db_session, username='own-stream-retry')
+    db_session.commit()
+    answers = iter([
+        _sse_body([TRACE_EVENT, {'type': 'error', 'detail': 'LLM failed'}]),
+        _sse_body([TRACE_EVENT, {'type': 'delta', 'text': 'Antwort'}, DONE_EVENT]),
+    ])
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith('/chat/stream'):
+            sent.append(_request_json(request))
+            return httpx.Response(200, content=next(answers), headers={'content-type': 'text/event-stream'})
+        return httpx.Response(500)  # title generation: not part of this test
+
+    runtime.handle(handler)
+
+    first = client.post('/v1/chat/stream', json={'bot_id': 'legal-support', 'message': 'Hi'}, headers=auth_headers(raw_token))
+    conversation_id = first.headers['x-conversation-id']
+    second = client.post(
+        '/v1/chat/stream',
+        json={'bot_id': 'legal-support', 'message': 'Hi', 'conversation_id': conversation_id},
+        headers=auth_headers(raw_token),
+    )
+
+    assert second.status_code == 200
+    assert _stored_turns(db_session, uuid.UUID(conversation_id)) == [
+        (MessageRole.USER, 'Hi'), (MessageRole.ASSISTANT, 'Antwort'),
+    ]
+    assert sent[1]['message'] == 'Hi' and sent[1]['history'] == []
+
+
+def test_chat_fallback_after_a_failed_stream_reuses_the_user_message(db_session, runtime):
+    """What the chat client does when POST /v1/chat/stream answers 5xx
+    before streaming (gateway_unreachable): the same body once more over
+    POST /v1/chat. On an existing conversation the stream request already
+    stored the question; the fallback must not store it again."""
+    user, raw_token = make_user_with_token(db_session, username='own-stream-fallback')
+    db_session.commit()
+    stream_up = iter([True, False])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith('/chat/stream'):
+            if not next(stream_up):
+                return httpx.Response(503, json={'detail': 'retrieval down'})
+            body = _sse_body([TRACE_EVENT, {'type': 'delta', 'text': 'Erste'}, DONE_EVENT])
+            return httpx.Response(200, content=body, headers={'content-type': 'text/event-stream'})
+        if request.url.path == '/internal/chat':
+            return httpx.Response(200, json={'answer': 'Zweite', 'sources': [], 'trace': TRACE_EVENT['trace']})
+        return httpx.Response(500)  # title generation: not part of this test
+
+    runtime.handle(handler)
+
+    first = client.post(
+        '/v1/chat/stream', json={'bot_id': 'legal-support', 'message': 'Erste Frage'}, headers=auth_headers(raw_token),
+    )
+    conversation_id = first.headers['x-conversation-id']
+    body = {'bot_id': 'legal-support', 'message': 'Zweite Frage', 'conversation_id': conversation_id}
+    failed = client.post('/v1/chat/stream', json=body, headers=auth_headers(raw_token))
+    assert failed.status_code == 502
+    fallback = client.post('/v1/chat', json=body, headers=auth_headers(raw_token))
+
+    assert fallback.status_code == 200, fallback.text
+    assert _stored_turns(db_session, uuid.UUID(conversation_id)) == [
+        (MessageRole.USER, 'Erste Frage'), (MessageRole.ASSISTANT, 'Erste'),
+        (MessageRole.USER, 'Zweite Frage'), (MessageRole.ASSISTANT, 'Zweite'),
+    ]
+
+
 def test_chat_stream_returns_404_before_streaming_for_an_unknown_conversation(db_session, runtime):
     """A pre-stream failure (conversation resolution here; the same holds
     for a RuntimeUnavailable/RuntimeRejected before any SSE byte is sent)

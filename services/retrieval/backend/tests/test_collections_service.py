@@ -191,3 +191,29 @@ def test_readable_collections_drop_a_stale_mirror_row():
     assert 'fresh-team' in slugs
     assert 'stale-public' not in slugs
     assert 'stale-team' not in slugs
+
+
+def test_mirror_is_stale_only_when_rows_exist_and_the_oldest_is_stale():
+    from datetime import datetime, timedelta, timezone
+
+    from app.services.collections import MIRROR_MAX_AGE, mirror_is_stale
+
+    stale = datetime.now(timezone.utc) - MIRROR_MAX_AGE - timedelta(minutes=1)
+    db = TestingSessionLocal()
+    try:
+        db.query(Collection).delete()
+        db.commit()
+        # Empty mirror (fresh install): not stale.
+        assert mirror_is_stale(db) is False
+
+        db.add(make_collection(slug='fresh'))
+        db.commit()
+        assert mirror_is_stale(db) is False
+
+        db.add(make_collection(slug='stale', synced_at=stale))
+        db.commit()
+        assert mirror_is_stale(db) is True
+    finally:
+        db.query(Collection).delete()
+        db.commit()
+        db.close()

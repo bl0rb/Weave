@@ -23,12 +23,13 @@ import hashlib
 import hmac
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import pytest
 import yaml
 
+from app.core.config import settings
 from app.models.models import Collection, ImportRun, Job, JobStatus, User, WebhookConnection, WebhookDelivery
 from app.services import security
 from app.services.webhooks import (
@@ -495,6 +496,7 @@ def test_deliver_webhook_happy_path_marks_sent(db_session) -> None:
     assert refreshed.http_status == 200
     assert refreshed.error_message is None
     assert refreshed.attempts == 1
+    assert (refreshed.lease_token, refreshed.lease_until, refreshed.next_attempt_at) == (None, None, None)
 
 
 def test_deliver_webhook_import_run_payload(db_session) -> None:
@@ -696,6 +698,11 @@ def test_deliver_webhook_5xx_stays_pending_and_reenqueues_with_backoff(db_sessio
     assert refreshed.status == 'pending'  # not terminal yet
     assert refreshed.http_status == 503
     assert refreshed.attempts == 1
+    # The lease is given back, and the row records when the retry is due so
+    # the reconciler can tell a lost retry message from one still waiting.
+    assert refreshed.lease_token is None and refreshed.lease_until is None
+    due = _aware(refreshed.next_attempt_at) - datetime.now(timezone.utc)
+    assert timedelta(seconds=webhook_tasks._BACKOFF_SECONDS[0] - 5) < due <= timedelta(seconds=webhook_tasks._BACKOFF_SECONDS[0])
 
 
 def test_deliver_webhook_exhausts_retries_then_fails(db_session) -> None:
@@ -774,6 +781,373 @@ def test_deliver_webhook_non_pending_is_a_noop(db_session) -> None:
         deliver_webhook(delivery_id)
 
     mock_send.assert_not_called()
+
+
+# --- Lease and reconciler (P1-05) -------------------------------------------
+#
+# A delivery whose queue message is lost (failed enqueue, a broker that drops
+# messages, a worker killed mid-send) used to stay 'pending' for good. Now
+# deliver_webhook claims the row with a lease, and the publication tick's
+# housekeeping re-sends a pending row once per grace window and expires rows
+# older than webhook_pending_max_age_seconds.
+
+def _aware(value: datetime | None) -> datetime | None:
+    # sqlite hands DateTime(timezone=True) back naive.
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
+def _age_delivery(db, delivery: WebhookDelivery, *, seconds: float, next_attempt_in: float | None = None) -> str:
+    now = datetime.now(timezone.utc)
+    delivery.created_at = now - timedelta(seconds=seconds)
+    delivery.updated_at = now - timedelta(seconds=seconds)
+    delivery.next_attempt_at = None if next_attempt_in is None else now + timedelta(seconds=next_attempt_in)
+    db.commit()
+    return delivery.id
+
+
+@pytest.fixture()
+def no_foreign_pending(db_session):
+    """The sqlite test DB is shared by the whole session: pending rows other
+    tests left behind would age into the reconciler's batch (oldest first,
+    _RECONCILE_BATCH rows) and could push this test's rows out of it."""
+    db_session.execute(
+        WebhookDelivery.__table__.update()
+        .where(WebhookDelivery.status == 'pending')
+        .values(status='failed', error_message='closed by test isolation')
+    )
+    db_session.commit()
+    return db_session
+
+
+def _pending_delivery(db, username: str) -> WebhookDelivery:
+    user = create_test_user(username=username, email=f'{username}@example.com')
+    connection = _make_connection(db, user.id)
+    job = _make_job(db, user.id)
+    return _make_delivery(db, connection, job_id=job.id, event='job.finished')
+
+
+def _reconcile() -> tuple[dict, list]:
+    with patch.object(webhook_tasks.celery_app, 'send_task') as mock_send_task:
+        result = webhook_tasks.reconcile_pending_webhooks()
+    return result, [call.kwargs['args'] for call in mock_send_task.call_args_list]
+
+
+def _resent_ids(enqueued: list) -> list[str]:
+    return [args[0] for args in enqueued]
+
+
+def test_reconciler_reenqueues_a_pending_delivery_whose_message_was_lost(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    lost = _pending_delivery(db, 'webhook_reconcile_lost')
+    lost_id = _age_delivery(db, lost, seconds=settings.webhook_reconcile_grace_seconds + 30)
+    fresh_id = _pending_delivery(db, 'webhook_reconcile_fresh').id  # its message may still be on the way
+    updated_before = _aware(db.get(WebhookDelivery, lost_id).updated_at)
+
+    result, enqueued = _reconcile()
+
+    assert fresh_id not in _resent_ids(enqueued)
+    assert _resent_ids(enqueued) == [lost_id]
+    assert result == {'resent': 1, 'expired': 0}
+    db.expire_all()
+    row = db.get(WebhookDelivery, lost_id)
+    assert row.status == 'pending'
+    assert abs((_aware(row.next_attempt_at) - datetime.now(timezone.utc)).total_seconds()) < 5
+    # updated_at keeps showing the last real progress: a row the reconciler
+    # keeps re-sending without any worker picking it up stays visible to
+    # "pending AND updated_at < now - 15 min".
+    assert _aware(row.updated_at) == updated_before
+
+    # The re-sent message is delivered like the lost one would have been.
+    with patch('app.workers.webhook_tasks.send_webhook_request', return_value=(200, None)):
+        deliver_webhook(lost_id)
+    db.expire_all()
+    assert db.get(WebhookDelivery, lost_id).status == 'sent'
+
+
+def test_reconciler_resends_each_row_at_most_once_per_grace_window(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    delivery = _pending_delivery(db, 'webhook_reconcile_once')
+    delivery_id = _age_delivery(db, delivery, seconds=settings.webhook_reconcile_grace_seconds + 30)
+
+    _, first = _reconcile()
+    _, second = _reconcile()
+
+    assert _resent_ids(first).count(delivery_id) == 1
+    assert delivery_id not in _resent_ids(second)
+
+    # Once the grace window after that re-send has passed, it is re-sent again.
+    row = db.get(WebhookDelivery, delivery_id)
+    row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=settings.webhook_reconcile_grace_seconds + 1)
+    db.commit()
+    _, third = _reconcile()
+    assert _resent_ids(third).count(delivery_id) == 1
+
+
+def test_reconciler_waits_for_a_scheduled_retry_plus_grace(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    delivery = _pending_delivery(db, 'webhook_reconcile_retry_due')
+    # Created long ago, but its retry is due in 30 s: the countdown message
+    # is still waiting in the broker.
+    delivery_id = _age_delivery(db, delivery, seconds=3600, next_attempt_in=30)
+
+    _, enqueued = _reconcile()
+    assert delivery_id not in _resent_ids(enqueued)
+
+    row = db.get(WebhookDelivery, delivery_id)
+    row.next_attempt_at = datetime.now(timezone.utc) - timedelta(seconds=settings.webhook_reconcile_grace_seconds + 1)
+    db.commit()
+    _, enqueued = _reconcile()
+    assert delivery_id in _resent_ids(enqueued)
+
+
+def test_reconciler_skips_a_row_under_a_live_lease(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    delivery = _pending_delivery(db, 'webhook_reconcile_leased')
+    delivery_id = _age_delivery(db, delivery, seconds=settings.webhook_pending_max_age_seconds + 60)
+    row = db.get(WebhookDelivery, delivery_id)
+    row.lease_token = str(uuid.uuid4())
+    row.lease_until = datetime.now(timezone.utc) + timedelta(seconds=60)
+    db.commit()
+
+    _, enqueued = _reconcile()
+
+    assert delivery_id not in _resent_ids(enqueued)
+    db.expire_all()
+    assert db.get(WebhookDelivery, delivery_id).status == 'pending'  # not expired while a worker holds it
+
+
+def test_reconciler_expires_ancient_pending_rows(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    ancient = _pending_delivery(db, 'webhook_reconcile_ancient')
+    ancient_id = _age_delivery(db, ancient, seconds=settings.webhook_pending_max_age_seconds + 60)
+    sent = _pending_delivery(db, 'webhook_reconcile_ancient_sent')
+    sent_id = _age_delivery(db, sent, seconds=settings.webhook_pending_max_age_seconds + 60)
+    row = db.get(WebhookDelivery, sent_id)
+    row.status = 'sent'
+    db.commit()
+
+    result, enqueued = _reconcile()
+
+    assert enqueued == []
+    assert result == {'resent': 0, 'expired': 1}
+    db.expire_all()
+    expired = db.get(WebhookDelivery, ancient_id)
+    assert expired.status == 'failed'
+    assert expired.error_message == 'expired: queue message lost'
+    assert abs((_aware(expired.updated_at) - datetime.now(timezone.utc)).total_seconds()) < 5
+    assert db.get(WebhookDelivery, sent_id).status == 'sent'
+
+
+def test_reconciler_survives_a_broker_outage(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    delivery = _pending_delivery(db, 'webhook_reconcile_broker_down')
+    delivery_id = _age_delivery(db, delivery, seconds=settings.webhook_reconcile_grace_seconds + 30)
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')):
+        webhook_tasks.reconcile_pending_webhooks()  # must not raise
+
+    db.expire_all()
+    assert db.get(WebhookDelivery, delivery_id).status == 'pending'
+
+
+def test_reconciler_is_off_with_the_webhook_kill_switch(db_session, monkeypatch) -> None:
+    db = db_session
+    delivery = _pending_delivery(db, 'webhook_reconcile_disabled')
+    delivery_id = _age_delivery(db, delivery, seconds=settings.webhook_pending_max_age_seconds + 60)
+    monkeypatch.setattr(settings, 'webhooks_enabled', False)
+
+    result, enqueued = _reconcile()
+
+    assert enqueued == [] and result == {'resent': 0, 'expired': 0}
+    db.expire_all()
+    assert db.get(WebhookDelivery, delivery_id).status == 'pending'
+
+
+def test_deliver_webhook_duplicate_message_is_a_noop_while_leased(db_session) -> None:
+    db = db_session
+    delivery = _pending_delivery(db, 'webhook_lease_duplicate')
+    delivery_id = delivery.id
+    other_token = str(uuid.uuid4())
+    delivery.lease_token = other_token
+    delivery.lease_until = datetime.now(timezone.utc) + timedelta(seconds=60)
+    db.commit()
+
+    with patch('app.workers.webhook_tasks.send_webhook_request') as mock_send:
+        deliver_webhook(delivery_id)
+
+    mock_send.assert_not_called()
+    db.expire_all()
+    row = db.get(WebhookDelivery, delivery_id)
+    assert (row.status, row.attempts, row.lease_token) == ('pending', 0, other_token)
+
+
+def test_deliver_webhook_reclaims_after_expired_lease(db_session) -> None:
+    db = db_session
+    delivery = _pending_delivery(db, 'webhook_lease_expired')
+    delivery_id = delivery.id
+    # A worker was killed mid-send: its lease ran out without a result.
+    delivery.lease_token = str(uuid.uuid4())
+    delivery.lease_until = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.commit()
+
+    with patch('app.workers.webhook_tasks.send_webhook_request', return_value=(200, None)) as mock_send:
+        deliver_webhook(delivery_id)
+
+    mock_send.assert_called_once()
+    db.expire_all()
+    row = db.get(WebhookDelivery, delivery_id)
+    assert (row.status, row.attempts, row.lease_token, row.lease_until) == ('sent', 1, None, None)
+
+
+def test_deliver_webhook_ignores_a_not_yet_due_retry_time(db_session) -> None:
+    """No next_attempt_at gate in the claim: a message that arrives is
+    worth processing (a countdown that fires a little early, or the
+    reconciler's re-send); duplicates are bounded by the lease and by
+    _MAX_ATTEMPTS."""
+    db = db_session
+    delivery = _pending_delivery(db, 'webhook_lease_early')
+    delivery_id = _age_delivery(db, delivery, seconds=60, next_attempt_in=30)
+
+    with patch('app.workers.webhook_tasks.send_webhook_request', return_value=(200, None)) as mock_send:
+        deliver_webhook(delivery_id)
+
+    mock_send.assert_called_once()
+
+
+def test_deliver_webhook_result_never_overwrites_a_row_someone_else_reclaimed(db_session) -> None:
+    db = db_session
+    delivery = _pending_delivery(db, 'webhook_lease_stolen')
+    delivery_id = delivery.id
+    thief = str(uuid.uuid4())
+
+    def _slow_send(*args, **kwargs):
+        # While this worker was stuck in the HTTP call its lease ran out and
+        # another worker claimed the row.
+        with TestingSessionLocal() as other:
+            row = other.get(WebhookDelivery, delivery_id)
+            row.lease_token = thief
+            row.lease_until = datetime.now(timezone.utc) + timedelta(seconds=60)
+            other.commit()
+        return 200, None
+
+    with patch('app.workers.webhook_tasks.send_webhook_request', side_effect=_slow_send):
+        deliver_webhook(delivery_id)
+
+    db.expire_all()
+    row = db.get(WebhookDelivery, delivery_id)
+    assert (row.status, row.lease_token, row.attempts) == ('pending', thief, 0)
+
+
+def test_deliver_webhook_retry_enqueue_failure_leaves_the_row_to_the_reconciler(db_session, caplog) -> None:
+    db = db_session
+    delivery = _pending_delivery(db, 'webhook_retry_broker_down')
+    delivery_id = delivery.id
+
+    with (
+        caplog.at_level('WARNING', logger='app.workers.webhook_tasks'),
+        patch('app.workers.webhook_tasks.send_webhook_request', return_value=(503, 'Service Unavailable')),
+        patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')),
+    ):
+        deliver_webhook(delivery_id)  # must not raise or mark the row failed
+
+    db.expire_all()
+    row = db.get(WebhookDelivery, delivery_id)
+    assert (row.status, row.attempts, row.lease_token) == ('pending', 1, None)
+    assert row.next_attempt_at is not None
+    messages = [record.getMessage() for record in caplog.records]
+    # Handled where it happens, not by the task's defensive catch-all.
+    assert any('could not schedule the retry' in message for message in messages)
+    assert not any(message.startswith(f'webhook delivery {delivery_id} failed') for message in messages)
+
+
+def test_deliver_webhook_without_any_subject_fails_with_its_own_reason(db_session) -> None:
+    """The state a pending row is left in when its job is deleted
+    (job_id is ON DELETE SET NULL) -- the reconciler re-sends such rows."""
+    db = db_session
+    user = create_test_user(username='webhook_no_subject', email='webhook_no_subject@example.com')
+    connection = _make_connection(db, user.id)
+    delivery_id = _make_delivery(db, connection).id
+
+    with patch('app.workers.webhook_tasks.send_webhook_request') as mock_send:
+        deliver_webhook(delivery_id)
+
+    mock_send.assert_not_called()
+    db.expire_all()
+    row = db.get(WebhookDelivery, delivery_id)
+    assert row.status == 'failed'
+    assert row.error_message == 'delivery has neither a job, an import run, nor a collection to build a payload from'
+    assert (row.lease_token, row.lease_until) == (None, None)
+
+
+def test_reconciler_never_touches_a_leased_or_terminal_row_inside_the_window(no_foreign_pending) -> None:
+    db = no_foreign_pending
+    window = settings.webhook_reconcile_grace_seconds + 30
+    leased = _pending_delivery(db, 'webhook_reconcile_window_leased')
+    leased_id = _age_delivery(db, leased, seconds=window)
+    leased.lease_token = str(uuid.uuid4())
+    leased.lease_until = datetime.now(timezone.utc) + timedelta(seconds=60)
+    terminal_ids = []
+    for status in ('sent', 'failed'):
+        row = _pending_delivery(db, f'webhook_reconcile_window_{status}')
+        terminal_ids.append(_age_delivery(db, row, seconds=window))
+        row.status = status
+    lost_id = _age_delivery(db, _pending_delivery(db, 'webhook_reconcile_window_lost'), seconds=window)
+    db.commit()
+
+    result, enqueued = _reconcile()
+
+    assert _resent_ids(enqueued) == [lost_id]
+    assert result == {'resent': 1, 'expired': 0}
+    db.expire_all()
+    for delivery_id in (leased_id, *terminal_ids):
+        assert db.get(WebhookDelivery, delivery_id).next_attempt_at is None
+
+
+def test_reconciler_lets_a_row_retrying_across_the_upgrade_finish_its_backoff(no_foreign_pending) -> None:
+    """Rows mid-retry when 0077 is deployed have attempts but no due time,
+    and their countdown message may still be on its way."""
+    db = no_foreign_pending
+    grace = settings.webhook_reconcile_grace_seconds
+    longest_backoff = webhook_tasks._BACKOFF_SECONDS[-1]
+    now = datetime.now(timezone.utc)
+    waiting = _pending_delivery(db, 'webhook_reconcile_upgrade_waiting')
+    lost = _pending_delivery(db, 'webhook_reconcile_upgrade_lost')
+    for row, last_attempt_ago in ((waiting, grace + 30), (lost, grace + longest_backoff + 30)):
+        row.created_at = now - timedelta(seconds=3600)
+        row.updated_at = now - timedelta(seconds=last_attempt_ago)
+        row.attempts = 3
+    db.commit()
+
+    _, enqueued = _reconcile()
+
+    assert _resent_ids(enqueued) == [lost.id]
+
+
+def test_failed_dispatch_insert_leaves_the_callers_session_usable(db_session, monkeypatch) -> None:
+    """A new worker can run before the backend migrated: the INSERT fails.
+    The job/run completion that called the dispatcher catches the error and
+    must still be able to use its session for its remaining steps."""
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    db = db_session
+    user = create_test_user(username='webhook_dispatch_rollback', email='webhook_dispatch_rollback@example.com')
+    connection = _make_connection(db, user.id)
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+    real_add = db.add
+
+    def _broken_add(instance, *args, **kwargs):
+        if isinstance(instance, WebhookDelivery):
+            instance.connection_name = None  # NOT NULL: the INSERT fails at the database
+        real_add(instance, *args, **kwargs)
+
+    monkeypatch.setattr(db, 'add', _broken_add)
+
+    with patch.object(webhook_tasks.celery_app, 'send_task') as mock_send_task, pytest.raises(IntegrityError):
+        webhook_tasks.dispatch_job_event(db, job, 'job.finished')
+
+    mock_send_task.assert_not_called()
+    assert db.scalar(select(Job.id).where(Job.id == job.id)) == job.id
 
 
 # --- Job-completion dispatch hook (app/workers/tasks.py) --------------------
@@ -887,7 +1261,7 @@ def test_dispatch_job_event_document_processed_noop_when_not_subscribed(db_sessi
 
 
 def test_dispatch_document_processed_noop_for_benchmark_job(db_session) -> None:
-    """Benchmark variant jobs (app/api/benchmarks.py's create_benchmark) never
+    """Benchmark variant jobs (app/api/portal_benchmark.py's start_portal_benchmark) never
     stamp a webhook_connection_id into settings -- the exact same exclusion
     job.finished already relies on (see
     test_dispatch_job_event_noop_without_configured_connection above) -- so a
@@ -1012,8 +1386,14 @@ def test_dispatch_job_event_respects_pending_cap(db_session, monkeypatch) -> Non
     with patch.object(webhook_tasks.celery_app, 'send_task') as mock_send_task:
         webhook_tasks.dispatch_job_event(db, job, 'job.finished')  # must not raise
 
+    # No silent drop: the skipped event is a visible failed row, never enqueued.
     mock_send_task.assert_not_called()
-    assert db.query(WebhookDelivery).filter(WebhookDelivery.job_id == job.id).count() == 0
+    db.expire_all()
+    deliveries = db.query(WebhookDelivery).filter(WebhookDelivery.job_id == job.id).all()
+    assert [(d.event, d.status, d.error_message, d.attempts) for d in deliveries] == [
+        ('job.finished', 'failed', webhook_tasks.CAP_REACHED_MESSAGE, 0),
+    ]
+    assert deliveries[0].connection_id == connection.id
 
 
 # --- Import-run dispatch hook (app/workers/import_tasks.py) -----------------
@@ -1069,7 +1449,7 @@ def test_process_job_completion_hook_swallows_webhook_dispatch_errors(monkeypatc
         tasks, 'convert_to_markdown_with_details',
         lambda *args, **kwargs: ('# hook-test result', {'page_count': 1}),
     )
-    monkeypatch.setattr(tasks.webhook_tasks, 'dispatch_job_event', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('boom')))
+    monkeypatch.setattr(tasks.webhook_tasks, 'stage_job_event', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('boom')))
     settings.worker_tmp_dir = tmp_path / 'work'
 
     upload_path = 'inbox/hook-job/hook-job.pdf'
@@ -1115,8 +1495,8 @@ def test_process_job_completion_dispatches_document_processed_alongside_job_fini
     )
     dispatched_events: list[str] = []
     monkeypatch.setattr(
-        tasks.webhook_tasks, 'dispatch_job_event',
-        lambda db, job, event: dispatched_events.append(event),
+        tasks.webhook_tasks, 'stage_job_event',
+        lambda db, job, event: dispatched_events.append(event) or [],
     )
     settings.worker_tmp_dir = tmp_path / 'work'
 
@@ -1158,8 +1538,9 @@ def test_process_job_completion_swallows_document_processed_dispatch_error_only(
     def _dispatch(db, job, event):
         if event == 'document.processed':
             raise RuntimeError('document.processed dispatch boom')
+        return []
 
-    monkeypatch.setattr(tasks.webhook_tasks, 'dispatch_job_event', _dispatch)
+    monkeypatch.setattr(tasks.webhook_tasks, 'stage_job_event', _dispatch)
     settings.worker_tmp_dir = tmp_path / 'work'
 
     upload_path = 'inbox/docproc-only-fail-job/docproc-only-fail-job.pdf'
@@ -1204,7 +1585,7 @@ def test_process_job_failed_path_swallows_webhook_dispatch_errors(monkeypatch, t
         tasks, 'convert_to_markdown_with_details',
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError('conversion exploded')),
     )
-    monkeypatch.setattr(tasks.webhook_tasks, 'dispatch_job_event', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('webhook boom')))
+    monkeypatch.setattr(tasks.webhook_tasks, 'stage_job_event', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('webhook boom')))
     settings.worker_tmp_dir = tmp_path / 'work'
 
     upload_path = 'inbox/hook-fail-job/hook-fail-job.pdf'
@@ -1229,3 +1610,336 @@ def test_process_job_failed_path_swallows_webhook_dispatch_errors(monkeypatch, t
     job = db.get(Job, 'hook-fail-job')
     assert job.status == JobStatus.FAILED
     assert 'conversion exploded' in (job.error_message or '')
+
+
+# --- Outbox: deliveries commit together with the terminal status (P1-06) ----
+#
+# The completion hooks stage their delivery rows in the transaction that
+# writes the job/run's terminal status and only enqueue after that commit:
+# a worker that dies between the two, or a broker that refuses the message,
+# can no longer leave a FINISHED/FAILED job without its delivery row (the
+# reconciler re-sends a pending row whose message never arrived).
+
+def _commit_snapshots(monkeypatch, module, job_id: str) -> list[tuple]:
+    """Patch `module.SessionLocal` so every commit records, read through a
+    separate session, the job's status and its delivery events as they
+    stand in the database right after that commit."""
+    from sqlalchemy import event as sa_event
+    from sqlalchemy import select
+
+    snapshots: list[tuple] = []
+
+    def _factory():
+        session = TestingSessionLocal()
+
+        @sa_event.listens_for(session, 'after_commit')
+        def _after_commit(_session) -> None:
+            with TestingSessionLocal() as probe:
+                status = probe.scalar(select(Job.status).where(Job.id == job_id))
+                events = sorted(probe.scalars(select(WebhookDelivery.event).where(WebhookDelivery.job_id == job_id)))
+            snapshots.append((status, events))
+
+        return session
+
+    monkeypatch.setattr(module, 'SessionLocal', _factory)
+    return snapshots
+
+
+def _first_commit_with(snapshots: list[tuple], status) -> list[str]:
+    return next(events for job_status, events in snapshots if job_status == status)
+
+
+def _job_with_hook(job_id: str, username: str, events: tuple[str, ...], *, extra_settings=None, **fields) -> str:
+    upload_object_id = stored_upload(b'%PDF-1.4 outbox test')  # own session: before this one writes
+    db = TestingSessionLocal()
+    user = create_test_user(username=username, email=f'{username}@example.com')
+    connection = _make_connection(db, user.id, events=events)
+    db.query(Job).filter(Job.id == job_id).delete()
+    db.add(Job(
+        id=job_id,
+        original_filename=f'{job_id}.pdf',
+        upload_path=f'inbox/{job_id}/{job_id}.pdf',
+        upload_object_id=upload_object_id,
+        status=fields.pop('status', JobStatus.PENDING),
+        owner_id=user.id,
+        processing_info={'settings': {
+            'storage_folder': 'inbox', 'webhook_connection_id': connection.id, **(extra_settings or {}),
+        }},
+        **fields,
+    ))
+    db.commit()
+    db.close()
+    return connection.id
+
+
+def _job_deliveries(job_id: str) -> list[WebhookDelivery]:
+    with TestingSessionLocal() as db:
+        return db.query(WebhookDelivery).filter(WebhookDelivery.job_id == job_id).order_by(WebhookDelivery.event).all()
+
+
+def test_process_job_commits_deliveries_with_the_finished_status(monkeypatch, tmp_path) -> None:
+    from app.workers import tasks
+
+    _job_with_hook('outbox-finished', 'outbox_finished', ('job.finished', 'document.processed'))
+    snapshots = _commit_snapshots(monkeypatch, tasks, 'outbox-finished')
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: ('# outbox', {'page_count': 1}))
+    monkeypatch.setattr(settings, 'worker_tmp_dir', tmp_path / 'work')
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')):
+        tasks.process_job('outbox-finished')  # the refused enqueue must not fail the job
+
+    assert _first_commit_with(snapshots, JobStatus.FINISHED) == ['document.processed', 'job.finished']
+    deliveries = _job_deliveries('outbox-finished')
+    assert [(d.event, d.status) for d in deliveries] == [('document.processed', 'pending'), ('job.finished', 'pending')]
+    with TestingSessionLocal() as db:
+        assert db.get(Job, 'outbox-finished').status == JobStatus.FINISHED
+
+
+def test_process_job_enqueues_only_after_the_commit(monkeypatch, tmp_path) -> None:
+    from sqlalchemy import select
+
+    from app.workers import tasks
+
+    _job_with_hook('outbox-order', 'outbox_order', ('job.finished',))
+    monkeypatch.setattr(tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: ('# outbox', {'page_count': 1}))
+    monkeypatch.setattr(settings, 'worker_tmp_dir', tmp_path / 'work')
+    seen: list[tuple] = []
+
+    def _send_task(name, args=None, **kwargs):
+        # What a worker picking the message up right away would read.
+        with TestingSessionLocal() as probe:
+            seen.append((name, probe.scalar(select(WebhookDelivery.status).where(WebhookDelivery.id == args[0]))))
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=_send_task):
+        tasks.process_job('outbox-order')
+
+    assert seen == [(webhook_tasks.DELIVER_TASK_NAME, 'pending')]
+
+
+def test_process_job_failed_path_commits_job_failed_delivery_atomically(monkeypatch, tmp_path) -> None:
+    from app.workers import tasks
+
+    _job_with_hook('outbox-failed', 'outbox_failed', ('job.finished', 'job.failed'))
+    snapshots = _commit_snapshots(monkeypatch, tasks, 'outbox-failed')
+    monkeypatch.setattr(
+        tasks, 'convert_to_markdown_with_details',
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError('conversion exploded')),
+    )
+    monkeypatch.setattr(settings, 'worker_tmp_dir', tmp_path / 'work')
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')):
+        tasks.process_job('outbox-failed')
+
+    assert _first_commit_with(snapshots, JobStatus.FAILED) == ['job.failed']
+    assert [(d.event, d.status) for d in _job_deliveries('outbox-failed')] == [('job.failed', 'pending')]
+
+
+def test_reaper_commits_job_failed_delivery_with_the_failed_status(monkeypatch) -> None:
+    from app.workers import tasks
+
+    stale = datetime.now(timezone.utc) - timedelta(seconds=settings.job_stale_seconds * 3)
+    _job_with_hook(
+        'outbox-reaped', 'outbox_reaped', ('job.failed',),
+        status=JobStatus.RUNNING, heartbeat_at=stale, claim_token='lost', recovery_count=settings.job_max_recoveries,
+    )
+    snapshots = _commit_snapshots(monkeypatch, tasks, 'outbox-reaped')
+    monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: None)  # other modules' stale jobs
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')):
+        tasks.reap_stale_running_jobs()
+
+    assert _first_commit_with(snapshots, JobStatus.FAILED) == ['job.failed']
+    assert [(d.event, d.status) for d in _job_deliveries('outbox-reaped')] == [('job.failed', 'pending')]
+
+
+def test_a_failing_stage_never_blocks_the_reaper(monkeypatch) -> None:
+    from app.workers import tasks
+
+    stale = datetime.now(timezone.utc) - timedelta(seconds=settings.job_stale_seconds * 3)
+    _job_with_hook(
+        'outbox-reaped-boom', 'outbox_reaped_boom', ('job.failed',),
+        status=JobStatus.RUNNING, heartbeat_at=stale, claim_token='lost', recovery_count=settings.job_max_recoveries,
+    )
+    monkeypatch.setattr(tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: None)
+    monkeypatch.setattr(
+        tasks.webhook_tasks, 'stage_job_event', lambda *a, **k: (_ for _ in ()).throw(RuntimeError('stage boom')),
+    )
+
+    tasks.reap_stale_running_jobs()
+
+    with TestingSessionLocal() as db:
+        assert db.get(Job, 'outbox-reaped-boom').status == JobStatus.FAILED
+    assert _job_deliveries('outbox-reaped-boom') == []
+
+
+def test_rows_staged_in_one_transaction_count_toward_the_cap(db_session, monkeypatch) -> None:
+    db = db_session
+    monkeypatch.setattr(webhook_tasks.settings, 'webhook_max_pending_deliveries_per_user', 1)
+    user = create_test_user(username='outbox_cap_staged', email='outbox_cap_staged@example.com')
+    connection = _make_connection(db, user.id, events=('job.finished', 'document.processed'))
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+
+    staged = webhook_tasks.stage_job_event(db, job, 'job.finished')
+    staged += webhook_tasks.stage_job_event(db, job, 'document.processed')
+    db.commit()
+    with patch.object(webhook_tasks.celery_app, 'send_task') as mock_send_task:
+        webhook_tasks.enqueue_deliveries(staged)
+
+    assert [(d.event, d.status) for d in _job_deliveries(job.id)] == [
+        ('document.processed', 'failed'), ('job.finished', 'pending'),
+    ]
+    pending_id = next(d.id for d in staged if d.status == 'pending')
+    mock_send_task.assert_called_once_with(webhook_tasks.DELIVER_TASK_NAME, args=[pending_id])
+
+
+def test_stage_never_flushes_or_commits(db_session) -> None:
+    db = db_session
+    user = create_test_user(username='outbox_no_commit', email='outbox_no_commit@example.com')
+    connection = _make_connection(db, user.id, events=('job.finished',))
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+
+    staged = webhook_tasks.stage_job_event(db, job, 'job.finished')
+
+    assert len(staged) == 1 and staged[0] in db.new
+    db.rollback()
+    assert _job_deliveries(job.id) == []
+
+
+def test_stage_run_event_rides_the_callers_commit(db_session) -> None:
+    db = db_session
+    user = create_test_user(username='outbox_run', email='outbox_run@example.com')
+    connection = _make_connection(db, user.id, events=('import_run.finished',))
+    run = _make_run(db, user.id, webhook_connection_id=connection.id)
+
+    staged = webhook_tasks.stage_run_event(db, run)
+    assert [(d.event, d.import_run_id) for d in staged] == [('import_run.finished', run.id)]
+    assert staged[0] in db.new
+    db.commit()
+    with patch.object(webhook_tasks.celery_app, 'send_task') as mock_send_task:
+        webhook_tasks.enqueue_deliveries(staged)
+    mock_send_task.assert_called_once_with(webhook_tasks.DELIVER_TASK_NAME, args=[staged[0].id])
+
+
+def test_enqueue_deliveries_logs_a_refused_message_and_goes_on(db_session, caplog) -> None:
+    db = db_session
+    user = create_test_user(username='outbox_enqueue', email='outbox_enqueue@example.com')
+    connection = _make_connection(db, user.id, events=('job.finished', 'document.processed'))
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+    staged = webhook_tasks.stage_job_event(db, job, 'job.finished')
+    staged += webhook_tasks.stage_job_event(db, job, 'document.processed')
+    db.commit()
+
+    with (
+        caplog.at_level('ERROR', logger='app.workers.webhook_tasks'),
+        patch.object(webhook_tasks.celery_app, 'send_task', side_effect=[ConnectionError('down'), None]) as send,
+    ):
+        webhook_tasks.enqueue_deliveries(staged)  # must not raise
+
+    assert send.call_count == 2
+    assert 'reconciler' in caplog.text
+
+
+def test_stage_skips_the_delivery_while_the_schema_is_behind(db_session, monkeypatch, caplog) -> None:
+    """New workers before the backend migrated: the INSERT would fail and
+    take the caller's terminal commit with it, so the event is skipped."""
+    from app.workers import schema_guard
+
+    db = db_session
+    user = create_test_user(username='outbox_schema_behind', email='outbox_schema_behind@example.com')
+    connection = _make_connection(db, user.id, events=('job.finished',))
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+    monkeypatch.setattr(schema_guard, 'schema_lag', lambda probe: ('0076_collection_invites', '0077_webhook_delivery_lease'))
+
+    with caplog.at_level('WARNING', logger='app.workers.webhook_tasks'):
+        assert webhook_tasks.stage_job_event(db, job, 'job.finished') == []
+
+    assert not [obj for obj in db.new if isinstance(obj, WebhookDelivery)]
+    assert '0077_webhook_delivery_lease' in caplog.text
+
+
+def test_the_schema_check_never_touches_the_callers_transaction(db_session, monkeypatch) -> None:
+    from app.workers import schema_guard
+
+    db = db_session
+    user = create_test_user(username='outbox_schema_probe', email='outbox_schema_probe@example.com')
+    connection = _make_connection(db, user.id, events=('job.failed',))
+    job = _make_job(db, user.id, webhook_connection_id=connection.id)
+    seen: list = []
+
+    def _lag(probe):
+        seen.append(probe)
+        probe.rollback()  # what schema_lag does on a database without alembic_version
+        return None
+
+    monkeypatch.setattr(schema_guard, 'schema_lag', _lag)
+    job.status = JobStatus.FAILED  # the caller's pending terminal write
+
+    staged = webhook_tasks.stage_job_event(db, job, 'job.failed')
+
+    assert seen and seen[0] is not db
+    assert job in db.dirty and staged[0] in db.new
+    db.commit()
+    with TestingSessionLocal() as probe:
+        assert probe.get(Job, job.id).status == JobStatus.FAILED
+
+
+def test_vl_connection_gone_commits_job_failed_delivery_with_the_failed_status(monkeypatch, tmp_path) -> None:
+    from app.workers import tasks
+
+    _job_with_hook(
+        'outbox-vl-gone', 'outbox_vl_gone', ('job.failed',), extra_settings={'vl_connection_id': 'no-such-vl'},
+    )
+    snapshots = _commit_snapshots(monkeypatch, tasks, 'outbox-vl-gone')
+    monkeypatch.setattr(settings, 'worker_tmp_dir', tmp_path / 'work')
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')):
+        tasks.process_job('outbox-vl-gone')
+
+    assert _first_commit_with(snapshots, JobStatus.FAILED) == ['job.failed']
+    assert [(d.event, d.status) for d in _job_deliveries('outbox-vl-gone')] == [('job.failed', 'pending')]
+
+
+def test_downgrade_stop_commits_job_failed_delivery_with_the_failed_status(monkeypatch, tmp_path) -> None:
+    from app.workers import tasks
+
+    stale = datetime.now(timezone.utc) - timedelta(seconds=settings.job_stale_seconds * 3)
+    _job_with_hook(
+        'outbox-downgrade', 'outbox_downgrade', ('job.failed',),
+        status=JobStatus.RUNNING, heartbeat_at=stale, claim_token='lost', recovery_count=1,
+    )
+    snapshots = _commit_snapshots(monkeypatch, tasks, 'outbox-downgrade')
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: ('# never', {'page_count': 1}))
+    monkeypatch.setattr(settings, 'worker_tmp_dir', tmp_path / 'work')
+
+    with patch.object(webhook_tasks.celery_app, 'send_task', side_effect=ConnectionError('broker unreachable')):
+        tasks.process_job('outbox-downgrade', 'ppocrv6_medium')
+
+    with TestingSessionLocal() as db:
+        assert db.get(Job, 'outbox-downgrade').processing_info['execution']['suggested_profile_id'] == 'ppocrv6_tiny'
+    assert _first_commit_with(snapshots, JobStatus.FAILED) == ['job.failed']
+    assert [(d.event, d.status) for d in _job_deliveries('outbox-downgrade')] == [('job.failed', 'pending')]
+
+
+def test_a_connection_deleted_before_the_commit_never_fails_the_terminal_write(db_session) -> None:
+    """The staged INSERT runs at the caller's commit. A connection deleted
+    after it was loaded must not turn that commit into a foreign-key error
+    (on PostgreSQL the row lock makes the DELETE wait instead)."""
+    db = db_session
+    user = create_test_user(username='outbox_fk_race', email='outbox_fk_race@example.com')
+    connection = _make_connection(db, user.id, events=('job.finished',))
+    job = _make_job(db, user.id, status=JobStatus.RUNNING, webhook_connection_id=connection.id)
+    loaded = db.get(WebhookConnection, connection.id)  # what _configured_connection saw
+    with TestingSessionLocal() as other:
+        other.delete(other.get(WebhookConnection, connection.id))
+        other.commit()
+
+    job.status = JobStatus.FINISHED
+    staged = webhook_tasks._stage(db, loaded, user.id, 'job.finished', job_id=job.id)
+    db.commit()  # must not raise
+
+    assert staged is None
+    with TestingSessionLocal() as probe:
+        assert probe.get(Job, job.id).status == JobStatus.FINISHED
+    assert _job_deliveries(job.id) == []

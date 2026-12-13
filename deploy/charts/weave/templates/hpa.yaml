@@ -4,11 +4,14 @@ Je Workload eine HorizontalPodAutoscaler, alle per Vorgabe aus.
 
 WARUM DAS OBJEKT WIRKLICH GEBRAUCHT WIRD
 
-Jedes Deployment schreibt seine replicas als
-`ternary $auto.minReplicas $c.replicas $auto.enabled`. Ohne dieses Template
+api, runtime, toolsBackend, toolsMcp und chat schreiben ihre replicas als
+`ternary $auto.minReplicas $c.replicas $auto.enabled`; ingestBackend,
+ingestWorker, ingestWorkerIo, ingestFrontend, knowledge, knowledgeWorker
+und retrieval lassen das Feld bei eingeschaltetem Autoscaling ganz weg
+(Begruendung in ingest-backend-deployment.yaml). Ohne dieses Template
 haette autoscaling.<workload>.enabled=true also GENAU EINE Wirkung: die
-Replikenzahl faellt auf minReplicas und bleibt dort. Das waere schlechter
-als gar keine Einstellung.
+Replikenzahl faellt auf minReplicas bzw. 1 und bleibt dort. Das waere
+schlechter als gar keine Einstellung.
 
 WARUM replicas UEBERHAUPT WEITER GESCHRIEBEN WIRD
 
@@ -26,7 +29,10 @@ WELCHE WORKLOADS FEHLEN, UND WARUM
   reranker        Eine CPU-getriebene HPA skaliert genau dann hoch, wenn
                   ohnehin schon Last anliegt, und der neue Pod ist erst
                   Minuten spaeter bereit. Das gehoert ueber Warteschlangen-
-                  laenge oder gar nicht gesteuert, nicht ueber CPU.
+                  laenge oder gar nicht gesteuert, nicht ueber CPU. Eine
+                  solche Metrik stellen beide Dienste derzeit nicht bereit
+                  (sie antworten nur mit 503, wenn ein Aufruf zu lange auf
+                  seinen Platz wartet) -- also gar nicht.
 
 Zu ingestBackend, knowledge und api gehoert der Hinweis aus values.yaml:
 diese drei fahren beim Start Alembic; gleichzeitig startende Repliken

@@ -2,8 +2,11 @@
 
 One execution processes at most `import_chunk_pages` pages, persists the
 crawl frontier/visited map on the ImportRun row, and re-enqueues itself for
-the next chunk -- so OCR jobs interleave on the shared queue and each
-execution stays well under the Celery time limits. `chunk_seq` is an
+the next chunk -- so a long crawl never holds one worker slot for the whole
+run (OCR has its own queue, weave.ingest.ocr; only where one worker consumes
+both queues do OCR jobs interleave between chunks). A chunk has no time
+budget of its own (only the API enumeration does); one that runs into the
+Celery soft time limit hands over to a continuation. `chunk_seq` is an
 optimistic lease: each execution's claim UPDATE increments it, a stale-lease
 reclaim recovers runs whose worker died mid-chunk (acks_late redelivery),
 and duplicate deliveries while the owner is alive no-op silently.
@@ -821,18 +824,19 @@ def _finalize_run(db, run: ImportRun, state: _RunState, claimed_seq: int) -> Non
     )
     state.persist(run)
     _record_refresh_outcome(db, run, error=None)
-    _commit_owned(db, run.id, claimed_seq)
-
-    # 'import_run.finished' webhook dispatch: only reached once the run's
-    # FINISHED commit above has actually gone through (a _LeaseLost from
-    # _commit_owned raises past this point instead, see the caller). Never
-    # allowed to break run completion -- same try/except+logger.exception
-    # discipline as the job.finished/job.failed hooks in
-    # app/workers/tasks.py.
+    # 'import_run.finished' webhook: staged so it commits together with the
+    # run's FINISHED status (outbox, see app/workers/webhook_tasks.py), and
+    # enqueued only after that commit. A _LeaseLost from _commit_owned rolls
+    # the staged row back with everything else. Never allowed to break run
+    # completion -- same try/except+logger.exception discipline as the job
+    # hooks in app/workers/tasks.py.
+    staged: list = []
     try:
-        webhook_tasks.dispatch_run_event(db, run)
-    except Exception:  # pragma: no cover - webhooks must never break run completion
+        staged = webhook_tasks.stage_run_event(db, run)
+    except Exception:
         logger.exception('webhook dispatch failed for import run %s (import_run.finished)', run.id)
+    _commit_owned(db, run.id, claimed_seq)
+    webhook_tasks.enqueue_deliveries(staged)
 
     # Backstop for child OCR jobs that were committed but never enqueued (a
     # crash between a per-page commit and its send_task, or a heartbeat

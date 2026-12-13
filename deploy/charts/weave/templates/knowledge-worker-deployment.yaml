@@ -3,7 +3,10 @@ Weave-Knowledge -- der Celery-Worker.
 
 Gleiches Image wie der Dienst, gleiche Umgebung, anderes command. Er
 arbeitet die Queue weave.knowledge.index ab: chunken, embedden, in
-weave_knowledge schreiben. Genau so trennt der Compose-Stack die beiden
+weave_knowledge schreiben -- und auf derselben Queue mit denselben Slots
+auch reindex_all, post_index, delete_vectors, build_memory (LLM,
+ADR-0009) und die collection_sync_tick-Kette. Genau so trennt der
+Compose-Stack die beiden
 (deploy/docker-compose.weave.yml, weave-knowledge-worker). Die
 Concurrency (Default 2) kommt aus config.knowledge.CELERY_WORKER_CONCURRENCY
 (weave.yaml, services/knowledge/README.md dokumentiert genau diesen Namen)
@@ -30,8 +33,9 @@ neuer neben einer alten ebenso. REINDEX_STALE_SECONDS (config.knowledge)
 muss bei API und Worker gleich sein -- beide bekommen dieselbe Umgebung.
 
 WARUM KEIN SERVICE: der Worker lauscht auf keinem Port. Aus demselben
-Grund sind seine Proben in values.yaml aus -- eine HTTP-Probe haette hier
-nichts zum Abfragen.
+Grund hat er keine HTTP-Probe -- sie haette hier nichts zum Abfragen;
+Liveness ist eine exec-Probe (celery inspect ping, unten), Readiness
+bleibt aus.
 */}}
 {{- if .Values.knowledgeWorker.enabled }}
 {{- include "weave.validate" . }}

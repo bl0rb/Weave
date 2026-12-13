@@ -24,14 +24,15 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
 
 1. **Pro Dienst eigene benannte Celery-Queues:**
    - Weave-Ingest (`app/workers/celery_app.py`): `weave.ingest.ocr` für die
-     OCR-Verarbeitung (`process_job`, eigener Worker-Pool) und
+     OCR-Verarbeitung (`process_job`, im Helm-Chart eigener Worker-Pool) und
      `weave.ingest.default` für alles andere (Import, Webhooks,
      Release-Auslieferung, Ticks). Ein Worker wählt seine Queues mit `-Q`
-     (`CELERY_QUEUES`).
+     (`CELERY_QUEUES`); ohne Angabe bedient er beide (so in Compose).
    - Weave-Knowledge (`app/workers/celery_app.py`): `weave.knowledge.index`.
 
 2. **Eine logische Redis-DB je Dienst, Broker und Result-Backend zusammen:**
-   - DB 0: Weave-Ingest (Broker, Ergebnisse, Ratenbegrenzung)
+   - DB 0: Weave-Ingest (Broker, Ergebnisse, Ratenbegrenzung eingehender
+     API-Anfragen)
    - DB 1: Weave-Knowledge (Broker, Ergebnisse)
 
    Ein eigenes Cache-DB gibt es nicht.
@@ -48,8 +49,12 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
 ## Konsequenzen
 
 **Positiv:**
-- OCR blockiert die übrigen Ingest-Aufgaben nicht; Worker lassen sich je
-  Queue getrennt skalieren
+- Im Helm-Chart blockiert OCR die übrigen Ingest-Aufgaben nicht: zwei Pools
+  (`ingest-worker` nur für `weave.ingest.ocr`, `ingest-worker-io` mit
+  Concurrency 4 für `weave.ingest.default`), die sich getrennt skalieren
+  lassen. In Compose bedient ein `weave-ingest-worker` ohne `CELERY_QUEUES`
+  beide Queues mit `INGEST_WORKER_CONCURRENCY` (Standard 1); dort wartet
+  bei Concurrency 1 alles andere hinter einer laufenden OCR.
 - Task-Routing ist explizit und deklarativ
 - Keine gegenseitige Task-Konkurrenz zwischen Ingest und Knowledge
 

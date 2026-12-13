@@ -6,7 +6,12 @@ variant is terminal the results are aligned section by section
 (document_diff.align_sections), and the user adopts one FINISHED variant:
 its complete extraction replaces the document's in place, the same way
 'Neu verarbeiten' (portal.reprocess_portal_document -> routes.restart_job)
-replaces it, and the other variants are deleted.
+replaces it, and the other variants are deleted. The API itself accepts a
+FINISHED variant before the others are terminal; variants still running are
+then deleted too and their worker computes on without writing a result
+(benchmark_runs.delete_variant_jobs). Variants run as ordinary process_job
+tasks on the OCR queue, with no per-profile timeout, cancel or restart;
+the run status is derived from the variants on every read (_run_status).
 
 Offered exactly where reprocessing is: the same people (_job_is_controlled)
 and the same preconditions (unreleased, not protected, FINISHED or FAILED,
@@ -422,13 +427,16 @@ def adopt_portal_benchmark(
     run.adopted_by_id = user.id
     # The adopted variant stays as the record of what was adopted.
     delete_variant_jobs(db, run, keep_job_id=variant.id)
-    db.commit()
-    logger.info('document %s adopted comparison variant %s (profile %s)', job.id, variant.id, profile_id)
     # New processed content, like the end of a reprocess (tasks.process_job):
-    # the document's own webhook subscription is told about it.
+    # the document's own webhook subscription is told about it. Staged so the
+    # deliveries commit with the adoption and are enqueued after it.
+    staged: list = []
     for event in ('job.finished', 'document.processed'):
         try:
-            webhook_tasks.dispatch_job_event(db, job, event)
+            staged += webhook_tasks.stage_job_event(db, job, event)
         except Exception:  # pragma: no cover - webhooks must never break the adoption
             logger.exception('webhook dispatch failed for job %s (%s)', job.id, event)
+    db.commit()
+    logger.info('document %s adopted comparison variant %s (profile %s)', job.id, variant.id, profile_id)
+    webhook_tasks.enqueue_deliveries(staged)
     return _response(db, job, run)

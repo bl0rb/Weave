@@ -25,6 +25,8 @@ import {
   type ImportSync,
   type ImportSyncListResponse,
 } from '@/lib/imports';
+import { useAuth } from '@/lib/auth-context';
+import { testFailureDetail } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 import { ConfluenceSetupDialog } from './confluence-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
@@ -325,7 +327,7 @@ export function ConfluenceConnectionsTab() {
                     </button>
                   </div>
                 </div>
-                {testResults[source.id] && <TestResult result={testResults[source.id]} />}
+                {testResults[source.id] && <TestResult result={testResults[source.id]} source={source} />}
                 <ConfluenceSyncs sourceId={source.id} syncs={syncs.filter((sync) => sync.source_id === source.id)} onChanged={reload} />
               </li>
             ))}
@@ -371,8 +373,10 @@ export function ConfluenceConnectionsTab() {
   );
 }
 
-function TestResult({ result }: { result: ImportSourceTestResponse }) {
+function TestResult({ result, source }: { result: ImportSourceTestResponse; source: ImportSource }) {
   const { t } = useI18n();
+  const { user } = useAuth();
+  const detail = testFailureDetail(result, { isAdmin: user?.role === 'admin', source }, t);
   return (
     <div
       className={`mt-3 rounded-xl border px-4 py-3 text-sm ${
@@ -383,7 +387,7 @@ function TestResult({ result }: { result: ImportSourceTestResponse }) {
         {result.ok ? <CircleCheck className="h-4 w-4 flex-shrink-0" /> : <CircleX className="h-4 w-4 flex-shrink-0" />}
         {result.ok ? t('portal.connections.confluence.testSuccess') : t('portal.connections.confluence.testFailed')}
       </div>
-      {result.detail && <p className="mt-1 text-xs">{result.detail}</p>}
+      {detail && <p className="mt-1 text-xs">{detail}</p>}
     </div>
   );
 }

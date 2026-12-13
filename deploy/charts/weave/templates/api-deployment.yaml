@@ -34,7 +34,8 @@ metadata:
 spec:
   # Bei eingeschalteter HPA nur der Startwert. Zu autoscaling.api gehoert
   # der Hinweis aus values.yaml: dieser Dienst migriert beim Start, mehrere
-  # gleichzeitig hochfahrende Repliken migrieren also gleichzeitig.
+  # gleichzeitig hochfahrende Repliken warten dabei nacheinander auf die
+  # Advisory-Sperre in alembic/env.py.
   replicas: {{ ternary $auto.minReplicas $c.replicas $auto.enabled }}
   selector:
     matchLabels:
