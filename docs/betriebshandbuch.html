@@ -569,6 +569,12 @@
     <div class="why">Originale, Ergebnisse und Bilder liegen in PostgreSQL (Voreinstellung) oder mit <code>OBJECT_STORAGE_BACKEND=s3</code> in einem S3-kompatiblen Bucket. Der Worker kopiert das Original pro Auftrag in ein eigenes Verzeichnis und löscht es danach; ein gemeinsames Volume zwischen API und Worker gibt es nicht.</div>
     <div class="fix"><b>Prüfen</b>Pro gleichzeitigem Auftrag etwa das Dreifache der Uploadgröße an freiem Platz unter <code>WORKER_TMP_DIR</code> vorsehen.</div>
   </div>
+
+  <div class="trap">
+    <div class="sym"><span class="var">stop_grace_period</span>Ein Update bricht laufende Chats ab</div>
+    <div class="why">Docker und Kubernetes beenden einen Container nach SIGTERM nach 10 bzw. 30 Sekunden hart. Ein Agenten-Turn dauert bis etwa 200 Sekunden; ohne längere Frist endete jeder Turn, der während <code>docker compose up -d</code> oder eines Rollouts lief, mitten im Stream. Ab Werk warten runtime 210 s, api 240 s, retrieval 30 s und (nur Helm) das Chat-Frontend 240 s; im Helm-Pfad hält ein <code>preStop</code>-Sleep den Pod vorher kurz erreichbar.</div>
+    <div class="fix"><b>Prüfen</b>Werte nicht senken, ohne den p99 der Turn-Dauer (<code>trace.timings_ms.total_ms</code>) zu kennen; die api-Frist muss mindestens so lang sein wie die der runtime. n8n-Bots mit längerem Timeout werden weiter abgebrochen. Einzelheiten: <code>docs/betrieb.md</code> Abschnitt 13.</div>
+  </div>
 </section>
 
 <!-- ══════════ 7 ══════════ -->

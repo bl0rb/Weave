@@ -284,8 +284,9 @@ ingestWorker:
   # hier eine kuerzere Zahl waehlen.
   #
   # Was nach der Frist noch laeuft, wird hart beendet -- auch frueher, wenn
-  # der Cluster-Autoscaler einen Knoten abbaut, ein Knoten unter Druck Pods
-  # verdraengt oder eine Spot-Instanz endet. Der Reaper (publication_tick
+  # ein Knoten unter Druck Pods verdraengt, eine Spot-Instanz endet oder
+  # (ohne die Vorgaben in podAnnotations unten) der Cluster-Autoscaler einen
+  # Knoten abbaut. Der Reaper (publication_tick
   # im IO-Pool, alle 30 s) stellt den Auftrag job_stale_seconds (120 s)
   # nach dem letzten Heartbeat neu ein; er beginnt von vorn, schwere
   # Profile (ppocrv6 medium/small) enden nach zwei solchen Verlusten als
@@ -311,7 +312,20 @@ ingestWorker:
     requests:
       cpu: "1"
       memory: 2Gi
-  podAnnotations: {}
+  # Cluster-Autoscaler und Karpenter raeumen einen Knoten mit OCR-Pod nicht
+  # zum Einsparen von Knoten: ein Pod mitten in einer OCR wuerde sonst
+  # abgebrochen und begaenne nach dem Reaper von vorn. Kosten: solche Knoten
+  # bleiben stehen, auch mit einem untaetigen minReplicas-Pod. Karpenter
+  # laesst sie auch bei Drift stehen; bei Expiration (wie bei Interruption
+  # und Node Auto Repair) sperrt und raeumt er den Knoten trotzdem und
+  # beendet ihn erst, wenn der OCR-Pod weg ist -- fuer einen untaetigen Pod
+  # nie, solange der NodePool keine terminationGracePeriod hat (etwa 1 h
+  # setzen). Diese Vorgaben gewinnen gegen global.podAnnotations; ein
+  # Schluessel hier mit null entfernt sie. Spot und Node-Pressure schuetzt
+  # das nicht.
+  podAnnotations:
+    cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
+    karpenter.sh/do-not-disrupt: "true"
   podLabels: {}
   nodeSelector: {}
   tolerations: []
@@ -610,6 +624,12 @@ retrieval:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): preStop haelt
+  # den Pod 5 s erreichbar, bis Endpoints und Ingress ihn ausgetragen haben;
+  # danach enden laufende Suchen (Budget etwa 10 s) innerhalb der Frist.
+  # Die Pause zaehlt in die Frist und muss kleiner sein; 0 schaltet sie ab.
+  terminationGracePeriodSeconds: 30
+  preStopSleepSeconds: 5
   service:
     type: ClusterIP
     port: 8000
@@ -660,6 +680,18 @@ runtime:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): preStop haelt
+  # den Pod 10 s erreichbar, bis Endpoints und Ingress ihn ausgetragen
+  # haben; danach laeuft ein Chat-Turn zu Ende. 210 s decken einen
+  # Agenten-Turn: Recherche bis 120 s (agent.limits.timeout_seconds), dann
+  # die Endantwort (LLM-Timeout 60 s je Lese-Phase) und Vorschlaege (12 s).
+  # n8n-Bots mit laengerem timeout_seconds werden weiter abgebrochen. Die
+  # Pause zaehlt in die Frist: ein Turn hat danach 200 s. Vor einer
+  # Aenderung den p99 von trace.timings_ms.total_ms messen (docs/betrieb.md
+  # Abschnitt 13). Mit Recreate (botsPersistence ohne ReadWriteMany) gibt es
+  # keine Pause, und ein Upgrade haelt den Chat an, bis laufende Turns enden.
+  terminationGracePeriodSeconds: 210
+  preStopSleepSeconds: 10
   service:
     type: ClusterIP
     port: 8000
@@ -728,6 +760,13 @@ api:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): wie runtime,
+  # die api reicht den Turn der runtime als Stream durch und speichert die
+  # Antwort danach (Titel bis etwa 15 s: Verbindungsaufbau 5 s plus Lesen
+  # 10 s). Darum mindestens so lang wie runtime.terminationGracePeriodSeconds.
+  # Die Pause zaehlt in die Frist.
+  terminationGracePeriodSeconds: 240
+  preStopSleepSeconds: 10
   service:
     type: ClusterIP
     port: 8000
@@ -858,6 +897,12 @@ chat:
     tag: ""
     pullPolicy: ""
   replicas: 1
+  # Abschalten (weave.drainGrace in templates/_helpers.tpl): das Chat-
+  # Frontend (Next.js) leitet den Stream der api weiter; Frist wie api. Ob
+  # Next.js unter `npm run start` SIGTERM mit offenen Streams sauber
+  # abwartet, ist noch nicht im Cluster geprueft (P4-07).
+  terminationGracePeriodSeconds: 240
+  preStopSleepSeconds: 10
   service:
     type: ClusterIP
     port: 3000
@@ -1088,7 +1133,12 @@ postgresql:
   # plus reservedConnections darf ihn nicht ueberschreiten, sonst bricht
   # das Rendern ab. Mehr Repliken: Wert erhoehen oder einen Pooler
   # vorschalten (PgBouncer, CNPG-Pooler, RDS Proxy).
-  maxConnections: 200
+  # 270: die Pruefung zaehlt mit allen Autoscalern am Maximum 196; dazu
+  # kommen bei einem Upgrade, ungezaehlt, drainende api-Pods (bis 15) und
+  # die Surge-Pods der uebrigen HTTP-Dienste (rund 18), zusammen rund 229.
+  # Der Rest ist Puffer. Eine Aenderung startet Postgres neu (bundled: kurzer
+  # Ausfall; cnpg: Instanzen nacheinander, der Primary per primaryUpdateMethod).
+  maxConnections: 270
   # Superuser-Reserve (3), Migrationen, Monitoring, Admin-Zugriffe, KEDA.
   reservedConnections: 15
 
@@ -1486,6 +1536,20 @@ redis:
       existingClaim: ""
 
 # ---------------------------------------------------------------------------
+# PodDisruptionBudgets (templates/pdb.yaml)
+# ---------------------------------------------------------------------------
+# Je Workload, der mehr als eine Replik haben kann (autoscaling.<workload>
+# .maxReplicas bzw. <workload>.replicas), ein PDB mit maxUnavailable 1 und
+# unhealthyPodEvictionPolicy AlwaysAllow (Kubernetes ab 1.27): kubectl
+# drain, Knotenupdates und Autoscaler nehmen dann hoechstens einen bereiten
+# Pod je Workload auf einmal weg; nicht bereite Pods halten keinen Drain
+# auf. Keins bei Repliken auf einem gemeinsamen ReadWriteOnce-Volume
+# (sameNodeReplicas), dort hinge der Drain. Rollouts, Node-Pressure und
+# Spot deckt ein PDB nicht ab. Begruendung in templates/pdb.yaml.
+podDisruptionBudgets:
+  enabled: true
+
+# ---------------------------------------------------------------------------
 # Autoscaling
 # ---------------------------------------------------------------------------
 
@@ -1521,9 +1585,10 @@ redis:
 #
 # maxReplicas zaehlt fuer die Verbindungsbudget-Pruefung (siehe
 # postgresql.maxConnections), samt Ueberlappung drainender Worker-Pods: die
-# Vorgaben unten passen zusammen in 200 Verbindungen (196 mit allen
-# Autoscalern an). Wer hier erhoeht, rechnet nach -- das Rendern bricht
-# sonst mit der Aufstellung ab.
+# Vorgaben unten zaehlen mit allen Autoscalern an 196 Verbindungen; die
+# Vorgabe 270 laesst Platz fuer das, was die Pruefung nicht zaehlt (Surge,
+# drainende api-Pods, siehe dort). Wer hier erhoeht, rechnet nach -- das
+# Rendern bricht sonst mit der Aufstellung ab.
 #
 # `annotations` je Block: zusaetzliche Annotationen fuer genau diese HPA,
 # etwa eine ArgoCD-Sync-Wave. global.commonAnnotations kommen ohnehin dazu.

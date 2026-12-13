@@ -1406,13 +1406,27 @@ Knoten laufen (Einzelknoten, Affinity).
 Bei existingClaim kennt das Chart den Claim nicht: es zaehlt, was in
 accessModes steht. Die Meldung nennt nur Feldnamen.
 */}}
-{{- define "weave.requireReplicaSafeVolumes" -}}
+{{- /* Die Volumes, die alle Repliken eines Workloads gemeinsam anhaengen
+       (JSON-Liste; "key" ist der Workload, "shared" sagt, ob mehrere
+       Knoten es zugleich nutzen koennen). Genutzt von
+       weave.requireReplicaSafeVolumes und templates/pdb.yaml. */ -}}
+{{- define "weave.replicaVolumes" -}}
 {{- $v := .Values -}}
 {{- $volumes := list
-      (dict "path" "embeddings.persistence" "on" (and $v.embeddings.enabled $v.embeddings.persistence.enabled) "p" $v.embeddings.persistence "replicas" "embeddings.replicas" "n" $v.embeddings.replicas "auto" "")
-      (dict "path" "reranker.persistence" "on" (and $v.reranker.enabled $v.reranker.persistence.enabled) "p" $v.reranker.persistence "replicas" "reranker.replicas" "n" $v.reranker.replicas "auto" "")
-      (dict "path" "runtime.botsPersistence" "on" (and $v.runtime.enabled $v.runtime.botsPersistence.enabled) "p" $v.runtime.botsPersistence "replicas" "runtime.replicas" "n" $v.runtime.replicas "auto" "runtime")
-      (dict "path" "ingestWorker.modelCache.persistence" "on" (and $v.ingestWorker.enabled $v.ingestWorker.modelCache.enabled $v.ingestWorker.modelCache.persistence.enabled) "p" $v.ingestWorker.modelCache.persistence "replicas" "ingestWorker.replicas" "n" $v.ingestWorker.replicas "auto" "ingestWorker") -}}
+      (dict "key" "embeddings" "path" "embeddings.persistence" "on" (and $v.embeddings.enabled $v.embeddings.persistence.enabled) "p" $v.embeddings.persistence "replicas" "embeddings.replicas" "n" $v.embeddings.replicas "auto" "")
+      (dict "key" "reranker" "path" "reranker.persistence" "on" (and $v.reranker.enabled $v.reranker.persistence.enabled) "p" $v.reranker.persistence "replicas" "reranker.replicas" "n" $v.reranker.replicas "auto" "")
+      (dict "key" "runtime" "path" "runtime.botsPersistence" "on" (and $v.runtime.enabled $v.runtime.botsPersistence.enabled) "p" $v.runtime.botsPersistence "replicas" "runtime.replicas" "n" $v.runtime.replicas "auto" "runtime")
+      (dict "key" "ingestWorker" "path" "ingestWorker.modelCache.persistence" "on" (and $v.ingestWorker.enabled $v.ingestWorker.modelCache.enabled $v.ingestWorker.modelCache.persistence.enabled) "p" $v.ingestWorker.modelCache.persistence "replicas" "ingestWorker.replicas" "n" $v.ingestWorker.replicas "auto" "ingestWorker") -}}
+{{- range $vol := $volumes -}}
+{{- $modes := $vol.p.accessModes | default list -}}
+{{- $_ := set $vol "shared" (or (has "ReadWriteMany" $modes) (and (has "ReadOnlyMany" $modes) (not (empty $vol.p.existingClaim)))) -}}
+{{- end -}}
+{{- toJson $volumes -}}
+{{- end -}}
+
+{{- define "weave.requireReplicaSafeVolumes" -}}
+{{- $v := .Values -}}
+{{- $volumes := include "weave.replicaVolumes" . | fromJsonArray -}}
 {{- range $vol := $volumes -}}
 {{- if $vol.on -}}
 {{- $auto := dict -}}
@@ -1425,9 +1439,7 @@ accessModes steht. Die Meldung nennt nur Feldnamen.
 {{- else -}}
 {{- $several = gt (int $vol.n) 1 -}}
 {{- end -}}
-{{- $modes := $vol.p.accessModes | default list -}}
-{{- $shared := or (has "ReadWriteMany" $modes) (and (has "ReadOnlyMany" $modes) $vol.p.existingClaim) -}}
-{{- if and $several (not $shared) (not $vol.p.sameNodeReplicas) -}}
+{{- if and $several (not $vol.shared) (not $vol.p.sameNodeReplicas) -}}
 {{- fail (printf "%s ist groesser als 1, aber %s.accessModes nennt weder ReadWriteMany noch (mit existingClaim) ReadOnlyMany. Alle Repliken haengen dasselbe Volume an; ReadWriteOnce bindet es an einen Knoten, Repliken auf anderen Knoten bleiben Pending. Auswege: %s.sameNodeReplicas=true, wenn alle Repliken sicher auf einem Knoten laufen; eine Replik; oder ReadWriteMany -- bei %s.existingClaim muessen die accessModes den Modus des Claims nennen, ein vom Chart angelegtes PVC laesst seine accessModes nicht aendern (neu anlegen, siehe docs/betrieb.md Abschnitt 13)." $field $vol.path $vol.path $vol.path) -}}
 {{- end -}}
 {{- end -}}
@@ -1786,4 +1798,50 @@ eingeschaltetem Dienst. internalUrls-Overrides gelten wie ueberall.
 {{- $out = append $out (printf "chat=http://%s:%v" (include "weave.componentName" (dict "ctx" $ctx "component" "chat")) $ctx.Values.chat.service.port) -}}
 {{- end -}}
 {{- toJson $out -}}
+{{- end -}}
+
+{{/*
+===========================================================================
+Abschalten der Dienste im Chat-Pfad (runtime, api, retrieval, chat)
+===========================================================================
+
+Auf SIGTERM nehmen uvicorn bzw. Next.js keine neuen Verbindungen mehr an
+und lassen laufende Antworten -- auch SSE-Streams eines Chat-Turns -- zu
+Ende laufen, hoechstens bis terminationGracePeriodSeconds. Davor haelt
+preStop den Pod preStopSleepSeconds lang erreichbar: so lange brauchen
+Endpoints, kube-proxy und Ingress, um ihn auszutragen; ohne die Pause
+liefen dort noch Anfragen auf einen Pod, der schon nichts mehr annimmt.
+Die Pause zaehlt in die Frist.
+
+weave.drainGrace prueft beide Werte (ganze Zahlen, hoechstens 9 Stellen)
+und gibt die Frist aus; weave.preStopSleep gibt den lifecycle-Block aus
+(leer bei 0; runtime mit Recreate laesst ihn weg).
+Usage: (dict "ctx" $ "key" "runtime")
+*/}}
+{{- define "weave.drainGrace" -}}
+{{- $c := get .ctx.Values .key -}}
+{{- $grace := $c.terminationGracePeriodSeconds -}}
+{{- if or (kindIs "invalid" $grace) (not (regexMatch "^[0-9]{1,9}$" (toString $grace))) -}}
+{{- fail (printf "%s.terminationGracePeriodSeconds muss eine ganze Zahl Sekunden sein (Frist fuer laufende Antworten nach SIGTERM)." .key) -}}
+{{- end -}}
+{{- $sleep := $c.preStopSleepSeconds -}}
+{{- if kindIs "invalid" $sleep -}}{{- $sleep = 0 -}}{{- end -}}
+{{- if not (regexMatch "^[0-9]{1,9}$" (toString $sleep)) -}}
+{{- fail (printf "%s.preStopSleepSeconds muss eine ganze Zahl Sekunden sein (0 schaltet die Pause ab)." .key) -}}
+{{- end -}}
+{{- if and (gt (int $sleep) 0) (ge (int $sleep) (int $grace)) -}}
+{{- fail (printf "%s.preStopSleepSeconds muss kleiner als %s.terminationGracePeriodSeconds sein: die Pause zaehlt in die Frist, danach bliebe keine Zeit fuer laufende Antworten." .key .key) -}}
+{{- end -}}
+{{- int $grace -}}
+{{- end -}}
+
+{{- define "weave.preStopSleep" -}}
+{{- $c := get .ctx.Values .key -}}
+{{- $sleep := int ($c.preStopSleepSeconds | default 0) -}}
+{{- if gt $sleep 0 -}}
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", "{{ $sleep }}"]
+{{- end -}}
 {{- end -}}

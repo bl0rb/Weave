@@ -133,10 +133,10 @@ spec:
       # -- der neue Pod laeuft schon, der alte darf seinen Auftrag
       # beenden; bei Recreate 120 s, weil dort der ganze Pool auf einmal
       # stoppt und eine lange Frist alle OCR bis zu 30 min anhielte. Eine
-      # Zahl gewinnt. Gekappt wird die Frist trotzdem vom Cluster-
-      # Autoscaler beim Knotenabbau (--max-graceful-termination-sec), bei
-      # Eviction unter Knotendruck und bei Spot-Preemption; dann gilt das
-      # Folgende. Drainende Pods halten ihre DB-Verbindungen bis zum Ende
+      # Zahl gewinnt. Gekappt wird die Frist trotzdem bei Eviction unter
+      # Knotendruck, bei Spot-Preemption und vom Cluster-Autoscaler beim
+      # Knotenabbau (--max-graceful-termination-sec), falls die Vorgaben in
+      # ingestWorker.podAnnotations entfernt sind; dann gilt das Folgende. Drainende Pods halten ihre DB-Verbindungen bis zum Ende
       # (Verbindungsbudget, docs/betrieb.md Abschnitt 13).
       #
       # Was nach dieser Frist noch laeuft, wird hart beendet und nur dort wieder

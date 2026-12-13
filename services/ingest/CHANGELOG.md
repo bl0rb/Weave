@@ -80,6 +80,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **Helm: `postgresql.maxConnections` defaults to 270 (was 200).** With every autoscaler at its
+  maximum the budget check counts 196, but an upgrade also holds connections it does not count: up to
+  15 in draining api pods (grace 240 s) and about 18 in the surge pods of the other HTTP services,
+  about 229 in all. **Upgrade:** in modes `bundled` and `cnpg` the chart sets `max_connections` on
+  the server, and changing it restarts Postgres — `bundled` is briefly down, CNPG restarts the
+  instances one by one and the primary per `primaryUpdateMethod` (default `restart`). Plan the
+  upgrade for a quiet time, or pin `postgresql.maxConnections: 200` to keep the old value. In mode
+  `external`, raise `max_connections` on the server first or set the chart value to the server's,
+  otherwise the check passes settings the server rejects with "too many clients".
+- **Chat turns survive rollouts: grace and preStop for runtime, api, retrieval and chat.** Kubernetes
+  (30 s) and Docker (10 s) killed these containers soon after SIGTERM, so a chat turn running during
+  an update or `docker compose up -d` ended mid-stream. New `terminationGracePeriodSeconds` and
+  `preStopSleepSeconds` per service: runtime 210/10, api 240/10, retrieval 30/5, chat 240/10. The
+  preStop `sleep` keeps the pod reachable until it is out of the endpoints; then uvicorn or Next.js
+  let running responses and streams finish. 210 s cover an agent turn (research up to 120 s, final
+  answer, suggestions); the api waits at least as long as the runtime it streams from. Rendering
+  fails on non-integer values or a pause not shorter than the grace; 0 drops the pause. Compose:
+  `stop_grace_period` 210 s (weave-runtime), 240 s (weave-api), 30 s (weave-retrieval). Rollouts
+  and scale-in of these services take longer; n8n bots with a longer timeout are still cut off.
+  Whether Next.js under `npm run start` waits for open streams on SIGTERM is not verified in a
+  cluster yet. With `runtime.botsPersistence` on ReadWriteOnce (strategy Recreate) the runtime has
+  no pause, and an upgrade holds the chat until running turns end (up to 210 s). Not in the
+  connection budget: draining api pods hold their DB connections up to 240 s (up to 15 with 3
+  replicas). **Upgrade:** `helm upgrade --reuse-values` keeps the old chart's defaults, so new
+  required keys from this release (these graces, `knowledgeWorker.terminationGracePeriodSeconds`,
+  the worker `strategyType`) are missing and rendering fails; use `--reset-then-reuse-values`
+  (Helm 3.14 or newer). The runbooks in `docs/betrieb.md` now do.
+- **Helm: PodDisruptionBudgets and autoscaler protection for OCR pods.** A `kubectl drain`, a node
+  update or a cluster autoscaler could evict every pod of a workload at once, and node consolidation
+  could stop an OCR job midway. New `templates/pdb.yaml` (switch `podDisruptionBudgets.enabled`,
+  on by default) gives every workload that can run more than one replica
+  (`autoscaling.<workload>.maxReplicas` with autoscaling, else `<workload>.replicas`) a PDB with
+  `maxUnavailable: 1` and `unhealthyPodEvictionPolicy: AlwaysAllow` (Kubernetes 1.27 or newer), so
+  unready pods never hold a drain. Covered are also `toolsBackend.mcp`, `embeddings` and
+  `reranker`; replicas sharing one ReadWriteOnce volume (`sameNodeReplicas`) get none, since their
+  drain would hang. With the defaults (single replicas, autoscaling off) no PDB is rendered. `ingestWorker.podAnnotations` now defaults to
+  `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` and `karpenter.sh/do-not-disrupt: "true"`.
+  **Upgrade:** nodes running an OCR pod are no longer consolidated, which costs node hours; Karpenter
+  also leaves them on drift, and on expiration drains them but terminates them only once the OCR pod
+  is gone (never for an idle one) unless the NodePool sets a `terminationGracePeriod`. These
+  defaults win over `global.podAnnotations`; set a key under `ingestWorker.podAnnotations` to `null`
+  to drop it. Node-pressure eviction and spot preemption stay unprotected. A
+  release role managed by hand needs rights on `poddisruptionbudgets` (`policy/v1`).
 - **Helm: autoscaled deployments no longer reset the HPA's replica count.** `api`, `chat`,
   `runtime`, `tools-backend` and `tools-mcp` wrote `minReplicas` as `replicas` while their HPA was
   on. With Helm 3 (and client-side GitOps syncs) every upgrade set them back to `minReplicas` and

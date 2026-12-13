@@ -2004,8 +2004,9 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    ```bash
    python3 scripts/weave_config.py check                                     # Compose: deploy/.env und diese Shell
    python3 scripts/weave_config.py check --keys-only --env-file <quelle.env>  # Quelle eines existingSecret, mit allen Einträgen
-   # Helm: dieselben effektiven Werte wie `helm upgrade --reuse-values -f <neue-werte.yaml>`
-   # (`helm template` kennt --reuse-values nicht). Ausgabe verworfen, sie enthaelt
+   # Helm: dieselben effektiven Werte wie `helm upgrade --reset-then-reuse-values -f <neue-werte.yaml>`
+   # (`helm template` kennt den Schalter nicht): die Vorgaben des neuen Charts, darueber die
+   # bisher gesetzten Werte und die neue Datei. Ausgabe verworfen, sie enthaelt
    # bei secrets.create die Schluessel. Exit 0 = alle Pruefungen des Charts bestanden.
    # Mit autoscaling.ingestWorker.engine=keda zusaetzlich
    # --api-versions keda.sh/v1alpha1/ScaledObject (helm template sieht den Cluster nicht).
@@ -2049,7 +2050,9 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    # Postgres und Redis laufen auf ihren bisherigen Volumes: Dokumente und Bots sind wieder da.
    # Helm: rendert ausschliesslich die neuen Werte. Jedes Deployment des Charts
    # setzt seine Replikatzahl selbst, der Upgrade hebt den Stopp aus Schritt 2 auf.
-   helm upgrade <release> deploy/charts/weave -n <namespace> --reuse-values -f <neue-werte.yaml>
+   # --reset-then-reuse-values (Helm ab 3.14) statt --reuse-values: --reuse-values nimmt die
+   # Vorgaben der ALTEN Chart-Version, neue Pflichtwerte fehlen dann und das Rendern bricht ab.
+   helm upgrade <release> deploy/charts/weave -n <namespace> --reset-then-reuse-values -f <neue-werte.yaml>
    for so in $(kubectl -n "$NS" get scaledobjects.keda.sh -l "app.kubernetes.io/instance=$REL" -o name 2>/dev/null); do
      kubectl -n "$NS" annotate "$so" autoscaling.keda.sh/paused-replicas-
    done
@@ -2150,7 +2153,7 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    docker compose -p "${PROJ:?}" --env-file deploy/.env up -d --no-deps
    weave-api weave-ingest-backend`; Helm: `kubectl -n <namespace> delete
    networkpolicy schluessel-cutover-sperre`, `ingress.toolsMcp.enabled` und
-   `networkPolicy.enabled` per `helm upgrade … --reuse-values` wieder
+   `networkPolicy.enabled` per `helm upgrade … --reset-then-reuse-values` wieder
    einschalten), Workflows aktivieren, mit einem
    Bot-Turn prüfen. Danach Schritt 6 noch einmal ausführen, weil der
    Autoscaler inzwischen Replikate ergänzt haben kann. Weicht etwas ab, sofort
@@ -2839,6 +2842,7 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 |---|---|
 | `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
 | `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
+| `runtime`, `api`, `retrieval`, `chat`: `terminationGracePeriodSeconds`, `preStopSleepSeconds` | Abschalten im Chat-Pfad. Ab Werk runtime 210/10, api 240/10, retrieval 30/5, chat 240/10 (Frist/Pause in Sekunden). Vor SIGTERM hält `preStop` (`sleep`) den Pod erreichbar, bis Endpoints und Ingress ihn ausgetragen haben; danach nimmt uvicorn bzw. Next.js nichts Neues mehr an und lässt laufende Antworten samt Chat-Streams zu Ende laufen. Die Pause zählt in die Frist und muss kleiner sein (sonst bricht das Rendern ab); 0 schaltet sie ab. 210 s decken einen Agenten-Turn (Recherche bis 120 s, Endantwort, Vorschläge 12 s); die api wartet mindestens so lange wie die runtime, von der sie streamt. n8n-Bots mit längerem `timeout_seconds` werden beim Rollout weiter abgebrochen. Prüfen mit dem p99 von `trace.timings_ms.total_ms` der Assistenten-Antworten der letzten 14 Tage (Tabelle `messages` in `weave_api`, `role = 'ASSISTANT'`): p99 plus runtime-Pause muss unter der runtime-Frist liegen (ab Werk p99 unter 200 s), und p99 plus etwa 15 s für den Titel plus api-Pause unter der api-Frist; sonst die Fristen anheben. Mit `strategy: Recreate` bei der runtime (`botsPersistence` ohne `ReadWriteMany`) entfällt deren Pause, und ein Upgrade hält den Chat an, bis laufende Turns enden. Ob Next.js unter `npm run start` offene Streams bei SIGTERM sauber abwartet, ist noch nicht im Cluster geprüft. Compose: `stop_grace_period` runtime 210 s, api 240 s, retrieval 30 s (ohne Pause; das Chat-Frontend gibt es nur im Helm-Pfad). Rollouts und Scale-in dieser Dienste dauern entsprechend länger. |
 | `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
 | `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
 | `global.requireResources` | `true`: das Rendern bricht ab, sobald ein ausgerollter Pod (auch MCP, gebündelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar `postgresql.cnpg.barmanCloudPlugin.sidecarResources`, `db-bootstrap`) kein `requests.cpu`, `requests.memory` oder `limits.memory` hat, und nennt den Pfad in `values.yaml`. Ab Werk `false`; mit den Vorgaben schlägt die Prüfung bei `ingestWorker.resources.limits.memory` an, weil das OCR-Speicherlimit erst nach einer Messung festgelegt wird. |
@@ -2850,8 +2854,8 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 | `replicas` bei Autoscaling | Solange eine HPA (oder KEDA) einen Workload skaliert, steht `replicas` nicht im Deployment; `<workload>.replicas` gilt nur ohne Autoscaling. Sonst setzte jedes `helm upgrade` bzw. jeder GitOps-Sync die Zahl der HPA zurück. Beim ersten Anlegen startet Kubernetes mit 1 Replik, die HPA hebt auf `minReplicas`. **Einmal auf 1 Replik:** Entfernt Helm das Feld aus einem laufenden Deployment, fällt es auf 1 Replik, bis die HPA nachzieht (nächster Abgleich etwa 15 s auf `minReplicas`, darüber nach Messung) — mit Helm 3 bzw. einem mit Helm 3 installierten Release immer, mit Helm 4 (serverseitiges Apply) nur, solange die HPA das Feld noch nicht übernommen hat. Das passiert beim Einschalten von `autoscaling.<workload>.enabled` für einen laufenden Dienst mit mehreren Repliken und, seit P2-09, beim ersten Upgrade für api, chat, runtime, tools-backend und tools-mcp (die bis dahin `minReplicas` als Startwert schrieben; mit Helm 3 setzte das jedes Upgrade die Zahl der HPA zurück, mit Helm 4 brach das Upgrade mit einem Konflikt auf `.spec.replicas` ab). In einer lastarmen Zeit ausrollen; `minReplicas` in Höhe der aktuellen Zahl verkürzt den Einbruch nur. |
 | `<workload>.dbPool` | Verbindungen je Prozess. |
 | `ingestWorker`, `ingestWorkerIo` | Beide Pools sind Pflicht, solange `ingestBackend` läuft; das Rendern bricht sonst ab (die Queue des fehlenden Pools hätte keinen Konsumenten). |
-| Geteilte Volumes | `embeddings.persistence`, `reranker.persistence`, `runtime.botsPersistence` und `ingestWorker.modelCache.persistence` hängen alle Repliken an dasselbe PVC. Ist mehr als eine Replik möglich (`replicas` > 1, mit Autoscaling `maxReplicas` > 1), müssen ihre `accessModes` `ReadWriteMany` nennen, sonst bricht das Rendern ab. `ReadOnlyMany` zählt nur mit `existingClaim` (ein vorbefüllter Claim: die Dienste schreiben sonst in ihr Volume). Bei `existingClaim` beschreiben die `accessModes` den fremden Claim; das Chart prüft, was dort steht. Ausweg für einen Knoten (Einzelknoten, Affinity): `<pfad>.sameNodeReplicas: true`. Ein vom Chart angelegtes PVC lässt seine `accessModes` nicht ändern (Kubernetes lehnt das ab): für `ReadWriteMany` ein neues PVC anlegen und als `existingClaim` eintragen (Bots vorher umkopieren) oder das alte löschen, damit das Chart es neu anlegt (Modelle werden neu geladen). Ohne `ReadWriteMany` laufen diese Deployments mit `strategy: Recreate`; bei `runtime` heißt das einen kurzen Chat-Ausfall je Upgrade. |
-| `postgresql.maxConnections` | Standard 200; im Modus `bundled`/`cnpg` am Server gesetzt, bei `external` nur geprüft. |
+| Geteilte Volumes | `embeddings.persistence`, `reranker.persistence`, `runtime.botsPersistence` und `ingestWorker.modelCache.persistence` hängen alle Repliken an dasselbe PVC. Ist mehr als eine Replik möglich (`replicas` > 1, mit Autoscaling `maxReplicas` > 1), müssen ihre `accessModes` `ReadWriteMany` nennen, sonst bricht das Rendern ab. `ReadOnlyMany` zählt nur mit `existingClaim` (ein vorbefüllter Claim: die Dienste schreiben sonst in ihr Volume). Bei `existingClaim` beschreiben die `accessModes` den fremden Claim; das Chart prüft, was dort steht. Ausweg für einen Knoten (Einzelknoten, Affinity): `<pfad>.sameNodeReplicas: true`. Ein vom Chart angelegtes PVC lässt seine `accessModes` nicht ändern (Kubernetes lehnt das ab): für `ReadWriteMany` ein neues PVC anlegen und als `existingClaim` eintragen (Bots vorher umkopieren) oder das alte löschen, damit das Chart es neu anlegt (Modelle werden neu geladen). Ohne `ReadWriteMany` laufen diese Deployments mit `strategy: Recreate`; bei `runtime` heißt das einen Chat-Ausfall je Upgrade, bis laufende Turns geendet haben (höchstens `runtime.terminationGracePeriodSeconds`, 210 s) und der neue Pod bereit ist (die runtime lässt dann die `preStop`-Pause weg). |
+| `postgresql.maxConnections` | Standard 270 (vorher 200); im Modus `bundled`/`cnpg` am Server gesetzt, bei `external` nur geprüft — dort muss `max_connections` am Server mindestens so hoch sein. Eine Änderung startet Postgres neu: `bundled` mit kurzem Ausfall, `cnpg` Instanz für Instanz, den Primary nach `primaryUpdateMethod` (Vorgabe `restart`, also ebenfalls kurz weg; `switchover` braucht `instances` > 1). |
 
 **Ressourcen ab Werk.** Die Werte sind Startwerte, keine Messung; sie
 werden nach einer Woche Betrieb anhand von p95-CPU und Speicher-Maximum je
@@ -2939,17 +2943,26 @@ Deshalb laufen `ingestWorkerIo` und `knowledgeWorker` ab Werk mit
 Queues für das Drainen (bis zur Frist) plus den Start des neuen Pods samt
 Image-Pull; Ticks, Reaper und Zustellungen ruhen so lange, und
 `helm upgrade --wait` wartet entsprechend (`--timeout` mindestens 10 min).
-Mit allen Autoscalern an ergibt das 196 von 200 Verbindungen. Mehr
+Mit allen Autoscalern an zählt die Prüfung 196 von 270 Verbindungen. Mehr
 Repliken erfordern ein höheres `maxConnections` (etwa 5–10 MB RAM je
 Verbindung am Datenbankserver), beim OCR-Pool eine Frist bis 120 s oder
 Recreate über einen Modell-Cache auf ReadWriteOnce, oder einen Pooler. Jede
 weitere OCR-Replik kostet 8 (4 je Pod, doppelt wegen der Überlappung). Ist
-nur das OCR-Autoscaling an, passen auch 10 OCR-Repliken in 200.
+nur das OCR-Autoscaling an, passen bis zu 26 OCR-Repliken in 270.
 
 Nicht im Budget: Die Surge-Pods der HTTP-Dienste (Backend, Knowledge,
 Retrieval, API; RollingUpdate mit 25 % `maxSurge`) bei einem Upgrade. Sind
 alle Autoscaler gleichzeitig am Maximum, braucht ein Upgrade dafür etwa 25
-Verbindungen mehr, als die 4 übrigen.
+Verbindungen mehr, als die 4 übrigen. Ebenfalls nicht gezählt: drainende
+api-Pods. Seit P2-11 läuft ein alter api-Pod nach dem Austausch bis zu
+240 s weiter, damit Chat-Turns enden; bei einem Rollout mit 3 Repliken
+halten die alten Pods so bis zu 15 Verbindungen (3 × 5) zusätzlich, bis zu
+vier Minuten lang. Retrieval (30 s) liegt unter der Schwelle von 120 s, die
+die Reserve deckt. Mit beidem liegt die echte Spitze bei rund 229
+Verbindungen (196 + 15 + rund 18 für Backend, Knowledge und Retrieval; der
+Surge der api steckt in ihren drainenden Pods). Dafür steht die Vorgabe bei
+270 statt 200; den Puffer verbraucht, wer `maxReplicas` erhöht, ohne dass
+die Prüfung anschlägt.
 
 Mehrere Repliken von Backend, Knowledge und API dürfen gleichzeitig starten:
 Alembic nimmt vor dem Migrieren eine Advisory-Sperre, die übrigen warten.
@@ -2958,9 +2971,11 @@ mit Heartbeat trägt. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
 im Warm-Shutdown zu Ende laufen (Frist ab Werk 1830 s, über dem
 Celery-Hard-Limit). Rollouts und Scale-in dauern dadurch bis zu 30,5 min
 länger; so lange halten die drainenden Pods auch ihre DB-Verbindungen.
-Gekappt wird die Frist bei Recreate (120 s), vom Cluster-Autoscaler beim
-Knotenabbau (`--max-graceful-termination-sec`, Standard 600 s), bei
-Eviction unter Knotendruck und bei Spot-Preemption. Ein OCR-Auftrag, der
+Gekappt wird die Frist bei Recreate (120 s), bei Eviction unter Knotendruck
+und bei Spot-Preemption, und vom Cluster-Autoscaler beim Knotenabbau
+(`--max-graceful-termination-sec`, Standard 600 s), wenn jemand die
+Annotationen gegen den Knotenabbau entfernt hat (siehe „Node-Drains und
+Spot“ unten). Ein OCR-Auftrag, der
 dann nicht fertig ist, wird hart beendet. Der Reaper stellt ihn neu ein, sobald sein
 letzter Heartbeat (alle 30 s, auch während der Frist) älter als
 `JOB_STALE_SECONDS` (120 s) ist. Er läuft beim Worker-Start und mit dem
@@ -2975,6 +2990,45 @@ Einstellungen; ein VL-Auftrag (`vl:<id>`) läuft also wieder über
 `ppocrv6_medium` und `ppocrv6_small` (auch `_structurev3`) endet er schon nach
 zwei Verlusten als `failed`, mit dem Hinweis, es mit einem kleineren Profil
 erneut zu versuchen.
+
+**Node-Drains und Spot.** Freiwillige Evictions (`kubectl drain`,
+Knotenupdates, Cluster-Autoscaler, Karpenter) und unfreiwillige (Knotendruck,
+Spot) behandelt das Chart unterschiedlich:
+
+- **PodDisruptionBudgets** (`podDisruptionBudgets.enabled`, ab Werk an): Jeder
+  Workload, der mehr als eine Replik haben kann (mit Autoscaling
+  `autoscaling.<workload>.maxReplicas`, sonst `<workload>.replicas`),
+  bekommt ein PDB mit `maxUnavailable: 1`. Ein Drain räumt dann einen
+  bereiten Pod nach dem anderen; der nächste geht erst, wenn der Ersatz
+  bereit ist. Bei gerade einer Replik blockiert das PDB nichts.
+  `unhealthyPodEvictionPolicy: AlwaysAllow` (Kubernetes ab 1.27): nicht
+  bereite Pods — etwa weil die Datenbank gerade umzieht — halten keinen
+  Drain auf. Kein PDB bekommen Repliken auf einem gemeinsamen
+  ReadWriteOnce-Volume (`sameNodeReplicas` bei embeddings, reranker,
+  runtime-Bots, OCR-Modell-Cache): Der Ersatz eines geräumten Pods könnte
+  das Volume nicht anhängen, der Drain hinge. Gilt auch für
+  `toolsBackend.mcp`, `embeddings` und `reranker`; Postgres mit CNPG bringt
+  eigene PDBs mit. Wer die Release-Rolle selbst verwaltet, braucht dafür
+  Rechte auf `poddisruptionbudgets` (API `policy/v1`).
+- **OCR-Pods gegen Konsolidierung:** `ingestWorker.podAnnotations` trägt ab
+  Werk `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` und
+  `karpenter.sh/do-not-disrupt: "true"`. Cluster-Autoscaler und Karpenter
+  räumen einen Knoten mit OCR-Pod dann nicht, um Knoten einzusparen; ein
+  Auftrag mitten in der OCR läuft weiter. Kosten: Solche Knoten bleiben
+  stehen, auch mit einem untätigen `minReplicas`-Pod. Karpenter lässt sie
+  auch bei Drift stehen. Bei Expiration (ebenso Interruption und Node Auto
+  Repair) sperrt und räumt Karpenter den Knoten trotzdem, beendet ihn aber
+  erst, wenn der OCR-Pod weg ist — bei einem untätigen Pod nie, solange
+  der NodePool keine `terminationGracePeriod` hat; dort eine setzen (etwa
+  1 h, länger als die OCR-Frist von 1830 s). Die Vorgaben gewinnen gegen
+  `global.podAnnotations`; einzelne Annotationen entfernt ein `null` unter
+  `ingestWorker.podAnnotations`, etwa
+  `ingestWorker.podAnnotations."karpenter.sh/do-not-disrupt": null`.
+  Der IO-Pool trägt sie nicht; seine Aufträge sind kurz oder setzen fort.
+- **Nicht geschützt:** Eviction unter Knotendruck und Spot-Preemption. Dort
+  gilt die Frist des Knotens bzw. Anbieters (Spot oft 30 s bis 2 min), und
+  der Reaper stellt abgebrochene Aufträge neu ein (siehe oben). Ein PDB
+  wirkt auch nicht auf Rollouts; die steuert `strategyType`.
 
 Ein Auftrag, der das Celery-Soft-Limit (Vorgabe 1500 s) überschreitet, endet
 als `failed` mit `execution.failure_kind` = `soft_time_limit` und einer

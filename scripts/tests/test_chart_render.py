@@ -382,11 +382,11 @@ def test_max_connections_is_set_on_bundled_and_cnpg_postgres() -> None:
     bundled = next(
         doc for doc in _docs() if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "t-weave-postgres"
     )
-    assert bundled["spec"]["template"]["spec"]["containers"][0]["args"] == ["-c", "max_connections=200"]
+    assert bundled["spec"]["template"]["spec"]["containers"][0]["args"] == ["-c", "max_connections=270"]
     cnpg = next(
         doc for doc in _docs("postgresql.mode=cnpg", "dbBootstrap.enabled=false") if doc["kind"] == "Cluster"
     )
-    assert cnpg["spec"]["postgresql"]["parameters"]["max_connections"] == "200"
+    assert cnpg["spec"]["postgresql"]["parameters"]["max_connections"] == "270"
 
 
 # --- Dienstrollen, TLS zum externen Server -------------------------------------
@@ -1093,6 +1093,11 @@ def test_io_and_knowledge_workers_use_recreate() -> None:
         assert proc.returncode != 0 and f"{pool}.strategyType" in proc.stderr
 
 
+# The overlap tests below were sized for the old ceiling of 200; they pin it
+# so they keep testing the overlap rules, not the default's headroom.
+_CEILING_200 = "postgresql.maxConnections=200"
+
+
 def _overlap_pools(stderr: str) -> list[str]:
     match = re.search(r"Ueberlappung drainender Pods von ([\w, ]+) \(", stderr)
     assert match, stderr
@@ -1104,7 +1109,7 @@ def test_worker_drain_overlap_counts_every_pool(pool: str, replicas: int) -> Non
     # A pool with fixed replicas: Recreate never runs old and new pods side
     # by side, RollingUpdate may drain every replica beside its successor
     # for the whole grace -- and then the defaults no longer fit.
-    sets = (*ALL_AUTOSCALING, f"autoscaling.{pool}.enabled=false", f"{pool}.replicas={replicas}")
+    sets = (*ALL_AUTOSCALING, _CEILING_200, f"autoscaling.{pool}.enabled=false", f"{pool}.replicas={replicas}")
     assert _render(*sets).returncode == 0
     proc = _render(*sets, f"{pool}.strategyType=RollingUpdate")
     assert proc.returncode != 0
@@ -1114,16 +1119,16 @@ def test_worker_drain_overlap_counts_every_pool(pool: str, replicas: int) -> Non
 def test_ocr_drain_overlap_counts_in_the_budget() -> None:
     # RollingUpdate with 1830 s grace: 6 OCR replicas count twice and
     # overrun 200 together with the other defaults.
-    proc = _render(*ALL_AUTOSCALING, "autoscaling.ingestWorker.maxReplicas=6")
+    proc = _render(*ALL_AUTOSCALING, _CEILING_200, "autoscaling.ingestWorker.maxReplicas=6")
     assert proc.returncode != 0
     assert "ingestWorker" in _overlap_pools(proc.stderr)
     # Recreate (RWO cache, 120 s grace): no overlap, 6 replicas fit.
-    proc = _render(*ALL_AUTOSCALING, "autoscaling.ingestWorker.maxReplicas=6",
+    proc = _render(*ALL_AUTOSCALING, _CEILING_200, "autoscaling.ingestWorker.maxReplicas=6",
                    "ingestWorker.modelCache.persistence.enabled=true",
                    "ingestWorker.modelCache.persistence.sameNodeReplicas=true")
     assert proc.returncode == 0, proc.stderr
     # A short explicit grace drains within the reserve: no overlap either.
-    proc = _render(*ALL_AUTOSCALING, "autoscaling.ingestWorker.maxReplicas=6",
+    proc = _render(*ALL_AUTOSCALING, _CEILING_200, "autoscaling.ingestWorker.maxReplicas=6",
                    "ingestWorker.terminationGracePeriodSeconds=120")
     assert proc.returncode == 0, proc.stderr
 
@@ -1147,3 +1152,170 @@ def test_non_numeric_grace_fails(sets: tuple[str, ...]) -> None:
     proc = _render(*sets)
     assert proc.returncode != 0
     assert "terminationGracePeriodSeconds muss eine ganze Zahl" in proc.stderr
+
+
+# --- PodDisruptionBudgets und Autoscaler-Schutz (P2-10) ----------------------
+
+# Je Workload: (Schalter zum Einschalten, Replikenschluessel, autoscaling-Schluessel, Komponente)
+_PDB_WORKLOADS = {
+    "ingestBackend": ((), "ingestBackend.replicas", "ingestBackend", "ingest-backend"),
+    "ingestWorker": ((), "ingestWorker.replicas", "ingestWorker", "ingest-worker"),
+    "ingestWorkerIo": ((), "ingestWorkerIo.replicas", "ingestWorkerIo", "ingest-worker-io"),
+    "ingestFrontend": ((), "ingestFrontend.replicas", "ingestFrontend", "ingest-frontend"),
+    "knowledge": ((), "knowledge.replicas", "knowledge", "knowledge"),
+    "knowledgeWorker": ((), "knowledgeWorker.replicas", "knowledgeWorker", "knowledge-worker"),
+    "retrieval": ((), "retrieval.replicas", "retrieval", "retrieval"),
+    "runtime": ((), "runtime.replicas", "runtime", "runtime"),
+    "api": ((), "api.replicas", "api", "api"),
+    "toolsBackend": ((), "toolsBackend.replicas", "toolsBackend", "tools-backend"),
+    "toolsMcp": ((), "toolsBackend.mcp.replicas", "toolsMcp", "tools-mcp"),
+    "chat": ((), "chat.replicas", "chat", "chat"),
+    "embeddings": (("embeddings.enabled=true", "embeddings.persistence.enabled=false"),
+                   "embeddings.replicas", None, "embeddings"),
+    "reranker": (("reranker.enabled=true", "reranker.persistence.enabled=false"),
+                 "reranker.replicas", None, "reranker"),
+}
+
+
+def _pdbs(docs: list[dict]) -> dict[str, dict]:
+    return {doc["metadata"]["name"].removeprefix("t-weave-"): doc for doc in docs
+            if doc["kind"] == "PodDisruptionBudget"}
+
+
+@pytest.mark.parametrize("key", list(_PDB_WORKLOADS))
+def test_pdbs_only_for_multi_replica_workloads(key: str) -> None:
+    """A PDB with maxUnavailable 1 exists for every workload that can run
+    more than one replica (replicas, or maxReplicas under autoscaling): a
+    drain then takes one pod at a time. With 1 replica it would protect
+    nothing. Unready pods never block a drain (AlwaysAllow)."""
+    on, replicas, auto, component = _PDB_WORKLOADS[key]
+    assert component not in _pdbs(_docs(*on))
+    docs = _docs(*on, f"{replicas}=2")
+    pdbs = _pdbs(docs)
+    assert set(pdbs) == {component}
+    pdb = pdbs[component]
+    assert pdb["apiVersion"] == "policy/v1"
+    assert pdb["spec"]["maxUnavailable"] == 1
+    assert pdb["spec"]["unhealthyPodEvictionPolicy"] == "AlwaysAllow"
+    assert pdb["spec"]["selector"]["matchLabels"] == _deployment(docs, f"t-weave-{component}")[
+        "spec"]["selector"]["matchLabels"]
+    # Switched off chart-wide: none.
+    assert not _pdbs(_docs(*on, f"{replicas}=2", "podDisruptionBudgets.enabled=false"))
+    if auto:
+        extra = ("ingestWorker.resources.limits.cpu=1",) if key == "ingestWorker" else ()
+        # Under autoscaling maxReplicas counts, not replicas: a scaled-out
+        # workload is protected even with minReplicas 1.
+        assert set(_pdbs(_docs(*on, *extra, f"autoscaling.{auto}.enabled=true",
+                               f"autoscaling.{auto}.minReplicas=1"))) == {component}
+        assert not _pdbs(_docs(*on, *extra, f"{replicas}=3", f"autoscaling.{auto}.enabled=true",
+                               f"autoscaling.{auto}.maxReplicas=1"))
+
+
+def test_pdbs_skip_workloads_that_do_not_run() -> None:
+    assert not _pdbs(_docs("chat.enabled=false", "chat.replicas=2"))
+    # The MCP server only runs with toolsBackend.
+    assert not _pdbs(_docs("toolsBackend.enabled=false", "toolsBackend.mcp.replicas=2"))
+    assert not _pdbs(_docs("toolsBackend.mcp.enabled=false", "toolsBackend.mcp.replicas=2"))
+    # KEDA with at most one replica: no PDB, whatever replicas says.
+    assert not _pdbs(_docs("autoscaling.ingestWorker.enabled=true", "autoscaling.ingestWorker.engine=keda",
+                           "autoscaling.ingestWorker.minReplicas=0", "autoscaling.ingestWorker.maxReplicas=1",
+                           "ingestWorker.replicas=2", api_versions=(KEDA_API,)))
+
+
+@pytest.mark.parametrize(("sets", "component"), [
+    (("embeddings.enabled=true", "embeddings.replicas=2", "embeddings.persistence.sameNodeReplicas=true"),
+     "embeddings"),
+    (("reranker.enabled=true", "reranker.replicas=2", "reranker.persistence.sameNodeReplicas=true"), "reranker"),
+    (("runtime.botsPersistence.enabled=true", "runtime.replicas=2",
+      "runtime.botsPersistence.sameNodeReplicas=true"), "runtime"),
+    (("ingestWorker.modelCache.persistence.enabled=true", "ingestWorker.replicas=2",
+      "ingestWorker.modelCache.persistence.sameNodeReplicas=true"), "ingest-worker"),
+])
+def test_no_pdb_for_replicas_sharing_one_rwo_volume(sets: tuple[str, ...], component: str) -> None:
+    """Replicas on one ReadWriteOnce volume cannot move one at a time: the
+    replacement of an evicted pod cannot attach the volume elsewhere (or the
+    node is cordoned), and a PDB would hold the drain forever."""
+    assert component not in _pdbs(_docs(*sets))
+
+
+def test_pdb_for_replicas_on_a_shared_volume() -> None:
+    docs = _docs("embeddings.enabled=true", "embeddings.replicas=2",
+                 "embeddings.persistence.accessModes={ReadWriteMany}")
+    assert "embeddings" in _pdbs(docs)
+
+
+def test_ocr_pods_opt_out_of_autoscaler_eviction() -> None:
+    """Cluster autoscaler and Karpenter must not evict an OCR pod mid-job to
+    consolidate its node; the IO pool keeps its short tasks evictable."""
+    docs = _docs()
+    ocr = _deployment(docs, "t-weave-ingest-worker")["spec"]["template"]["metadata"]["annotations"]
+    assert ocr["cluster-autoscaler.kubernetes.io/safe-to-evict"] == "false"
+    assert ocr["karpenter.sh/do-not-disrupt"] == "true"
+    io = _deployment(docs, "t-weave-ingest-worker-io")["spec"]["template"]["metadata"].get("annotations") or {}
+    assert "cluster-autoscaler.kubernetes.io/safe-to-evict" not in io
+    assert "karpenter.sh/do-not-disrupt" not in io
+    # Opt back in per key with null.
+    off = _deployment(_docs(r"ingestWorker.podAnnotations.karpenter\.sh/do-not-disrupt=null"),
+                      "t-weave-ingest-worker")["spec"]["template"]["metadata"]["annotations"]
+    assert "karpenter.sh/do-not-disrupt" not in off
+    assert off["cluster-autoscaler.kubernetes.io/safe-to-evict"] == "false"
+
+
+# --- Chat-Pfad: Grace und preStop (P2-11) ------------------------------------
+
+_CHAT_PATH = {"runtime": (210, 10), "api": (240, 10), "retrieval": (30, 5), "chat": (240, 10)}
+
+
+def test_chat_path_pods_drain_before_stopping() -> None:
+    """runtime, api, retrieval and chat finish running turns on SIGTERM: a
+    preStop pause keeps the pod reachable until it is out of the endpoints,
+    and the grace covers a full agent turn. The api waits at least as long
+    as the runtime it streams from."""
+    docs = _docs()
+    for key, (grace, pause) in _CHAT_PATH.items():
+        spec = _deployment(docs, f"t-weave-{key}")["spec"]["template"]["spec"]
+        assert spec["terminationGracePeriodSeconds"] == grace, key
+        container = spec["containers"][0]
+        assert container["lifecycle"]["preStop"]["exec"]["command"] == ["sleep", str(pause)], key
+    assert _CHAT_PATH["api"][0] >= _CHAT_PATH["runtime"][0]
+    # Compose: the same graces (no preStop there, no endpoints to leave). The
+    # chat frontend runs only in the Helm path.
+    services = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text())["services"]
+    for key in ("runtime", "api", "retrieval"):
+        assert services[f"weave-{key}"]["stop_grace_period"] == f"{_CHAT_PATH[key][0]}s", key
+
+
+def test_chat_path_drain_values_are_checked() -> None:
+    # A pause of 0 drops the preStop hook.
+    runtime = _deployment(_docs("runtime.preStopSleepSeconds=0"), "t-weave-runtime")
+    assert "lifecycle" not in runtime["spec"]["template"]["spec"]["containers"][0]
+    # Pause 0 for the grace cases, so only the grace check can reject them.
+    for bad, *rest in (("runtime.terminationGracePeriodSeconds=3m", "runtime.preStopSleepSeconds=0"),
+                       ("runtime.terminationGracePeriodSeconds=null", "runtime.preStopSleepSeconds=0"),
+                       ("api.preStopSleepSeconds=10s",)):
+        proc = _render(bad, *rest)
+        assert proc.returncode != 0, bad
+        assert f"{bad.split('=')[0]} muss eine ganze Zahl" in proc.stderr, bad
+    # The pause counts against the grace: it must be shorter.
+    proc = _render("retrieval.preStopSleepSeconds=30")
+    assert proc.returncode != 0
+    assert "retrieval.preStopSleepSeconds" in proc.stderr
+    # Numbers that would overflow to 0 are rejected, not rendered as 0.
+    for bad in ("runtime.terminationGracePeriodSeconds=99999999999999999999", "chat.preStopSleepSeconds=99999999999999999999"):
+        proc = _render(bad, "runtime.preStopSleepSeconds=0")
+        assert proc.returncode != 0, bad
+        assert f"{bad.split('=')[0]} muss eine ganze Zahl" in proc.stderr, bad
+
+
+def test_recreated_runtime_skips_the_pre_stop_pause() -> None:
+    """With bots on ReadWriteOnce the runtime is recreated: no other pod takes
+    over traffic, so a pause would only lengthen the chat outage."""
+    runtime = _deployment(_docs("runtime.botsPersistence.enabled=true"), "t-weave-runtime")
+    assert runtime["spec"]["strategy"] == {"type": "Recreate"}
+    pod = runtime["spec"]["template"]["spec"]
+    assert pod["terminationGracePeriodSeconds"] == 210
+    assert "lifecycle" not in pod["containers"][0]
+    shared = _deployment(_docs("runtime.botsPersistence.enabled=true",
+                               "runtime.botsPersistence.accessModes={ReadWriteMany}"), "t-weave-runtime")
+    assert shared["spec"]["template"]["spec"]["containers"][0]["lifecycle"]["preStop"]["exec"]["command"] == [
+        "sleep", "10"]

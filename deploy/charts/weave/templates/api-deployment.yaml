@@ -58,6 +58,9 @@ spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
       # Kein Dienst spricht mit der Kubernetes-API.
       automountServiceAccountToken: false
+      # Laufende Antworten (auch Chat-Streams) enden nach SIGTERM selbst;
+      # Begruendung bei weave.drainGrace in _helpers.tpl.
+      terminationGracePeriodSeconds: {{ include "weave.drainGrace" (dict "ctx" $ "key" "api") }}
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -82,6 +85,9 @@ spec:
         - name: api
           image: {{ include "weave.image" (dict "ctx" $ "image" $c.image) | quote }}
           imagePullPolicy: {{ include "weave.imagePullPolicy" (dict "ctx" $ "image" $c.image) }}
+          {{- with (include "weave.preStopSleep" (dict "ctx" $ "key" "api")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- with $c.securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}

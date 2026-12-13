@@ -64,13 +64,16 @@ spec:
   {{- else }}
   replicas: {{ $c.replicas }}
   {{- end }}
-  {{- if and $c.botsPersistence.enabled (not (has "ReadWriteMany" $c.botsPersistence.accessModes)) }}
+  {{- $recreate := and $c.botsPersistence.enabled (not (has "ReadWriteMany" $c.botsPersistence.accessModes)) }}
+  {{- if $recreate }}
   strategy:
     # Recreate, gleiche Begruendung wie bei embeddings: alle Pods haengen
     # das Bot-PVC an, und ohne ReadWriteMany kann der neue Pod es nicht
     # anhaengen, solange der alte laeuft. Preis: bei jedem Upgrade sind
-    # kurz alle runtime-Pods weg -- der Chat faellt aus. ReadWriteMany
-    # vermeidet das.
+    # alle runtime-Pods weg -- der Chat faellt aus, bis laufende Turns
+    # geendet haben (hoechstens terminationGracePeriodSeconds) und der neue
+    # Pod bereit ist. Ohne preStop-Pause: es gibt keinen Pod, der den
+    # Verkehr uebernimmt. ReadWriteMany vermeidet das.
     type: Recreate
   {{- end }}
   selector:
@@ -89,6 +92,9 @@ spec:
       serviceAccountName: {{ include "weave.serviceAccountName" . }}
       # Kein Dienst spricht mit der Kubernetes-API.
       automountServiceAccountToken: false
+      # Laufende Antworten (auch Chat-Streams) enden nach SIGTERM selbst;
+      # Begruendung bei weave.drainGrace in _helpers.tpl.
+      terminationGracePeriodSeconds: {{ include "weave.drainGrace" (dict "ctx" $ "key" "runtime") }}
       {{- with (include "weave.imagePullSecrets" .) }}
       imagePullSecrets:
         {{- . | nindent 8 }}
@@ -113,6 +119,11 @@ spec:
         - name: runtime
           image: {{ include "weave.image" (dict "ctx" $ "image" $c.image) | quote }}
           imagePullPolicy: {{ include "weave.imagePullPolicy" (dict "ctx" $ "image" $c.image) }}
+          {{- if not $recreate }}
+          {{- with (include "weave.preStopSleep" (dict "ctx" $ "key" "runtime")) }}
+          {{- . | nindent 10 }}
+          {{- end }}
+          {{- end }}
           {{- with $c.securityContext }}
           securityContext:
             {{- toYaml . | nindent 12 }}

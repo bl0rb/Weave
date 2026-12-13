@@ -725,6 +725,10 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-retrieval:${WEAVE_RETRIEVAL_TAG:-latest}
     restart: always
+    # uvicorn stops accepting on SIGTERM and lets running searches (about 10 s budget) finish. Docker's
+    # default of 10 s cut them off on every `docker compose up -d`; same value
+    # as the Helm chart's terminationGracePeriodSeconds.
+    stop_grace_period: 30s
     container_name: weave_retrieval
     # Internal: no host port; reachable only on the Compose
     # networks. Health check: `docker compose exec weave-retrieval ...`.
@@ -949,6 +953,11 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-runtime:${WEAVE_RUNTIME_TAG:-latest}
     restart: always
+    # uvicorn stops accepting on SIGTERM and lets a running chat turn, agent mode included (research up to 120 s, final
+    # answer, suggestions) finish. Docker's
+    # default of 10 s cut them off on every `docker compose up -d`; same value
+    # as the Helm chart's terminationGracePeriodSeconds.
+    stop_grace_period: 210s
     container_name: weave_runtime
     # Internal: no host port; reachable only on the Compose
     # networks. Health check: `docker compose exec weave-runtime ...`.
@@ -1044,6 +1053,11 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-api:${WEAVE_API_TAG:-latest}
     restart: always
+    # uvicorn stops accepting on SIGTERM and lets the chat turn it streams from weave-runtime plus saving the answer
+    # (at least as long as weave-runtime) finish. Docker's
+    # default of 10 s cut them off on every `docker compose up -d`; same value
+    # as the Helm chart's terminationGracePeriodSeconds.
+    stop_grace_period: 240s
     container_name: weave_api
     ports:
       - ${API_PORT:-8004}:8000

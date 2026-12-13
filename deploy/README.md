@@ -309,15 +309,24 @@ dem IO-Pool) und stellt ihn dann neu ein. Während der Stop-Frist läuft der
 Heartbeat weiter. Im Helm-Pfad ist sie beim OCR-Pool ab Werk 1830 s bei
 RollingUpdate (ein laufender Auftrag endet selbst; Rollouts dauern so bis
 zu 30,5 min) und 120 s bei Recreate (RWO-Modell-Cache); Compose:
-Docker-Standard 10 s. Wird ein Auftrag abgebrochen (Recreate,
-Cluster-Autoscaler, Eviction, Spot), ist er etwa 1,5 bis 2,5 Minuten nach
+Docker-Standard 10 s. Freiwillige Evictions begrenzt das Chart mit
+PodDisruptionBudgets (sobald ein Workload mehr als eine Replik haben kann,
+`maxUnavailable: 1`), und
+OCR-Pods tragen ab Werk Annotationen gegen den Knotenabbau durch
+Cluster-Autoscaler und Karpenter (Kosten und Karpenter-Drift:
+`docs/betrieb.md` §13, „Node-Drains und Spot“). Wird ein Auftrag
+abgebrochen (Recreate, Eviction, Spot), ist er etwa 1,5 bis 2,5 Minuten nach
 dem harten Beenden wieder eingestellt (bei Recreate also ca. 3,5 bis 4,5
 Minuten nach SIGTERM). Er beginnt von
 vorn; beim vierten Verlust in Folge (`job_max_recoveries` = 3) endet er als
 FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
 `_structurev3`) schon nach dem zweiten Verlust mit dem Hinweis auf ein
 kleineres Profil. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
-(Helm und Compose). Im Helm-Pfad gibt es zwei Worker-Pools
+(Helm und Compose). Im Chat-Pfad laufen begonnene Antworten samt Streams
+bei einem Rollout zu Ende: runtime 210 s, api 240 s, retrieval 30 s (Helm
+und Compose), das Chat-Frontend 240 s (nur Helm); im Helm-Pfad hält vorher
+ein `preStop`-`sleep` (5–10 s) den Pod erreichbar, bis er aus den Endpoints
+ausgetragen ist (`docs/betrieb.md` §13). Im Helm-Pfad gibt es zwei Worker-Pools
 (`ingestWorker` für OCR, `ingestWorkerIo` für alles andere; der OCR-Pool
 optional mit KEDA ab 2.14, `autoscaling.ingestWorker.engine: keda`,
 das wartende und laufende Aufträge summiert); in Compose

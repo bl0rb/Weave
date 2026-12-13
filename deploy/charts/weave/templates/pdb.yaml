@@ -1,0 +1,87 @@
+{{/*
+===========================================================================
+PodDisruptionBudgets: freiwillige Evictions (kubectl drain, Knotenupdates,
+Cluster-Autoscaler, Karpenter-Konsolidierung) nehmen je Workload hoechstens
+einen Pod auf einmal weg.
+
+WANN EIN PDB ENTSTEHT
+
+Sobald ein Workload mehr als eine Replik haben kann: mit Autoscaling (HPA
+oder KEDA) zaehlt autoscaling.<workload>.maxReplicas, sonst
+<workload>.replicas. Auch mit minReplicas 1 schuetzt es die hochskalierten
+Pods; bei gerade 1 Replik erlaubt maxUnavailable 1 die Eviction trotzdem,
+es blockiert also nie einen Drain (minAvailable 1 taete das).
+
+unhealthyPodEvictionPolicy AlwaysAllow: nicht bereite Pods (Datenbank weg,
+Crashloop) duerfen immer gehen. Sonst haelte ein PDB den Drain fest, sobald
+alle Repliken eines Workloads nicht bereit sind -- etwa weil der Drain
+gerade den Postgres-Pod verschoben hat. Das Feld gibt es ab Kubernetes
+1.27 (ab 1.31 GA).
+
+KEIN PDB bei Repliken auf einem gemeinsamen ReadWriteOnce-Volume
+(sameNodeReplicas: embeddings, reranker, runtime-Bots, OCR-Modell-Cache).
+Der Ersatz eines geraeumten Pods kann das Volume nicht anderswo anhaengen,
+solange der zweite Pod es haelt (bzw. der Knoten ist gesperrt); mit PDB
+hinge der Drain dann endlos. Ohne PDB raeumt er beide, und das Volume zieht
+mit um.
+
+Was ein PDB NICHT abdeckt: Rollouts (die steuert die Deployment-Strategie),
+Node-Pressure-Eviction und Spot-Unterbrechungen (unfreiwillig; fuer laufende
+Auftraege sorgen Grace-Frist und Reaper). Postgres mit CNPG bringt eigene
+PDBs mit; postgres und redis gebuendelt laufen mit 1 Replik.
+
+Die Liste folgt hpa.yaml (toolsMcp mit den Werten unter toolsBackend.mcp,
+nur wenn auch toolsBackend laeuft), dazu embeddings und reranker ohne
+autoscaling-Block. Schalter: podDisruptionBudgets.enabled.
+===========================================================================
+*/}}
+{{- if .Values.podDisruptionBudgets.enabled }}
+{{- $workloads := list
+      (dict "key" "ingestBackend"   "component" "ingest-backend")
+      (dict "key" "ingestWorker"    "component" "ingest-worker")
+      (dict "key" "ingestWorkerIo"  "component" "ingest-worker-io")
+      (dict "key" "ingestFrontend"  "component" "ingest-frontend")
+      (dict "key" "knowledge"       "component" "knowledge")
+      (dict "key" "knowledgeWorker" "component" "knowledge-worker")
+      (dict "key" "retrieval"       "component" "retrieval")
+      (dict "key" "runtime"         "component" "runtime")
+      (dict "key" "api"             "component" "api")
+      (dict "key" "toolsBackend"    "component" "tools-backend")
+      (dict "key" "toolsMcp"        "component" "tools-mcp" "values" .Values.toolsBackend.mcp
+            "parentEnabled" .Values.toolsBackend.enabled)
+      (dict "key" "chat"            "component" "chat")
+      (dict "key" "embeddings"      "component" "embeddings")
+      (dict "key" "reranker"        "component" "reranker") }}
+{{- $volumes := include "weave.replicaVolumes" . | fromJsonArray }}
+{{- range $w := $workloads }}
+{{- $c := $w.values | default (get $.Values $w.key) }}
+{{- $running := and $c.enabled (ternary $w.parentEnabled true (hasKey $w "parentEnabled")) }}
+{{- $auto := get $.Values.autoscaling $w.key | default dict }}
+{{- $maxReplicas := ternary $auto.maxReplicas $c.replicas (default false $auto.enabled) | int }}
+{{- $pinned := false }}
+{{- range $vol := $volumes }}
+{{- if and (eq $vol.key $w.key) $vol.on (not $vol.shared) }}{{- $pinned = true }}{{- end }}
+{{- end }}
+{{- if and $running (ge $maxReplicas 2) (not $pinned) }}
+{{- $name := include "weave.componentName" (dict "ctx" $ "component" $w.component) }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "weave.labels" (dict "ctx" $ "component" $w.component) | nindent 4 }}
+  {{- $ann := include "weave.annotations" (dict "ctx" $) }}
+  {{- with $ann }}
+  annotations:
+    {{- . | nindent 4 }}
+  {{- end }}
+spec:
+  maxUnavailable: 1
+  unhealthyPodEvictionPolicy: AlwaysAllow
+  selector:
+    matchLabels:
+      {{- include "weave.selectorLabels" (dict "ctx" $ "component" $w.component) | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

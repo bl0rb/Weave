@@ -117,7 +117,11 @@ wartenden und laufenden OCR-Aufträgen. Ab Werk ist jedes Autoscaling aus.
 Eingeschaltet baut es langsam ab: Worker höchstens einen Pod alle zwei
 Minuten nach zehn Minuten niedriger Last, Webdienste einen Pod je Minute nach
 fünf Minuten. Die OCR-HPA nach CPU verlangt ein CPU-Limit
-(`ingestWorker.resources.limits.cpu`). Jeder Pod hat ab Werk CPU- und
+(`ingestWorker.resources.limits.cpu`). Kann ein Dienst mehr als eine Replik
+haben, bekommt er ein PodDisruptionBudget, ein `kubectl drain` räumt dann
+einen Pod nach dem anderen. Zum Einsparen von Knoten räumen
+Cluster-Autoscaler und Karpenter Knoten mit OCR-Pods ab Werk nicht. Jeder
+Pod hat ab Werk CPU- und
 Speicher-Requests, an denen eine CPU-HPA misst; Startwerte und ihre Summe
 stehen in `docs/betrieb.md` §13.
 
@@ -153,7 +157,7 @@ Drei Dinge, die man dazu wissen sollte:
 - **Das Chart rechnet die Datenbankverbindungen nach.** Maximale Repliken
   (bei Autoscaling `maxReplicas`) mal Verbindungen je Pod, summiert über
   Ingest, Knowledge, Retrieval und API, plus `postgresql.reservedConnections`
-  (Standard 15) darf `postgresql.maxConnections` (Standard 200) nicht
+  (Standard 15) darf `postgresql.maxConnections` (Standard 270) nicht
   überschreiten. Worker-Pods mit langer Grace-Frist zählen bei RollingUpdate
   oder Autoscaling doppelt, weil drainende Pods ihre Verbindungen halten.
   Sonst bricht schon `helm template` ab und nennt die mitgezählten Dienste
