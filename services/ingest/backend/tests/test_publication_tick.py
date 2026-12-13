@@ -30,6 +30,13 @@ class _FakeLockRedis:
     def expire(self, key, seconds):
         return True
 
+    def eval(self, script, numkeys, key, token, next_token, ttl):
+        # tick_lock.HAND_OVER_SCRIPT: compare-and-set.
+        if self._value == token:
+            self._value = next_token
+            return 1
+        return 0
+
 
 def test_acquire_or_renew_reclaims_a_lost_lock_when_nobody_else_holds_it(monkeypatch) -> None:
     """SH-01: the carried token is no longer the current holder (expired,
@@ -72,8 +79,10 @@ def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(monkeypatch) 
     assert len(captured) == 1
     name, args = captured[0]
     assert name == 'publication_tick'
-    assert args == [fake.get('worker:portal-publication:tick-lock')]
-    assert args != ['stale-token']
+    # The next tick carries the token the lock was handed to, and the one it
+    # was handed from (tick_lock).
+    assert args[0] == fake.get('worker:portal-publication:tick-lock')
+    assert args[0] != 'stale-token'
 
 
 def test_tick_stands_down_without_reconciling_when_lock_is_lost_to_another_holder(monkeypatch) -> None:
@@ -94,7 +103,8 @@ def test_tick_stands_down_without_reconciling_when_lock_is_lost_to_another_holde
 def test_tick_reenqueue_retries_a_transient_send_task_failure_and_succeeds(monkeypatch) -> None:
     """SH-01: the self-re-enqueue must survive a transient broker error
     instead of ending the chain on the first failure."""
-    monkeypatch.setattr(publication_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+    monkeypatch.setattr(publication_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: 'token-xyz')
+    monkeypatch.setattr(publication_tasks, '_hand_over', lambda token, next_token: True)
     monkeypatch.setattr(publication_tasks, 'reconcile_due_releases', lambda: None)
     monkeypatch.setattr(publication_tasks, '_housekeeping', lambda: None)
     monkeypatch.setattr(publication_tasks.time, 'sleep', lambda seconds: None)
@@ -142,7 +152,8 @@ def test_late_tick_logs_a_warning(monkeypatch, caplog) -> None:
     from app.core.config import settings
 
     leader = {'token': 'token-1'}
-    monkeypatch.setattr(publication_tasks, '_acquire_or_renew', lambda lock_token: leader['token'])
+    monkeypatch.setattr(publication_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: leader['token'])
+    monkeypatch.setattr(publication_tasks, '_hand_over', lambda token, next_token: True)
     monkeypatch.setattr(publication_tasks, 'reconcile_due_releases', lambda: None)
     monkeypatch.setattr(publication_tasks, '_housekeeping', lambda: None)
     monkeypatch.setattr(celery_app, 'send_task', lambda *a, **kw: None)
@@ -171,3 +182,21 @@ def test_late_tick_logs_a_warning(monkeypatch, caplog) -> None:
     with caplog.at_level(logging.WARNING, logger=publication_tasks.logger.name):
         publication_tick(None)
     assert not [r for r in caplog.records if 'late' in r.getMessage()]
+
+
+def test_kickstart_while_chain_alive_is_a_noop(monkeypatch) -> None:
+    """P3-07: the watchdog (and worker_ready) send a token-less tick; while a
+    live chain holds the lock it stands down -- no work, no second chain."""
+    fake = _FakeLockRedis(value='live-chain-token')
+    monkeypatch.setattr(publication_tasks.Redis, 'from_url', lambda *a, **kw: fake)
+    reconciled: list[bool] = []
+    monkeypatch.setattr(publication_tasks, 'reconcile_due_releases', lambda: reconciled.append(True))
+    monkeypatch.setattr(publication_tasks, '_housekeeping', lambda: reconciled.append(True))
+    captured: list = []
+    monkeypatch.setattr(celery_app, 'send_task', lambda *a, **kw: captured.append(a))
+
+    publication_tick(None)
+
+    assert reconciled == []
+    assert captured == []
+    assert fake.get('worker:portal-publication:tick-lock') == 'live-chain-token'

@@ -8,7 +8,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from redis import Redis
-from sqlalchemy import or_, select, update
+from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy.orm import aliased
 
 from app.core.config import settings
 from app.database.session import SessionLocal
@@ -22,6 +23,7 @@ from app.services.publications import (
 )
 from app.services import document_freshness, object_store
 from app.services.webhooks import send_knowledge_event
+from app.workers import tick_lock
 from app.workers.celery_app import celery_app, enqueued_at, parse_utc
 
 logger = logging.getLogger(__name__)
@@ -54,7 +56,7 @@ def auto_release_import_jobs(db, run_id: str, job_ids: list[str] | None = None) 
     the number of documents released; never raises.
     """
     # Lazy: the API modules import the workers.
-    from app.api.portal import _collection_for_job, release_portal_document
+    from app.api.portal import _DECIDED_REVIEW_STATES, _collection_for_job, _review_decision, release_portal_document
     from app.schemas.portal import PortalReleaseRequest
     from fastapi import HTTPException
 
@@ -82,6 +84,13 @@ def auto_release_import_jobs(db, run_id: str, job_ids: list[str] | None = None) 
                 # parked or never approved. New and changed pages of the same
                 # run are auto-released as usual.
                 continue
+            if job is not None and _review_decision(job) in _DECIDED_REVIEW_STATES:
+                # A reviewer skipped or parked this document before the
+                # (catch-up) release reached it: it stays in review until
+                # someone releases it by hand. A later upstream version does
+                # not inherit the decision (only forced re-imports carry it,
+                # import_tasks._carried_review, and those are skipped above).
+                continue
             collection = _collection_for_job(db, job) if job is not None else None
             if collection is None:
                 continue
@@ -95,6 +104,138 @@ def auto_release_import_jobs(db, run_id: str, job_ids: list[str] | None = None) 
             db.rollback()
             logger.exception('auto-release failed for job %s of import run %s', job_id, run_id)
     return released
+
+
+_AUTO_RELEASE_SWEEP_KEY = 'worker:portal-publication:auto-release-sweep'
+# Candidates a sweep tried and the release still refused (owner lost control,
+# no collection, invalid frontmatter, ...): never tried again inside the
+# window, so they cannot hold the head of the queue.
+_AUTO_RELEASE_REFUSED_KEY = 'worker:portal-publication:auto-release-refused'
+_AUTO_RELEASE_SWEEP_SECONDS = 300
+_AUTO_RELEASE_SWEEP_LIMIT = 20
+# Measured from when the inline release should have run: the end of the
+# import run, or the end of process_job for a document finished after its
+# run (execution.finished_at). Younger ones may still be in that inline
+# call; older ones were released, held back by a portal check, or are left
+# over from before this sweep existed -- never swept.
+_AUTO_RELEASE_MIN_AGE = timedelta(minutes=5)
+_AUTO_RELEASE_MAX_AGE = timedelta(hours=1)
+
+
+def _auto_release_candidates(db, now: datetime, skip: frozenset[str] = frozenset()) -> list[tuple[str, str]]:
+    """(run id, job id) of documents of FINISHED auto_release runs whose
+    inline release is overdue, oldest first, at most
+    _AUTO_RELEASE_SWEEP_LIMIT + 1. What auto_release_import_jobs or the
+    portal would hold back anyway (forced re-import, reviewer skipped or
+    parked, quality grade C or a blocking gate, a newer version, a
+    withdrawal) is filtered out here, so it never takes a slot; so are the
+    job ids in `skip` (refused by an earlier sweep). A document adopted from
+    a profile comparison carries the variant's finished_at but never had an
+    inline release: it is not overdue and stays in review.
+    Portable between PostgreSQL and SQLite: JSON is read as text (a JSON
+    true is 'true' on PostgreSQL and '1' on SQLite), timestamps in
+    execution are ISO 8601 UTC and compare as text."""
+    # Lazy: the API modules import the workers.
+    from app.api.portal import _DECIDED_REVIEW_STATES
+    from app.services.document_freshness import newer_version_exists, withdrawn_exists
+
+    young = now - _AUTO_RELEASE_MIN_AGE
+    old = now - _AUTO_RELEASE_MAX_AGE
+    previous = aliased(Job)
+    job_finished = Job.processing_info['execution']['finished_at'].as_string()
+    decision = Job.processing_info['portal_review']['decision'].as_string()
+    grade = Job.processing_info['execution']['quality_gate']['grade'].as_string()
+    recommendation = Job.processing_info['execution']['quality_gate']['recommendation'].as_string()
+    forced = Job.processing_info['settings']['import']['forced_reimport'].as_string()
+    adopted = Job.processing_info['execution']['adopted_from_comparison'].as_string()
+    auto_release = ImportRun.options['auto_release'].as_string()
+    job_filter = (
+        Job.import_run_id == ImportRun.id,
+        Job.status == JobStatus.FINISHED,
+        or_(job_finished.is_(None), job_finished <= young.isoformat()),
+        # Column pre-filter: updated_at is never older than the finish write.
+        or_(ImportRun.finished_at > old, Job.updated_at > old),
+        or_(ImportRun.finished_at > old, job_finished > old.isoformat()),
+        ~exists().where(DocumentRelease.job_id == Job.id),
+        ~withdrawn_exists(),
+        ~newer_version_exists(),
+        # A portal edit or an admin re-ingest version stays in its
+        # predecessor's run; a person or the re-ingest releases it.
+        ~exists().where(previous.id == Job.previous_job_id, previous.import_run_id == Job.import_run_id),
+        or_(forced.is_(None), forced.not_in(('true', '1'))),
+        or_(decision.is_(None), func.lower(decision).not_in(_DECIDED_REVIEW_STATES)),
+        or_(grade.is_(None), func.lower(grade) != 'c'),
+        or_(recommendation.is_(None), func.lower(recommendation) != 'block'),
+        adopted.is_(None),
+    )
+    if skip:
+        job_filter = (*job_filter, Job.id.not_in(sorted(skip)))
+    run_filter = (
+        ImportRun.status == ImportRunStatus.FINISHED,
+        auto_release.in_(('true', '1')),
+        ImportRun.finished_at.is_not(None),
+        ImportRun.finished_at <= young,
+    )
+    # Runs first: only auto_release runs with an overdue document (the
+    # Python check repeats the flag as a guard).
+    runs = db.execute(
+        select(ImportRun.id, ImportRun.options).where(*run_filter, exists().where(*job_filter))
+    ).all()
+    run_ids = [run_id for run_id, options in runs if isinstance(options, dict) and options.get('auto_release')]
+    if not run_ids:
+        return []
+    return [tuple(row) for row in db.execute(
+        select(Job.import_run_id, Job.id)
+        .join(ImportRun, ImportRun.id == Job.import_run_id)
+        .where(ImportRun.id.in_(run_ids), *run_filter, *job_filter)
+        .order_by(Job.created_at, Job.id)
+        .limit(_AUTO_RELEASE_SWEEP_LIMIT + 1)
+    ).all()]
+
+
+def sweep_auto_release() -> int:
+    """P3-06: safety net for auto_release_import_jobs. Its inline calls run
+    once, after the commit that finished an import run or a document that
+    finished after its run; a worker lost in between left the documents
+    waiting for a review nobody planned.
+
+    At most once per _AUTO_RELEASE_SWEEP_SECONDS across all replicas (Redis
+    SET NX), releases up to _AUTO_RELEASE_SWEEP_LIMIT documents whose inline
+    release is 5 to 60 minutes overdue (_auto_release_candidates). Every
+    check of auto_release_import_jobs and of a manual release still
+    applies. Returns the number of documents released."""
+    if not publication_configured():
+        return 0
+    client = Redis.from_url(settings.redis_url, decode_responses=True, socket_timeout=2, socket_connect_timeout=2)
+    if not client.set(_AUTO_RELEASE_SWEEP_KEY, '1', nx=True, ex=_AUTO_RELEASE_SWEEP_SECONDS):
+        return 0
+    released: list[str] = []
+    refused: list[str] = []
+    skip = frozenset(client.smembers(_AUTO_RELEASE_REFUSED_KEY) or ())
+    with SessionLocal() as db:
+        rows = _auto_release_candidates(db, _now(), skip)
+        if len(rows) > _AUTO_RELEASE_SWEEP_LIMIT:
+            rows = rows[:_AUTO_RELEASE_SWEEP_LIMIT]
+            logger.warning(
+                'auto-release sweep: more than %s documents of auto-release runs are overdue; '
+                'the rest follow in the next sweeps', _AUTO_RELEASE_SWEEP_LIMIT,
+            )
+        by_run: dict[str, list[str]] = {}
+        for run_id, job_id in rows:
+            by_run.setdefault(run_id, []).append(job_id)
+        for run_id, job_ids in by_run.items():
+            auto_release_import_jobs(db, run_id, job_ids)
+            done = set(db.scalars(select(DocumentRelease.job_id).where(DocumentRelease.job_id.in_(job_ids))).all())
+            for job_id in job_ids:
+                if job_id in done:
+                    released.append(job_id)
+                    logger.warning('auto-release sweep released job %s of import run %s (inline release was missed)', job_id, run_id)
+                else:
+                    refused.append(job_id)
+    if refused:
+        client.sadd(_AUTO_RELEASE_REFUSED_KEY, *refused)
+        client.expire(_AUTO_RELEASE_REFUSED_KEY, int((_AUTO_RELEASE_MAX_AGE + timedelta(seconds=_AUTO_RELEASE_SWEEP_SECONDS)).total_seconds()))
+    return len(released)
 
 
 def _backoff(attempt: int) -> int:
@@ -241,12 +382,14 @@ def notify_collection_registry_changed(self, slug: str, attempt: int = 0) -> Non
 
 
 def _lock_ttl() -> int:
-    return max(60, settings.publication_tick_seconds * 3)
+    return tick_lock.lock_ttl(settings.publication_tick_seconds)
 
 
-def _acquire_or_renew(token: str | None) -> str | None:
+def _acquire_or_renew(token: str | None, prev_token: str | None = None) -> str | None:
     client = Redis.from_url(settings.redis_url, decode_responses=True)
-    if token is None or client.get(_LOCK_KEY) != token:
+    # Renews the lock, or completes the predecessor's hand-over if it never
+    # happened (tick_lock.renew_or_take_over).
+    if token is None or not tick_lock.renew_or_take_over(client, _LOCK_KEY, token, prev_token, _lock_ttl()):
         # SH-01: no carried token, or the carried one is no longer the
         # current holder (TTL expiry, Redis restart/eviction) -- try a
         # fresh NX acquisition instead of ending the chain here. None means
@@ -254,23 +397,31 @@ def _acquire_or_renew(token: str | None) -> str | None:
         # down and exactly one chain survives.
         candidate = str(uuid.uuid4())
         return candidate if client.set(_LOCK_KEY, candidate, nx=True, ex=_lock_ttl()) else None
-    client.expire(_LOCK_KEY, _lock_ttl())
     return token
+
+
+def _hand_over(token: str, next_token: str) -> bool:
+    """Moves the chain's lock to the token of the next tick (tick_lock)."""
+    client = Redis.from_url(settings.redis_url, decode_responses=True)
+    return tick_lock.hand_over(client, _LOCK_KEY, token, next_token, _lock_ttl())
 
 
 _REENQUEUE_MAX_ATTEMPTS = 3
 _REENQUEUE_RETRY_SECONDS = (1, 2)
 
 
-def _reenqueue_tick(self, token: str | None) -> None:
+def _reenqueue_tick(self, token: str | None, prev_token: str | None = None, due_at: str | None = None, countdown: int | None = None) -> bool:
     """SH-01: this self-re-enqueue is what keeps the publication tick chain
     alive -- a transient broker error here must not silently end it. Retry
     a bounded number of times with a short backoff before giving up; log
     at ERROR on final failure so operators can see the chain died."""
     for attempt in range(1, _REENQUEUE_MAX_ATTEMPTS + 1):
         try:
-            self.app.send_task(TICK_TASK_NAME, args=[token], countdown=settings.publication_tick_seconds)
-            return
+            self.app.send_task(
+                TICK_TASK_NAME, args=[token], headers=tick_lock.headers(prev_token, due_at),
+                countdown=countdown if countdown is not None else tick_lock.cadence(settings.publication_tick_seconds),
+            )
+            return True
         except Exception:
             if attempt >= _REENQUEUE_MAX_ATTEMPTS:
                 logger.error(
@@ -278,7 +429,7 @@ def _reenqueue_tick(self, token: str | None) -> None:
                     attempt,
                     exc_info=True,
                 )
-                return
+                return False
             time.sleep(_REENQUEUE_RETRY_SECONDS[min(attempt - 1, len(_REENQUEUE_RETRY_SECONDS) - 1)])
 
 
@@ -354,13 +505,14 @@ def _tick_lateness(request, now: datetime) -> float | None:
 
 
 @celery_app.task(name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
-def publication_tick(self, lock_token: str | None = None) -> None:
+def publication_tick(self, lock_token: str | None = None, prev_token: str | None = None, due_at: str | None = None) -> None:
     lateness = _tick_lateness(self.request, _now())
+    prev_token, due_at = tick_lock.from_request(self.request, prev_token, due_at)
     try:
-        token = _acquire_or_renew(lock_token)
+        token = _acquire_or_renew(lock_token, prev_token)
     except Exception:
         logger.exception('publication tick lock failed; retrying next tick')
-        _reenqueue_tick(self, lock_token)
+        _reenqueue_tick(self, lock_token, prev_token, due_at)
         return
     if token is None:
         return
@@ -376,19 +528,26 @@ def publication_tick(self, lock_token: str | None = None) -> None:
             lateness,
             settings.publication_tick_seconds,
         )
+    run, next_due, countdown = tick_lock.schedule(settings.publication_tick_seconds, due_at)
     try:
-        reconcile_due_releases()
-        _housekeeping()
+        if run:
+            reconcile_due_releases()
+            _housekeeping()
     finally:
-        _reenqueue_tick(self, token)
+        tick_lock.continue_chain(
+            TICK_TASK_NAME, token, lambda next_token: _reenqueue_tick(self, next_token, token, next_due, countdown), _hand_over,
+        )
 
 
 def _housekeeping() -> None:
-    """Piggybacks on this tick's single-leader chain: requeue jobs whose
-    worker died (about job_stale_seconds after their last heartbeat plus up
-    to one tick, rather than at the next worker restart), re-send stale
-    import runs, re-send webhook deliveries whose message was lost, advance admin re-ingest runs and delete stored objects
-    nothing references any more. A failure here must never end the tick
+    """Piggybacks on this tick's single-leader chain, in this order (plan
+    K4): requeue jobs whose worker died (about job_stale_seconds after their
+    last heartbeat plus up to one tick, rather than at the next worker
+    restart), re-send dispatched PENDING jobs whose message was lost
+    (P3-05), re-send stale import runs, re-send webhook deliveries whose
+    message was lost, release documents of auto_release runs whose inline
+    release was missed (P3-06), delete stored objects nothing references
+    any more and advance admin re-ingest runs. A failure here must never end the tick
     chain."""
     # Imported lazily: app.workers.tasks imports this module at load time.
     from app.workers.tasks import reap_stale_import_runs, reap_stale_running_jobs, requeue_lost_pending_jobs
@@ -413,6 +572,10 @@ def _housekeeping() -> None:
         webhook_tasks.reconcile_pending_webhooks()
     except Exception:
         logger.exception('webhook reconciler failed; retrying next tick')
+    try:
+        sweep_auto_release()
+    except Exception:
+        logger.exception('auto-release sweep failed; retrying next tick')
     try:
         with SessionLocal() as db:
             object_store.collect_garbage(db)

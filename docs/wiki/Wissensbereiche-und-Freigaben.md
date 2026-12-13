@@ -115,7 +115,11 @@ Dokumente ohne Sichtung frei, so als hätte der Eigentümer des Laufs jedes
 einzeln bestätigt. Es gelten dieselben Prüfungen wie bei der manuellen Freigabe:
 Dokumente, die der Eigentümer nicht freigeben darf, die der Qualitätsblock
 sperrt oder die mit Qualitätsstufe C eine ausdrückliche Bestätigung brauchen,
-bleiben in der Prüfung. Inhalte, die Dritte im Quellsystem ändern, gelangen so
+bleiben in der Prüfung, ebenso Seiten, die ein Prüfer übersprungen oder
+geparkt hat, bevor die Freigabe sie erreichte (eine spätere geänderte
+Version erbt das nicht). Fällt die Freigabe wegen
+eines Worker-Ausfalls aus, holt Weave-Ingest sie nach etwa 5 bis 10 Minuten
+nach. Inhalte, die Dritte im Quellsystem ändern, gelangen so
 aber ungeprüft in den Index; die Option ist deshalb eine bewusste
 Entscheidung pro Quelle.
 

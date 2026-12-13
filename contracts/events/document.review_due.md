@@ -37,8 +37,10 @@ bestehende Obergrenze offener Zustellungen pro Nutzer gilt; der Zugriff des
 Eigentümers wird beim Versand erneut geprüft. Zustellung, Signatur, Wiederholung
 und Protokoll (`webhook_deliveries`) sind dieselben wie bei allen anderen
 Events: `POST` mit `Content-Type: application/json`,
-`X-Weave-Ingest-Event: document.review_due` und, wenn ein Secret hinterlegt
-ist, `X-Weave-Ingest-Signature: sha256=<HMAC-SHA256 über den rohen Body>`.
+`X-Weave-Ingest-Event: document.review_due`,
+`X-Weave-Ingest-Delivery-Id` (für alle Versuche einer Zustellung gleich, der
+Schlüssel zum Erkennen von Wiederholungen; nicht signiert) und, wenn ein
+Secret hinterlegt ist, `X-Weave-Ingest-Signature: sha256=<HMAC-SHA256 über den rohen Body>`.
 
 ## Payload
 

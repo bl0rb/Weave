@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from billiard.einfo import ExceptionWithTraceback
 from billiard.exceptions import WorkerLostError
+from celery import bootsteps
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import worker_process_init, worker_ready, worker_shutting_down
 from celery.worker import state as worker_state
@@ -698,25 +699,130 @@ def _wait_for_schema(task, job_id: str) -> None:
     raise task.retry(countdown=schema_guard.WAIT_SECONDS, max_retries=None)
 
 
-def _run_bounded(fn, timeout: float = 5) -> bool:
+def _run_bounded(fn, timeout: float = 5, what: str = 'Worker-loss bookkeeping') -> bool:
     """Runs fn for code in the Celery master (K13: pool timeout handler,
-    failure callbacks). The master's event loop must never hang on a stuck
-    database or broker, so fn runs in a daemon thread that is waited for at
-    most `timeout` seconds; an unfinished thread is left behind. Errors are
-    logged, never raised. Returns whether fn finished in time."""
+    failure callbacks, the tick watchdog). The master's event loop must
+    never hang on a stuck database or broker, so fn runs in a daemon thread
+    that is waited for at most `timeout` seconds; an unfinished thread is
+    left behind. Errors are logged, never raised. Returns whether fn
+    finished in time."""
     def target() -> None:
         try:
             fn()
         except Exception:
-            logger.exception('Worker-loss bookkeeping in the Celery master failed')
+            logger.exception('%s in the Celery master failed', what)
 
     thread = threading.Thread(target=target, name='weave-master-bookkeeping', daemon=True)
     thread.start()
     thread.join(timeout)
     if thread.is_alive():
-        logger.warning('Worker-loss bookkeeping still running after %s s; the master goes on without it', timeout)
+        logger.warning('%s still running after %s s; the master goes on without it', what, timeout)
         return False
     return True
+
+
+# P3-07: the five self-re-enqueuing tick chains, each with the Redis lock
+# its live chain renews every tick (TTL three ticks, at least 60 s: tick_lock.lock_ttl).
+# worker_ready kickstarts them once per worker start; a chain lost later
+# (Redis restarted without persistence, its message dropped on a broker
+# loss -- Celery drops reserved countdown messages then and Redis gives
+# them back only after the visibility timeout) used to stay dead until the
+# next worker restart, and with it the reapers and the PENDING sweep.
+_TICK_WATCHDOG_SECONDS = 120
+_TICK_WATCHDOG_TIMEOUT_SECONDS = 5
+_TICK_WATCHDOG_BUSY = threading.Lock()
+_TICK_WATCHDOG_SOCKET_OPTIONS = {'socket_timeout': 2, 'socket_connect_timeout': 2}
+
+
+def _tick_chains() -> list[tuple[str, str]]:
+    from app.workers import freshness_tasks, publication_tasks, refresh_tasks, session_cleanup_tasks
+
+    return [
+        (publication_tasks.TICK_TASK_NAME, publication_tasks._LOCK_KEY),
+        (refresh_tasks.TICK_TASK_NAME, refresh_tasks._REFRESH_LOCK_KEY),
+        (session_cleanup_tasks.TICK_TASK_NAME, session_cleanup_tasks._CLEANUP_LOCK_KEY),
+        *freshness_tasks._LOCK_KEYS.items(),
+    ]
+
+
+def kickstart_dead_tick_chains() -> list[str]:
+    """Sends a token-less tick (the worker_ready kickstart) for every chain
+    whose lock is missing; returns their names. All locks are read in one
+    roundtrip on a client with 2 s socket timeouts, and the ticks go out
+    over their own broker connection with the same timeouts (the app's
+    pooled connections have none: a publish on a dead one would wait
+    forever). A redundant kickstart is a no-op: the tick stands down while
+    another chain holds the lock, and of two token-less ticks only one wins
+    the lock. Never raises."""
+    chains = _tick_chains()
+    try:
+        client = Redis.from_url(settings.redis_url, socket_timeout=2, socket_connect_timeout=2)
+        pipe = client.pipeline(transaction=False)
+        for _, key in chains:
+            pipe.exists(key)
+        alive = pipe.execute()
+    except Exception:
+        logger.warning('tick watchdog: Redis unreachable, checking again in %s s', _TICK_WATCHDOG_SECONDS, exc_info=True)
+        return []
+    dead = [name for (name, _), present in zip(chains, alive) if not present]
+    if not dead:
+        return []
+    started = []
+    try:
+        with celery_app.connection_for_write(
+            transport_options={**celery_app.conf.broker_transport_options, **_TICK_WATCHDOG_SOCKET_OPTIONS},
+        ) as connection:
+            for name in dead:
+                try:
+                    celery_app.send_task(name, args=[None], connection=connection)
+                    started.append(name)
+                except Exception:
+                    logger.exception('tick watchdog: failed to kickstart %s', name)
+    except Exception:
+        logger.exception('tick watchdog: no broker connection for the kickstart')
+    if started:
+        # Usually a lost chain; a tick running later than its lock's TTL
+        # (backed-up default queue) looks the same and stands down.
+        logger.warning('tick watchdog: no live lock, kickstarted: %s', ', '.join(started))
+    return started
+
+
+def _watch_tick_chains() -> None:
+    """Timer callback in the worker's master: bounded by
+    _TICK_WATCHDOG_TIMEOUT_SECONDS, and skipped while an earlier check is
+    still stuck."""
+    def check() -> None:
+        if not _TICK_WATCHDOG_BUSY.acquire(blocking=False):
+            return
+        try:
+            kickstart_dead_tick_chains()
+        finally:
+            _TICK_WATCHDOG_BUSY.release()
+
+    _run_bounded(check, timeout=_TICK_WATCHDOG_TIMEOUT_SECONDS, what='Tick watchdog')
+
+
+class TickWatchdog(bootsteps.StartStopStep):
+    """Worker bootstep: every _TICK_WATCHDOG_SECONDS on the worker's timer,
+    restart the tick chains without a live lock (kickstart_dead_tick_chains).
+    Runs in every worker pod; redundant kickstarts are no-ops."""
+
+    requires = {'celery.worker.components:Timer'}
+
+    def __init__(self, worker, **kwargs) -> None:
+        super().__init__(worker, **kwargs)
+        self.tref = None
+
+    def start(self, worker) -> None:
+        self.tref = worker.timer.call_repeatedly(_TICK_WATCHDOG_SECONDS, _watch_tick_chains, priority=10)
+
+    def stop(self, worker) -> None:
+        if self.tref is not None:
+            self.tref.cancel()
+            self.tref = None
+
+
+celery_app.steps['worker'].add(TickWatchdog)
 
 
 _master_engine = None

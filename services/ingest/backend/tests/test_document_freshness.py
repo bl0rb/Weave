@@ -572,13 +572,15 @@ def test_review_due_payload_and_delivery(monkeypatch):
     monkeypatch.setattr(webhook_tasks, 'SessionLocal', TestingSessionLocal)
     sent = {}
 
-    def fake_send(url, body, secret, allowed):
+    def fake_send(url, body, secret, allowed, delivery_id=None):
         sent['payload'] = body
+        sent['delivery_id'] = delivery_id
         return 200, None
 
     monkeypatch.setattr(webhook_tasks, 'send_webhook_request', fake_send)
     webhook_tasks.deliver_webhook.run(delivery_id)
     assert sent['payload']['event'] == 'document.review_due' and sent['payload']['job_id'] == job_id
+    assert sent['delivery_id'] == delivery_id
     with _db() as db:
         assert db.get(WebhookDelivery, delivery_id).status == 'sent'
 

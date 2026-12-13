@@ -26,7 +26,8 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
    - Weave-Ingest (`app/workers/celery_app.py`): `weave.ingest.ocr` für die
      OCR-Verarbeitung (`process_job`, im Helm-Chart eigener Worker-Pool) und
      `weave.ingest.default` für alles andere (Import, Webhooks,
-     Release-Auslieferung, Ticks). Ein Worker wählt seine Queues mit `-Q`
+     Release-Auslieferung, Ticks; ein Watchdog im Hauptprozess jedes
+     Workers startet alle 120 s Tick-Ketten ohne lebendes Lock neu). Ein Worker wählt seine Queues mit `-Q`
      (`CELERY_QUEUES`); ohne Angabe bedient er beide (so in Compose).
    - Weave-Knowledge (`app/workers/celery_app.py`): `weave.knowledge.index`.
 

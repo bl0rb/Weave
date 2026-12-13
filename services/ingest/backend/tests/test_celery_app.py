@@ -176,3 +176,38 @@ def test_process_job_uses_the_job_request_class() -> None:
     assert list(inspect.signature(Request.on_failure).parameters)[:2] == ['self', 'exc_info']
     assert hasattr(Request, '_already_cancelled') and hasattr(Request, '_already_revoked')
     assert hasattr(worker_state, 'should_terminate')
+
+
+def test_tick_watchdog_is_registered_as_worker_bootstep() -> None:
+    """P3-07: every worker's master checks the tick chains every 120 s on its
+    timer and restarts the ones without a live lock."""
+    from app.workers import tasks
+
+    # tasks.celery_app: other tests here reload the celery_app module.
+    assert tasks.TickWatchdog in tasks.celery_app.steps['worker']
+    assert 'celery.worker.components:Timer' in tasks.TickWatchdog.requires
+
+    class _Timer:
+        def __init__(self) -> None:
+            self.scheduled = []
+            self.cancelled = False
+
+        def call_repeatedly(self, secs, fun, args=(), kwargs=None, priority=0):
+            self.scheduled.append((secs, fun))
+            timer = self
+
+            class _Ref:
+                def cancel(self_inner) -> None:
+                    timer.cancelled = True
+
+            return _Ref()
+
+    class _Worker:
+        timer = _Timer()
+
+    worker = _Worker()
+    step = tasks.TickWatchdog(worker)
+    step.start(worker)
+    assert worker.timer.scheduled == [(120, tasks._watch_tick_chains)]
+    step.stop(worker)
+    assert worker.timer.cancelled

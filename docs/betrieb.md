@@ -3025,9 +3025,78 @@ eingereiht wurden (Reaper, Neustart, Re-Ingest); frisch hochgeladene brauchen
 weiter `restart-pending`. Achtung: `restart-pending` schickt jeden
 `PENDING`-Auftrag ab, auch Collection-Uploads, die auf einen Start von Hand
 warten; sie laufen dann mit dem Standardprofil. Ein doppelter Versand ist
-harmlos: der Claim macht ihn zum No-op. Der Sweep läuft in der Tick-Kette:
-Hat ein Redis-Neustart sie mitgenommen, läuft er (wie der Reaper) erst
-wieder, wenn ein Ingest-Worker neu startet.
+harmlos: der Claim macht ihn zum No-op. Der Sweep läuft in der Tick-Kette;
+hat ein Redis-Neustart sie mitgenommen, startet der Watchdog sie neu
+(„Selbstheilung der Tick-Ketten“).
+
+**Selbstheilung der Tick-Ketten.** Fünf Ketten reihen sich selbst neu ein:
+`publication_tick` (mit Reaper, PENDING-Sweep, Webhook-Abgleich und
+Auto-Release-Sweep), `confluence_refresh_tick`, `session_cleanup_tick`,
+`document_review_tick` und `change_notification_tick`. Keine Kette wartet
+länger als den halben `visibility_timeout` (ab Werk 15 Minuten) auf ihren
+nächsten Tick: Redis gibt eine Nachricht, die länger wartet, ein weiteres Mal
+aus, obwohl ein Worker sie noch hält. Ketten mit längerem Intervall
+(Prüf-Erinnerungen 1 h, Session-Bereinigung 24 h) ticken deshalb alle
+15 Minuten und tragen in der Nachricht, wann ihre Arbeit fällig ist; die
+Ticks dazwischen reichen nur das Lock weiter. Jede Kette hält in Redis ein
+Lock (`worker:…:tick-lock`, TTL drei Takte, mindestens 60 s: Publikation
+90 s, alle anderen ab Werk 15 bzw. 45 Minuten), das jeder Tick verlängert.
+Beim Neueinreihen übergibt der Tick das Lock atomar an ein neues Token, das
+nur sein Nachfolger trägt; dieser trägt auch das alte (als Nachrichten-Header,
+die Nachricht selbst hat wie bisher ein Argument) und vollendet die
+Übergabe, falls der Tick vorher abbricht. Eine Kopie eines Ticks, die
+trotzdem noch auftaucht (ein Worker ging mit reservierten Ticks verloren,
+ein Tick wartete auf einen freien Platz länger als der Timeout), tritt
+zurück, wenn sie nach der Übergabe startet; läuft sie gleichzeitig mit dem
+Original, erledigt sie die (idempotente) Arbeit ein zweites Mal, aber nur
+eine Kette läuft weiter. Vorher vervielfachten sich die beiden langen Ketten
+mit jeder Runde. Eine vom Watchdog oder beim Worker-Start neu gestartete
+Kette erledigt ihre Arbeit sofort und zählt das Intervall ab dann. Während
+eines Rollouts mit alten und neuen I/O-Workern zugleich (nur bei
+`ingestWorkerIo.strategyType: RollingUpdate`; Vorgabe ist Recreate)
+verstehen beide Versionen die Nachrichten, die alten Worker bringen aber
+ihren alten Fehler mit, bis sie weg sind.
+
+Der Hauptprozess jedes Ingest-Workers prüft alle 120 s alle fünf Locks in
+einem Roundtrip (Timeouts 2 s, höchstens 5 s im Hauptprozess) und schickt
+für jede Kette ohne Lock einen Tick ohne Token ab, wie beim Worker-Start,
+über eine eigene Broker-Verbindung mit denselben Timeouts. Läuft die Kette
+noch, tritt der zusätzliche Tick zurück; von mehreren gewinnt genau einer
+das Lock. Nach einem Redis-Neustart ohne Persistenz oder einem gelöschten
+Lock laufen alle Ketten so binnen etwa 2 bis 4 Minuten wieder, ohne
+Worker-Neustart; das Log meldet `tick watchdog: no live lock, kickstarted`.
+Dieselbe Meldung kommt, wenn ein Publikations-Tick später läuft als sein
+Lock gilt (etwa bei gestauter Default-Queue); der zusätzliche Tick tritt
+dann zurück. Ist eine Kette sonst verloren (ihr letzter Tick ließ sich nicht
+einreihen, Log `SH-01: … chain ended`), startet der Watchdog sie spätestens
+nach Ablauf ihres Locks plus 2 Minuten neu. Weave-Knowledge hat keinen
+Watchdog: Nach einem Redis-Neustart ohne Persistenz den knowledge-worker neu
+starten, damit seine Tick-Kette (`collection_sync_tick`) wieder läuft.
+
+**Verpasste automatische Freigaben.** Ein Import mit `auto_release` gibt
+seine Dokumente direkt nach dem Ende des Laufs frei, einen nachlaufenden
+Anhang direkt nach dessen Verarbeitung. Geht der Worker genau dazwischen
+verloren, holt der Publikations-Tick das nach: höchstens alle 5 Minuten
+(über alle Replikas, Redis-Schlüssel
+`worker:portal-publication:auto-release-sweep`) gibt er bis zu 20 Dokumente
+abgeschlossener `auto_release`-Läufe frei, deren Freigabe 5 Minuten bis
+1 Stunde überfällig ist. Die Uhr ist das Ende des Laufs, bei einem
+nachlaufenden Anhang das Ende seiner Verarbeitung
+(`execution.finished_at`); spätere Änderungen am Dokument (Prüfer-Aktionen,
+KI-Analyse) zählen nicht. Ältere bleiben in der Prüfung. Gar nicht erst
+erfasst wird, was eine Freigabe ohnehin ablehnt: erzwungene Re-Importe,
+von einem Prüfer übersprungene oder geparkte Dokumente, Qualitätsstufe C,
+eine sperrende Qualitätsprüfung, zurückgezogene Dokumente und Dokumente
+mit neuerer Version. Ebenso nie erfasst werden Versionen, deren Vorgänger
+zum selben Lauf gehört (Portal-Bearbeitungen, Re-Ingest-Versionen). Für den
+Rest gelten alle Prüfungen der manuellen Freigabe; was trotzdem abgelehnt
+wird, versucht der Sweep in diesem Fenster nur einmal (Redis-Schlüssel
+`worker:portal-publication:auto-release-refused`). Ein aus einem
+Profilvergleich übernommenes Ergebnis hatte nie eine automatische Freigabe
+und bleibt in der Prüfung. Das Log meldet jede
+nachgeholte Freigabe mit Auftrag und Lauf (`auto-release sweep released
+job`) und warnt, wenn mehr als 20 auf einmal überfällig sind; der Rest
+folgt mit den nächsten Durchläufen.
 
 **Rollout ist kein Absturz.** Bekommt ein OCR-Worker SIGTERM (Rollout,
 Scale-in, Drain, Eviction), markiert sein Hauptprozess die Aufträge, die er
@@ -3191,10 +3260,8 @@ Zeile die Anlage) mehr als 180 s zurückliegt, je Zeile höchstens einmal pro
 180 s. Eine verlorene Zustellung geht also etwa 3,5 Minuten nach ihrem
 fälligen Zeitpunkt erneut hinaus, solange die Tick-Kette läuft. Die Kette ist
 selbst eine Nachricht im Broker: Verliert Redis seine Daten (Neustart ohne
-Persistenz), endet sie mit `SH-01: publication tick chain ended` im
-Worker-Log und startet erst mit dem nächsten Start eines Ingest-Workers neu.
-Danach die I/O-Worker neu starten, sonst bleiben verlorene Zustellungen
-liegen und laufen nach 24 h ab. Ein Fehler beim Einreihen gibt bei
+Persistenz), startet der Watchdog sie binnen etwa 2 bis 4 Minuten neu
+(„Selbstheilung der Tick-Ketten“); ein Worker-Neustart ist nicht nötig. Ein Fehler beim Einreihen gibt bei
 `POST /webhooks/send` trotzdem `201`; die Zeile wartet auf den Abgleich.
 Zeilen, die länger als 24 h `pending` sind, enden als `failed` mit
 `expired: queue message lost` und zählen nicht mehr gegen

@@ -1319,3 +1319,25 @@ def test_recreated_runtime_skips_the_pre_stop_pause() -> None:
                                "runtime.botsPersistence.accessModes={ReadWriteMany}"), "t-weave-runtime")
     assert shared["spec"]["template"]["spec"]["containers"][0]["lifecycle"]["preStop"]["exec"]["command"] == [
         "sleep", "10"]
+
+
+def _notes(*sets: str) -> str:
+    """NOTES.txt as `helm install` prints it (helm template does not render it)."""
+    cmd = ["helm", "install", "t", str(CHART), "--dry-run=client", "--set", "secrets.existingSecret=s"]
+    for value in sets:
+        cmd += ["--set", value]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stderr
+    return proc.stdout.split("NOTES:", 1)[1]
+
+
+def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
+    """P3-09: the default (bundled Redis, no persistence) loses queued tasks
+    on every Redis restart; NOTES says what heals itself and when."""
+    warning = "Redis ohne Persistenz"
+    notes = _notes()
+    assert warning in notes
+    assert "nach etwa 10 Minuten" in notes
+    assert "redis.bundled.persistence.enabled" in notes
+    assert warning not in _notes("redis.bundled.persistence.enabled=true")
+    assert warning not in _notes("redis.mode=external", "redis.external.host=redis.example")

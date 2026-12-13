@@ -376,9 +376,9 @@ Stunden. Collection-Uploads ohne Start warten absichtlich und bleiben
 liegen, ebenso frisch hochgeladene Dokumente aus der Zeit vor diesem
 Release. Sofort geht es über `POST /api/v1/jobs/restart-pending`; das
 startet aber jedes wartende Dokument, auch Collection-Uploads ohne Start,
-mit dem Standardprofil. Die Tick-Kette selbst liegt in Redis und läuft nach
-einem Broker-Verlust erst mit dem nächsten Worker-Start wieder; bis dahin
-ruht auch der Sweep.
+mit dem Standardprofil. Die Tick-Kette selbst liegt in Redis; nach einem
+Broker-Verlust startet ein Watchdog in jedem Ingest-Worker sie binnen etwa
+2 bis 4 Minuten neu, ohne Worker-Neustart.
 
 ### Ist ein Wert aus `weave.yaml` überhaupt im Container angekommen?
 

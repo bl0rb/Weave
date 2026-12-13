@@ -89,12 +89,16 @@ def send_webhook_request(
     payload: dict,
     secret: str | None,
     allowed_private_hosts: frozenset[str],
+    delivery_id: str | None = None,
 ) -> tuple[int, str | None]:
     """POST `payload` as JSON to `url`.
 
     Always sets 'X-Weave-Ingest-Event: <payload['event']>'. When `secret` is
     set, also signs the raw request body and sends it as
-    'X-Weave-Ingest-Signature: sha256=<hex-hmac-sha256>'.
+    'X-Weave-Ingest-Signature: sha256=<hex-hmac-sha256>'. P3-08: with
+    `delivery_id` (the WebhookDelivery row) also 'X-Weave-Ingest-Delivery-Id',
+    the same on every attempt of that delivery -- the receiver's dedup key.
+    Not signed; the signature covers the body only.
 
     Returns (http_status, error_message): error_message is None for any 2xx
     response, otherwise a short human-readable detail (never headers or the
@@ -108,6 +112,8 @@ def send_webhook_request(
         'Accept': 'application/json',
         'X-Weave-Ingest-Event': str(payload.get('event', '')),
     }
+    if delivery_id:
+        headers['X-Weave-Ingest-Delivery-Id'] = delivery_id
     if secret:
         headers['X-Weave-Ingest-Signature'] = _sign_body(body, secret)
     return _post(url, body, headers, allowed_private_hosts)

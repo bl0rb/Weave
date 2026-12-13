@@ -60,6 +60,20 @@ def _session_exists(session_id: str) -> bool:
         db.close()
 
 
+@pytest.fixture(autouse=True)
+def handed(monkeypatch):
+    """The lock hand-over to the next tick's token (app/workers/tick_lock.py);
+    records (held token, next token) instead of talking to Redis."""
+    calls: list[tuple[str, str]] = []
+
+    def hand_over(token, next_token):
+        calls.append((token, next_token))
+        return True
+
+    monkeypatch.setattr(session_cleanup_tasks, '_hand_over', hand_over)
+    return calls
+
+
 @pytest.fixture()
 def sent(monkeypatch):
     monkeypatch.setattr(session_cleanup_tasks, 'SessionLocal', TestingSessionLocal)
@@ -153,8 +167,8 @@ def test_delete_expired_sessions_also_removes_expired_login_handoff_codes(sent) 
 
 # --- session_cleanup_tick control flow --------------------------------------
 
-def test_tick_sweeps_and_reenqueues_with_the_held_token(sent, monkeypatch) -> None:
-    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+def test_tick_sweeps_and_hands_the_lock_to_the_next_tick(sent, handed, monkeypatch) -> None:
+    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: 'token-xyz')
     owner = _make_owner()
     _make_session(owner.id, expires_at=datetime.now(timezone.utc) - timedelta(days=1))
 
@@ -163,11 +177,13 @@ def test_tick_sweeps_and_reenqueues_with_the_held_token(sent, monkeypatch) -> No
     assert len(sent) == 1
     name, args = sent[0]
     assert name == 'session_cleanup_tick'
-    assert args == ['token-xyz']
+    # The next tick carries a fresh token the held one was swapped for, so a
+    # second copy of this message (redelivered by Redis) stands down.
+    assert handed == [('token-xyz', args[0])] and args[0] != 'token-xyz'
 
 
 def test_tick_stands_down_without_reenqueuing_when_lock_unavailable(sent, monkeypatch) -> None:
-    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token: None)
+    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: None)
 
     session_cleanup_tick(None)
 
@@ -181,7 +197,7 @@ def test_tick_still_reenqueues_next_tick_when_lock_acquire_raises(sent, monkeypa
     test_confluence_refresh.py's identically-named test for the confluence-
     refresh chain."""
 
-    def _boom(_lock_token):
+    def _boom(_lock_token, _prev_token=None):
         raise Exception('redis blip')
 
     monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', _boom)
@@ -194,12 +210,13 @@ def test_tick_still_reenqueues_next_tick_when_lock_acquire_raises(sent, monkeypa
     assert args == ['token-abc']
 
 
-def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(sent, monkeypatch) -> None:
+def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(sent, handed, monkeypatch) -> None:
     """SH-01: the carried token is no longer the current holder (expired,
     Redis restart/eviction) but nobody else has taken it -- the tick must
-    reclaim the lock with a fresh token, run the sweep, and re-enqueue with
-    that new token, instead of silently ending the chain."""
-    monkeypatch.setattr(session_cleanup_tasks, '_renew_cleanup_lock', lambda token: False)
+    reclaim the lock with a fresh token, run the sweep, re-enqueue and hand
+    that token over to the next tick's, instead of silently ending the
+    chain."""
+    monkeypatch.setattr(session_cleanup_tasks, '_renew_cleanup_lock', lambda token, prev_token=None: False)
     monkeypatch.setattr(session_cleanup_tasks, '_try_acquire_cleanup_lock', lambda: 'new-token')
     swept: list[bool] = []
     monkeypatch.setattr(session_cleanup_tasks, 'delete_expired_sessions', lambda: swept.append(True) or 0)
@@ -210,14 +227,14 @@ def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(sent, monkeyp
     assert len(sent) == 1
     name, args = sent[0]
     assert name == 'session_cleanup_tick'
-    assert args == ['new-token']
+    assert handed == [('new-token', args[0])]
 
 
 def test_tick_stands_down_when_lock_is_lost_to_another_holder(sent, monkeypatch) -> None:
     """SH-01: the carried token is lost AND another replica's chain already
     holds the lock live -- this execution must not sweep and must not
     re-enqueue, so exactly one chain survives."""
-    monkeypatch.setattr(session_cleanup_tasks, '_renew_cleanup_lock', lambda token: False)
+    monkeypatch.setattr(session_cleanup_tasks, '_renew_cleanup_lock', lambda token, prev_token=None: False)
     monkeypatch.setattr(session_cleanup_tasks, '_try_acquire_cleanup_lock', lambda: None)
     swept: list[bool] = []
     monkeypatch.setattr(session_cleanup_tasks, 'delete_expired_sessions', lambda: swept.append(True) or 0)
@@ -231,7 +248,7 @@ def test_tick_stands_down_when_lock_is_lost_to_another_holder(sent, monkeypatch)
 def test_tick_reenqueue_retries_a_transient_send_task_failure_and_succeeds(monkeypatch) -> None:
     """SH-01: the self-re-enqueue must survive a transient broker error
     instead of ending the chain on the first failure."""
-    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: 'token-xyz')
     monkeypatch.setattr(session_cleanup_tasks, 'delete_expired_sessions', lambda: 0)
     monkeypatch.setattr(session_cleanup_tasks.time, 'sleep', lambda seconds: None)
 
@@ -249,11 +266,11 @@ def test_tick_reenqueue_retries_a_transient_send_task_failure_and_succeeds(monke
     assert len(attempts) == 3
 
 
-def test_tick_still_reenqueues_when_the_sweep_itself_raises(sent, monkeypatch) -> None:
+def test_tick_still_reenqueues_when_the_sweep_itself_raises(sent, handed, monkeypatch) -> None:
     """A failure inside the sweep (e.g. a DB blip) must not kill the chain
-    either -- the tick logs and re-enqueues with the token it just
-    acquired/renewed, same discipline as the lock-acquire-raises case."""
-    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+    either -- the tick logs, re-enqueues and hands the lock it just
+    acquired/renewed over to the next tick's token."""
+    monkeypatch.setattr(session_cleanup_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: 'token-xyz')
 
     def _boom():
         raise Exception('db blip')
@@ -265,4 +282,4 @@ def test_tick_still_reenqueues_when_the_sweep_itself_raises(sent, monkeypatch) -
     assert len(sent) == 1
     name, args = sent[0]
     assert name == 'session_cleanup_tick'
-    assert args == ['token-xyz']
+    assert handed == [('token-xyz', args[0])]

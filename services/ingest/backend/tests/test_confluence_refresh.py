@@ -430,6 +430,20 @@ def _get_job(job_id: str) -> Job:
         db.close()
 
 
+@pytest.fixture(autouse=True)
+def handed(monkeypatch):
+    """The lock hand-over to the next tick's token (app/workers/tick_lock.py);
+    records (held token, next token) instead of talking to Redis."""
+    calls: list[tuple[str, str]] = []
+
+    def hand_over(token, next_token):
+        calls.append((token, next_token))
+        return True
+
+    monkeypatch.setattr(refresh_tasks, '_hand_over', hand_over)
+    return calls
+
+
 @pytest.fixture()
 def sent(monkeypatch):
     monkeypatch.setattr(import_tasks, 'SessionLocal', TestingSessionLocal)
@@ -481,7 +495,7 @@ def test_tick_still_reenqueues_next_tick_when_lock_acquire_raises(sent, monkeypa
     the SAME token this execution was called with -- a transient failure is
     not the same as another chain legitimately taking over leadership."""
 
-    def _boom(_lock_token):
+    def _boom(_lock_token, _prev_token=None):
         raise Exception('redis blip')
 
     monkeypatch.setattr(refresh_tasks, '_acquire_or_renew', _boom)
@@ -494,12 +508,13 @@ def test_tick_still_reenqueues_next_tick_when_lock_acquire_raises(sent, monkeypa
     assert args == ['token-abc']
 
 
-def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(sent, monkeypatch) -> None:
+def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(sent, handed, monkeypatch) -> None:
     """SH-01: the carried token is no longer the current holder (expired,
     Redis restart/eviction) but nobody else has taken it -- the tick must
-    reclaim the lock with a fresh token, run the dispatch, and re-enqueue
-    with that new token, instead of silently ending the chain."""
-    monkeypatch.setattr(refresh_tasks, '_renew_refresh_lock', lambda token: False)
+    reclaim the lock with a fresh token, run the dispatch, re-enqueue and
+    hand that token over to the next tick's, instead of silently ending the
+    chain."""
+    monkeypatch.setattr(refresh_tasks, '_renew_refresh_lock', lambda token, prev_token=None: False)
     monkeypatch.setattr(refresh_tasks, '_try_acquire_refresh_lock', lambda: 'new-token')
     dispatched: list[bool] = []
     monkeypatch.setattr(refresh_tasks, '_dispatch_due_refreshes', lambda: dispatched.append(True))
@@ -510,14 +525,14 @@ def test_tick_reclaims_a_lost_lock_and_reenqueues_with_a_new_token(sent, monkeyp
     assert len(sent) == 1
     name, args = sent[0]
     assert name == 'confluence_refresh_tick'
-    assert args == ['new-token']
+    assert handed == [('new-token', args[0])]
 
 
 def test_tick_stands_down_when_lock_is_lost_to_another_holder(sent, monkeypatch) -> None:
     """SH-01: the carried token is lost AND another replica's chain already
     holds the lock live -- this execution must not dispatch and must not
     re-enqueue, so exactly one chain survives."""
-    monkeypatch.setattr(refresh_tasks, '_renew_refresh_lock', lambda token: False)
+    monkeypatch.setattr(refresh_tasks, '_renew_refresh_lock', lambda token, prev_token=None: False)
     monkeypatch.setattr(refresh_tasks, '_try_acquire_refresh_lock', lambda: None)
     dispatched: list[bool] = []
     monkeypatch.setattr(refresh_tasks, '_dispatch_due_refreshes', lambda: dispatched.append(True))
@@ -531,7 +546,7 @@ def test_tick_stands_down_when_lock_is_lost_to_another_holder(sent, monkeypatch)
 def test_tick_reenqueue_retries_a_transient_send_task_failure_and_succeeds(monkeypatch) -> None:
     """SH-01: the self-re-enqueue must survive a transient broker error
     instead of ending the chain on the first failure."""
-    monkeypatch.setattr(refresh_tasks, '_acquire_or_renew', lambda lock_token: 'token-xyz')
+    monkeypatch.setattr(refresh_tasks, '_acquire_or_renew', lambda lock_token, prev_token=None: 'token-xyz')
     monkeypatch.setattr(refresh_tasks, '_dispatch_due_refreshes', lambda: None)
     monkeypatch.setattr(refresh_tasks.time, 'sleep', lambda seconds: None)
 

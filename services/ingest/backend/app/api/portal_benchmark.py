@@ -404,6 +404,10 @@ def adopt_portal_benchmark(
     info['execution'] = {
         **copy.deepcopy(variant_execution),
         'detail': f'Adopted from profile comparison {run.id} with profile {profile_id} (previous: {current_profile}).',
+        # Adoption is a reviewer's action without an inline auto-release:
+        # the auto-release sweep (P3-06) must not read the variant's
+        # finished_at as a missed one.
+        'adopted_from_comparison': run.id,
     }
     if isinstance(variant_info.get('runtime'), dict):
         info['runtime'] = copy.deepcopy(variant_info['runtime'])

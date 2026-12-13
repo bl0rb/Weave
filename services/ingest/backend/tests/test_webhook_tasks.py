@@ -1943,3 +1943,62 @@ def test_a_connection_deleted_before_the_commit_never_fails_the_terminal_write(d
     with TestingSessionLocal() as probe:
         assert probe.get(Job, job.id).status == JobStatus.FINISHED
     assert _job_deliveries(job.id) == []
+
+
+# --- P3-08: stable delivery id ---------------------------------------------------
+
+
+def _capture_fetch(statuses, captured):
+    class _FakeResponse:
+        body = b'{}'
+
+        def __init__(self, status_code):
+            self.status_code = status_code
+
+    def _fake_safe_fetch(url, *, method, headers, body, timeout, total_timeout, max_bytes, allowed_private_hosts):
+        captured.append({'headers': dict(headers), 'body': body})
+        return _FakeResponse(statuses.pop(0))
+
+    return _fake_safe_fetch
+
+
+def test_send_webhook_request_sends_delivery_id_header() -> None:
+    payload = {'event': 'job.finished', 'timestamp': '2026-08-25T00:00:00+00:00'}
+    captured: list[dict] = []
+    with patch('app.services.webhooks.safe_fetch', side_effect=_capture_fetch([200, 200], captured)):
+        send_webhook_request('https://example.com/hook', payload, 's3cret', allowed_private_hosts=frozenset(), delivery_id='d-123')
+        send_webhook_request('https://example.com/hook', payload, 's3cret', allowed_private_hosts=frozenset())
+
+    with_id, without_id = captured
+    assert with_id['headers']['X-Weave-Ingest-Delivery-Id'] == 'd-123'
+    # Not signed: the signature covers the body only and stays the same.
+    assert with_id['headers']['X-Weave-Ingest-Signature'] == without_id['headers']['X-Weave-Ingest-Signature']
+    expected_hex = hmac.new(b's3cret', with_id['body'], hashlib.sha256).hexdigest()
+    assert with_id['headers']['X-Weave-Ingest-Signature'] == f'sha256={expected_hex}'
+    # The connection test (no delivery row) sends none.
+    assert 'X-Weave-Ingest-Delivery-Id' not in without_id['headers']
+
+
+def test_deliver_webhook_retries_keep_the_same_delivery_id(db_session) -> None:
+    db = db_session
+    user = create_test_user(username='webhook_task_delivery_id', email='webhook_task_delivery_id@example.com')
+    connection = _make_connection(db, user.id)
+    job = _make_job(db, user.id)
+    delivery = _make_delivery(db, connection, job_id=job.id, event='job.finished')
+    delivery_id = delivery.id
+    captured: list[dict] = []
+
+    with (
+        patch('app.services.webhooks.safe_fetch', side_effect=_capture_fetch([503, 200], captured)),
+        patch.object(webhook_tasks.celery_app, 'send_task'),
+    ):
+        deliver_webhook(delivery_id)
+        db.expire_all()
+        db.get(WebhookDelivery, delivery_id).next_attempt_at = None  # the retry is due
+        db.commit()
+        deliver_webhook(delivery_id)
+
+    assert len(captured) == 2
+    assert [c['headers']['X-Weave-Ingest-Delivery-Id'] for c in captured] == [delivery_id, delivery_id]
+    db.expire_all()
+    assert db.get(WebhookDelivery, delivery_id).status == 'sent'

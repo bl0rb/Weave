@@ -302,6 +302,9 @@ def test_adopt_replaces_the_complete_extraction(dispatched):
         assert info['settings']['previous_profile_id'] == 'ppocrv6_tiny_structurev3'
         assert info['settings']['collection_id'] == collection.id
         assert info['execution']['quality_gate']['grade'] == 'B' and info['execution']['page_count'] == 2
+        # Marks the adoption for the auto-release sweep (P3-06): no inline
+        # release ever ran for it.
+        assert info['execution']['adopted_from_comparison'] == run_id
         assert info['runtime'] == {'engine': 'paddle'}
         run = db.get(BenchmarkRun, run_id)
         assert run.adopted_job_id == second.id and run.adopted_by_id == user.id and run.adopted_at is not None

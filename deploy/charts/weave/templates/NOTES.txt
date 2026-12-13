@@ -111,6 +111,21 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
 {{- if and .Values.autoscaling.ingestWorker.enabled (eq (.Values.autoscaling.ingestWorker.engine | default "hpa") "keda") }}
    Der OCR-Pool skaliert per KEDA nach wartenden und laufenden Auftraegen.
 {{- end }}
+{{- if and (eq .Values.redis.mode "bundled") (not .Values.redis.bundled.persistence.enabled) }}
+
+   ACHTUNG: Redis ohne Persistenz (redis.mode=bundled,
+   redis.bundled.persistence.enabled=false). Jeder Neustart des Redis-Pods
+   verliert alle noch nicht abgeholten Celery-Auftraege. In Weave-Ingest
+   heilt das meiste sich selbst: die Tick-Ketten laufen nach 2 bis 4
+   Minuten wieder, wartende Dokumente schickt Weave-Ingest
+   nach etwa 10 Minuten erneut ab (sobald die OCR-Queue leer ist, sonst
+   nach 2 Stunden), verlorene Webhook-Zustellungen nach etwa 3,5 Minuten,
+   laufende Auftraege holt der Reaper zurueck. Collection-Uploads, die auf
+   einen Start von Hand warten, bleiben liegen. Weave-Knowledge hat keinen
+   Watchdog: danach den knowledge-worker neu starten (kubectl rollout
+   restart). Fuer den Produktivbetrieb redis.mode=external oder
+   redis.bundled.persistence.enabled=true setzen.
+{{- end }}
 
    Verbindungsbudget: alle Dienste zusammen sind bei maximaler
    Replikenzahl auf postgresql.maxConnections={{ .Values.postgresql.maxConnections }}

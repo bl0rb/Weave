@@ -378,7 +378,10 @@ class Settings(BaseSettings):
     # touched by that path and would otherwise accumulate in the `sessions`
     # table forever. How often the self-re-enqueuing sweep tick runs --
     # default once/day, same "cadence knob read by the tick" role as
-    # confluence_refresh_tick_seconds above.
+    # confluence_refresh_tick_seconds above. These *_tick_seconds are how
+    # often the work runs; a chain whose interval exceeds half the broker
+    # visibility timeout ticks more often in between and only passes its
+    # lock on until the work is due (app/workers/tick_lock.py).
     session_cleanup_tick_seconds: int = 86400
 
     # --- Document freshness (app/workers/freshness_tasks.py, same

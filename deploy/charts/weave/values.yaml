@@ -1505,7 +1505,15 @@ redis:
     # (persistence.enabled: false) keine Persistenz ueber einen Pod-Neustart
     # hinaus; mit persistence.enabled RDB-Schnappschuss plus AOF (everysec)
     # auf einem PVC. Ein verlorener Broker-Zustand bedeutet verlorene, noch
-    # nicht abgeholte Celery-Auftraege.
+    # nicht abgeholte Celery-Auftraege. Weave-Ingest heilt das meiste selbst
+    # (Tick-Ketten nach 2 bis 4 min, wartende Dokumente nach etwa 10 min,
+    # Webhook-Zustellungen nach etwa 3,5 min, laufende Auftraege ueber den
+    # Reaper; Details in templates/redis-deployment.yaml und
+    # docs/betrieb.md); Collection-Uploads ohne Start bleiben liegen.
+    # Weave-Knowledge hat keinen Watchdog: knowledge-worker danach neu
+    # starten.
+    # NOTES.txt warnt bei dieser Vorgabe. Die Vorgabe bleibt aus, weil
+    # bundled ein Evaluierungspfad ist.
     image:
       repository: redis
       tag: "7"

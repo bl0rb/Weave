@@ -255,7 +255,9 @@ def deliver_webhook(self, delivery_id: str) -> None:
             return
 
         allowed_hosts = frozenset(settings.webhook_private_host_allowlist)
-        http_status, error_message = send_webhook_request(connection.url, payload, secret, allowed_hosts)
+        http_status, error_message = send_webhook_request(
+            connection.url, payload, secret, allowed_hosts, delivery_id=delivery_id,
+        )
 
         attempts = delivery.attempts + 1
         # Keep the name snapshot fresh in case the connection was just renamed.

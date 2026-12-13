@@ -21,8 +21,8 @@ Ein PENDING-Auftrag, dessen Nachricht verloren ging (Redis ohne
 Persistenz neu gestartet), zaehlt in keinem Trigger. Er kommt ueber den
 PENDING-Sweep im Publikations-Tick zurueck in die Liste (bei leerer Queue
 nach 10 min, sonst nach 2 h) und zaehlt dann wieder als wartend -- sobald
-die Tick-Kette wieder laeuft, nach einem Broker-Verlust also erst mit dem
-naechsten Worker-Start.
+die Tick-Kette wieder laeuft (nach einem Broker-Verlust startet der
+Watchdog sie binnen etwa 2 bis 4 Minuten neu).
 
 Beispiel jobsPerReplica 1: 2 laufende und 3 wartende Auftraege ergeben 5
 Repliken (begrenzt durch maxReplicas). Ohne Summe (groesserer Wert) waeren

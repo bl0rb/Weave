@@ -12,6 +12,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Helm warns about Redis without persistence:** with the default `redis.mode=bundled` and
+  `redis.bundled.persistence.enabled=false`, the install/upgrade notes now say that a Redis restart
+  loses queued tasks and what heals itself when (tick chains after 2 to 4 minutes, waiting documents
+  after about 10 minutes, webhook deliveries after about 3.5 minutes, running jobs via the reaper),
+  and that collection uploads waiting for a manual start stay put. The default stays off.
+- **Stable delivery id on webhooks:** every attempt of one webhook delivery (retries after an error
+  or timeout, a re-send after a lost message) carries the same `X-Weave-Ingest-Delivery-Id` header,
+  the id of its `webhook_deliveries` row. Receivers can use it to process a delivery exactly once. Not
+  signed; the signature and the connection test are unchanged; a manual resend gets a new id.
+- **Tick chains restart themselves:** the five self-re-enqueuing tick chains (publication with its
+  reapers and sweeps, Confluence refresh, session cleanup, document review, change notification)
+  ended for good when Redis lost its data or a worker dropped their countdown message; only a worker
+  restart started them again. Every ingest worker's main process now checks all five locks every
+  120 s in one Redis roundtrip (2 s timeouts, at most 5 s in the main process) and restarts the
+  chains without a live lock, publishing over its own broker connection with the same timeouts.
+  Redundant restarts stand down. Log: `tick watchdog: no live lock, kickstarted`. Weave Knowledge has
+  no watchdog yet.
+- **Missed auto-releases are caught up:** an `auto_release` import releases its documents right
+  after the run (or a late attachment) finishes; a worker lost in between left them waiting for a
+  review nobody planned. The publication tick now releases, at most every 5 minutes across replicas,
+  up to 20 documents of finished `auto_release` runs whose release is 5 to 60 minutes overdue,
+  counted from the run's end (for a late attachment from the end of its processing), not from later
+  edits. What a release would refuse anyway (forced re-imports, skipped or parked documents, grade C,
+  a blocking quality gate, withdrawn or superseded versions) and versions whose predecessor belongs
+  to the same run (portal edits, admin re-ingest versions) are never picked; every check of a manual
+  release still applies; a document the release still refuses is tried once per window. Documents
+  adopted from a profile comparison stay in review. Each catch-up is logged with job and run
+  (`auto-release sweep released job`).
 - **Lost PENDING jobs are re-sent automatically:** a job whose `process_job` message was lost
   (Redis restarted without persistence, a send that failed after the commit) stayed PENDING until an
   admin called `restart-pending`. The publication tick now re-sends dispatched PENDING jobs
@@ -22,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   covered too. Collection uploads waiting for a manual start carry no mark and are never started;
   `/collections/{id}/start` marks only the PENDING jobs it starts. Jobs from before this release
   are covered only if they were requeued once. A failed send does not stop the sweep. The sweep
-  runs in the tick chain: after a broker loss it resumes with the next worker start. Reaper, startup
+  runs in the tick chain, which the tick watchdog restarts after a broker loss. Reaper, startup
   recovery, the sweep and `restart-pending` dispatch through one `redispatch_job`.
 - **Publish time on every task message and a warning for late ticks:** every Celery message from
   Weave Ingest and Weave Knowledge carries the header `weave_enqueued_at` (publish time, ISO 8601
@@ -44,6 +72,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the lock, so it no longer overwrites a job a worker claimed a moment before.
 
 ### Fixed
+- **Tick chains no longer multiply:** Redis hands a message out again once it waited longer than
+  the broker's `visibility_timeout` (30 minutes by default), although a worker still holds it. The
+  hourly `document_review_tick` and the daily `session_cleanup_tick` waited that long on every
+  round; all copies held the chain's token and re-enqueued, so these chains multiplied (in a test
+  with a 3 s timeout, thousands of cleanup runs instead of one every 12 s). No chain now waits longer
+  than half the timeout: longer intervals tick every 15 minutes and carry the time their work is due
+  in the message; the work still runs once per interval. Lock TTLs follow these ticks (45 minutes
+  instead of up to 3 days), so the watchdog also revives these chains within the hour. On top, every
+  tick hands its lock over to a fresh token when it re-enqueues; its successor carries the old one
+  too and completes the hand-over if the tick died before it. A copy that starts after the hand-over
+  stands down; one that overlaps the running tick does the (idempotent) work once more, but only one
+  chain continues. The predecessor token and the due time travel as message headers (`weave_tick_prev`,
+  `weave_tick_due`); the message keeps its single argument, so old and new workers read each other's
+  ticks during a rollout or a rollback (until the old workers are gone they keep their old
+  behaviour). A chain restarted by the watchdog or at worker start does its work at once and counts
+  its interval from there.
+- **Auto-release no longer publishes pages a reviewer skipped or parked:** a document a reviewer
+  skipped or parked before the release reached it (for example while the run was still going) was
+  released anyway. It now stays in review until someone releases it by hand. A later upstream version
+  does not inherit the decision; only an admin re-ingest keeps it.
 - **Hard time limit fails the job at once; a dead worker is named:** when Celery killed a
   `process_job` child at its hard time limit (default 1800 s), the job stayed RUNNING until the
   reaper requeued it, ran into the limit again and failed only after its last recovery, more than
@@ -99,9 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shutdown within the grace period.
 - **Webhook deliveries no longer stay pending for good:** a delivery whose queue message was lost
   (failed enqueue, a worker killed mid-send) is sent again by the publication tick about 3.5 minutes
-  after it was due, at most once per 180 s. After Redis loses its data the tick chain itself only
-  restarts with the next ingest worker start (`SH-01: publication tick chain ended` in the log), so
-  restart the I/O workers then. Workers claim a
+  after it was due, at most once per 180 s. After Redis loses its data the tick watchdog restarts
+  the tick chain itself within about 2 to 4 minutes (see "Tick chains restart themselves"); no worker
+  restart is needed. Workers claim a
   delivery with a 120 s lease, so a duplicate message does nothing while another worker sends it.
   A failed enqueue no longer fails a delivery: after a 5xx it stays pending for the reconciler, and
   `POST /webhooks/send` answers `201` instead of `500`. Rows pending for more than 24 h end as
