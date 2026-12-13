@@ -668,6 +668,92 @@ def test_chunk_continuation_re_enqueues_with_new_seq(sent, client_holder, monkey
     assert run.chunk_seq >= 3
 
 
+def test_chunk_time_budget_ends_chunk_with_continuation(sent, client_holder, monkeypatch, caplog) -> None:
+    # Far below import_chunk_pages (25): the time budget, not the page
+    # count, ends the chunk, and the continuation picks up the rest. A flat
+    # tree without body links: every page is queued exactly once, so a page
+    # the budget check dropped would stay missing.
+    pages = {pid: _page(pid, f'Page {pid}', f'<p>Body {pid}</p>') for pid in ('100', '101', '102', '103')}
+    client = FakeClient(pages, {'100': ['101', '102', '103']}, {})
+    client_holder['client'] = client
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 0.0)
+
+    with caplog.at_level(logging.INFO, logger='app.workers.import_tasks'):
+        import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.pages_imported == 1
+    assert sent == [('import_confluence', [run_id, 1])]
+    assert any('chunk time budget reached' in r.getMessage() for r in caplog.records)
+
+    _drain_continuations(sent)
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 4
+    page_ids = [j.processing_info['settings']['import']['source_page_id'] for j in _run_jobs(run_id)]
+    assert sorted(page_ids) == ['100', '101', '102', '103']  # exactly once each
+
+
+def test_chunk_time_budget_always_imports_at_least_one_page(sent, client_holder, monkeypatch) -> None:
+    # An exhausted budget still lets every chunk import one page: the run
+    # finishes instead of re-enqueueing empty chunks forever.
+    client = _three_page_tree()
+    client_holder['client'] = client
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: -1.0)
+
+    import_confluence(run_id, 0)
+    assert _get_run(run_id).pages_imported == 1
+    rounds = 0
+    while sent:
+        name, args = sent.pop(0)
+        assert name == 'import_confluence'
+        before = _get_run(run_id).pages_imported
+        import_confluence(*args)
+        rounds += 1
+        assert rounds <= 5
+        assert _get_run(run_id).pages_imported == before + 1
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 3
+    assert rounds == 2
+
+
+def test_chunk_time_budget_counts_from_the_chunk_start(sent, client_holder, monkeypatch) -> None:
+    # Each page takes 6 s on a fake clock, the budget is 10 s: the chunk
+    # imports two pages (6 s < 10 s after the first, 12 s >= 10 s after the
+    # second), not one page per budget.
+    from types import SimpleNamespace
+
+    clock = {'now': 0.0}
+    monkeypatch.setattr(import_tasks, 'time', SimpleNamespace(monotonic=lambda: clock['now']))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 10.0)
+    client = _three_page_tree()
+    client.on_fetch = lambda page_id: clock.__setitem__('now', clock['now'] + 6.0)
+    client_holder['client'] = client
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.pages_imported == 2
+    assert sent == [('import_confluence', [run_id, 1])]
+
+def test_chunk_time_budget_is_capped_by_the_soft_time_limit(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'import_chunk_budget_seconds', 300)
+    monkeypatch.setattr(settings, 'celery_task_soft_time_limit_seconds', 1500)
+    assert import_tasks._import_chunk_budget_seconds() == 300
+    # A short soft limit leaves room for the commit and the continuation.
+    monkeypatch.setattr(settings, 'celery_task_soft_time_limit_seconds', 500)
+    assert import_tasks._import_chunk_budget_seconds() == 200
+
+
 # --- Attachments ---------------------------------------------------------------
 
 def test_ocr_attachment_spawns_child_job(sent, client_holder) -> None:

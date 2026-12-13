@@ -109,7 +109,7 @@ Pfade werden in einer einfachen Punkt-Schreibweise angegeben: `data.result`, `da
 
 **Anzeige im Chat.** Mit Link-Vorlage zeigt die Quellenkarte **Quelle öffnen** und den Abrufstand. Ohne Link steht dort „API-Quelle · abgerufen am ‹Datum›“. Das Wissensgedächtnis führt solche Dokumente als „Datensatz“.
 
-**Grenzen.** Höchstens `IMPORT_API_MAX_ITEMS` Datensätze je Lauf (Standard 5000; `IMPORT_MAX_PAGES` gilt für API-Quellen nicht), höchstens 10 000 Listenabfragen je Lauf, `IMPORT_FETCH_MAX_BYTES` je JSON-Antwort und `IMPORT_ATTACHMENT_MAX_BYTES` je Datei. Verarbeitet wird in Abschnitten zu `IMPORT_CHUNK_PAGES` Datensätzen. Bekannte Einschränkung: Ein Lauf speichert alle IDs, die er gesehen hat, weil die Erkennung fehlender Datensätze sie braucht; bei sehr großen Quellen wächst der Laufzustand entsprechend.
+**Grenzen.** Höchstens `IMPORT_API_MAX_ITEMS` Datensätze je Lauf (Standard 5000; `IMPORT_MAX_PAGES` gilt für API-Quellen nicht), höchstens 10 000 Listenabfragen je Lauf, `IMPORT_FETCH_MAX_BYTES` je JSON-Antwort und `IMPORT_ATTACHMENT_MAX_BYTES` je Datei. Verarbeitet wird in Abschnitten zu höchstens `IMPORT_CHUNK_PAGES` Datensätzen; ein Abschnitt endet außerdem nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, mindestens ein Datensatz) und gibt an eine Fortsetzung ab. Bekannte Einschränkung: Ein Lauf speichert alle IDs, die er gesehen hat, weil die Erkennung fehlender Datensätze sie braucht; bei sehr großen Quellen wächst der Laufzustand entsprechend.
 
 ## Migration
 

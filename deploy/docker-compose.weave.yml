@@ -668,6 +668,11 @@ services:
     # CELERY_WORKER_CONCURRENCY=5 left this command's --concurrency
     # unchanged when it used the old KNOWLEDGE_WORKER_CONCURRENCY name).
     command: ["celery", "-A", "app.workers.tasks", "worker", "--loglevel=info", "--concurrency=${CELERY_WORKER_CONCURRENCY:-2}", "-Q", "weave.knowledge.index"]
+    # Celery is PID 1 (exec-form command) and shuts down warm on SIGTERM:
+    # running index_document tasks (embedding backoff included) may finish.
+    # Docker's default of 10 s killed them; same value as the Helm chart's
+    # knowledgeWorker.terminationGracePeriodSeconds.
+    stop_grace_period: 300s
     environment:
       DATABASE_URL: postgresql+psycopg://weave_knowledge:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1

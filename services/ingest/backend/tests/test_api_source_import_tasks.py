@@ -293,6 +293,83 @@ def test_enumeration_resumes_across_chunks(sent, server, monkeypatch):
     assert sum(1 for _m, url, _h in server.calls if urlsplit(url).path == '/v1/items') == 3
 
 
+def test_record_import_respects_chunk_budget(sent, server, monkeypatch):
+    # API records run through the same page loop after the enumeration: an
+    # exhausted chunk budget ends every chunk after one list page or one
+    # record, and the run still completes.
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 0.0)
+    env = _setup()
+    import_confluence(env['run_id'], 0)
+    rounds = 0
+    while sent:
+        name, args, *_ = sent.pop(0)
+        if name != 'import_confluence':
+            continue
+        before = _run(env['run_id']).pages_imported
+        import_confluence(*args)
+        rounds += 1
+        assert rounds <= 20
+        assert _run(env['run_id']).pages_imported - before <= 1
+    run = _run(env['run_id'])
+    assert run.status == ImportRunStatus.FINISHED and run.pages_imported == 5
+    assert server.count('/items/') == 5
+    # Three list pages, then one record per chunk (the first in the chunk
+    # that finished the enumeration).
+    assert rounds >= 6
+
+def test_enumeration_and_record_loop_share_one_chunk_budget(sent, server, monkeypatch):
+    # Each list page takes 4 s on a fake clock, the chunk budget is 10 s.
+    # The enumeration (3 list pages for 5 records) ends at 12 s inside the
+    # first chunk; the record loop must not start a fresh budget but import
+    # one record and continue.
+    from types import SimpleNamespace
+
+    clock = {'now': 0.0}
+    monkeypatch.setattr(import_tasks, 'time', SimpleNamespace(monotonic=lambda: clock['now']))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 10.0)
+    original = api_source.safe_fetch
+
+    def timed(url, **kwargs):
+        if urlsplit(url).path == '/v1/items':
+            clock['now'] += 4.0
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(api_source, 'safe_fetch', timed)
+    env = _setup()
+    import_confluence(env['run_id'], 0)
+    run = _run(env['run_id'])
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.state['discovery_complete'] is True
+    assert run.pages_imported == 1
+    _drain(sent)
+    run = _run(env['run_id'])
+    assert run.status == ImportRunStatus.FINISHED and run.pages_imported == 5
+
+
+def test_enumeration_budget_is_capped_by_the_chunk_budget(sent, server, monkeypatch):
+    # The enumeration's own cap (600 s) is above the chunk budget (10 s):
+    # with 6 s per list page it stops after the second page.
+    from types import SimpleNamespace
+
+    clock = {'now': 0.0}
+    monkeypatch.setattr(import_tasks, 'time', SimpleNamespace(monotonic=lambda: clock['now']))
+    monkeypatch.setattr(import_tasks, '_import_chunk_budget_seconds', lambda: 10.0)
+    original = api_source.safe_fetch
+
+    def timed(url, **kwargs):
+        if urlsplit(url).path == '/v1/items':
+            clock['now'] += 6.0
+        return original(url, **kwargs)
+
+    monkeypatch.setattr(api_source, 'safe_fetch', timed)
+    env = _setup()
+    import_confluence(env['run_id'], 0)
+    run = _run(env['run_id'])
+    assert run.status == ImportRunStatus.RUNNING
+    assert run.state['api_enum']['done'] is False
+    assert run.state['api_enum']['cursor'] == {'offset': 4}
+    assert run.pages_imported == 0
+
 def test_soft_time_limit_during_enumeration_continues(sent, server, monkeypatch):
     calls = {'n': 0}
     original = server.__call__

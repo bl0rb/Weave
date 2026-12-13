@@ -120,6 +120,13 @@ Slots. `app/workers/celery_app.py` setzt `acks_late` und Prefetch 1, aber
 weder Celery-Time-Limits noch ein eigenes `visibility_timeout` (es gilt der
 Standard des Redis-Transports).
 
+Beim Stoppen fährt der Worker warm herunter (Celery ist PID 1): laufende
+Aufgaben dürfen 300 s lang zu Ende laufen (Helm
+`knowledgeWorker.terminationGracePeriodSeconds`, Compose
+`stop_grace_period`). Was danach noch läuft, wird hart beendet; wegen
+`acks_late` wird es erneut zugestellt, wenn der Redis-`visibility_timeout`
+abgelaufen ist.
+
 ### Optionaler Vektorindex: Amazon S3 Vectors
 
 Standard ist `VECTOR_BACKEND=pgvector` -- dann bleibt alles wie oben, boto3

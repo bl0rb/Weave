@@ -148,7 +148,7 @@ SELECT claim_token FROM jobs WHERE id = :job_id FOR UPDATE;
 - `weave.ingest.default` für Confluence-Import, Webhooks, Release-Zustellung, Ticks und Rücknahmen.
 - Zwei Worker-Deployments: OCR (schwer, Concurrency 1, skaliert nach Queue-Länge) und I/O (leicht, Concurrency 4–8).
 - Damit blockiert eine 30-min-OCR keine Webhooks und keine Freigaben mehr (`docs/adr/0001-queue-topologie.md`).
-- Stand 2026-12-12: So umgesetzt nur im Helm-Chart. Der OCR-Pool skaliert ab Werk nicht (`autoscaling.ingestWorker.enabled: false`). Eingeschaltet skaliert die Standard-Engine `hpa` nach CPU, nach Queue-Länge nur mit dem optionalen KEDA (E7). Der I/O-Pool hat Concurrency 4. Ein Import-Chunk (bis `import_chunk_pages` = 25 Seiten) belegt dort einen Platz, in der Seitenschleife ohne Zeitbudget bis höchstens zum Soft-Limit (1500 s). Ein Zeitbudget gibt es nur bei der API-Enumeration. In Compose bedient ein Worker beide Queues mit Concurrency 1 (`INGEST_WORKER_CONCURRENCY`), dort wartet alles hinter einer laufenden OCR.
+- Stand 2026-12-12: So umgesetzt nur im Helm-Chart. Der OCR-Pool skaliert ab Werk nicht (`autoscaling.ingestWorker.enabled: false`). Eingeschaltet skaliert die Standard-Engine `hpa` nach CPU, nach Queue-Länge nur mit dem optionalen KEDA (E7). Der I/O-Pool hat Concurrency 4. Ein Import-Chunk (bis `import_chunk_pages` = 25 Seiten) belegt dort einen Platz höchstens etwa `IMPORT_CHUNK_BUDGET_SECONDS` (300 s, die API-Auflistung eingerechnet) plus eine Seite (seit P2-05; vorher ohne Zeitbudget bis zum Soft-Limit von 1500 s), siehe `docs/betrieb.md` §13. In Compose bedient ein Worker beide Queues mit Concurrency 1 (`INGEST_WORKER_CONCURRENCY`), dort wartet alles hinter einer laufenden OCR.
 
 ### E5 Migrationen
 
@@ -176,14 +176,17 @@ Versteckter Verbraucher: Die Log-Spiegelung der Ingest-Worker hat eine eigene En
 | api | 1 Uvicorn-Prozess, 3 + 2 | 5 | 3 | 15 |
 | knowledge | 1 Uvicorn-Prozess, 3 + 2 | 5 | 2 | 10 |
 | retrieval | 1 Uvicorn-Prozess, 3 + 3 | 6 | 4 | 24 |
-| ingest-worker-ocr | Hauptprozess: Log 1 · 1 Kindprozess: 2 + 0, Log 1 | 4 | 10 | 40 |
+| ingest-worker-ocr | Hauptprozess: Log 1 · 1 Kindprozess: 2 + 0, Log 1 | 4 | 4 (seit P2-06, vorher 10) | 16 |
 | ingest-worker-io | Hauptprozess: Log 1 · 4 Kindprozesse: je 2 + 0, Log 1 | 13 | 2 | 26 |
-| knowledge-worker | Hauptprozess 1 **(A)** · 2 Kindprozesse: je 2 + 0 | 5 | 4 | 20 |
+| knowledge-worker | Hauptprozess 1 **(A)** · 2 Kindprozesse: je 2 + 0 | 5 | 2 (seit P2-06, vorher 4) | 10 |
+| Überlappung OCR (RollingUpdate, Grace 1830 s) | drainende Pods beim Rollout | 4 | 4 | 16 |
+| Überlappung IO (Recreate + Autoscaling, Grace 360 s) | Scale-in, danach Scale-out | 13 | 2 | 26 |
+| Überlappung knowledge-worker (Recreate + Autoscaling, Grace 300 s) | Scale-in, danach Scale-out | 5 | 2 | 10 |
 | Reserve | Superuser (3), Migrations-Job, KEDA, Monitoring, Admin | – | – | 15 |
-| **Summe** | | | | **178** |
+| **Summe** | | | | **196** (seit P2-06; vorher 178 ohne Überlappung) |
 
-- Die `maxReplicas` der HPA (heute 5–10, `deploy/charts/weave/values.yaml:1091-1149`) werden auf diese Werte gesetzt. Für die OCR-Worker bleiben die bisherigen 10.
-- Die restlichen ≈ 20 Verbindungen sind Puffer für Rolling Updates: Zusätzliche Pods (`maxSurge`) halten kurz eigene Verbindungen.
+- Die `maxReplicas` der HPA (heute 5–10, `deploy/charts/weave/values.yaml:1091-1149`) werden auf diese Werte gesetzt. Für die OCR-Worker bleiben die bisherigen 10. (Seit P2-06: OCR 4 und knowledge-worker 2, weil das Chart die Überlappung drainender Pods mitzählt; siehe `docs/betrieb.md` §13.)
+- Die restlichen ≈ 20 Verbindungen sind Puffer für Rolling Updates: Zusätzliche Pods (`maxSurge`) halten kurz eigene Verbindungen. (Seit P2-06 bleiben mit allen Autoscalern am Maximum nur 4; die Surge-Pods der HTTP-Dienste zählt das Budget nicht, siehe `docs/betrieb.md` §13.)
 - **Ressourcen des DB-Servers:**
   - grob 5–10 MB RAM pro Verbindung, also bis 2 GiB nur dafür; dazu `shared_buffers` und der Vektorindex.
   - Richtwert: mindestens 4 vCPU und 8 GiB RAM **(A)**.
@@ -205,7 +208,7 @@ autoscaling:
     enabled: false                        # Autoscaling überhaupt an
     engine: hpa                           # hpa | keda (umgesetzt unter autoscaling.ingestWorker)
     minReplicas: 1
-    maxReplicas: 10                       # Verbindungsbudget E6
+    maxReplicas: 4                        # Verbindungsbudget E6 (seit P2-06; vorher 10)
     targetCPUUtilizationPercentage: 75    # nur engine=hpa
     keda:
       jobsPerReplica: 1                   # = Concurrency des OCR-Workers
@@ -231,7 +234,7 @@ Template-Regeln (`templates/hpa.yaml`, neu `templates/keda-scaledobject.yaml`):
 - Stand 2026-12-12, Abweichungen der Umsetzung:
   - Bei aktivem Autoscaling lässt das Worker-Deployment `replicas` ganz weg; Kubernetes legt beim ersten Anlegen 1 an.
   - Der Postgres-Trigger meldet sich als eigene Rolle `weave_keda_ro` mit `KEDA_DB_PASSWORD` an (nur `SELECT` auf `jobs.status`, Migration `0070`), nicht mit `POSTGRES_PASSWORD`.
-  - Der RUNNING-Trigger hält nur die Replikazahl. Welcher Pod beim Abbau endet, wählt der ReplicaSet-Controller (keine `pod-deletion-cost`), es kann also auch ein Pod mit laufender OCR sein.
+  - Der RUNNING-Trigger hält nur die Replikazahl. Welcher Pod beim Abbau endet, wählt der ReplicaSet-Controller (keine `pod-deletion-cost`), es kann also auch ein Pod mit laufender OCR sein. Seit P2-04 darf dieser Auftrag bei RollingUpdate im Warm-Shutdown zu Ende laufen (Frist 1830 s); abgebrochen wird er nur bei Recreate oder wenn Autoscaler, Eviction oder Spot die Frist kappen.
   - Die Abfrage zählt auch RUNNING-Jobs mit veraltetem Heartbeat.
 
 ## 4. Umsetzungsschritte
@@ -278,7 +281,7 @@ Umgesetzt mit Migration `0043_stored_objects` und `app/services/object_store.py`
 | Nr | Arbeitspaket | Dateien |
 |---|---|---|
 | 3.1 | Helm:<br>• `ingest-storage-pvc.yaml`, den `persistence`-Block und die `shared-storage`-Mounts entfernen<br>• `emptyDir` mit `sizeLimit` für `/tmp` (API) und `WORKER_TMP_DIR` (Worker) | `deploy/charts/weave/templates/ingest-*`, `values.yaml:803-813` |
-| 3.2 | Worker:<br>• zwei Deployments (E4)<br>• Strategie `RollingUpdate`, wenn der Modell-Cache kein RWO-PVC ist<br>• `terminationGracePeriodSeconds: 120`, Rest übernimmt der Reaper | `templates/ingest-worker-deployment.yaml`, `values.yaml` |
+| 3.2 | Worker:<br>• zwei Deployments (E4)<br>• Strategie `RollingUpdate`, wenn der Modell-Cache kein RWO-PVC ist<br>• `terminationGracePeriodSeconds: 120`, Rest übernimmt der Reaper (seit P2-04: automatisch 1830 s bei RollingUpdate, 120 s bei Recreate) | `templates/ingest-worker-deployment.yaml`, `values.yaml` |
 | 3.3 | Skalierung:<br>• HPA nach CPU als Standard, auch für `tools-mcp`<br>• KEDA-Schalter `autoscaling.ingestWorker.engine: keda` nach E7, Standard `hpa`<br>• Template-Prüfungen: KEDA-API vorhanden, `minReplicas` ≤ `maxReplicas` | `templates/hpa.yaml`, `templates/tools-deployment.yaml:159-162` |
 | 3.4 | Migrations-Job als Helm-Hook (E5); `runAlembicOnStartup: false` | `templates/`, `values.yaml:185`, `:331`, `:528` |
 | 3.5 | Verbindungsbudget nach E6:<br>• Pool-Werte je Dienst über die vorhandenen Env-Variablen (`DB_POOL_SIZE`, `DB_MAX_OVERFLOW`)<br>• Pool der Log-Engine konfigurierbar, Standard 1 + 0<br>• `maxReplicas` nach der Tabelle<br>• Neuer Wert `postgresql.maxConnections` (Standard 200): in den Modi `bundled` und `cnpg` als Server-Parameter gesetzt, im Modus `external` nur für die Prüfung<br>• Template-Prüfung, die abbricht, wenn die Summe dieses Budget überschreitet | `values.yaml`, `weave.yaml`, `templates/_helpers.tpl`, `templates/postgres-bundled.yaml`, `templates/postgres-cnpg-cluster.yaml`, `services/ingest/backend/app/workers/log_capture.py:52` |

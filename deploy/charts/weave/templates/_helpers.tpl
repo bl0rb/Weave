@@ -1354,6 +1354,7 @@ Usage: {{- include "weave.validate" . }}
 {{- include "weave.requirePostgresMode" . -}}
 {{- include "weave.requireRedisMode" . -}}
 {{- include "weave.requireRerankerLimits" . -}}
+{{- include "weave.requireWorkerStrategies" . -}}
 {{- include "weave.requireDbBudget" . -}}
 {{- include "weave.requireSharedConfig" . -}}
 {{- include "weave.requireRequestsWithinLimits" . -}}
@@ -1644,6 +1645,51 @@ Verbindungen je Pod:
 Ohne Pooler ist das die harte Grenze; mit PgBouncer & Co. zaehlt der
 Pooler, dann postgresql.maxConnections auf dessen Client-Limit setzen.
 */}}
+{{/*
+Recreate-Entscheidung eines Ingest-Worker-Pools: OCR-Pool bei einem
+Modell-Cache auf einem Volume ohne ReadWriteMany (sonst bliebe der neue Pod
+Pending), IO-Pool nach ingestWorkerIo.strategyType. Liefert "true" oder "".
+Usage: {{ include "weave.ingestWorkerRecreate" (dict "ctx" $ "key" "ingestWorker") }}
+*/}}
+{{- define "weave.ingestWorkerRecreate" -}}
+{{- $w := get .ctx.Values .key -}}
+{{- if eq .key "ingestWorker" -}}
+{{- $cache := $w.modelCache -}}
+{{- if and $cache.enabled $cache.persistence.enabled (not (has "ReadWriteMany" $cache.persistence.accessModes)) -}}true{{- end -}}
+{{- else if eq ($w.strategyType | default "Recreate") "Recreate" -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Grace-Frist eines Ingest-Worker-Pools in Sekunden: der gesetzte Wert, sonst
+automatisch -- bei Recreate 120 s, bei RollingUpdate das wirksame
+Celery-Hard-Limit plus 30 s. Wirksam ist wie in app/workers/celery_app.py
+max(Soft-Limit, Hard-Limit), Vorgaben 1500 und 1800 s.
+Usage: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" "ingestWorker") }}
+*/}}
+{{- define "weave.ingestWorkerGrace" -}}
+{{- $w := get .ctx.Values .key -}}
+{{- with $w.terminationGracePeriodSeconds -}}
+{{- if not (regexMatch "^[0-9]+$" (toString .)) -}}
+{{- fail (printf "%s.terminationGracePeriodSeconds muss eine ganze Zahl Sekunden sein (oder leer fuer automatisch)." $.key) -}}
+{{- end -}}
+{{- end -}}
+{{- $ingestCfg := get (include "weave.mergedConfig" .ctx | fromYaml) "ingest" | default dict -}}
+{{- $softLimit := ternary (int (get $ingestCfg "CELERY_TASK_SOFT_TIME_LIMIT_SECONDS")) 1500 (hasKey $ingestCfg "CELERY_TASK_SOFT_TIME_LIMIT_SECONDS") -}}
+{{- $hardSet := ternary (int (get $ingestCfg "CELERY_TASK_TIME_LIMIT_SECONDS")) 1800 (hasKey $ingestCfg "CELERY_TASK_TIME_LIMIT_SECONDS") -}}
+{{- $hardLimit := max (max 1 $softLimit) $hardSet -}}
+{{- $recreate := eq (include "weave.ingestWorkerRecreate" .) "true" -}}
+{{- $w.terminationGracePeriodSeconds | default (ternary 120 (add $hardLimit 30) $recreate) | int -}}
+{{- end -}}
+
+{{- define "weave.requireWorkerStrategies" -}}
+{{- range $key := list "ingestWorkerIo" "knowledgeWorker" -}}
+{{- $w := get $.Values $key -}}
+{{- if not (has $w.strategyType (list "Recreate" "RollingUpdate")) -}}
+{{- fail (printf "%s.strategyType muss Recreate oder RollingUpdate sein." $key) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "weave.requireDbBudget" -}}
 {{- $v := .Values -}}
 {{- $cfg := include "weave.mergedConfig" . | fromYaml -}}
@@ -1654,27 +1700,58 @@ Pooler, dann postgresql.maxConnections auf dessen Client-Limit setzen.
 {{- $logPool := 1 -}}
 {{- $rows := list
       (dict "key" "ingestBackend"   "perPod" (add $v.ingestBackend.dbPool.size $v.ingestBackend.dbPool.maxOverflow))
-      (dict "key" "ingestWorker"    "perPod" (add (mul $ocrConcurrency (add $v.ingestWorker.dbPool.size $v.ingestWorker.dbPool.maxOverflow $logPool)) $logPool))
-      (dict "key" "ingestWorkerIo"  "perPod" (add (mul (int $v.ingestWorkerIo.concurrency) (add $v.ingestWorkerIo.dbPool.size $v.ingestWorkerIo.dbPool.maxOverflow $logPool)) $logPool))
+      (dict "key" "ingestWorker"    "perPod" (add (mul $ocrConcurrency (add $v.ingestWorker.dbPool.size $v.ingestWorker.dbPool.maxOverflow $logPool)) $logPool)
+            "grace" (include "weave.ingestWorkerGrace" (dict "ctx" . "key" "ingestWorker")) "recreate" (eq (include "weave.ingestWorkerRecreate" (dict "ctx" . "key" "ingestWorker")) "true"))
+      (dict "key" "ingestWorkerIo"  "perPod" (add (mul (int $v.ingestWorkerIo.concurrency) (add $v.ingestWorkerIo.dbPool.size $v.ingestWorkerIo.dbPool.maxOverflow $logPool)) $logPool)
+            "grace" (include "weave.ingestWorkerGrace" (dict "ctx" . "key" "ingestWorkerIo")) "recreate" (eq (include "weave.ingestWorkerRecreate" (dict "ctx" . "key" "ingestWorkerIo")) "true"))
       (dict "key" "knowledge"       "perPod" (add $v.knowledge.dbPool.size $v.knowledge.dbPool.maxOverflow))
-      (dict "key" "knowledgeWorker" "perPod" (add (mul $knowledgeConcurrency (add $v.knowledgeWorker.dbPool.size $v.knowledgeWorker.dbPool.maxOverflow)) 1))
+      (dict "key" "knowledgeWorker" "perPod" (add (mul $knowledgeConcurrency (add $v.knowledgeWorker.dbPool.size $v.knowledgeWorker.dbPool.maxOverflow)) 1)
+            "grace" (toString $v.knowledgeWorker.terminationGracePeriodSeconds) "recreate" (eq $v.knowledgeWorker.strategyType "Recreate"))
       (dict "key" "retrieval"       "perPod" (add $v.retrieval.dbPool.size $v.retrieval.dbPool.maxOverflow))
       (dict "key" "api"             "perPod" (add $v.api.dbPool.size $v.api.dbPool.maxOverflow)) -}}
 {{- $total := int $v.postgresql.reservedConnections -}}
 {{- $counted := list -}}
+{{- $overlapping := list -}}
 {{- range $row := $rows -}}
 {{- $w := get $v $row.key -}}
 {{- if $w.enabled -}}
-{{- $auto := get $v.autoscaling $row.key -}}
-{{- $replicas := ternary $auto.maxReplicas $w.replicas $auto.enabled | int -}}
+{{- $auto := get $v.autoscaling $row.key | default dict -}}
+{{- $replicas := ternary $auto.maxReplicas $w.replicas (default false $auto.enabled) | int -}}
 {{- $sum := mul $replicas $row.perPod -}}
 {{- $total = add $total $sum -}}
 {{- $counted = append $counted $row.key -}}
+{{- /* Ueberlappung drainender Worker-Pods: ein Pod im Zustand Terminating
+       haelt seine Verbindungen bis zum Ende der Grace-Frist, zaehlt aber
+       nicht mehr zu den Repliken seines Deployments. Bei RollingUpdate
+       koennen alle Pods zugleich drainen, waehrend ihre Nachfolger schon
+       laufen. Bei Recreate mit Autoscaling ebenso: die HPA (ohne eigenes
+       behavior: bis zu 100 % je 15 s) kann alle ueber minReplicas auf
+       einmal abbauen und innerhalb der Frist wieder aufbauen. Nur Recreate
+       ohne Autoscaling laesst alte und neue Pods nie nebeneinander laufen.
+       Fristen bis 120 s zaehlen nicht (das deckt die Reserve). Nicht
+       gezaehlt: Knotenabbau und Eviction (der Ersatz startet sofort). */ -}}
+{{- if $row.grace -}}
+{{- $grace := int $row.grace -}}
+{{- if gt $grace 120 -}}
+{{- $drain := 0 -}}
+{{- if or (not $row.recreate) $auto.enabled -}}
+{{- $drain = $replicas -}}
+{{- end -}}
+{{- if gt $drain 0 -}}
+{{- $total = add $total (mul $drain $row.perPod) -}}
+{{- $overlapping = append $overlapping $row.key -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- if gt $total (int $v.postgresql.maxConnections) -}}
 {{- /* Nur feste Feldbezeichnungen, keine (abgeleiteten) Eingabewerte */ -}}
-{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl x Verbindungen je Pod von %s liegt ueber postgresql.maxConnections (Werte werden nicht ausgegeben; Rechnung in docs/betrieb.md). maxReplicas/replicas senken, dbPool verkleinern oder postgresql.maxConnections erhoehen (bzw. einen Pooler vorschalten)." (join ", " $counted)) -}}
+{{- $drainNote := "" -}}
+{{- if $overlapping -}}
+{{- $drainNote = printf " plus Ueberlappung drainender Pods von %s (lange Grace-Frist bei RollingUpdate oder Autoscaling)" (join ", " $overlapping) -}}
+{{- end -}}
+{{- fail (printf "Verbindungsbudget ueberschritten: postgresql.reservedConnections plus maximale Replikenzahl x Verbindungen je Pod von %s%s liegt ueber postgresql.maxConnections (Werte werden nicht ausgegeben; Rechnung in docs/betrieb.md). maxReplicas/replicas senken, dbPool verkleinern, ingestWorkerIo bzw. knowledgeWorker ohne Autoscaling auf strategyType Recreate stellen, beim OCR-Pool eine kurze Grace-Frist oder einen Modell-Cache auf ReadWriteOnce (Recreate) waehlen, oder postgresql.maxConnections erhoehen (bzw. einen Pooler vorschalten)." (join ", " $counted) $drainNote) -}}
 {{- end -}}
 {{- end -}}
 

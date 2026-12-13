@@ -277,9 +277,15 @@ class Settings(BaseSettings):
     # Pages processed per chunked task execution before re-enqueueing, so a
     # long crawl never holds one worker slot for the whole run (where one
     # worker consumes both queues, as in compose, queued OCR jobs interleave).
-    # No time budget per chunk beyond this; one that hits the soft time limit
-    # hands over to a continuation.
     import_chunk_pages: int = 25
+    # Time budget for a chunk's page loop: once it is used up, the chunk ends
+    # at the next page boundary and hands over to a continuation (at least one
+    # page per chunk). So a chunk holds its worker slot for at most this plus
+    # one page, and ticks and deliveries queued behind it on the IO pool get
+    # their turn. Capped at 40 % of the Celery soft time limit. The IO pool's
+    # Helm grace (ingestWorkerIo.terminationGracePeriodSeconds, 360 s) is
+    # sized to this plus a reserve.
+    import_chunk_budget_seconds: int = 300
     import_fetch_timeout_seconds: int = 30
     # safe_fetch max_bytes for JSON/HTML responses.
     import_fetch_max_bytes: int = 5 * 1024 * 1024

@@ -148,9 +148,10 @@ Drei Dinge, die man dazu wissen sollte:
   (bei Autoscaling `maxReplicas`) mal Verbindungen je Pod, summiert über
   Ingest, Knowledge, Retrieval und API, plus `postgresql.reservedConnections`
   (Standard 15) darf `postgresql.maxConnections` (Standard 200) nicht
-  überschreiten. Sonst bricht schon `helm template` ab und nennt die
-  mitgezählten Dienste (ohne Zahlen), statt dass im Betrieb später
-  Verbindungen fehlen.
+  überschreiten. Worker-Pods mit langer Grace-Frist zählen bei RollingUpdate
+  oder Autoscaling doppelt, weil drainende Pods ihre Verbindungen halten.
+  Sonst bricht schon `helm template` ab und nennt die mitgezählten Dienste
+  (ohne Zahlen), statt dass im Betrieb später Verbindungen fehlen.
 
 Diese Chart-Version ist für **neue Installationen** gedacht: Dateien, die eine
 ältere Version auf ihrem Volume abgelegt hat, werden nicht übernommen.

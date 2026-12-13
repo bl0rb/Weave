@@ -19,8 +19,10 @@ Summe):
 
 Der Trigger haelt nur die Replikenzahl. Welcher Pod beim Herunterskalieren
 endet, waehlt der ReplicaSet-Controller (keine pod-deletion-cost) -- das
-kann auch einer mitten in einer OCR sein; dessen Auftrag stellt der Reaper
-nach der Grace-Frist und job_stale_seconds neu ein, er beginnt von vorn.
+kann auch einer mitten in einer OCR sein. Bei RollingUpdate darf er seinen
+Auftrag im Warm-Shutdown beenden (Grace ab Werk 1830 s); bei Recreate oder
+wenn Autoscaler/Eviction die Frist kappen, stellt der Reaper ihn nach
+job_stale_seconds neu ein, er beginnt dann von vorn.
 
 PENDING-Jobs in der Datenbank zaehlen bewusst NICHT: manche warten auf einen
 manuellen Start (Uploads in eine Collection) und haben noch keine Nachricht

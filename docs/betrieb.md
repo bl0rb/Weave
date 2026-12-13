@@ -1950,7 +1950,8 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
      kubectl -n "$NS" annotate "$so" autoscaling.keda.sh/paused-replicas=0 --overwrite
    done
    kubectl -n "$NS" scale deploy -l "$APP" --replicas=0
-   kubectl -n "$NS" wait pod -l "$APP" --for=delete --timeout=10m
+   # Timeout >= längste Grace-Frist + 60 s: OCR-Pool bis 1830 s (RollingUpdate)
+   kubectl -n "$NS" wait pod -l "$APP" --for=delete --timeout=32m
    kubectl -n "$NS" get deploy,pods -l "app.kubernetes.io/instance=$REL"
    # Erwartet: jedes Deployment ausser postgres/redis mit 0/0, und
    # ausschliesslich postgres- und redis-Pods (bei CNPG: die Cluster-Pods des Operators)
@@ -2819,8 +2820,9 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 
 | Stellschraube | Wirkung |
 |---|---|
-| `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. |
-| `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 60. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min); ein Import-Chunk (bis `IMPORT_CHUNK_PAGES`, Standard 25 Seiten) belegt seinen Platz, bis er fertig ist. |
+| `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
+| `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
+| `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
 | `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
 | `global.requireResources` | `true`: das Rendern bricht ab, sobald ein ausgerollter Pod (auch MCP, gebündelter Redis/Postgres, CNPG-Cluster samt Barman-Cloud-Sidecar `postgresql.cnpg.barmanCloudPlugin.sidecarResources`, `db-bootstrap`) kein `requests.cpu`, `requests.memory` oder `limits.memory` hat, und nennt den Pfad in `values.yaml`. Ab Werk `false`; mit den Vorgaben schlägt die Prüfung bei `ingestWorker.resources.limits.memory` an, weil das OCR-Speicherlimit erst nach einer Messung festgelegt wird. |
 | `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Die HPA misst gegen `resources.requests.cpu`; ab Werk ist der Wert überall gesetzt. Fehlt er bei eingeschalteter HPA, bricht das Rendern ab und nennt das Feld (bei `toolsMcp`: `toolsBackend.mcp.resources.requests.cpu`); KEDA braucht ihn nicht. OCR-Pool mit `engine: hpa`: ohne `ingestWorker.resources.limits.cpu` nutzt ein Auftrag mehrere Kerne, und die HPA skaliert schon für einen einzigen Auftrag mehrere Repliken hoch — `limits.cpu` setzen oder KEDA nehmen. |
@@ -2880,24 +2882,70 @@ schon beim Rendern und nennt den Pfad, etwa
 `reranker.resources.requests.cpu ist groesser als reranker.resources.limits.cpu`.
 Abhilfe: eigene `requests` setzen oder `<pfad>.requests.<cpu|memory>: null`.
 
+**Concurrency oder Repliken.** Mehr Durchsatz gibt es auf zwei Wegen; welcher passt, hängt am Pool:
+
+- **OCR-Pool (`ingestWorker`):** Concurrency 1 je Pod (`INGEST_WORKER_CONCURRENCY`). Jeder Kindprozess lädt seine eigenen Modelle und rechnet CPU-gebunden; ein zweites Kind verdoppelt den Speicher und teilt sich dieselben Kerne. Mehr Durchsatz kommt über Repliken (`replicas`, HPA oder KEDA). Kinder werden nach `CELERY_MAX_TASKS_PER_CHILD` (5) Aufträgen ersetzt, um Speicher aus den OCR-Bibliotheken freizugeben.
+- **IO-Pool (`ingestWorkerIo`):** I/O-gebunden, deshalb zuerst `concurrency` erhöhen (Standard 4), Repliken vor allem für Ausfallsicherheit. Die Ticks (Publikation, Reaper, Abgleich) laufen über eine Redis-Sperre genau einmal; mehr Repliken beschleunigen sie nicht und verdoppeln sie nicht. Kinder werden erst nach `ingestWorkerIo.maxTasksPerChild` (100) Aufträgen ersetzt; der Pool lädt keine Modelle, und mit dem OCR-Wert 5 hätte allein der 30-s-Tick jedes Kind alle paar Minuten samt DB-Pool neu aufgebaut. Im IO-Pool gewinnt dieser Schlüssel über `config.ingest.CELERY_MAX_TASKS_PER_CHILD`; mit `null` gilt dort wieder der gemeinsame Wert. Ab Werk hat der IO-Pool kein Speicherlimit, ein Leck wächst also, bis der Kindprozess ersetzt wird. Nachkontrolle nach einem Tag: wächst der Speicher je Pod um mehr als 20 %, den Wert auf 50 senken oder `ingestWorkerIo.resources.limits.memory` setzen.
+- **Beides kostet Verbindungen:** Je Pod öffnet ein Ingest-Worker Concurrency × (`dbPool.size` + `dbPool.maxOverflow` + 1) + 1 Verbindungen (siehe Verbindungsbudget unten). Concurrency 4 statt 2 Repliken mit 2 spart nur die eine Verbindung des Hauptprozesses.
+
 Beim Rendern rechnet das Chart das **Verbindungsbudget** nach: Summe über
 alle Datenbank-Workloads aus maximaler Replikenzahl × Verbindungen je Pod
 plus `postgresql.reservedConnections`. Liegt die Summe über
 `postgresql.maxConnections`, bricht `helm template`/`helm upgrade` ab und
-nennt die gezählten Workloads, aber keine Werte. Die Vorgaben passen in 200 Verbindungen; mehr
+nennt die gezählten Workloads, aber keine Werte.
+
+Dazu kommt die **Überlappung drainender Worker-Pods**: Ein Pod im Zustand
+`Terminating` hält seine Verbindungen bis zum Ende der Grace-Frist, zählt
+aber nicht mehr zu den Repliken seines Deployments. Für jeden Worker-Pool
+mit einer Frist über 120 s (OCR 1830 s, IO 360 s, knowledge-worker 300 s)
+rechnet das Chart deshalb zusätzlich:
+
+- bei RollingUpdate: alle Repliken noch einmal (alte und neue Pods laufen
+  nebeneinander),
+- bei Recreate mit Autoscaling: ebenfalls alle Repliken (die HPA kann ohne
+  eigenes Scale-down-Verhalten alle Pods über `minReplicas` auf einmal
+  abbauen und innerhalb der Frist wieder aufbauen),
+- bei Recreate ohne Autoscaling: nichts.
+
+Nicht gezählt werden Knotenabbau und Eviction: Der Ersatz-Pod startet dort
+sofort, während der alte noch draint. Das muss die Reserve auffangen.
+
+Deshalb laufen `ingestWorkerIo` und `knowledgeWorker` ab Werk mit
+`strategyType: Recreate`, und die Vorgaben sind
+`autoscaling.ingestWorker.maxReplicas: 4` und
+`autoscaling.knowledgeWorker.maxReplicas: 2`. Ein Upgrade pausiert ihre
+Queues für das Drainen (bis zur Frist) plus den Start des neuen Pods samt
+Image-Pull; Ticks, Reaper und Zustellungen ruhen so lange, und
+`helm upgrade --wait` wartet entsprechend (`--timeout` mindestens 10 min).
+Mit allen Autoscalern an ergibt das 196 von 200 Verbindungen. Mehr
 Repliken erfordern ein höheres `maxConnections` (etwa 5–10 MB RAM je
-Verbindung am Datenbankserver) oder einen Pooler.
+Verbindung am Datenbankserver), beim OCR-Pool eine Frist bis 120 s oder
+Recreate über einen Modell-Cache auf ReadWriteOnce, oder einen Pooler. Jede
+weitere OCR-Replik kostet 8 (4 je Pod, doppelt wegen der Überlappung). Ist
+nur das OCR-Autoscaling an, passen auch 10 OCR-Repliken in 200.
+
+Nicht im Budget: Die Surge-Pods der HTTP-Dienste (Backend, Knowledge,
+Retrieval, API; RollingUpdate mit 25 % `maxSurge`) bei einem Upgrade. Sind
+alle Autoscaler gleichzeitig am Maximum, braucht ein Upgrade dafür etwa 25
+Verbindungen mehr, als die 4 übrigen.
 
 Mehrere Repliken von Backend, Knowledge und API dürfen gleichzeitig starten:
 Alembic nimmt vor dem Migrieren eine Advisory-Sperre, die übrigen warten.
 Mehrere Ingest-Worker sind sicher, weil jeder Auftrag ein Übernahme-Token
-mit Heartbeat trägt. Ein OCR-Auftrag, der beim Herunterskalieren oder Update
-nicht innerhalb von `terminationGracePeriodSeconds` (OCR-Pool: 120 s) fertig
-wird, wird danach hart beendet. Der Reaper stellt ihn neu ein, sobald sein
+mit Heartbeat trägt. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
+im Warm-Shutdown zu Ende laufen (Frist ab Werk 1830 s, über dem
+Celery-Hard-Limit). Rollouts und Scale-in dauern dadurch bis zu 30,5 min
+länger; so lange halten die drainenden Pods auch ihre DB-Verbindungen.
+Gekappt wird die Frist bei Recreate (120 s), vom Cluster-Autoscaler beim
+Knotenabbau (`--max-graceful-termination-sec`, Standard 600 s), bei
+Eviction unter Knotendruck und bei Spot-Preemption. Ein OCR-Auftrag, der
+dann nicht fertig ist, wird hart beendet. Der Reaper stellt ihn neu ein, sobald sein
 letzter Heartbeat (alle 30 s, auch während der Frist) älter als
 `JOB_STALE_SECONDS` (120 s) ist. Er läuft beim Worker-Start und mit dem
 Publikations-Tick (alle `PUBLICATION_TICK_SECONDS`, 30 s, im I/O-Pool), also
-erst etwa 3,5 bis 4,5 Minuten nach dem Stopp-Signal. Der Auftrag beginnt
+erst etwa 1,5 bis 2,5 Minuten nach dem harten Beenden (bei Recreate etwa 3,5
+bis 4,5 Minuten nach dem Stopp-Signal, nach einer Kappung durch den
+Cluster-Autoscaler bei 600 s entsprechend später). Der Auftrag beginnt
 dann von vorn (keine Zwischenstände), mit dem Profil aus seinen
 Einstellungen; ein VL-Auftrag (`vl:<id>`) läuft also wieder über
 `openai_vision` mit seiner VL-Verbindung. Der vierte Verlust in Folge

@@ -473,9 +473,13 @@ Das ist die Budgetprüfung des Charts, kein Fehler. Die geplanten Repliken —
 bei eingeschaltetem Autoscaling mit `maxReplicas` gerechnet — würden zusammen
 mit `postgresql.reservedConnections` mehr Verbindungen öffnen, als
 `postgresql.maxConnections` zulässt. Die Meldung nennt die mitgezählten
-Dienste, aber keine Zahlen. Entweder Repliken bzw. `dbPool` einzelner Dienste senken, oder
-`maxConnections` erhöhen (am Datenbankserver etwa 5–10 MB RAM je Verbindung)
-bzw. einen Pooler davorsetzen:
+Dienste, aber keine Zahlen. Nennt sie zusätzlich eine „Ueberlappung drainender
+Pods“, zählt das Chart Worker-Pods mit, die bei einem Rollout oder Scale-in
+noch ihre lange Grace-Frist ablaufen lassen und dabei ihre Verbindungen
+halten (OCR, IO, knowledge-worker). Entweder Repliken bzw. `dbPool` einzelner
+Dienste senken, beim OCR-Pool die Frist auf 120 s kürzen (laufende Aufträge
+werden dann abgebrochen), oder `maxConnections` erhöhen (am Datenbankserver
+etwa 5–10 MB RAM je Verbindung) bzw. einen Pooler davorsetzen:
 [betrieb.md, Abschnitt 13](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#13-skalierung-im-cluster-helm).
 
 ### Womit fange ich an, wenn ich nicht weiß, wo es klemmt?

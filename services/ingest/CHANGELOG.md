@@ -80,6 +80,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **Helm: the connection budget counts draining worker pods.** A pod in `Terminating` keeps its DB
+  connections until its grace ends but no longer counts as a replica, so long graces (OCR 1830 s, IO
+  360 s, knowledge worker 300 s) could push a rollout past `postgresql.maxConnections` while the
+  render check passed. The check now adds, per worker pool with a grace above 120 s, all replicas
+  again for RollingUpdate and for Recreate with autoscaling (node drains and evictions are not
+  counted). `ingestWorkerIo.strategyType` and `knowledgeWorker.strategyType` default to `Recreate`:
+  an upgrade pauses their queues for the drain (up to the grace) plus the new pod's start, so ticks,
+  the reaper and deliveries rest that long and `helm upgrade --wait` needs `--timeout` of at least
+  10 min. **Upgrade:** `autoscaling.ingestWorker.maxReplicas` goes from 10 to 4, so OCR autoscaling
+  now stops at 4 pods instead of 10, and `autoscaling.knowledgeWorker.maxReplicas` from 4 to 2.
+  With these all defaults fit 200 connections even with every autoscaler on (196). With only OCR
+  autoscaling on, 10 OCR replicas still fit; with several autoscalers on, each extra OCR replica
+  needs 8 more `postgresql.maxConnections` (or a grace up to 120 s, Recreate via an RWO model cache,
+  or a pooler). The budget does not cover the HTTP services' surge pods during an upgrade.
+- **Helm: OCR and knowledge workers finish running tasks on a rollout.** The OCR pool's
+  `terminationGracePeriodSeconds` was 120 s, so a scale-in or update aborted any longer OCR job, which
+  then restarted from scratch about 4 min later. It is now empty by default = automatic: 1830 s with
+  RollingUpdate (the worker's effective Celery hard limit, max of the soft and hard limit in
+  `config.ingest`, plus 30 s)
+  and 120 s with Recreate (RWO model cache, where the whole pool stops at once). A number still wins.
+  The knowledge worker gets `knowledgeWorker.terminationGracePeriodSeconds: 300` (required) instead of
+  Kubernetes' 30 s, and Compose `stop_grace_period: 300s`. **Upgrade:** rollouts and scale-in can take
+  up to 30.5 min longer per pod, and draining pods keep their DB connections and resources (GPUs too)
+  that long; without spare capacity new pods stay `Pending` and a rollout runs pod by pod, so raise
+  `helm upgrade --timeout` (default 5 min) or Argo/Flux limits, or set a shorter number. Cluster autoscaler,
+  node-pressure eviction and spot preemption still cut the grace short. The documented stop procedure
+  now waits up to 32 min.
+- **Helm: the IO worker pool recycles its child processes less often.** Both pools used
+  `CELERY_MAX_TASKS_PER_CHILD` 5 from `weave.yaml`, so on the IO pool a tick every 30 s replaced each
+  child, and its DB connection pool, every few minutes. The IO pool loads no models; it now uses
+  `ingestWorkerIo.maxTasksPerChild` (default 100) as a leak backstop. The OCR pool keeps 5.
+  **Upgrade:** on the IO pool this key now wins over `config.ingest.CELERY_MAX_TASKS_PER_CHILD`; if
+  you had lowered that value to contain a leak, set `ingestWorkerIo.maxTasksPerChild` too (or `null`
+  to use the shared value). The IO pool has no memory limit by default.
+  `docs/betrieb.md` §13 gains "Concurrency oder Repliken" (when to raise concurrency, when to add
+  replicas).
+- **Import chunks have a time budget; IO grace 360 s.** A chunk of a Confluence or API import used
+  to hold its IO-pool slot for up to 25 pages or the Celery soft time limit (25 min), and ticks,
+  webhook deliveries and releases queued behind it waited that long. The page loop now ends at the
+  next page boundary once `IMPORT_CHUNK_BUDGET_SECONDS` (default 300 s, capped at 40 % of the soft
+  time limit, at least one page per chunk) is used up, and the continuation goes to the back of the
+  queue (log `chunk time budget reached`). An API source's record listing counts toward the same
+  budget (before, it had its own 600 s on top). A tick can still wait up to the budget plus one page
+  when all four IO slots are busy; lower the budget if you need less. In Helm,
+  `ingestWorkerIo.terminationGracePeriodSeconds` goes from 60 to 360 s so a running chunk usually
+  finishes on a warm shutdown (a page with many slow attachments can exceed the 60 s reserve; the
+  run then resumes through the lease reclaim). Imports now run in more, shorter chunks.
 - **Helm chart: render checks for autoscaling, the ingest pools and shared volumes.** Three
   configurations used to render and then fail quietly in the cluster; they now fail `helm template` /
   `helm upgrade` with the field name (never a value). (1) An enabled HPA (engine `hpa`) without

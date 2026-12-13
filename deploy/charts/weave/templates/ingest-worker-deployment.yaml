@@ -7,8 +7,10 @@ Weave-Ingest, Celery-Worker -- zwei Pools aus demselben Image (ADR-0001):
   ingest-worker-io  die Queue weave.ingest.default: Confluence-Import,
                     Webhooks, Freigaben, die Tick-Ketten (samt Reaper).
                     Auftraege, die nie hinter einer OCR warten sollen --
-                    meist kurz, ein Import-Chunk kann einen Platz aber bis
-                    zum Soft-Limit (1500 s) belegen.
+                    meist kurz; ein Import-Chunk belegt einen Platz
+                    hoechstens etwa IMPORT_CHUNK_BUDGET_SECONDS (300 s) plus
+                    eine Seite, dann gibt er an eine Fortsetzung ab. Ein
+                    faelliger Tick wartet also im schlechtesten Fall so lange.
 
 Kein Service: diese Workloads lauschen auf keinem Port, sie holen ihre
 Auftraege aus Redis (logische Datenbank 0, ADR-0001).
@@ -57,6 +59,15 @@ Auftrag (app/workers/tasks.py).
 {{- $ov = merge $ov (include "weave.ingestClusterAddresses" $ | fromYaml) }}
 {{- if not $pool.ocr }}
 {{- $_ := set $ov "INGEST_WORKER_CONCURRENCY" (toString $w.concurrency) }}
+{{- /* Der IO-Pool laedt keine Modelle: ein Kind wird nur als Leck-Backstop
+     ersetzt, nicht alle paar Minuten (ein Tick alle 30 s zaehlt mit).
+     Der OCR-Pool behaelt CELERY_MAX_TASKS_PER_CHILD aus weave.yaml. */}}
+{{- with $w.maxTasksPerChild }}
+{{- if lt (int .) 1 }}
+{{- fail "ingestWorkerIo.maxTasksPerChild muss eine positive ganze Zahl sein (oder null: dann gilt config.ingest.CELERY_MAX_TASKS_PER_CHILD wie im OCR-Pool)." }}
+{{- end }}
+{{- $_ := set $ov "CELERY_MAX_TASKS_PER_CHILD" (toString (int .)) }}
+{{- end }}
 {{- end }}
 ---
 apiVersion: apps/v1
@@ -77,8 +88,18 @@ spec:
   {{- else }}
   replicas: {{ $w.replicas }}
   {{- end }}
-  {{- if and $cache.enabled $cache.persistence.enabled (not (has "ReadWriteMany" $cache.persistence.accessModes)) }}
+  {{- $recreate := eq (include "weave.ingestWorkerRecreate" (dict "ctx" $ "key" $pool.key)) "true" }}
+  {{- if $recreate }}
   strategy:
+    {{- if not $pool.ocr }}
+    # ingestWorkerIo.strategyType (Vorgabe Recreate): die Queue ist
+    # asynchron, ein Upgrade pausiert sie fuer das Drainen (bis zur
+    # Grace-Frist) plus den Start des neuen Pods. Dafuer laufen alte und neue
+    # Pods nie nebeneinander -- kein Versionsmix und (ohne Autoscaling) keine
+    # Ueberlappung im Verbindungsbudget (weave.requireDbBudget).
+    # RollingUpdate geht, kostet aber dort die Verbindungen der drainenden
+    # Pods.
+    {{- else }}
     # Der Modell-Cache haengt an einem Volume, das nur EIN Knoten gleichzeitig
     # anhaengen kann. Ein RollingUpdate startet den neuen Pod, bevor der alte
     # endet; landet er auf einem anderen Knoten, bekommt er das Volume nie und
@@ -86,6 +107,7 @@ spec:
     # das Upgrade kommt dann nie durch. Recreate beendet erst ALLE Pods des
     # OCR-Pools gleichzeitig (laufende Auftraege werden nach der Grace-Frist
     # abgebrochen, siehe unten), startet dann.
+    {{- end }}
     type: Recreate
   {{- end }}
   selector:
@@ -104,8 +126,20 @@ spec:
       serviceAccountName: {{ include "weave.serviceAccountName" $ }}
       # Kein Dienst spricht mit der Kubernetes-API.
       automountServiceAccountToken: false
-      # Celery beendet bei SIGTERM erst die laufenden Auftraege. Was nach
-      # dieser Frist noch laeuft, wird hart beendet und nur dort wieder
+      # Celery beendet bei SIGTERM erst die laufenden Auftraege (Warm-
+      # Shutdown, Celery ist PID 1). Leer gesetzt (OCR-Pool ab Werk) waehlt
+      # das Chart die Frist nach der Strategie: bei RollingUpdate das
+      # Celery-Hard-Limit (CELERY_TASK_TIME_LIMIT_SECONDS, 1800 s) plus 30 s
+      # -- der neue Pod laeuft schon, der alte darf seinen Auftrag
+      # beenden; bei Recreate 120 s, weil dort der ganze Pool auf einmal
+      # stoppt und eine lange Frist alle OCR bis zu 30 min anhielte. Eine
+      # Zahl gewinnt. Gekappt wird die Frist trotzdem vom Cluster-
+      # Autoscaler beim Knotenabbau (--max-graceful-termination-sec), bei
+      # Eviction unter Knotendruck und bei Spot-Preemption; dann gilt das
+      # Folgende. Drainende Pods halten ihre DB-Verbindungen bis zum Ende
+      # (Verbindungsbudget, docs/betrieb.md Abschnitt 13).
+      #
+      # Was nach dieser Frist noch laeuft, wird hart beendet und nur dort wieder
       # aufgenommen, wo es einen Abgleich gibt: OCR-Auftraege stellt der
       # Reaper neu ein (Heartbeat in der Datenbank, app/workers/tasks.py;
       # sie beginnen von vorn), Import-Laeufe setzt er nach
@@ -116,7 +150,7 @@ spec:
       # (app/workers/webhook_tasks.py, reconcile_pending_webhooks); die
       # Registry-Benachrichtigung an Knowledge ist best effort (Knowledge
       # pollt die Registry ohnehin).
-      terminationGracePeriodSeconds: {{ $w.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ include "weave.ingestWorkerGrace" (dict "ctx" $ "key" $pool.key) }}
       {{- if $pool.ocr }}
       {{- with $w.runtimeClassName }}
       # Nur noetig, wo der NVIDIA-Runtime als eigene RuntimeClass exponiert ist

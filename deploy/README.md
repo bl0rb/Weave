@@ -305,14 +305,19 @@ Mehrere Ingest-Worker sind sicher: jeder Auftrag trägt ein Übernahme-Token
 mit Heartbeat (alle 30 s) in der Datenbank. Ein Auftrag ohne Heartbeat seit
 `job_stale_seconds` (120 s) gilt als verloren; der Reaper läuft beim
 Worker-Start und alle 30 s in der `publication_tick`-Kette (im Helm-Pfad auf
-dem IO-Pool) und stellt ihn dann neu ein. Während der Stop-Frist (Helm
-OCR-Pool: 120 s, Compose: Docker-Standard 10 s) läuft der Heartbeat weiter;
-nach einem Pod-Stopp im Helm-Pfad ist ein abgebrochener Auftrag daher erst
-ca. 3,5 bis 4,5 Minuten nach SIGTERM wieder eingestellt. Er beginnt von
+dem IO-Pool) und stellt ihn dann neu ein. Während der Stop-Frist läuft der
+Heartbeat weiter. Im Helm-Pfad ist sie beim OCR-Pool ab Werk 1830 s bei
+RollingUpdate (ein laufender Auftrag endet selbst; Rollouts dauern so bis
+zu 30,5 min) und 120 s bei Recreate (RWO-Modell-Cache); Compose:
+Docker-Standard 10 s. Wird ein Auftrag abgebrochen (Recreate,
+Cluster-Autoscaler, Eviction, Spot), ist er etwa 1,5 bis 2,5 Minuten nach
+dem harten Beenden wieder eingestellt (bei Recreate also ca. 3,5 bis 4,5
+Minuten nach SIGTERM). Er beginnt von
 vorn; beim vierten Verlust in Folge (`job_max_recoveries` = 3) endet er als
 FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
 `_structurev3`) schon nach dem zweiten Verlust mit dem Hinweis auf ein
-kleineres Profil. Im Helm-Pfad gibt es zwei Worker-Pools
+kleineres Profil. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
+(Helm und Compose). Im Helm-Pfad gibt es zwei Worker-Pools
 (`ingestWorker` für OCR, `ingestWorkerIo` für alles andere; der OCR-Pool
 optional mit KEDA, `autoscaling.ingestWorker.engine: keda`); in Compose
 konsumiert `weave-ingest-worker` beide Queues. Reserve plus maximale

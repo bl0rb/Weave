@@ -6,6 +6,7 @@ Uebersprungen, wenn helm nicht im PATH ist.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -67,7 +68,8 @@ def test_no_shared_storage_and_two_worker_pools() -> None:
     assert io["CELERY_QUEUES"] == "weave.ingest.default"
     assert io["CELERY_WORKER_CONCURRENCY"] == "4"
     assert ocr["WORKER_TMP_DIR"] == io["WORKER_TMP_DIR"] == "/scratch/tasks"
-    assert deployments["t-weave-ingest-worker"]["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 120
+    # RollingUpdate: a running OCR job may run to Celery's hard limit (P2-04).
+    assert deployments["t-weave-ingest-worker"]["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 1830
 
 
 def test_default_autoscaling_maxima_fit_the_connection_budget() -> None:
@@ -842,3 +844,148 @@ def test_runtime_rwo_bots_use_recreate() -> None:
     )
     assert "strategy" not in shared["spec"]
     assert "strategy" not in _deployment(_docs(), "t-weave-runtime")["spec"]
+
+
+def test_io_pool_grace_covers_the_import_chunk_budget() -> None:
+    # A chunk holds its slot for at most IMPORT_CHUNK_BUDGET_SECONDS (300 s)
+    # plus one page; the IO grace lets it finish on a warm shutdown (P2-05).
+    io = _deployment(_docs(), "t-weave-ingest-worker-io")
+    assert io["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 360
+
+
+def test_io_pool_recycles_children_less_often() -> None:
+    # The IO pool loads no models; a tick every 30 s otherwise recycles a
+    # child (and its DB pool) every few minutes (P2-12). OCR keeps the
+    # value from weave.yaml.
+    docs = _docs()
+    assert _env(_deployment(docs, "t-weave-ingest-worker-io"))["CELERY_MAX_TASKS_PER_CHILD"] == "100"
+    assert _env(_deployment(docs, "t-weave-ingest-worker"))["CELERY_MAX_TASKS_PER_CHILD"] == "5"
+    tuned = _docs("ingestWorkerIo.maxTasksPerChild=50", "config.ingest.CELERY_MAX_TASKS_PER_CHILD=3")
+    assert _env(_deployment(tuned, "t-weave-ingest-worker-io"))["CELERY_MAX_TASKS_PER_CHILD"] == "50"
+    assert _env(_deployment(tuned, "t-weave-ingest-worker"))["CELERY_MAX_TASKS_PER_CHILD"] == "3"
+
+
+def test_io_pool_recycling_falls_back_or_fails_on_bad_values() -> None:
+    # null: the IO pool takes the shared config.ingest value again.
+    fallback = _docs("ingestWorkerIo.maxTasksPerChild=null", "config.ingest.CELERY_MAX_TASKS_PER_CHILD=7")
+    assert _env(_deployment(fallback, "t-weave-ingest-worker-io"))["CELERY_MAX_TASKS_PER_CHILD"] == "7"
+    # A value celery would refuse at start fails the render instead.
+    proc = _render("ingestWorkerIo.maxTasksPerChild=-1")
+    assert proc.returncode != 0
+    assert "ingestWorkerIo.maxTasksPerChild" in proc.stderr
+
+
+
+def _grace(docs: list[dict], name: str) -> int:
+    return _deployment(docs, name)["spec"]["template"]["spec"]["terminationGracePeriodSeconds"]
+
+
+def test_ocr_grace_follows_the_deployment_strategy() -> None:
+    # RollingUpdate: the new pod starts beside the draining one, so the
+    # running job may finish -- up to Celery's hard limit (1800 s) plus 30 s.
+    rolling = _docs()
+    assert "strategy" not in _deployment(rolling, "t-weave-ingest-worker")["spec"]
+    assert _grace(rolling, "t-weave-ingest-worker") == 1830
+    # Recreate (RWO model cache): the whole pool stops at once; a long
+    # grace would stall all OCR for up to 30 min, so it stays short.
+    recreate = _docs("ingestWorker.modelCache.persistence.enabled=true")
+    assert _deployment(recreate, "t-weave-ingest-worker")["spec"]["strategy"] == {"type": "Recreate"}
+    assert _grace(recreate, "t-weave-ingest-worker") == 120
+    shared = _docs("ingestWorker.modelCache.persistence.enabled=true",
+                   "ingestWorker.modelCache.persistence.accessModes={ReadWriteMany}")
+    assert _grace(shared, "t-weave-ingest-worker") == 1830
+    # A raised hard limit raises the automatic grace with it; so does a soft
+    # limit above it (the worker runs with max(soft, hard), celery_app.py).
+    longer = _docs("config.ingest.CELERY_TASK_TIME_LIMIT_SECONDS=3600")
+    assert _grace(longer, "t-weave-ingest-worker") == 3630
+    soft_only = _docs("config.ingest.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS=3000")
+    assert _grace(soft_only, "t-weave-ingest-worker") == 3030
+    below_soft = _docs("config.ingest.CELERY_TASK_TIME_LIMIT_SECONDS=0")
+    assert _grace(below_soft, "t-weave-ingest-worker") == 1530
+    # An explicit value wins, with either strategy.
+    assert _grace(_docs("ingestWorker.terminationGracePeriodSeconds=600"), "t-weave-ingest-worker") == 600
+    explicit_recreate = _docs("ingestWorker.modelCache.persistence.enabled=true",
+                              "ingestWorker.terminationGracePeriodSeconds=600")
+    assert _grace(explicit_recreate, "t-weave-ingest-worker") == 600
+    # The IO pool keeps its own value (P2-05).
+    assert _grace(rolling, "t-weave-ingest-worker-io") == 360
+
+
+def test_worker_pools_wait_for_running_tasks_on_scale_in() -> None:
+    assert _grace(_docs(), "t-weave-knowledge-worker") == 300
+    assert _grace(_docs("knowledgeWorker.terminationGracePeriodSeconds=900"), "t-weave-knowledge-worker") == 900
+    proc = _render("knowledgeWorker.terminationGracePeriodSeconds=null")
+    assert proc.returncode != 0
+    assert "knowledgeWorker.terminationGracePeriodSeconds" in proc.stderr
+    # Compose gives the same worker the same time.
+    compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text())
+    assert compose["services"]["weave-knowledge-worker"]["stop_grace_period"] == "300s"
+
+
+
+def test_io_and_knowledge_workers_use_recreate() -> None:
+    docs = _docs()
+    assert _deployment(docs, "t-weave-ingest-worker-io")["spec"]["strategy"] == {"type": "Recreate"}
+    assert _deployment(docs, "t-weave-knowledge-worker")["spec"]["strategy"] == {"type": "Recreate"}
+    rolling = _docs("ingestWorkerIo.strategyType=RollingUpdate", "knowledgeWorker.strategyType=RollingUpdate")
+    assert "strategy" not in _deployment(rolling, "t-weave-ingest-worker-io")["spec"]
+    assert _deployment(rolling, "t-weave-knowledge-worker")["spec"]["strategy"] == {"type": "RollingUpdate"}
+    for pool in ("ingestWorkerIo", "knowledgeWorker"):
+        proc = _render(f"{pool}.strategyType=recreate")
+        assert proc.returncode != 0 and f"{pool}.strategyType" in proc.stderr
+
+
+def _overlap_pools(stderr: str) -> list[str]:
+    match = re.search(r"Ueberlappung drainender Pods von ([\w, ]+) \(", stderr)
+    assert match, stderr
+    return match.group(1).split(", ")
+
+
+@pytest.mark.parametrize(("pool", "replicas"), [("ingestWorkerIo", 3), ("knowledgeWorker", 4)])
+def test_worker_drain_overlap_counts_every_pool(pool: str, replicas: int) -> None:
+    # A pool with fixed replicas: Recreate never runs old and new pods side
+    # by side, RollingUpdate may drain every replica beside its successor
+    # for the whole grace -- and then the defaults no longer fit.
+    sets = (*ALL_AUTOSCALING, f"autoscaling.{pool}.enabled=false", f"{pool}.replicas={replicas}")
+    assert _render(*sets).returncode == 0
+    proc = _render(*sets, f"{pool}.strategyType=RollingUpdate")
+    assert proc.returncode != 0
+    assert pool in _overlap_pools(proc.stderr)
+
+
+def test_ocr_drain_overlap_counts_in_the_budget() -> None:
+    # RollingUpdate with 1830 s grace: 6 OCR replicas count twice and
+    # overrun 200 together with the other defaults.
+    proc = _render(*ALL_AUTOSCALING, "autoscaling.ingestWorker.maxReplicas=6")
+    assert proc.returncode != 0
+    assert "ingestWorker" in _overlap_pools(proc.stderr)
+    # Recreate (RWO cache, 120 s grace): no overlap, 6 replicas fit.
+    proc = _render(*ALL_AUTOSCALING, "autoscaling.ingestWorker.maxReplicas=6",
+                   "ingestWorker.modelCache.persistence.enabled=true",
+                   "ingestWorker.modelCache.persistence.sameNodeReplicas=true")
+    assert proc.returncode == 0, proc.stderr
+    # A short explicit grace drains within the reserve: no overlap either.
+    proc = _render(*ALL_AUTOSCALING, "autoscaling.ingestWorker.maxReplicas=6",
+                   "ingestWorker.terminationGracePeriodSeconds=120")
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_recreate_with_autoscaling_still_counts_the_drain() -> None:
+    # Without an HPA scale-down policy every pod above minReplicas can go at
+    # once and come back within the grace: Recreate only removes the
+    # overlap for fixed replicas.
+    base = (*ALL_AUTOSCALING, "autoscaling.knowledgeWorker.maxReplicas=4")
+    proc = _render(*base, "postgresql.maxConnections=205")
+    assert proc.returncode != 0
+    assert "knowledgeWorker" in _overlap_pools(proc.stderr)
+    assert _render(*base, "postgresql.maxConnections=216").returncode == 0
+
+
+@pytest.mark.parametrize("sets", [
+    ("ingestWorker.terminationGracePeriodSeconds=1800s",),
+    ("knowledgeWorker.terminationGracePeriodSeconds=5m",),
+])
+def test_non_numeric_grace_fails(sets: tuple[str, ...]) -> None:
+    proc = _render(*sets)
+    assert proc.returncode != 0
+    assert "terminationGracePeriodSeconds muss eine ganze Zahl" in proc.stderr

@@ -271,15 +271,28 @@ ingestWorker:
   replicas: 1
   # Wie lange Kubernetes beim Herunterskalieren/Update auf den Abschluss
   # eines laufenden Auftrags wartet; der Heartbeat (in der Datenbank) laeuft
-  # bis dahin weiter. Was danach noch laeuft, wird hart beendet. Der Reaper
-  # (auf der publication_tick-Kette im IO-Pool, alle 30 s) stellt den
-  # Auftrag job_stale_seconds (120 s) nach dem letzten Heartbeat neu ein --
-  # insgesamt ca. 3,5 bis 4,5 Minuten nach SIGTERM. Der Auftrag beginnt dann
-  # von vorn; schwere Profile (ppocrv6 medium/small) enden nach zwei solchen
-  # Verlusten als FAILED mit Hinweis auf ein kleineres Profil. Laenger zu
-  # warten laesst laufende Auftraege eher fertig werden, verzoegert aber
-  # das Rollout.
-  terminationGracePeriodSeconds: 120
+  # bis dahin weiter. Leer = automatisch: bei RollingUpdate das Celery-
+  # Hard-Limit plus 30 s (1830 s; ein laufender Auftrag endet dann selbst),
+  # bei Recreate (Modell-Cache auf ReadWriteOnce) 120 s, sonst stuende der
+  # ganze Pool bis zu 30 min still. Eine Zahl gewinnt; 0 zaehlt als leer.
+  # Die automatische Frist folgt dem wirksamen Hard-Limit, max(
+  # config.ingest.CELERY_TASK_SOFT_TIME_LIMIT_SECONDS,
+  # config.ingest.CELERY_TASK_TIME_LIMIT_SECONDS) wie im Worker. Drainende
+  # Pods behalten ihre Ressourcen (auch eine GPU): ohne freie Kapazitaet
+  # bleiben neue Pods Pending, und ein Rollout dauert ein Vielfaches;
+  # helm --wait/--timeout, Argo- oder Flux-Fristen entsprechend setzen oder
+  # hier eine kuerzere Zahl waehlen.
+  #
+  # Was nach der Frist noch laeuft, wird hart beendet -- auch frueher, wenn
+  # der Cluster-Autoscaler einen Knoten abbaut, ein Knoten unter Druck Pods
+  # verdraengt oder eine Spot-Instanz endet. Der Reaper (publication_tick
+  # im IO-Pool, alle 30 s) stellt den Auftrag job_stale_seconds (120 s)
+  # nach dem letzten Heartbeat neu ein; er beginnt von vorn, schwere
+  # Profile (ppocrv6 medium/small) enden nach zwei solchen Verlusten als
+  # FAILED mit Hinweis auf ein kleineres Profil. Lange Fristen verlaengern
+  # Rollouts und Scale-in (Pods bleiben bis zu 30,5 min Terminating und
+  # halten so lange ihre DB-Verbindungen).
+  terminationGracePeriodSeconds: ""
   # Verbindungen je Celery-Kindprozess: Hauptsitzung + Heartbeat. Dazu je
   # Prozess eine Verbindung der Log-Spiegelung (WORKER_LOG_DB_POOL_SIZE).
   dbPool:
@@ -359,10 +372,34 @@ ingestWorkerIo:
     pullPolicy: ""
   replicas: 1
   # Celery-Concurrency dieses Pools. Meist kurze, I/O-gebundene Auftraege;
-  # ein Import-Chunk (bis zu import_chunk_pages Seiten) kann einen Platz
-  # aber bis zum Soft-Limit (1500 s) belegen.
+  # ein Import-Chunk (bis zu IMPORT_CHUNK_PAGES Seiten) belegt einen Platz
+  # hoechstens etwa IMPORT_CHUNK_BUDGET_SECONDS (300 s) plus eine Seite und
+  # gibt dann an eine Fortsetzung ab.
   concurrency: 4
-  terminationGracePeriodSeconds: 60
+  # Auftraege je Kindprozess, bevor Celery ihn ersetzt. Der IO-Pool laedt
+  # keine Modelle; das Ersetzen ist nur ein Backstop gegen Speicherlecks in
+  # Import-Parsern. Mit dem OCR-Wert aus weave.yaml (5) ersetzte ein Tick
+  # alle 30 s jedes Kind nach wenigen Minuten samt seinem DB-Pool. Der
+  # OCR-Pool behaelt diesen Wert. Dieser Schluessel gewinnt im IO-Pool ueber
+  # config.ingest.CELERY_MAX_TASKS_PER_CHILD; null laesst den IO-Pool wieder
+  # den gemeinsamen Wert nehmen. Ab Werk hat der IO-Pool kein Speicherlimit:
+  # wer ein Leck begrenzen will, setzt resources.limits.memory.
+  maxTasksPerChild: 100
+  # Recreate (Vorgabe) oder RollingUpdate. Recreate pausiert die Queue beim
+  # Upgrade fuer das Drainen (bis zur Grace-Frist) plus den Start des neuen
+  # Pods samt Image-Pull -- Ticks, Reaper und Zustellungen ruhen so lange,
+  # und helm --wait wartet entsprechend (--timeout >= 10m). Dafuer laufen
+  # alte und neue Pods nie nebeneinander (kein Versionsmix); ohne
+  # Autoscaling entfaellt auch die Ueberlappung im Verbindungsbudget.
+  # RollingUpdate zaehlt dort alle Repliken doppelt.
+  strategyType: Recreate
+  # Zeit fuer den Warm-Shutdown: laufende Chunks enden am Budget (300 s,
+  # Auflistung einer API-Quelle eingerechnet), dazu 60 s Reserve fuer die
+  # letzte Seite und den Commit. Eine Seite mit vielen langsamen Anhaengen
+  # kann laenger brauchen; dann beendet Kubernetes den Pod, und der Lauf
+  # wird ueber die Lease-Uebernahme fortgesetzt (die Seite erneut). Wer
+  # config.ingest.IMPORT_CHUNK_BUDGET_SECONDS aendert, zieht das hier nach.
+  terminationGracePeriodSeconds: 360
   dbPool:
     size: 2
     maxOverflow: 0
@@ -515,6 +552,15 @@ knowledgeWorker:
   # service 'ingest') so the two cannot collide once docker-compose.weave.yml
   # resolves deploy/.env's shared variable pool.
   concurrency: ""
+  # Warm-Shutdown beim Herunterskalieren/Update: so lange duerfen laufende
+  # Auftraege (index_document samt Embedding-Backoff) zu Ende laufen.
+  # Pflichtwert.
+  terminationGracePeriodSeconds: 300
+  # Wie ingestWorkerIo.strategyType: Recreate (Vorgabe) pausiert die
+  # Indexierung beim Upgrade fuer das Drainen (bis zur Grace-Frist) plus den
+  # Start des neuen Pods; RollingUpdate zaehlt im Verbindungsbudget alle
+  # Repliken doppelt (Recreate nur ohne Autoscaling nicht).
+  strategyType: Recreate
   # Je Kindprozess: Indexierung + Fehlerpfad.
   dbPool:
     size: 2
@@ -1459,9 +1505,10 @@ redis:
 # engine keda nehmen.
 #
 # maxReplicas zaehlt fuer die Verbindungsbudget-Pruefung (siehe
-# postgresql.maxConnections): die Vorgaben unten passen zusammen in 200
-# Verbindungen. Wer hier erhoeht, rechnet nach -- das Rendern bricht sonst
-# mit der Aufstellung ab.
+# postgresql.maxConnections), samt Ueberlappung drainender Worker-Pods: die
+# Vorgaben unten passen zusammen in 200 Verbindungen (196 mit allen
+# Autoscalern an). Wer hier erhoeht, rechnet nach -- das Rendern bricht
+# sonst mit der Aufstellung ab.
 #
 # `annotations` je Block: zusaetzliche Annotationen fuer genau diese HPA,
 # etwa eine ArgoCD-Sync-Wave. global.commonAnnotations kommen ohnehin dazu.
@@ -1491,7 +1538,11 @@ autoscaling:
     enabled: false
     engine: hpa
     minReplicas: 1
-    maxReplicas: 10
+    # 4, damit alle Vorgaben samt Ueberlappung drainender Pods in 200
+    # Verbindungen passen: ein OCR-Pod zaehlt 4, bei RollingUpdate und
+    # 1830 s Grace doppelt. Mehr Repliken: postgresql.maxConnections
+    # erhoehen (8 je weiterer Replik), Recreate (RWO-Cache) oder Pooler.
+    maxReplicas: 4
     targetCPUUtilizationPercentage: 75
     annotations: {}
     keda:
@@ -1521,7 +1572,9 @@ autoscaling:
   knowledgeWorker:
     enabled: false
     minReplicas: 1
-    maxReplicas: 4
+    # 2: die Embedding-Kapazitaet begrenzt ohnehin, und jede Replik zaehlt
+    # im Verbindungsbudget samt Scale-in-Ueberlappung.
+    maxReplicas: 2
     targetCPUUtilizationPercentage: 75
     annotations: {}
   retrieval:

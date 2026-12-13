@@ -55,6 +55,10 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
   lassen. In Compose bedient ein `weave-ingest-worker` ohne `CELERY_QUEUES`
   beide Queues mit `INGEST_WORKER_CONCURRENCY` (Standard 1); dort wartet
   bei Concurrency 1 alles andere hinter einer laufenden OCR.
+- Innerhalb von `weave.ingest.default` belegt ein Import-Chunk einen Platz
+  höchstens etwa `IMPORT_CHUNK_BUDGET_SECONDS` (300 s) plus eine Seite und
+  reiht seine Fortsetzung hinten ein. Ticks und Auslieferungen warten
+  dahinter also höchstens so lange, nicht bis zum Soft-Limit.
 - Task-Routing ist explizit und deklarativ
 - Keine gegenseitige Task-Konkurrenz zwischen Ingest und Knowledge
 
