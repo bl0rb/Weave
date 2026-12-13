@@ -1125,3 +1125,111 @@ def test_pending_sweep_keeps_going_when_a_send_fails(sweep, monkeypatch) -> None
     monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: sent.append(args))
     assert tasks.requeue_lost_pending_jobs() == 1
     assert [entry[0] for entry in sent] == ['sweep-fail-b', 'sweep-fail-a']
+
+
+# --- P3-13: cooperative cancel when the claim is gone -----------------------------
+
+
+def test_heartbeat_signals_lost_claim_when_job_is_deleted_or_taken_over() -> None:
+    _add_job('hb-lost', JobStatus.RUNNING, heartbeat_at=_now(), claim_token='mine')
+    heartbeat = tasks._Heartbeat('hb-lost', 'mine')
+    assert heartbeat._beat() is True and not heartbeat.lost.is_set()
+
+    with TestingSessionLocal() as db:
+        db.get(Job, 'hb-lost').claim_token = 'someone-else'
+        db.commit()
+    assert heartbeat._beat() is False
+    assert heartbeat.lost.is_set()
+
+    _add_job('hb-gone', JobStatus.RUNNING, heartbeat_at=_now(), claim_token='mine')
+    deleted = tasks._Heartbeat('hb-gone', 'mine')
+    with TestingSessionLocal() as db:
+        db.query(Job).filter(Job.id == 'hb-gone').delete()
+        db.commit()
+    assert deleted._beat() is False and deleted.lost.is_set()
+
+
+def test_heartbeat_db_error_does_not_cancel(monkeypatch) -> None:
+    _add_job('hb-dberr', JobStatus.RUNNING, heartbeat_at=_now(), claim_token='mine')
+    heartbeat = tasks._Heartbeat('hb-dberr', 'mine')
+
+    class _Broken:
+        def execute(self, *a, **k):
+            raise RuntimeError('database unavailable')
+
+        def rollback(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(tasks, 'SessionLocal', _Broken)
+    assert heartbeat._beat() is True  # keep beating, do not give up the run
+    assert not heartbeat.lost.is_set()
+
+
+def test_cancelled_conversion_of_a_deleted_job_writes_nothing(monkeypatch, events, caplog) -> None:
+    """A benchmark variant deleted while it converts: the heartbeat cancels
+    the run, which ends quietly -- no FAILED row, no webhook, no error log."""
+    import logging
+
+    from app.services.paddle_service import ConversionCancelled
+
+    _add_job('cancel-me', JobStatus.PENDING)
+    seen = {}
+
+    def convert(*args, cancel_event=None, **kwargs):
+        seen['cancel_event'] = cancel_event
+        with TestingSessionLocal() as db:
+            db.query(Job).filter(Job.id == 'cancel-me').delete()
+            db.commit()
+        raise ConversionCancelled('claim gone')
+
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', convert)
+    with caplog.at_level(logging.INFO, logger=tasks.logger.name):
+        tasks.process_job('cancel-me')
+
+    assert seen['cancel_event'] is not None
+    with TestingSessionLocal() as db:
+        assert db.get(Job, 'cancel-me') is None
+    assert events == []
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR and r.name == tasks.logger.name]
+    assert 'cancelled' in caplog.text
+
+
+def test_queued_message_of_a_cancelled_variant_is_a_no_op(monkeypatch, events) -> None:
+    """P3-14: a cancelled benchmark variant is FAILED; its message still in
+    the queue claims nothing and converts nothing."""
+    _add_job('cancelled-variant', JobStatus.FAILED, error_message='Cancelled')
+    calls: list[str] = []
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: calls.append('x') or ('# x', {}))
+
+    tasks.process_job('cancelled-variant')
+
+    assert calls == []
+    assert _get('cancelled-variant').status == JobStatus.FAILED
+
+
+def test_a_cancel_between_claim_and_running_commit_is_not_overwritten(monkeypatch, events) -> None:
+    """P3-14 cancels a variant the moment a worker claims it: the worker's
+    pre-conversion writes are fenced by the claim and leave the cancel."""
+    _add_job('cancel-race', JobStatus.PENDING)
+    calls: list[str] = []
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: calls.append('x') or ('# x', {}))
+    real = tasks.get_paddle_settings
+
+    def cancel_now():
+        with TestingSessionLocal() as db:
+            job = db.get(Job, 'cancel-race')
+            job.status = JobStatus.FAILED
+            job.claim_token = None
+            job.processing_info = {**job.processing_info, 'execution': {'status': 'cancelled'}}
+            db.commit()
+        return real()
+
+    monkeypatch.setattr(tasks, 'get_paddle_settings', cancel_now)
+    tasks.process_job('cancel-race')
+
+    job = _get('cancel-race')
+    assert calls == []
+    assert job.status == JobStatus.FAILED and job.processing_info['execution']['status'] == 'cancelled'

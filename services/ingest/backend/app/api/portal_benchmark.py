@@ -1,17 +1,20 @@
 """Profile comparison of a portal document ('Profile vergleichen').
 
 The document's stored upload is processed with three profiles, each as a
-hidden variant job (Job.benchmark_run_id, see BenchmarkRun). Once every
-variant is terminal the results are aligned section by section
-(document_diff.align_sections), and the user adopts one FINISHED variant:
+hidden variant job (Job.benchmark_run_id, see BenchmarkRun). From the first
+FINISHED variant on the results are aligned section by section
+(document_diff.align_sections; variants without a result yet count as
+none), and the user adopts one FINISHED variant:
 its complete extraction replaces the document's in place, the same way
 'Neu verarbeiten' (portal.reprocess_portal_document -> routes.restart_job)
 replaces it, and the other variants are deleted. The API itself accepts a
 FINISHED variant before the others are terminal; variants still running are
-then deleted too and their worker computes on without writing a result
-(benchmark_runs.delete_variant_jobs). Variants run as ordinary process_job
-tasks on the OCR queue, with no per-profile timeout, cancel or restart;
-the run status is derived from the variants on every read (_run_status).
+then deleted too and their worker stops before its next page or chunk
+without writing a result (benchmark_runs.delete_variant_jobs; the heartbeat
+finds the claim gone). Variants run as ordinary process_job tasks on the OCR
+queue, with no per-profile timeout or restart; a single queued or running
+variant can be cancelled (FAILED, execution.status 'cancelled'). The run
+status is derived from the variants on every read (_run_status).
 
 Offered exactly where reprocessing is: the same people (_job_is_controlled)
 and the same preconditions (unreleased, not protected, FINISHED or FAILED,
@@ -159,6 +162,7 @@ def _variant(job: Job, labels: dict[str, str]) -> PortalBenchmarkVariant:
         page_count=page_count if finished and isinstance(page_count, int) else None,
         used_fallback=bool(execution.get('used_fallback')) if finished else None,
         output_chars=len(markdown) if markdown is not None else None,
+        cancelled=job.status == JobStatus.FAILED and execution.get('status') == 'cancelled',
     )
 
 
@@ -175,7 +179,13 @@ def _response(db, job: Job, run: BenchmarkRun) -> PortalBenchmarkResponse:
     except PublicationValidationError:
         current = None
     sections = None
-    if run.adopted_at is None and jobs and all(value in _TERMINAL for value in statuses):
+    # P3-15: from the first finished variant on; a variant still processing
+    # counts as without a result until it finishes.
+    # Also once every variant is terminal without a result (all failed or
+    # cancelled): an empty list, no 'still processing'.
+    if run.adopted_at is None and jobs and (
+        any(value == JobStatus.FINISHED for value in statuses) or all(value in _TERMINAL for value in statuses)
+    ):
         aligned = align_sections([
             variant.result_markdown if variant.status == JobStatus.FINISHED else None for variant in jobs
         ])
@@ -348,6 +358,50 @@ def get_portal_benchmark(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Document collection not found')
     run = _latest_run(db, job.id)
     return _response(db, job, run) if run is not None else None
+
+
+@router.post('/documents/{job_id}/benchmark/variants/{variant_id}/cancel', response_model=PortalBenchmarkResponse)
+def cancel_portal_benchmark_variant(
+    job_id: str,
+    variant_id: str,
+    request: Request,
+    db=Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> PortalBenchmarkResponse:
+    """Stop one variant that is still queued or running. It ends FAILED
+    (execution.status 'cancelled', `cancelled` in the response) and its claim
+    is withdrawn: the worker stops the conversion at its next page or chunk,
+    and neither its result nor a still queued message is written. The same
+    people who may start a comparison may cancel."""
+    enforce_rate_limit(request)
+    job = _load_visible_job(db, job_id, user, for_update=True)
+    collection = _collection_for_job(db, job)
+    if collection is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Document collection not found')
+    if not _job_is_controlled(db, job, collection, user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='User cannot compare profiles for this document')
+    _protected(job)
+    variant = db.get(Job, variant_id, with_for_update=True)
+    run = db.get(BenchmarkRun, variant.benchmark_run_id) if variant is not None and variant.benchmark_run_id else None
+    if run is None or run.source_job_id != job.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Comparison result not found')
+    if run.adopted_at is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='A result of this comparison was already adopted')
+    if variant.status not in (JobStatus.PENDING, JobStatus.RUNNING):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='This result is no longer processing')
+    now = datetime.now(timezone.utc)
+    info = job_attempts.close_attempt(
+        variant.processing_info, outcome=job_attempts.LOST, cause=job_attempts.CAUSE_CANCELLED, ended_at=now,
+    )
+    execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
+    info['execution'] = {**execution, 'status': 'cancelled', 'cancelled_at': now.isoformat(), 'cancelled_by': user.id}
+    variant.processing_info = info
+    variant.status = JobStatus.FAILED
+    variant.claim_token = None
+    variant.error_message = 'Cancelled'
+    db.commit()
+    logger.info('benchmark variant %s of document %s cancelled by user %s', variant.id, job.id, user.id)
+    return _response(db, job, run)
 
 
 @router.post('/documents/{job_id}/benchmark/adopt', response_model=PortalBenchmarkResponse)

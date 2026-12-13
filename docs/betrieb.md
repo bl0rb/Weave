@@ -3011,7 +3011,15 @@ die Prüfung anschlägt.
 Mehrere Repliken von Backend, Knowledge und API dürfen gleichzeitig starten:
 Alembic nimmt vor dem Migrieren eine Advisory-Sperre, die übrigen warten.
 Mehrere Ingest-Worker sind sicher, weil jeder Auftrag ein Übernahme-Token
-mit Heartbeat trägt. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
+mit Heartbeat trägt. Findet der Heartbeat das Token nicht mehr (Auftrag
+gelöscht, eine Vergleichsvariante abgebrochen, von einem anderen Worker
+übernommen), bricht die Verarbeitung vor der nächsten VL-Seite, dem
+nächsten PDF-Abschnitt, dem nächsten Abschnitt einer Transkript-Aufbereitung
+oder in einer VL-Wiederholungspause ab, ohne etwas zu schreiben. Der Worker
+ist damit einen Heartbeat (bis 30 s) plus die laufende Seite bzw. den
+laufenden Abschnitt später frei. Ein PaddleOCR-VL-Lauf und Formate ohne
+Seiten- oder Abschnittsschleife laufen zu Ende; geprüft wird dort nur vor
+dem Start. Ein Datenbankfehler im Heartbeat bricht nichts ab. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
 im Warm-Shutdown zu Ende laufen (Frist ab Werk 1830 s, über dem
 Celery-Hard-Limit). Rollouts und Scale-in dauern dadurch bis zu 30,5 min
 länger; so lange halten die drainenden Pods auch ihre DB-Verbindungen.

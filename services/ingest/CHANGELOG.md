@@ -12,6 +12,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Profile comparison: cancel a variant, adopt the first finished result:** a variant that is still
+  queued or running can be cancelled from its column (`POST
+  /api/v1/portal/documents/{id}/benchmark/variants/{variant_id}/cancel`; it ends FAILED with
+  `cancelled: true` and shows as "Abgebrochen"). The comparison shows its sections as soon as the
+  first variant has finished (columns of variants still processing read "Wird noch verarbeitet"),
+  and a finished result can be adopted while others still run -- the confirmation says they are
+  cancelled. A comparison whose variants all failed or were cancelled ends without a "still
+  processing" notice. Roll out backend and frontend together. `contracts/openapi.json` is regenerated (it also
+  picks up the system-status version schemas that were missing from the last export).
+- **A conversion stops once its job is gone:** when the job's heartbeat finds the claim withdrawn
+  (job deleted, a comparison variant cancelled or replaced, taken over by another worker), the
+  conversion stops before its next VL page, PDF chunk or transcript-refinement chunk, or during a VL
+  retry pause, and writes nothing, instead of running to the end for a result nobody keeps. It never
+  stops inside a running VL request or PP-Structure chunk; a PaddleOCR-VL run and formats without a
+  page or chunk loop are checked only before they start. A database error in the heartbeat does not
+  stop it. The worker's writes before the conversion are fenced by the claim, so a cancel right at
+  the claim is never overwritten.
 - **Weave Knowledge: own worker pool for long background tasks:** `reindex_all` (re-embedding
   everything, hours) and the knowledge memory build (up to an hour of model calls) now run on the
   queue `weave.knowledge.background` in their own pool, so they never hold the slots that index new

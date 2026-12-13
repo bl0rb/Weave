@@ -10,6 +10,8 @@ export type BenchmarkVariant = {
   job_id: string; profile_id: string; label: string; kind: 'ocr' | 'vl'; status: string;
   error_message: string | null; quality_grade: string | null; duration_seconds: number | null;
   page_count: number | null; used_fallback: boolean | null; output_chars: number | null;
+  /** FAILED because someone cancelled it, not because it failed (absent from older servers). */
+  cancelled?: boolean;
 };
 export type BenchmarkCell = { present: boolean; lines: string[] };
 export type BenchmarkSection = { heading_path: string[]; differs: boolean; cells: BenchmarkCell[] };
@@ -19,7 +21,7 @@ export type BenchmarkRun = {
   stale: boolean;
   adopted_job_id: string | null; adopted_at: string | null; adopted_by: string | null;
   variants: BenchmarkVariant[];
-  /** null until every variant is FINISHED or FAILED. */
+  /** null until the first variant is FINISHED; cells of variants still processing are not present. */
   sections: BenchmarkSection[] | null;
 };
 
@@ -36,6 +38,11 @@ export function startBenchmark(documentId: string, profileIds: string[], markdow
 
 export function adoptBenchmark(documentId: string, variantJobId: string, markdownSha256: string): Promise<BenchmarkRun> {
   return apiJson(`${benchmarkPath(documentId)}/adopt`, jsonBody({ variant_job_id: variantJobId, markdown_sha256: markdownSha256 }));
+}
+
+/** Stop one variant that is still queued or running; returns the updated comparison. */
+export function cancelBenchmarkVariant(documentId: string, variantJobId: string): Promise<BenchmarkRun> {
+  return apiJson(`${benchmarkPath(documentId)}/variants/${encodeURIComponent(variantJobId)}/cancel`, { method: 'POST' });
 }
 
 export const isTerminalVariant = (variant: BenchmarkVariant) => variant.status === 'FINISHED' || variant.status === 'FAILED';

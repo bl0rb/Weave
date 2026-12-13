@@ -163,25 +163,98 @@ it('shows an open comparison read-only to someone who cannot reprocess the docum
 it('polls a running comparison until every variant is terminal', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
+    // P3-15: sections already while one variant runs; its cells are not present.
     const running: BenchmarkRun = {
-      ...completed, status: 'running', sections: null,
+      ...completed, status: 'running',
       variants: [completed.variants[0], { ...completed.variants[1], status: 'RUNNING', quality_grade: null }, completed.variants[2]],
+      sections: completed.sections!.map(section => ({ ...section, cells: section.cells.map((cell, position) => (position === 1 ? { present: false, lines: [] } : cell)) })),
     };
     let current = running;
     mockApi(() => current);
     const polls = () => api.mock.calls.filter(([path]) => path === '/api/v1/portal/documents/doc/benchmark').length;
     render(<DocumentBenchmark id="doc" />);
-    await screen.findByText(/Die Profile verarbeiten das Dokument noch/);
+    await screen.findByText(/Weitere Profile verarbeiten das Dokument noch/);
+    expect(screen.getAllByText('Wird noch verarbeitet').length).toBeGreaterThan(0);
+    expect(screen.getAllByRole('button', { name: 'Diese Version übernehmen' })).toHaveLength(1);
     expect(polls()).toBe(1);
     vi.advanceTimersByTime(BENCHMARK_POLL_MS);
     await waitFor(() => expect(polls()).toBe(2));
     current = completed;
     vi.advanceTimersByTime(BENCHMARK_POLL_MS);
-    expect(await screen.findAllByRole('button', { name: 'Diese Version übernehmen' })).toHaveLength(2);
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Diese Version übernehmen' })).toHaveLength(2));
     expect(polls()).toBe(3);
     vi.advanceTimersByTime(BENCHMARK_POLL_MS * 3);
     expect(polls()).toBe(3);
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('cancels a running variant from its own button', async () => {
+  const running: BenchmarkRun = {
+    ...completed, status: 'running',
+    variants: [completed.variants[0], { ...completed.variants[1], status: 'RUNNING', quality_grade: null }, completed.variants[2]],
+  };
+  mockApi(running);
+  render(<DocumentBenchmark id="doc" />);
+  const cancel = await screen.findByRole('button', { name: 'Verarbeitung von „Gründlich – komplexe Dokumente“ abbrechen' });
+  expect(screen.getAllByRole('button', { name: /^Verarbeitung von/ })).toHaveLength(1);
+  api.mockResolvedValueOnce({
+    ...completed, variants: [completed.variants[0], { ...completed.variants[1], status: 'FAILED', cancelled: true, error_message: 'Cancelled', quality_grade: null }, completed.variants[2]],
+  });
+  fireEvent.click(cancel);
+  await screen.findByText('Abgebrochen');
+  const call = api.mock.calls.find(([path]) => path === '/api/v1/portal/documents/doc/benchmark/variants/v2/cancel');
+  expect(call?.[1]?.method).toBe('POST');
+  expect(screen.queryByText('Cancelled')).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Verarbeitung von/ })).toBeNull();
+});
+
+it('adopts a finished variant while others still run, with a warning', async () => {
+  const running: BenchmarkRun = {
+    ...completed, status: 'running',
+    variants: [completed.variants[0], { ...completed.variants[1], status: 'RUNNING', quality_grade: null }, { ...completed.variants[2], status: 'PENDING', error_message: null }],
+  };
+  mockApi(running);
+  render(<DocumentBenchmark id="doc" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Diese Version übernehmen' }));
+  await screen.findByRole('heading', { name: 'Version übernehmen?' });
+  expect(screen.getByText('Noch laufende Profile werden dabei abgebrochen und ihre Ergebnisse verworfen.')).toBeTruthy();
+  api.mockResolvedValueOnce({ ...completed, adopted_job_id: 'v1', adopted_at: '2026-12-01T11:00:00Z', sections: null });
+  fireEvent.click(screen.getAllByRole('button', { name: 'Diese Version übernehmen' }).at(-1)!);
+  await waitFor(() => expect(push).toHaveBeenCalledWith('/reviews/doc'));
+});
+
+it('offers no cancel to someone who cannot reprocess the document', async () => {
+  const running: BenchmarkRun = { ...completed, status: 'running', variants: [completed.variants[0], { ...completed.variants[1], status: 'RUNNING' }, completed.variants[2]] };
+  mockApi(running, { ...preview, can_benchmark: false });
+  render(<DocumentBenchmark id="doc" />);
+  await screen.findByText(/Weitere Profile verarbeiten das Dokument noch/);
+  expect(screen.queryByRole('button', { name: /^Verarbeitung von/ })).toBeNull();
+});
+
+it('explains a cancel that came too late and reloads the comparison', async () => {
+  const running: BenchmarkRun = { ...completed, status: 'running', variants: [completed.variants[0], { ...completed.variants[1], status: 'PENDING' }, completed.variants[2]] };
+  let current: BenchmarkRun = running;
+  mockApi(() => current);
+  render(<DocumentBenchmark id="doc" />);
+  const cancel = await screen.findByRole('button', { name: /^Verarbeitung von/ });
+  api.mockRejectedValueOnce(new ApiError(409, 'This result is no longer processing'));
+  current = completed;
+  fireEvent.click(cancel);
+  expect(await screen.findByText(/Dieses Profil ist schon fertig/)).toBeTruthy();
+  await waitFor(() => expect(screen.queryByRole('button', { name: /^Verarbeitung von/ })).toBeNull());
+  expect(screen.queryByText('This result is no longer processing')).toBeNull();
+});
+
+it('shows no "still processing" once every variant ended without a result', async () => {
+  const ended: BenchmarkRun = {
+    ...completed, status: 'failed', sections: [],
+    variants: completed.variants.map(item => ({ ...item, status: 'FAILED', cancelled: true, quality_grade: null })),
+  };
+  mockApi(ended);
+  render(<DocumentBenchmark id="doc" />);
+  expect((await screen.findAllByText('Abgebrochen')).length).toBe(3);
+  expect(screen.queryByText(/verarbeiten das Dokument noch/)).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Verarbeitung von/ })).toBeNull();
 });

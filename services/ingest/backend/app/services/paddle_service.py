@@ -1,4 +1,5 @@
 import base64
+import contextvars
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import math
 import platform
 import re
 import statistics
+import threading
 import time
 import zipfile
 from email.utils import parsedate_to_datetime
@@ -52,7 +54,37 @@ logger = logging.getLogger(__name__)
 # this every broad except below would catch it -- a PDF over the limit then
 # ended FINISHED with pypdf text instead of FAILED (process_job,
 # app/workers/tasks.py, turns it into a readable failure).
-_NEVER_FALLBACK: tuple[type[BaseException], ...] = (SoftTimeLimitExceeded,)
+class ConversionCancelled(Exception):
+    """P3-13: the job's claim is gone (deleted, cancelled or taken over) --
+    process_job would discard the result anyway, so the conversion stops at
+    the next page or chunk instead of paying for the rest."""
+
+
+_NEVER_FALLBACK: tuple[type[BaseException], ...] = (SoftTimeLimitExceeded, ConversionCancelled)
+
+# P3-13: the cancel event of the running conversion (set by process_job's
+# heartbeat once the claim is gone). A context variable rather than an
+# argument threaded through every helper; a nested conversion (a mail
+# attachment) inherits it.
+_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    'weave_conversion_cancel', default=None,
+)
+
+
+def _raise_if_cancelled() -> None:
+    event = _CANCEL_EVENT.get()
+    if event is not None and event.is_set():
+        raise ConversionCancelled('the job is no longer claimed by this worker')
+
+
+def _retry_wait(seconds: float) -> None:
+    """A retry pause that ends at once when the conversion is cancelled."""
+    event = _CANCEL_EVENT.get()
+    if event is None:
+        _sleep(seconds)
+        return
+    if event.wait(seconds):
+        raise ConversionCancelled('the job is no longer claimed by this worker')
 
 # Row in runtime_settings (app/models/models.py) holding the admin's choices.
 _RUNTIME_SETTINGS_KEY = 'paddle'
@@ -1189,6 +1221,7 @@ def _paddleocr_to_structure(
         with TemporaryDirectory(prefix='weave_ingest_pdf_chunks_') as tmpdir:
             tmpdir_path = Path(tmpdir)
             for chunk_start in range(0, total_pages, chunk_page_size):
+                _raise_if_cancelled()  # P3-13: never inside a chunk
                 chunk_end = min(chunk_start + chunk_page_size, total_pages)
                 writer = PdfWriter()
                 for page_index in range(chunk_start, chunk_end):
@@ -1405,7 +1438,7 @@ def _call_vision_chat_api(
                     connection_label, 'timed out' if timed_out else 'unreachable', page_num,
                     retries, _VL_MAX_RETRIES, delay,
                 )
-                _sleep(delay)
+                _retry_wait(delay)
                 continue
             reason = 'timed out' if timed_out else 'unreachable'
             logger.warning('VL endpoint "%s" %s for page %s', connection_label, reason, page_num)
@@ -1422,7 +1455,7 @@ def _call_vision_chat_api(
                 'VL endpoint "%s" returned HTTP %s for page %s; retry %s/%s in %.0f s',
                 connection_label, response.status_code, page_num, retries, _VL_MAX_RETRIES, delay,
             )
-            _sleep(delay)
+            _retry_wait(delay)
             continue
         break
 
@@ -1628,6 +1661,7 @@ def _openai_vision_to_structure(
         retry_deadline = _monotonic() + _VL_RETRY_DEADLINE_SHARE * soft_limit
         try:
             for page_index in range(total_pages):
+                _raise_if_cancelled()  # P3-13: never inside a VL request
                 page_num = page_index + 1
                 page_started = _monotonic()
                 image_b64 = _page_to_base64_png(pdf_document, page_index)
@@ -2390,6 +2424,30 @@ def convert_to_markdown_with_details(
     metadata: dict[str, object] | None = None,
     vl_override: dict[str, str] | None = None,
     transcript_refinement: 'TranscriptRefinement | None' = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict]:
+    """P3-13: with `cancel_event`, the conversion raises ConversionCancelled
+    before it starts, between PDF chunks, between VL pages and during VL
+    retry waits once the event is set -- never inside a running VL request,
+    PP-Structure chunk or PaddleOCR-VL run. Without it, a nested call
+    (a mail attachment) keeps the caller's event."""
+    token = _CANCEL_EVENT.set(cancel_event) if cancel_event is not None else None
+    try:
+        _raise_if_cancelled()
+        return _convert_to_markdown_with_details(
+            input_path, profile_id, metadata, vl_override, transcript_refinement,
+        )
+    finally:
+        if token is not None:
+            _CANCEL_EVENT.reset(token)
+
+
+def _convert_to_markdown_with_details(
+    input_path: str,
+    profile_id: str | None,
+    metadata: dict[str, object] | None,
+    vl_override: dict[str, str] | None,
+    transcript_refinement: 'TranscriptRefinement | None',
 ) -> tuple[str, dict]:
     source = Path(input_path).resolve()
     if not source.exists():

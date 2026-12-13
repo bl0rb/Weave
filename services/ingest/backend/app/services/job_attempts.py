@@ -33,13 +33,15 @@ from app.core.config import settings
 RUNNING = 'running'
 LOST = 'lost'
 
-# Loss causes. cancelled follows with the cancellation work (P3-13).
+# Loss causes.
 CAUSE_HEARTBEAT_STALE = 'heartbeat_stale'
 CAUSE_DRAINED = 'drained'
 CAUSE_RECLAIMED = 'reclaimed'
 CAUSE_ADMIN_REQUEUE = 'admin_requeue'
 CAUSE_WORKER_DIED = 'worker_died'
 CAUSE_HARD_TIME_LIMIT = 'hard_time_limit'
+# P3-14: a benchmark variant cancelled from the portal.
+CAUSE_CANCELLED = 'cancelled'
 
 _MIN_KEPT = 10
 

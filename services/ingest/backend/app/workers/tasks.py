@@ -24,6 +24,7 @@ from app.core.config import settings
 from app.database.session import SessionLocal, bounded_connect_args, engine
 from app.models.models import ImportRun, ImportRunStatus, Job, JobStatus, User, VlConnection
 from app.services.paddle_service import (
+    ConversionCancelled,
     VlExtractionError,
     convert_to_markdown_with_details,
     effective_pipeline_profile_id,
@@ -120,18 +121,33 @@ def _owns_claim(db, job_id: str, token: str) -> bool:
     return current is not None and current == token
 
 
+def _still_owned(db, job: Job, job_id: str, token: str) -> bool:
+    """Fence for the writes before the conversion: lock the row, confirm
+    the claim, and reread the row so a concurrent cancel (P3-14) or
+    reclaim is never overwritten from this session's older copy."""
+    if not _owns_claim(db, job_id, token):
+        db.rollback()
+        logger.info('Job %s: claim withdrawn before the conversion started; nothing to do', job_id)
+        return False
+    db.refresh(job)
+    return True
+
+
 class _Heartbeat:
     """Refreshes jobs.heartbeat_at while process_job runs.
 
     Runs in a daemon thread with its own short-lived session, so the task's
     session stays outside any transaction during the conversion. Stops by
-    itself once the claim is gone (the job was reclaimed elsewhere).
+    itself once the claim is gone (the job was reclaimed elsewhere, deleted
+    or cancelled) and then sets `lost` (P3-13): the conversion stops at its
+    next page or chunk. A database error is not a lost claim.
     """
 
     def __init__(self, job_id: str, token: str) -> None:
         self._job_id = job_id
         self._token = token
         self._stop = threading.Event()
+        self.lost = threading.Event()
         self._thread = threading.Thread(target=self._run, name=f'job-heartbeat-{job_id}', daemon=True)
 
     def start(self) -> None:
@@ -144,23 +160,30 @@ class _Heartbeat:
     def _run(self) -> None:
         interval = max(1, int(settings.job_heartbeat_seconds))
         while not self._stop.wait(interval):
-            db = SessionLocal()
-            try:
-                beat = db.execute(
-                    update(Job)
-                    .where(Job.id == self._job_id, Job.claim_token == self._token)
-                    # A heartbeat is not a content change: keep updated_at.
-                    .values(heartbeat_at=datetime.now(timezone.utc), updated_at=Job.updated_at)
-                )
-                db.commit()
-                if not beat.rowcount:
-                    logger.warning('Job %s was reclaimed elsewhere; stopping its heartbeat', self._job_id)
-                    return
-            except Exception:
-                db.rollback()
-                logger.warning('Heartbeat for job %s failed; retrying', self._job_id, exc_info=True)
-            finally:
-                db.close()
+            if not self._beat():
+                return
+
+    def _beat(self) -> bool:
+        """One heartbeat; False once the claim is gone (then `lost` is set)."""
+        db = SessionLocal()
+        try:
+            beat = db.execute(
+                update(Job)
+                .where(Job.id == self._job_id, Job.claim_token == self._token)
+                # A heartbeat is not a content change: keep updated_at.
+                .values(heartbeat_at=datetime.now(timezone.utc), updated_at=Job.updated_at)
+            )
+            db.commit()
+            if not beat.rowcount:
+                logger.warning('Job %s is no longer claimed by this worker; stopping its conversion', self._job_id)
+                self.lost.set()
+                return False
+        except Exception:
+            db.rollback()
+            logger.warning('Heartbeat for job %s failed; retrying', self._job_id, exc_info=True)
+        finally:
+            db.close()
+        return True
 
 
 # Scratch dirs under settings.worker_tmp_dir are named job-<pid>-<random>:
@@ -1061,7 +1084,7 @@ def process_job(
         heartbeat = _Heartbeat(job_id, token)
         heartbeat.start()
         job = db.get(Job, job_id)
-        if job is None:
+        if job is None or not _still_owned(db, job, job_id, token):
             return
         # Own commit: the exception path rolls back, and the attempt must
         # survive a failure before the next commit (P3-02).
@@ -1090,6 +1113,8 @@ def process_job(
         if job.recovery_count >= _PROFILE_DOWNGRADE_AFTER_RECOVERIES and isinstance(profile_id, str):
             suggested = _LOWER_PROFILE_RETRY_MAP.get(profile_id)
             if suggested and suggested != profile_id:
+                if not _still_owned(db, job, job_id, token):
+                    return
                 last = job_attempts.describe_loss(job_attempts.last_loss(job.processing_info))
                 warning_detail = (
                     f'Worker-loss redelivery detected for profile {profile_id}'
@@ -1130,6 +1155,10 @@ def process_job(
 
         runtime = get_paddle_settings()
         capability = get_runtime_capability()
+        # Fence: from here to the RUNNING commit (and the VL-unavailable
+        # stop) this session holds the row lock and writes the current row.
+        if not _still_owned(db, job, job_id, token):
+            return
         existing_info = job.processing_info if isinstance(job.processing_info, dict) else {}
         existing_settings = existing_info.get('settings') if isinstance(existing_info.get('settings'), dict) else {}
 
@@ -1278,6 +1307,8 @@ def process_job(
             vl_override=vl_override,
             metadata=metadata,
             transcript_refinement=refinement,
+            # P3-13: stops between pages/chunks once the claim is gone.
+            cancel_event=heartbeat.lost if heartbeat is not None else None,
         )
         details = _normalize_execution_page_count(details, upload_path)
         if not _owns_claim(db, job_id, token):
@@ -1324,6 +1355,10 @@ def process_job(
         # Only the attempt that still holds the claim may fail the job; a
         # failure before the claim, or after a takeover, leaves it alone.
         job = db.get(Job, job_id) if token is not None and _owns_claim(db, job_id, token) else None
+        if job is None and isinstance(exc, ConversionCancelled):
+            # P3-13: deleted, cancelled or taken over while converting -- the
+            # heartbeat stopped the run; nothing to write.
+            logger.info('Job %s: conversion cancelled, the job is no longer claimed by this worker', job_id)
         if job is not None:
             # The rollback above expires nothing when no transaction was
             # open (the conversion runs outside one): reread what the run

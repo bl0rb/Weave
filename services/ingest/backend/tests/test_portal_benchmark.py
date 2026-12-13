@@ -2,6 +2,7 @@
 and POST .../benchmark/adopt (app/api/portal_benchmark.py)."""
 
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from sqlalchemy import delete, select
@@ -252,10 +253,18 @@ def test_get_returns_null_then_progress_then_aligned_sections(dispatched):
     run_id = _start(client, job.id, sha).json()['id']
     first, second, third = _variants(run_id)
 
+    pending = client.get(url).json()
+    assert pending['sections'] is None  # nothing finished yet
+
     _finish(first.id, '# Guide\n\nText.\n\n# Anhang\n\nTabelle.\n')
     running = client.get(url).json()
-    assert running['status'] == 'running' and running['sections'] is None
+    # P3-15: sections from the first finished variant on; the others count
+    # as without a result until they finish.
+    assert running['status'] == 'running'
     assert running['variants'][0]['quality_grade'] == 'A' and running['variants'][1]['quality_grade'] is None
+    early = {tuple(row['heading_path']): row for row in running['sections']}
+    assert [cell['present'] for cell in early[('Guide',)]['cells']] == [True, False, False]
+    assert early[('Guide',)]['differs'] is False
 
     _finish(second.id, '# Guide\n\nText!\n', grade='B', used_fallback=True)
     _fail(third.id)
@@ -582,3 +591,122 @@ def test_variant_jobs_are_only_as_visible_as_their_source_document(dispatched):
     mate_client = login_as(teammate.username)
     for path in (f'/api/v1/jobs/{variant.id}', f'/api/v1/jobs/{variant.id}/preview', f'/api/v1/jobs/{variant.id}/download'):
         assert mate_client.get(path).status_code == 404, path
+
+
+# --- P3-14: cancel one variant ------------------------------------------------
+
+
+def _cancel_url(job_id: str, variant_id: str) -> str:
+    return f'/api/v1/portal/documents/{job_id}/benchmark/variants/{variant_id}/cancel'
+
+
+def test_cancel_variant_fences_the_worker_and_marks_it_failed(dispatched):
+    from app.services import job_attempts
+
+    user, collection, job, client = _document('bench-cancel')
+    sha = _preview(client, job.id)['markdown_sha256']
+    run_id = _start(client, job.id, sha).json()['id']
+    first, second, third = _variants(run_id)
+    # The first one runs on a worker, the second still waits in the queue.
+    with _db() as db:
+        running = db.get(Job, first.id)
+        running.status = JobStatus.RUNNING
+        running.claim_token = 'worker-token'
+        running.processing_info = job_attempts.open_attempt(
+            {**running.processing_info, 'execution': {'status': 'running'}},
+            token='worker-token', host='worker-1', task_id='t1', queue='weave.ingest.ocr',
+            queued_at=None, started_at=datetime.now(timezone.utc),
+        )
+        db.commit()
+
+    response = client.post(_cancel_url(job.id, first.id))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    cancelled = next(v for v in body['variants'] if v['job_id'] == first.id)
+    assert cancelled['status'] == 'FAILED' and cancelled['cancelled'] is True
+    assert client.post(_cancel_url(job.id, second.id)).status_code == 200
+    with _db() as db:
+        stored = db.get(Job, first.id)
+        # The worker's heartbeat and result write find the claim gone.
+        assert stored.status == JobStatus.FAILED and stored.claim_token is None
+        assert stored.processing_info['execution']['status'] == 'cancelled'
+        last = stored.processing_info['attempts'][-1]
+        assert (last['outcome'], last['cause']) == ('lost', 'cancelled')
+        assert db.get(Job, second.id).status == JobStatus.FAILED
+    _finish(third.id, '# Fertig\n\nText.\n')
+    # All three terminal now: the run ends and polling stops.
+    assert client.get(f'/api/v1/portal/documents/{job.id}/benchmark').json()['status'] == 'completed'
+
+
+def test_cancel_variant_guards(dispatched):
+    user, collection, job, client = _document('bench-cancel-guard')
+    sha = _preview(client, job.id)['markdown_sha256']
+    run_id = _start(client, job.id, sha).json()['id']
+    first, second, third = _variants(run_id)
+
+    outsider = login_as(_user('bench-cancel-out').username)
+    assert outsider.post(_cancel_url(job.id, first.id)).status_code == 404
+    # A variant of another document is not found here.
+    _, _, other_job, other_client = _document('bench-cancel-other')
+    other_sha = _preview(other_client, other_job.id)['markdown_sha256']
+    other_variant = _variants(_start(other_client, other_job.id, other_sha).json()['id'])[0]
+    assert client.post(_cancel_url(job.id, other_variant.id)).status_code == 404
+    # Finished: nothing left to cancel.
+    _finish(first.id, '# A\n\nText.\n')
+    assert client.post(_cancel_url(job.id, first.id)).status_code == 409
+    # Adopted: the comparison is over (the adopted variant stays, the
+    # others are deleted).
+    assert client.post(f'/api/v1/portal/documents/{job.id}/benchmark/adopt',
+                       json={'variant_job_id': first.id, 'markdown_sha256': sha}).status_code == 200
+    _set_job(first.id, status=JobStatus.RUNNING)
+    assert client.post(_cancel_url(job.id, first.id)).status_code == 409
+    assert client.post(_cancel_url(job.id, second.id)).status_code == 404
+    # Protected document: refused like every other change.
+    _set_job(job.id, password_hash='opaque-password-hash')
+    assert client.post(_cancel_url(job.id, third.id)).status_code == 403
+
+
+def test_adopt_finished_variant_while_others_still_run(dispatched):
+    """P3-15: the first finished result can be adopted at once; the
+    variants still processing are deleted with it and their workers stop
+    (P3-13: the claim is gone)."""
+    user, collection, job, client = _document('bench-early')
+    preview = _preview(client, job.id)
+    run_id = _start(client, job.id, preview['markdown_sha256']).json()['id']
+    first, second, third = _variants(run_id)
+    _finish(first.id, '# Guide\n\nFrüh fertig.\n')
+    _set_job(second.id, status=JobStatus.RUNNING, claim_token='worker-token')
+
+    response = client.post(
+        f'/api/v1/portal/documents/{job.id}/benchmark/adopt',
+        json={'variant_job_id': first.id, 'markdown_sha256': preview['markdown_sha256']},
+    )
+    assert response.status_code == 200, response.text
+    with _db() as db:
+        assert db.get(Job, second.id) is None and db.get(Job, third.id) is None
+        assert 'Früh fertig.' in db.get(Job, job.id).result_markdown
+
+
+
+def test_cancel_variant_needs_control_and_an_all_cancelled_run_ends(dispatched):
+    owner = _user('bench-cancel-owner', team_id=_team('bench-cancel-owner-team').id)
+    reader_team = _team('bench-cancel-readers')
+    reader = _user('bench-cancel-reader', team_id=reader_team.id)
+    collection = _collection(owner.id, read_teams=[reader_team.name])
+    with _db() as db:
+        db.execute(user_teams.insert().values(user_id=reader.id, team_id=reader_team.id, role='reader'))
+        db.commit()
+    job = _job(owner.id, collection)
+    client = login_as(owner.username)
+    sha = _preview(client, job.id)['markdown_sha256']
+    run_id = _start(client, job.id, sha).json()['id']
+    variants = _variants(run_id)
+    # A reader of the space may not cancel -- 404, exactly like start and adopt.
+    assert login_as(reader.username).post(_cancel_url(job.id, variants[0].id)).status_code == 404
+
+    for variant in variants:
+        assert client.post(_cancel_url(job.id, variant.id)).status_code == 200
+    body = client.get(f'/api/v1/portal/documents/{job.id}/benchmark').json()
+    assert body['status'] == 'failed'
+    assert all(variant['cancelled'] for variant in body['variants'])
+    assert body['sections'] == []  # terminal: no "still processing"

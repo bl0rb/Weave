@@ -2648,3 +2648,156 @@ def test_openai_vision_records_timing_for_a_single_image(monkeypatch, tmp_path):
     _structures, meta = paddle_service._openai_vision_to_structure(source, {}, vl_override=None)
 
     assert meta['vl_timing'] == {'pages': 1, 'seconds_total': 7.0, 'seconds_max': 7.0}
+
+
+# --- P3-13: cooperative cancel when the job's claim is gone ------------------------
+
+
+def test_openai_vision_stops_between_pages_when_cancelled(monkeypatch, tmp_path):
+    import threading
+
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=4)
+    cancel = threading.Event()
+    calls: list[int] = []
+
+    def fake(url, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            cancel.set()  # the heartbeat found the claim gone during page 2
+        return paddle_service.safe_fetch_module.SafeFetchResponse(
+            status_code=200, headers={}, body=b'{"choices": [{"message": {"content": "page text"}}]}', final_url=url,
+        )
+
+    monkeypatch.setattr(paddle_service.safe_fetch_module, 'safe_fetch', fake)
+    with pytest.raises(paddle_service.ConversionCancelled):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision', cancel_event=cancel)
+    assert len(calls) == 2  # no VL call after the page in flight
+    assert fallbacks == []
+
+
+def _fake_ppstructure(monkeypatch, on_predict):
+    class _Result:
+        json = {'res': {'parsing_res_list': []}}
+        markdown = {}
+
+    class FakePipeline:
+        def __init__(self, **kwargs):
+            pass
+
+        def predict(self, path):
+            on_predict(path)
+            return [_Result()]
+
+    fake = type(sys)('paddleocr')
+    fake.PPStructureV3 = FakePipeline
+    monkeypatch.setitem(sys.modules, 'paddleocr', fake)
+    monkeypatch.setattr(
+        paddle_service, '_adaptive_pdf_chunk_page_size',
+        lambda **kwargs: (1, {'enabled': True, 'chunk_page_size': 1}),
+    )
+
+
+def test_ppstructure_stops_between_pdf_chunks_when_cancelled(monkeypatch, tmp_path):
+    import threading
+
+    source = tmp_path / 'scan.pdf'
+    _blank_pdf(source, 3)
+    cancel = threading.Event()
+    chunks: list[str] = []
+
+    def on_predict(path):
+        chunks.append(path)
+        cancel.set()
+
+    _fake_ppstructure(monkeypatch, on_predict)
+    token = paddle_service._CANCEL_EVENT.set(cancel)
+    try:
+        with pytest.raises(paddle_service.ConversionCancelled):
+            paddle_service._paddleocr_to_structure(
+                source, 'ppocrv6_tiny', paddle_service._PADDLE_PROFILES['ppocrv6_tiny'], {},
+            )
+    finally:
+        paddle_service._CANCEL_EVENT.reset(token)
+    assert len(chunks) == 1
+
+
+def test_cancelled_pdf_conversion_does_not_fall_back(monkeypatch, tmp_path):
+    import threading
+
+    source = tmp_path / 'scan.pdf'
+    source.write_bytes(b'%PDF-1.4 placeholder')
+    fallbacks = _ocr_raises(monkeypatch, paddle_service.ConversionCancelled('claim gone'))
+
+    with pytest.raises(paddle_service.ConversionCancelled):
+        paddle_service.convert_to_markdown_with_details(
+            str(source), profile_id='ppocrv6_tiny', cancel_event=threading.Event(),
+        )
+    assert fallbacks == []
+
+
+def test_cancelled_eml_attachment_is_not_skipped(monkeypatch, tmp_path):
+    original_convert = paddle_service.convert_to_markdown_with_details
+
+    def convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            raise paddle_service.ConversionCancelled('claim gone')
+        return original_convert(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', convert)
+    _paddle_settings(monkeypatch)
+    source = tmp_path / 'mail.eml'
+    source.write_bytes(_mail_with_attachments('Mail with a PDF', [('scan.pdf', b'%PDF-1.4 x')]))
+
+    with pytest.raises(paddle_service.ConversionCancelled):
+        original_convert(str(source), profile_id='ppocrv6_tiny')
+
+
+def test_a_set_cancel_event_stops_before_any_work(monkeypatch, tmp_path):
+    import threading
+
+    source = tmp_path / 'note.md'
+    source.write_text('# Hallo\n')
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(paddle_service.ConversionCancelled):
+        paddle_service.convert_to_markdown_with_details(str(source), cancel_event=cancel)
+
+
+def test_vl_retry_wait_ends_early_when_cancelled(monkeypatch):
+    import threading
+
+    cancel = threading.Event()
+    cancel.set()
+    token = paddle_service._CANCEL_EVENT.set(cancel)
+    slept = []
+    monkeypatch.setattr(paddle_service, '_sleep', lambda seconds: slept.append(seconds))
+    try:
+        with pytest.raises(paddle_service.ConversionCancelled):
+            paddle_service._retry_wait(30)
+    finally:
+        paddle_service._CANCEL_EVENT.reset(token)
+    assert slept == []
+
+
+def test_transcript_refinement_stops_between_chunks_when_cancelled(monkeypatch):
+    import threading
+
+    from app.services import transcript_refine
+
+    cancel = threading.Event()
+    calls: list[int] = []
+
+    def complete(refinement, chunk, index, total):
+        calls.append(index)
+        cancel.set()
+        return chunk
+
+    monkeypatch.setattr(transcript_refine, '_complete', complete)
+    monkeypatch.setattr(transcript_refine, 'split_into_chunks', lambda markdown: ['a', 'b', 'c'])
+    token = paddle_service._CANCEL_EVENT.set(cancel)
+    try:
+        with pytest.raises(paddle_service.ConversionCancelled):
+            transcript_refine.refine_transcript('text', object())
+    finally:
+        paddle_service._CANCEL_EVENT.reset(token)
+    assert calls == [1]
