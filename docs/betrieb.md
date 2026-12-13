@@ -2989,7 +2989,98 @@ Einstellungen; ein VL-Auftrag (`vl:<id>`) läuft also wieder über
 (`JOB_MAX_RECOVERIES` = 3) beendet ihn als `failed`. Auf den schweren Profilen
 `ppocrv6_medium` und `ppocrv6_small` (auch `_structurev3`) endet er schon nach
 zwei Verlusten als `failed`, mit dem Hinweis, es mit einem kleineren Profil
-erneut zu versuchen.
+erneut zu versuchen. Beide Meldungen nennen die letzte Verlustursache, etwa
+`worker_died (SIGKILL)`.
+
+Erreicht ein Auftrag das harte Celery-Limit (`CELERY_TASK_TIME_LIMIT_SECONDS`,
+1800 s), setzt der Celery-Hauptprozess ihn sofort auf `failed`
+(`failure_kind: hard_time_limit`) und beendet danach den Kindprozess, statt
+den Auftrag dem Reaper zu überlassen; er würde nur wieder am Limit enden.
+Der Kindprozess läuft in diesem Moment noch; dass er nichts mehr schreibt,
+sichert allein das entzogene Claim-Token. Stirbt ein Kindprozess anders
+(OOM-Killer, `kill -9`, Absturz), vermerkt der Worker den Versuch als
+verloren mit `worker_died` und dem Signal; neu eingestellt wird der Auftrag
+wie bisher über den Reaper (oder eine erneut zugestellte Nachricht), und der
+Verlust zählt gegen `JOB_MAX_RECOVERIES`. Beides schreibt der Hauptprozess
+über eine eigene, kurzlebige Verbindung in einem Thread, auf den er höchstens
+5 s wartet; Verbindungsaufbau, Statements und TCP sind dabei ebenso begrenzt
+wie die Logzeilen, die der Log-Spiegel aus dem Hauptprozess in die Datenbank
+schreibt. Geschrieben wird nur, solange der Auftrag noch zu genau diesem
+Versuch gehört.
+
+**Verlorene Nachrichten.** Geht die Celery-Nachricht eines eingereihten
+Auftrags verloren (Redis ohne Persistenz neu gestartet, ein Versand nach
+dem Commit gescheitert), bleibt der Auftrag `PENDING`, ohne dass ihn ein
+Worker sieht. Der PENDING-Sweep im Publikations-Tick schickt ihn neu ab,
+wenn die Queue `weave.ingest.ocr` leer ist und der Auftrag seit 10 Minuten
+wartet, in jedem Fall nach 2 Stunden (auch wenn Redis die Länge nicht
+liefert). Jeder neue Versand startet die Wartezeit neu. Erfasst werden nur
+Aufträge, deren Nachricht verschickt wurde (`execution.status` `queued` oder
+`requeued`) oder die auf eine Migration warten (`waiting_for_schema`);
+Collection-Uploads ohne Start, die auf einen Start von Hand warten, bleiben
+liegen. Ein Collection-Upload mit Startprofil, dessen Versand scheiterte
+(`start_error`), startet so später von selbst. Aufträge aus der Zeit vor
+diesem Release tragen die Markierung nur, wenn sie schon einmal neu
+eingereiht wurden (Reaper, Neustart, Re-Ingest); frisch hochgeladene brauchen
+weiter `restart-pending`. Achtung: `restart-pending` schickt jeden
+`PENDING`-Auftrag ab, auch Collection-Uploads, die auf einen Start von Hand
+warten; sie laufen dann mit dem Standardprofil. Ein doppelter Versand ist
+harmlos: der Claim macht ihn zum No-op. Der Sweep läuft in der Tick-Kette:
+Hat ein Redis-Neustart sie mitgenommen, läuft er (wie der Reaper) erst
+wieder, wenn ein Ingest-Worker neu startet.
+
+**Rollout ist kein Absturz.** Bekommt ein OCR-Worker SIGTERM (Rollout,
+Scale-in, Drain, Eviction), markiert sein Hauptprozess die Aufträge, die er
+noch bearbeitet, mit `jobs.drained_at`. Wird ein solcher Auftrag vor dem
+Ende der Frist nicht fertig, stellt der Reaper ihn neu ein, ohne
+`recovery_count` zu erhöhen; der Versuch steht als `lost`/`drained` in
+`attempts`, und der nächste Claim löscht die Markierung. Ein schweres
+Profil, das zweimal per Upgrade abgebrochen wurde, endet also nicht mit dem
+Hinweis auf ein kleineres Profil. Erst mehr als 2 × `JOB_MAX_RECOVERIES`
+(ab Werk 6) solcher Abbrüche in Folge beenden einen Auftrag als `failed`;
+Abbrüche aus früheren Läufen (vor einem Neustart oder einem Ergebnis) zählen
+nicht. Markiert wird nur, was noch zum Versuch dieses Workers gehört. Stirbt
+der Kindprozess während der Frist allein (`worker_died`), zählt das als
+Absturz. Grenzen: Beendet ein OOM den ganzen Container während der Frist
+(cgroup v2 mit Speicherlimit), zählt das als drainend; eine
+Spot-Preemption ohne SIGTERM oder ein Cold Shutdown bleibt ein Verlust. Die
+Spalte kommt mit der Migration `0078_job_drained_at`. Die Reihenfolge ist
+streng: erst das Ingest-Backend migrieren, dann neue Worker starten. Ein
+neuer Worker vor der Migration scheitert an jeder Abfrage auf `jobs`;
+Importläufe, die er in dieser Zeit anfasst, enden dauerhaft als
+fehlgeschlagen, Webhook- und Aktualitätsaufgaben scheitern bis zur
+Migration.
+
+Grenzen: Nur der Prefork-Pool kennt Zeitlimits und Kindprozesse. Mit
+`CELERY_WORKER_POOL=solo` (GPU-Overlay in Compose, GPU-Beispiel im Chart)
+greift weder das weiche noch das harte Limit, und ein hängender Auftrag
+bleibt `running`, bis jemand den Worker neu startet. Auf Kubernetes mit
+cgroup v2 beendet ein OOM bei gesetztem Speicherlimit den ganzen Container,
+Hauptprozess eingeschlossen; dann steht kein `worker_died` in den Versuchen,
+sondern später `heartbeat_stale`, und der Grund steht nur am Pod
+(`lastState.terminated.reason: OOMKilled`). `worker_died (SIGKILL)` für ein
+OOM gibt es in Compose/Docker, unter cgroup v1 oder mit dem Kubelet-Schalter
+`singleProcessOOMKill: true`.
+
+Jeder Versuch steht in `processing_info.attempts` des Jobs (höchstens
+`max(10, 2 × JOB_MAX_RECOVERIES + 2)`, ab Werk zehn; ältere fallen heraus): Pod- bzw. Container-Name (`host`), die ersten
+acht Zeichen des Claim-Tokens, Queue, Veröffentlichung der Nachricht
+(`queued_at`), Start, Ende und `outcome` (`running`, `finished`,
+`fallback`, `failed`, `stopped`, `lost`). Ein verlorener Versuch nennt die
+Ursache: `heartbeat_stale` (Reaper), `reclaimed` (eine erneut zugestellte
+Nachricht hat den Job übernommen), `worker_died` (Kindprozess gestorben,
+mit `signal`), `hard_time_limit` (beendet den Job) oder `admin_requeue`
+(Neustart von Hand, `restart-pending`, Re-Ingest). Eine erneut zugestellte Nachricht
+(`redelivered: true`) hat kein `queued_at`, weil ihre Wartezeit den
+vorigen Versuch enthielte. `execution.recoveries` am Ende eines Jobs zählt
+die Worker-Verluste in Folge, die gegen `JOB_MAX_RECOVERIES` laufen
+(`heartbeat_stale`, `reclaimed`, `worker_died`); ein Neueinreihen von Hand
+zählt nicht,
+das zeigt nur `attempts`. Alle, die den Job sehen dürfen, sehen auch die
+Pod-Namen. Während eines Rollouts kann `reclaimed` auch heißen, dass ein
+Reaper oder eine API des alten Release den Job neu eingereiht hat; das
+Ende des Versuchs ist dann der Zeitpunkt der Übernahme. API und I/O-Worker
+deshalb vor dem OCR-Pool aktualisieren.
 
 **Node-Drains und Spot.** Freiwillige Evictions (`kubectl drain`,
 Knotenupdates, Cluster-Autoscaler, Karpenter) und unfreiwillige (Knotendruck,

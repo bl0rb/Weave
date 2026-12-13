@@ -39,3 +39,10 @@ def test_worker_image_execs_celery_as_pid_1():
     cmd = json.loads(match.group(1))
     assert cmd[:2] == ['sh', '-c']
     assert cmd[2].startswith('exec celery ')
+
+
+def test_mark_draining_jobs_handler_is_connected_to_worker_shutting_down():
+    from celery.signals import worker_shutting_down
+
+    receivers = [ref() for _, ref in worker_shutting_down.receivers]
+    assert worker_tasks._mark_draining_jobs_on_warm_shutdown in receivers

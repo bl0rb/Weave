@@ -59,6 +59,19 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
   höchstens etwa `IMPORT_CHUNK_BUDGET_SECONDS` (300 s) plus eine Seite und
   reiht seine Fortsetzung hinten ein. Ticks und Auslieferungen warten
   dahinter also höchstens so lange, nicht bis zum Soft-Limit.
+- Jede Nachricht (Ingest und Knowledge) trägt im Header `weave_enqueued_at`
+  den Zeitpunkt ihrer Veröffentlichung (ISO 8601, UTC). Die Wartezeit in der
+  Queue lässt sich so von der Laufzeit trennen. Eine erneut zugestellte
+  Nachricht (Worker verloren, Visibility-Timeout) wird nicht neu
+  veröffentlicht und behält ihn. Eine mit `countdown` trägt den Zeitpunkt
+  des Absendens, nicht der Fälligkeit. Ein `task.retry()` veröffentlicht neu
+  und bekommt einen neuen Stempel, etwa wenn `process_job` vor dem Claim auf
+  eine Migration wartet. Startet ein Publikations-Tick mehr als
+  `PUBLICATION_TICK_SECONDS` nach seiner Fälligkeit, schreibt der Worker,
+  der die Tick-Kette führt, eine Warnung. Ursache ist meist ein Stau in
+  `weave.ingest.default` oder kein freier I/O-Worker, seltener ein nach
+  Worker-Verlust erneut zugestellter Tick. Reaper, Reconciler und
+  Zustellungen verspäten sich um dieselbe Zeit.
 - Task-Routing ist explizit und deklarativ
 - Keine gegenseitige Task-Konkurrenz zwischen Ingest und Knowledge
 

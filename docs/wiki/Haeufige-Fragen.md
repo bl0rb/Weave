@@ -366,6 +366,20 @@ YAML-Bots; das ist Absicht.
 Geteilte Werte ohne Klartext vergleichen: die Fingerabdruck-Schleife in
 [betrieb.md, Geteilte Werte](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#5-geteilte-werte).
 
+### Nach einem Redis-Neustart stehen Dokumente auf „Wartend“
+
+Ohne Redis-Persistenz gehen beim Neustart die wartenden Celery-Nachrichten
+verloren. Die Dokumente bleiben dann `PENDING`, ohne dass ein Worker sie
+sieht. Der Publikations-Tick schickt sie von selbst neu ab, sobald die
+OCR-Queue leer ist und sie seit 10 Minuten warten, spätestens nach 2
+Stunden. Collection-Uploads ohne Start warten absichtlich und bleiben
+liegen, ebenso frisch hochgeladene Dokumente aus der Zeit vor diesem
+Release. Sofort geht es über `POST /api/v1/jobs/restart-pending`; das
+startet aber jedes wartende Dokument, auch Collection-Uploads ohne Start,
+mit dem Standardprofil. Die Tick-Kette selbst liegt in Redis und läuft nach
+einem Broker-Verlust erst mit dem nächsten Worker-Start wieder; bis dahin
+ruht auch der Sweep.
+
 ### Ist ein Wert aus `weave.yaml` überhaupt im Container angekommen?
 
 Seit v0.7.16 ohne `docker exec`: **Administration → Betrieb & Sicherheit →

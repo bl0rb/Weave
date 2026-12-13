@@ -134,6 +134,7 @@ SELECT claim_token FROM jobs WHERE id = :job_id FOR UPDATE;
 - `restart-pending` arbeitet nach Job-ID statt nach Anzahl.
 - Jede Rücksetzung auf PENDING löscht das Token und sperrt damit eine vermeintlich verlorene Ausführung aus.
 - OCR läuft außerhalb jeder Transaktion: Owner, Team und Tags laden, `commit()`, OCR ausführen, dann Token prüfen und schreiben.
+- Versuchshistorie (P3-02): Jeder Claim legt in `processing_info.attempts` einen Eintrag an und committet ihn sofort; Erfolg, Fehler, Downgrade-Stopp, Reaper, Übernahme durch eine erneut zugestellte Nachricht und jedes Neueinreihen von Hand schließen ihn mit `outcome` und gegebenenfalls `cause`. Gekappt auf `max(10, 2 × JOB_MAX_RECOVERIES + 2)` Einträge. Kostet pro Claim einen zusätzlichen Commit und bis zu etwa 3 KB JSON. Worker eines älteren Release verwerfen `attempts` beim Neuaufbau von `processing_info`, solange der Rollout läuft.
 
 ### E3 Temporäre Dateien
 

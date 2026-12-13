@@ -105,11 +105,11 @@ from app.services.paddle_service import (
 )
 from app.services.markdown_edit import record_markdown_version
 from app.services.security import DUMMY_PASSWORD_HASH, enforce_rate_limit, hash_password, verify_password
-from app.services import object_store, transcript_refine
+from app.services import job_attempts, object_store, transcript_refine
 from app.services.storage import inspect_upload
 from app.workers import publication_tasks
 from app.workers.celery_app import celery_app
-from app.workers.tasks import active_running_job_ids, process_job
+from app.workers.tasks import active_running_job_ids, lost_running_job_filter, process_job, redispatch_job
 
 logger = logging.getLogger(__name__)
 
@@ -1632,6 +1632,9 @@ def upload_document_to_collection(
         )
     except DuplicateUploadError as exc:
         return _duplicate_upload_response(exc.predecessor)
+    if start_profile_id is not None:
+        # The PENDING sweep re-sends it should the message be lost (P3-05).
+        job.processing_info = job_attempts.mark_queued(job.processing_info)
     db.commit()
 
     if start_profile_id is not None:
@@ -1714,7 +1717,12 @@ def start_collection_processing(
         settings_info['collection_name'] = collection.name
         if payload.webhook_connection_id:
             settings_info['webhook_connection_id'] = payload.webhook_connection_id
-        job.processing_info = {**info, 'settings': settings_info}
+        started_info = {**info, 'settings': settings_info}
+        # Only a PENDING job is started by the send below (the claim ignores
+        # the others): only it gets the marker, which replaces execution.
+        job.processing_info = (
+            job_attempts.mark_queued(started_info) if job.status == JobStatus.PENDING else started_info
+        )
         process_job.delay(
             job.id,
             dispatch_profile_id,
@@ -1803,6 +1811,8 @@ def upload_document(
         )
     except DuplicateUploadError as exc:
         return _duplicate_upload_response(exc.predecessor)
+    # The PENDING sweep re-sends it should the message be lost (P3-05).
+    job.processing_info = job_attempts.mark_queued(job.processing_info)
     db.commit()
 
     process_job.delay(file_id, effective_pipeline_profile_id(profile_id), 'single', email_clean, None)
@@ -1939,15 +1949,17 @@ def restart_pending_jobs(request: Request, db: Session = Depends(get_db), user: 
 
     # Keep RUNNING jobs whose worker is still heartbeating; requeue only the
     # ones whose worker is gone. By identity, never by count: a count would
-    # reset whichever jobs happen to sort last, live ones included.
-    active_job_ids = _active_process_job_ids(db)
-    running_jobs = db.scalars(
+    # reset whichever jobs happen to sort last, live ones included. Locked
+    # and judged under the lock, like the reaper: a job a worker is claiming
+    # right now is skipped, and one it claimed a moment ago has a fresh
+    # heartbeat -- its new attempt must not be overwritten (P3-02).
+    stuck_running = db.scalars(
         select(Job)
-        .where(Job.status == JobStatus.RUNNING)
+        .where(lost_running_job_filter(datetime.now(timezone.utc)))
         .order_by(Job.updated_at.desc())
         .options(*_JOB_BLOB_DEFER_OPTIONS)
+        .with_for_update(skip_locked=True)
     ).all()
-    stuck_running = [job for job in running_jobs if job.id not in active_job_ids]
 
     for job in stuck_running:
         existing = job.processing_info if isinstance(job.processing_info, dict) else {}
@@ -1961,7 +1973,7 @@ def restart_pending_jobs(request: Request, db: Session = Depends(get_db), user: 
             },
         }
         job.status = JobStatus.PENDING
-        job.claim_token = None  # fences out a presumed-lost attempt
+        _fence_out_attempt(job)
     if stuck_running:
         db.commit()
 
@@ -1970,15 +1982,7 @@ def restart_pending_jobs(request: Request, db: Session = Depends(get_db), user: 
     ).all()
     restarted = 0
     for job in pending_jobs:
-        info = job.processing_info if isinstance(job.processing_info, dict) else {}
-        settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
-
-        profile_id = settings_info.get('profile_id') if isinstance(settings_info.get('profile_id'), str) else None
-        mode = settings_info.get('mode') if isinstance(settings_info.get('mode'), str) else None
-        email = settings_info.get('email') if isinstance(settings_info.get('email'), str) else None
-        department = settings_info.get('department') if isinstance(settings_info.get('department'), str) else None
-
-        process_job.delay(job.id, effective_pipeline_profile_id(profile_id), mode, email, department)
+        redispatch_job(job)
         restarted += 1
 
     return {
@@ -1986,6 +1990,21 @@ def restart_pending_jobs(request: Request, db: Session = Depends(get_db), user: 
         'queued_jobs': restarted,
         'recovered_running': len(stuck_running),
     }
+
+
+def _fence_out_attempt(job: Job) -> None:
+    """A job requeued by hand (restart, restart-pending, lower profile,
+    folder restart): fence out a presumed-lost attempt -- its heartbeat and
+    result write find the claim gone -- and close it in the attempt history
+    as lost/admin_requeue (P3-02). A job that was not running has no open
+    attempt and keeps its history as it is."""
+    job.processing_info = job_attempts.close_attempt(
+        job.processing_info,
+        outcome=job_attempts.LOST,
+        cause=job_attempts.CAUSE_ADMIN_REQUEUE,
+        ended_at=datetime.now(timezone.utc),
+    )
+    job.claim_token = None
 
 
 def _prepare_requeue(
@@ -2044,7 +2063,7 @@ def _prepare_requeue(
             },
         }
     job.status = JobStatus.PENDING
-    job.claim_token = None  # fences out a presumed-lost attempt
+    _fence_out_attempt(job)
     job.error_message = None
     return profile_id, mode, email, department
 
@@ -2171,7 +2190,7 @@ def retry_job_with_lower_profile(
         },
     }
     job.status = JobStatus.PENDING
-    job.claim_token = None  # fences out a presumed-lost attempt
+    _fence_out_attempt(job)
     job.error_message = None
     db.commit()
 
@@ -2245,7 +2264,7 @@ def restart_folder(
             },
         }
         job.status = JobStatus.PENDING
-        job.claim_token = None  # fences out a presumed-lost attempt
+        _fence_out_attempt(job)
         job.error_message = None
         process_job.delay(job.id, effective_pipeline_profile_id(profile_id), mode, email, department)
         restarted += 1

@@ -774,6 +774,7 @@ def test_ocr_attachment_spawns_child_job(sent, client_holder) -> None:
     assert len(children) == 1
     child = children[0]
     assert child.status == JobStatus.PENDING
+    assert child.processing_info['execution'] == {'status': 'queued'}  # P3-05: the PENDING sweep may re-send it
     assert child.original_filename == 'report.pdf'
     assert child.upload_path.endswith(f'/{child.id}.pdf')  # real extension: the worker needs the suffix
     assert stored_bytes(child.upload_object_id) == PDF_BYTES

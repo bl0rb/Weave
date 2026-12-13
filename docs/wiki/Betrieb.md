@@ -143,17 +143,24 @@ Drei Dinge, die man dazu wissen sollte:
   Modell-Cache auf ReadWriteOnce (Recreate) sind es nur 120 Sekunden, in
   denen der Auftrag weiter Lebenszeichen sendet; dann kommt er nach etwa
   dreieinhalb bis viereinhalb Minuten wieder. Der Auftrag beginnt von
-  vorn, mit demselben Profil, auch über eine VL-Verbindung. Geht derselbe
-  Auftrag mehr als dreimal hintereinander verloren, gilt er als
-  fehlgeschlagen; auf den schweren Profilen (`ppocrv6_medium…`,
-  `ppocrv6_small…`) schon beim zweiten Verlust, mit dem Hinweis, es mit einem
-  kleineren Profil erneut zu versuchen.
+  vorn, mit demselben Profil, auch über eine VL-Verbindung. Ein Abbruch durch
+  Update, Herunterskalieren oder Drain zählt dabei nicht als Absturz; erst
+  mehr als sechs solche Abbrüche in Folge beenden den Auftrag. Geht derselbe
+  Auftrag dagegen mehr als dreimal hintereinander durch einen Absturz
+  verloren, gilt er als fehlgeschlagen; auf den schweren Profilen
+  (`ppocrv6_medium…`, `ppocrv6_small…`) schon beim zweiten Absturz, mit dem
+  Hinweis, es mit einem kleineren Profil erneut zu versuchen.
 - **Zu lange Aufträge scheitern sichtbar.** Braucht ein Auftrag länger als das
   Zeitlimit (Vorgabe 25 Minuten), endet er als fehlgeschlagen, mit dem Limit
   in der Meldung. Ein PDF wird dann nicht mehr still als einfacher Text ohne
   Layout fertig. Diesen Ersatzweg (pypdf) nimmt Weave nur noch, wenn die
   Texterkennung selbst scheitert, und vermerkt das jedes Mal als Warnung im
-  Worker-Log.
+  Worker-Log. Reagiert die Texterkennung auch nach dem harten Limit (Vorgabe
+  30 Minuten) nicht, endet der Auftrag sofort als fehlgeschlagen („Hard time
+  limit … exceeded“) und Celery beendet den Prozess; der Auftrag wird nicht
+  erneut eingestellt, weil er nur wieder am Limit enden würde. Das gilt für
+  den üblichen Prefork-Pool; GPU-Worker mit `CELERY_WORKER_POOL=solo` kennen
+  keine Zeitlimits.
 - **Das Chart rechnet die Datenbankverbindungen nach.** Maximale Repliken
   (bei Autoscaling `maxReplicas`) mal Verbindungen je Pod, summiert über
   Ingest, Knowledge, Retrieval und API, plus `postgresql.reservedConnections`

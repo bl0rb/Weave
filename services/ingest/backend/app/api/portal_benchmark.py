@@ -54,6 +54,7 @@ from app.schemas.portal_benchmark import (
     PortalBenchmarkStartRequest,
     PortalBenchmarkVariant,
 )
+from app.services import job_attempts
 from app.services.benchmark_runs import delete_run, delete_variant_jobs
 from app.services.document_diff import align_sections
 from app.services.paddle_service import effective_pipeline_profile_id, get_paddle_capabilities, resolve_profile_selection
@@ -316,7 +317,8 @@ def start_portal_benchmark(
             upload_mime_type=job.upload_mime_type,
             upload_size_bytes=job.upload_size_bytes,
             status=JobStatus.PENDING,
-            processing_info={'settings': variant_settings},
+            # Sent right after the commit below; the PENDING sweep re-sends a lost one (P3-05).
+            processing_info=job_attempts.mark_queued({'settings': variant_settings}),
             owner_id=job.owner_id,
             content_sha256=job.content_sha256,
             # Its own lineage (no previous_job_id/lineage_id): never part of

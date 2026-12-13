@@ -69,3 +69,21 @@ def test_module_level_engine_was_built_without_pool_kwargs_in_test_env() -> None
     this test environment -- see app/core/config.py's _build_database_url)
     didn't blow up constructing itself, and really is sqlite-backed here."""
     assert engine.url.drivername.startswith('sqlite')
+
+
+def test_bounded_connect_args_cap_every_wait_on_postgres():
+    # K13 (P3-03): writes and log lines from the Celery master must never
+    # hang for long on a stuck database.
+    from app.database.session import bounded_connect_args
+
+    assert bounded_connect_args('sqlite:///./x.db', 4000) == {}
+    args = bounded_connect_args('postgresql+psycopg://u:p@db:5432/x', 4000)
+    assert args['connect_timeout'] == 3
+    assert args['tcp_user_timeout'] == 5000
+    assert '-c statement_timeout=4000' in args['options'] and '-c lock_timeout=2000' in args['options']
+
+
+def test_worker_log_mirror_waits_briefly_for_its_connection():
+    from app.workers import log_capture
+
+    assert log_capture._engine.pool.timeout() == 2

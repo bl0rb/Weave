@@ -97,7 +97,12 @@ class Settings(BaseSettings):
     # import_tasks.py hands the run to a continuation; process_job fails the
     # job with failure_kind 'soft_time_limit' -- paddle_service's
     # _NEVER_FALLBACK keeps it out of the pypdf/spreadsheet fallback);
-    # hard SIGKILLs the worker child. Defaults: 25min/30min.
+    # hard: the Celery master fails the job right away (tasks.JobRequest.
+    # on_timeout, failure_kind 'hard_time_limit') and then terminates the
+    # child (SIGTERM, SIGKILL after 0.1 s) instead of leaving the job to the
+    # reaper, which would only run it into the limit again; the child's
+    # writes are fenced by claim_token. Prefork pool only: the solo pool
+    # enforces neither limit. Defaults: 25min/30min.
     celery_task_soft_time_limit_seconds: int = 1500
     celery_task_time_limit_seconds: int = 1800
     # Redis broker visibility_timeout: how long a task can be "invisible"

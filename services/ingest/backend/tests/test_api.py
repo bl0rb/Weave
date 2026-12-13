@@ -163,6 +163,9 @@ def test_upload_creates_job(monkeypatch, tmp_path):
     db = TestingSessionLocal()
     job = db.get(Job, payload['job_id'])
     assert job is not None
+    # P3-05: committed as dispatched before the send, so the PENDING sweep
+    # can re-send a lost message.
+    assert job.processing_info['execution'] == {'status': 'queued'}
     assert job.upload_path.startswith('inbox/')
     assert stored_bytes(job.upload_object_id) == b'%PDF-sample'
     assert job.upload_mime_type == 'application/pdf'
@@ -1268,6 +1271,11 @@ def test_restart_pending_requeues_only_running_jobs_whose_worker_is_gone(monkeyp
             status=JobStatus.RUNNING,
             heartbeat_at=heartbeat_at,
             claim_token=f'{job_id}-token',
+            processing_info={'attempts': [{
+                'host': 'pod-a', 'claim': f'{job_id}-token'[:8], 'task_id': None, 'queue': 'weave.ingest.ocr',
+                'queued_at': None, 'redelivered': False, 'started_at': '2026-12-13T09:00:00+00:00',
+                'ended_at': None, 'outcome': 'running',
+            }]},
         ))
     db.commit()
     db.close()
@@ -1286,8 +1294,72 @@ def test_restart_pending_requeues_only_running_jobs_whose_worker_is_gone(monkeyp
     lost = db.get(Job, 'restart-lost')
     assert lost.status == JobStatus.PENDING
     assert lost.claim_token is None
+    # P3-02: the abandoned attempt is closed as an admin requeue; the live
+    # job's attempt keeps running.
+    [attempt] = lost.processing_info['attempts']
+    assert (attempt['outcome'], attempt['cause']) == ('lost', 'admin_requeue')
+    assert attempt['ended_at']
+    assert db.get(Job, 'restart-live').processing_info['attempts'][0]['outcome'] == 'running'
     db.close()
 
+
+
+@pytest.mark.parametrize('action', ['restart', 'retry-lower-profile', 'folder-restart'])
+def test_manual_requeue_of_a_lost_job_closes_its_attempt(monkeypatch, tmp_path, action):
+    # P3-02: every requeue by hand fences out the presumed-lost attempt and
+    # closes it as lost/admin_requeue, keeping the history.
+    from datetime import datetime, timedelta, timezone
+
+    from app.api import routes
+    from app.core.config import settings as app_settings
+
+    job_id = f'manual-requeue-{action}'
+    folder = f'manual-{action}'
+    db = TestingSessionLocal()
+    db.query(Job).filter(Job.status == JobStatus.RUNNING).delete()
+    db.query(Job).filter(Job.id == job_id).delete()
+    db.commit()
+    db.add(Job(
+        id=job_id,
+        original_filename=f'{job_id}.pdf',
+        upload_path=f'{folder}/{job_id}/{job_id}.pdf',
+        upload_object_id=stored_upload(b'r'),
+        upload_mime_type='application/pdf',
+        upload_size_bytes=1,
+        status=JobStatus.RUNNING,
+        heartbeat_at=datetime.now(timezone.utc) - timedelta(seconds=app_settings.job_stale_seconds + 10),
+        claim_token='lostpod1-token',
+        processing_info={
+            'settings': {'profile_id': 'ppocrv6_medium', 'folder': folder},
+            'attempts': [
+                {'host': 'pod-0', 'claim': 'earlier1', 'outcome': 'lost', 'cause': 'heartbeat_stale',
+                 'started_at': '2026-12-13T08:00:00+00:00', 'ended_at': '2026-12-13T08:05:00+00:00'},
+                {'host': 'pod-a', 'claim': 'lostpod1', 'outcome': 'running',
+                 'started_at': '2026-12-13T09:00:00+00:00', 'ended_at': None},
+            ],
+        },
+    ))
+    db.commit()
+    db.close()
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args: None)
+
+    path = {
+        'restart': f'/api/v1/jobs/{job_id}/restart',
+        'retry-lower-profile': f'/api/v1/jobs/{job_id}/retry-lower-profile',
+        'folder-restart': f'/api/v1/folders/{folder}/restart',
+    }[action]
+    response = client.post(path)
+
+    assert response.status_code == 200, response.text
+    db = TestingSessionLocal()
+    job = db.get(Job, job_id)
+    assert job.status == JobStatus.PENDING
+    assert job.claim_token is None
+    earlier, lost = job.processing_info['attempts']
+    assert earlier['cause'] == 'heartbeat_stale'
+    assert (lost['outcome'], lost['cause']) == ('lost', 'admin_requeue')
+    assert lost['ended_at']
+    db.close()
 
 def test_delete_job(tmp_path):
     db = TestingSessionLocal()

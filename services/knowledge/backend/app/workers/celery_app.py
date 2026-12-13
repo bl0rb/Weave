@@ -1,4 +1,7 @@
+from datetime import datetime, timezone
+
 from celery import Celery
+from celery.signals import before_task_publish
 from celery.worker.control import inspect_command
 
 from app.core.config import settings
@@ -38,6 +41,25 @@ celery_app.conf.update(
         'weave.knowledge.*': {'queue': _QUEUE_NAME},
     },
 )
+
+
+# P3-01: same publish stamp as Weave-Ingest -- the message header
+# weave_enqueued_at (ISO 8601, UTC); a worker reads it as
+# self.request.weave_enqueued_at. A redelivered message keeps it; a
+# task.retry() (index_document waiting for a stale lock) is published anew
+# and gets a fresh one, although Celery copies the old headers into it.
+ENQUEUED_AT_HEADER = 'weave_enqueued_at'
+
+
+@before_task_publish.connect(weak=False, dispatch_uid='weave_knowledge_enqueued_at')
+def _stamp_enqueued_at(sender=None, headers=None, **kwargs) -> None:
+    if not isinstance(headers, dict):
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    if headers.get('retries'):
+        headers[ENQUEUED_AT_HEADER] = now
+    else:
+        headers.setdefault(ENQUEUED_AT_HEADER, now)
 
 
 # Release version of this worker for Weave-Ingest's admin system status,

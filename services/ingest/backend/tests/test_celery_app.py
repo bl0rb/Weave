@@ -82,3 +82,97 @@ def test_ocr_runs_on_its_own_queue_everything_else_on_the_default_queue() -> Non
     assert router.route({}, 'process_job')['queue'].name == 'weave.ingest.ocr'
     for name in ('import_confluence', 'deliver_webhook', 'publication_tick', 'deliver_release', 'probe_paddle'):
         assert router.route({}, name)['queue'].name == 'weave.ingest.default'
+
+
+def test_publish_stamps_enqueued_at_once() -> None:
+    # P3-01: every message carries the moment it was first published, so a
+    # worker can tell queue wait from run time. The receiver hangs on
+    # before_task_publish (connected at import, also in the API process),
+    # and setdefault keeps an existing stamp.
+    from datetime import datetime, timedelta, timezone
+
+    from celery.signals import before_task_publish
+
+    from app.workers.celery_app import ENQUEUED_AT_HEADER
+
+    headers = {'id': 'task-1', 'task': 'process_job'}
+    before_task_publish.send(sender='process_job', headers=headers, body=((), {}, {}))
+    stamped = headers[ENQUEUED_AT_HEADER]
+    parsed = datetime.fromisoformat(stamped)
+    assert parsed.tzinfo is not None
+    assert abs(datetime.now(timezone.utc) - parsed) < timedelta(seconds=60)
+
+    before_task_publish.send(sender='process_job', headers=headers, body=((), {}, {}))
+    assert headers[ENQUEUED_AT_HEADER] == stamped
+
+
+def test_enqueued_at_reads_header() -> None:
+    from datetime import datetime, timezone
+
+    from celery.app.task import Context
+
+    from app.workers.celery_app import ENQUEUED_AT_HEADER, enqueued_at
+
+    assert ENQUEUED_AT_HEADER == 'weave_enqueued_at'
+    request = Context({ENQUEUED_AT_HEADER: '2026-12-13T10:00:00+00:00'})
+    assert enqueued_at(request) == datetime(2026, 12, 13, 10, 0, tzinfo=timezone.utc)
+    # A naive stamp is UTC; a missing or unreadable one is unknown.
+    assert enqueued_at(Context({ENQUEUED_AT_HEADER: '2026-12-13T10:00:00'})) == datetime(
+        2026, 12, 13, 10, 0, tzinfo=timezone.utc
+    )
+    assert enqueued_at(Context()) is None
+    assert enqueued_at(Context({ENQUEUED_AT_HEADER: 'yesterday'})) is None
+    assert enqueued_at(None) is None
+
+
+
+def test_publish_path_stamps_new_and_retried_messages() -> None:
+    # P3-01 through Celery's real publish path (in-memory broker): a new
+    # message is stamped; a caller's stamp is kept; a retry (Celery's
+    # retries header > 0, which carries the old request's headers along)
+    # gets a fresh one.
+    from datetime import datetime, timedelta, timezone
+
+    from app.workers.celery_app import ENQUEUED_AT_HEADER, celery_app
+
+    old = '2026-01-01T00:00:00+00:00'
+
+    def publish(conn, **options) -> dict:
+        celery_app.send_task('process_job', args=['x'], connection=conn, ignore_result=True, **options)
+        message = conn.SimpleQueue('weave.ingest.ocr').get(timeout=2)
+        message.ack()
+        return message.headers
+
+    with celery_app.connection_for_write('memory://') as conn:
+        fresh = publish(conn)
+        kept = publish(conn, headers={ENQUEUED_AT_HEADER: old})
+        retried = publish(conn, headers={ENQUEUED_AT_HEADER: old}, retries=1)
+
+    stamp = datetime.fromisoformat(fresh[ENQUEUED_AT_HEADER])
+    assert abs(datetime.now(timezone.utc) - stamp) < timedelta(seconds=60)
+    assert kept[ENQUEUED_AT_HEADER] == old
+    assert retried[ENQUEUED_AT_HEADER] != old
+    assert abs(datetime.now(timezone.utc) - datetime.fromisoformat(retried[ENQUEUED_AT_HEADER])) < timedelta(seconds=60)
+
+
+def test_process_job_uses_the_job_request_class() -> None:
+    # P3-03: the hard-limit and worker-death hooks live on process_job's
+    # Request class and rely on Celery 5.7 internals (Request.on_timeout /
+    # on_failure signatures, _already_cancelled / _already_revoked,
+    # worker.state.should_terminate). celery is pinned; an upgrade must
+    # re-check them, and this test says so.
+    import inspect
+
+    import celery
+    from celery.worker import state as worker_state
+    from celery.worker.request import Request
+
+    from app.workers import tasks
+
+    assert tasks.process_job.Request is tasks.JobRequest
+    assert issubclass(tasks.JobRequest, Request)
+    assert celery.__version__.startswith('5.7.'), 'celery upgraded: re-check JobRequest against celery/worker/request.py'
+    assert list(inspect.signature(Request.on_timeout).parameters) == ['self', 'soft', 'timeout']
+    assert list(inspect.signature(Request.on_failure).parameters)[:2] == ['self', 'exc_info']
+    assert hasattr(Request, '_already_cancelled') and hasattr(Request, '_already_revoked')
+    assert hasattr(worker_state, 'should_terminate')

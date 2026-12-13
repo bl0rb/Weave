@@ -22,7 +22,7 @@ from app.services.publications import (
 )
 from app.services import document_freshness, object_store
 from app.services.webhooks import send_knowledge_event
-from app.workers.celery_app import celery_app
+from app.workers.celery_app import celery_app, enqueued_at, parse_utc
 
 logger = logging.getLogger(__name__)
 
@@ -343,8 +343,19 @@ def reconcile_due_releases() -> int:
     return len(ids)
 
 
+def _tick_lateness(request, now: datetime) -> float | None:
+    """P3-01: seconds a tick started after it was due -- its eta for the
+    chain's countdown ticks, its publish stamp for a kickstarted one. None
+    if neither is known; never negative (clock skew between hosts)."""
+    due = parse_utc(getattr(request, 'eta', None)) or enqueued_at(request)
+    if due is None:
+        return None
+    return max(0.0, (now - due).total_seconds())
+
+
 @celery_app.task(name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
 def publication_tick(self, lock_token: str | None = None) -> None:
+    lateness = _tick_lateness(self.request, _now())
     try:
         token = _acquire_or_renew(lock_token)
     except Exception:
@@ -353,6 +364,18 @@ def publication_tick(self, lock_token: str | None = None) -> None:
         return
     if token is None:
         return
+    if lateness is not None and lateness > settings.publication_tick_seconds:
+        # Only the chain's leader reports: a duplicate kickstart stands down
+        # above. Usual causes: the default queue is backed up or no I/O
+        # worker is free; or the tick was redelivered after its worker was
+        # lost (up to the broker's visibility timeout). Reapers, reconcilers
+        # and deliveries run late by as much.
+        logger.warning(
+            'publication tick started %.0f s late (tick interval %s s): default queue backed up, '
+            'no free I/O worker, or a redelivered tick',
+            lateness,
+            settings.publication_tick_seconds,
+        )
     try:
         reconcile_due_releases()
         _housekeeping()
@@ -368,12 +391,16 @@ def _housekeeping() -> None:
     nothing references any more. A failure here must never end the tick
     chain."""
     # Imported lazily: app.workers.tasks imports this module at load time.
-    from app.workers.tasks import reap_stale_import_runs, reap_stale_running_jobs
+    from app.workers.tasks import reap_stale_import_runs, reap_stale_running_jobs, requeue_lost_pending_jobs
 
     try:
         reap_stale_running_jobs()
     except Exception:
         logger.exception('stale job reaper failed; retrying next tick')
+    try:
+        requeue_lost_pending_jobs()
+    except Exception:
+        logger.exception('PENDING sweep failed; retrying next tick')
     try:
         reap_stale_import_runs()
     except Exception:

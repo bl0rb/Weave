@@ -17,6 +17,13 @@ SUMMIERT (Formel 'waiting + running', Ziel jobsPerReplica je Replik):
             mehr und senkte die Replikenzahl unter den Bedarf der laufenden
             Auftraege.
 
+Ein PENDING-Auftrag, dessen Nachricht verloren ging (Redis ohne
+Persistenz neu gestartet), zaehlt in keinem Trigger. Er kommt ueber den
+PENDING-Sweep im Publikations-Tick zurueck in die Liste (bei leerer Queue
+nach 10 min, sonst nach 2 h) und zaehlt dann wieder als wartend -- sobald
+die Tick-Kette wieder laeuft, nach einem Broker-Verlust also erst mit dem
+naechsten Worker-Start.
+
 Beispiel jobsPerReplica 1: 2 laufende und 3 wartende Auftraege ergeben 5
 Repliken (begrenzt durch maxReplicas). Ohne Summe (groesserer Wert) waeren
 es 3: ein wartender Auftrag startet sofort, die anderen beiden erst, wenn

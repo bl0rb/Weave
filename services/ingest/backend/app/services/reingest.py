@@ -72,7 +72,7 @@ from app.models.models import (
     ReingestRunStatus,
     User,
 )
-from app.services import document_freshness
+from app.services import document_freshness, job_attempts
 from app.services.benchmark_runs import delete_runs_for_document
 from app.services.publications import (
     PublicationValidationError,
@@ -932,10 +932,12 @@ def _start_document(db, run: ReingestRun, item: ReingestItem) -> Job | None:
         marker['previous_execution'] = copy.deepcopy(info.get('execution')) if isinstance(info.get('execution'), dict) else None
         marker['previous_error'] = job.error_message
         execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
-        target.processing_info = {
-            **info,
-            'execution': {**execution, 'status': 'requeued', 'detail': 'Re-Ingest (Administration)'},
-        }
+        # Running jobs are skipped above; should one have started since,
+        # its attempt is fenced out by the claim_token reset below (P3-02).
+        target.processing_info = job_attempts.close_attempt(
+            {**info, 'execution': {**execution, 'status': 'requeued', 'detail': 'Re-Ingest (Administration)'}},
+            outcome=job_attempts.LOST, cause=job_attempts.CAUSE_ADMIN_REQUEUE, ended_at=_now(),
+        )
         target.status = JobStatus.PENDING
         target.claim_token = None
         target.error_message = None

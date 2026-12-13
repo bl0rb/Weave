@@ -11,7 +11,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Lost PENDING jobs are re-sent automatically:** a job whose `process_job` message was lost
+  (Redis restarted without persistence, a send that failed after the commit) stayed PENDING until an
+  admin called `restart-pending`. The publication tick now re-sends dispatched PENDING jobs
+  (`execution.status` `queued` or `requeued`) once the OCR queue is empty and the job has waited
+  10 minutes, or after 2 hours in any case; each send restarts the wait. Uploads, collection starts
+  (and collection uploads with a start profile), benchmark variants and import attachments are
+  marked `queued` when they are sent; jobs waiting for a migration (`waiting_for_schema`) are
+  covered too. Collection uploads waiting for a manual start carry no mark and are never started;
+  `/collections/{id}/start` marks only the PENDING jobs it starts. Jobs from before this release
+  are covered only if they were requeued once. A failed send does not stop the sweep. The sweep
+  runs in the tick chain: after a broker loss it resumes with the next worker start. Reaper, startup
+  recovery, the sweep and `restart-pending` dispatch through one `redispatch_job`.
+- **Publish time on every task message and a warning for late ticks:** every Celery message from
+  Weave Ingest and Weave Knowledge carries the header `weave_enqueued_at` (publish time, ISO 8601
+  UTC), so a worker can tell queue wait from run time. A redelivered message keeps it; a countdown
+  message is stamped when sent; a `task.retry()` is published anew and gets a fresh stamp. A
+  publication tick that starts more than `PUBLICATION_TICK_SECONDS` after it was due logs a
+  warning from the chain's leader (usually a backed-up default queue, sometimes a redelivered
+  tick), since reapers, reconcilers and deliveries then run late by as much.
+- **Attempt history per OCR job:** `processing_info.attempts` records every claim of `process_job`
+  (host, claim prefix, task id, queue, publish time, start, end) and how it ended: `finished`,
+  `fallback`, `failed`, `stopped` (manual-downgrade stop) or `lost` with a cause
+  (`heartbeat_stale`, `reclaimed`, `admin_requeue`). A redelivered message is marked and has no
+  wait time. At most `max(10, 2 × JOB_MAX_RECOVERIES + 2)` entries are kept. Job readers see the
+  worker host names. The terminal `execution` keeps fields the running attempt recorded and adds
+  `recoveries`, the worker losses in a row that count toward `JOB_MAX_RECOVERIES` (not manual
+  requeues). Workers of an older release drop the history while a rollout is in progress, and an
+  older reaper or API requeueing a job shows up as `reclaimed`: update the API and I/O workers
+  before the OCR pool. `POST /jobs/restart-pending` now locks the jobs it resets and judges them
+  under the lock, so it no longer overwrites a job a worker claimed a moment before.
+
 ### Fixed
+- **Hard time limit fails the job at once; a dead worker is named:** when Celery killed a
+  `process_job` child at its hard time limit (default 1800 s), the job stayed RUNNING until the
+  reaper requeued it, ran into the limit again and failed only after its last recovery, more than
+  two hours later (about one hour on the heavy ppocrv6 profiles). The Celery master now fails it
+  right away (`failure_kind: hard_time_limit`,
+  `job.failed` webhook, admin re-ingest nudged). A child that died otherwise (OOM killer, SIGKILL)
+  is recorded as a lost attempt with cause `worker_died` and its signal; requeueing stays with the
+  reaper. Both writes run in the master in a thread it waits for at most 5 s, on a short-lived
+  connection with bounded connect, statement and TCP timeouts, and only while the job still
+  belongs to that attempt; the worker log mirror's connection is bounded the same way. Limits:
+  prefork pool only (`CELERY_WORKER_POOL=solo` has no time limits), and on Kubernetes with cgroup
+  v2 an OOM with a memory limit kills the whole container, so the loss shows as `heartbeat_stale`. The reaper's
+  stop message and the heavy-profile stop name the last loss (e.g. `worker_died (SIGKILL)`), and
+  both now nudge a running admin re-ingest, which waited for its safety tick before.
 - **Chat: a retried question is no longer stored twice:** when a chat turn failed (e.g. `502`) and
   was sent again — the chat's non-streaming fallback after a failed stream request, or the user's
   retry — the conversation held the same question twice in a row and sent it as history on every
@@ -80,6 +126,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **A job lost to a rollout no longer counts as a crash:** on a warm shutdown (rollout, scale-in,
+  drain, eviction) the OCR worker's master stamps `jobs.drained_at` on the jobs it still runs. If
+  such a job does not finish within the grace, the reaper requeues it without raising
+  `recovery_count` and records the attempt as `lost`/`drained`; the next claim clears the stamp.
+  So upgrades no longer push heavy profiles into the "retry with a lower profile" stop or use up
+  `JOB_MAX_RECOVERIES`. More than 2 × `JOB_MAX_RECOVERIES` drained losses in a row (this run
+  only) fail the job. The master marks only jobs whose open attempt is its own; a child that dies
+  alone during the drain (`worker_died`) still counts as a crash. Known limit: an OOM that kills
+  the whole container during the drain (cgroup v2 with a memory limit) counts as drained.
+  **Upgrade:** migration `0078_job_drained_at` adds the column. Migrate the ingest backend before
+  any new worker starts: a new worker on the old schema fails every query on `jobs`, and import
+  runs it touches in that window fail for good.
 - **Helm: `postgresql.maxConnections` defaults to 270 (was 200).** With every autoscaler at its
   maximum the budget check counts 196, but an upgrade also holds connections it does not count: up to
   15 in draining api pods (grace 240 s) and about 18 in the surge pods of the other HTTP services,

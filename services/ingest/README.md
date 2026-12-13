@@ -217,6 +217,8 @@ Browse all jobs with folder tree, All/Running/Completed/Failed filter chips with
 
 Review metadata, quality gate, and processing info; preview or edit markdown (an "Edit markdown" toolbar button jumps straight into edit mode); download the result as Markdown or JSON; re-run with a different profile. The **Versions** table shows the full history of the document — who uploaded which version when, with content hashes — and links to every prior version.
 
+The job's `processing_info.attempts` (API: `GET /api/v1/jobs/{id}`) lists every processing attempt: worker host, queue, publish time, start and end, and how it ended (`finished`, `fallback`, `failed`, `stopped`, or `lost` with a cause: `heartbeat_stale`, `reclaimed`, `worker_died` with its signal, `hard_time_limit` or `admin_requeue`). `execution.recoveries` counts the worker losses in a row that count toward `JOB_MAX_RECOVERIES` (`heartbeat_stale`, `reclaimed`, `worker_died`); manual requeues show only in `attempts`.
+
 ### Email uploads
 
 Upload individual `.eml` files through `/sources/new`. Supported attachments are processed into the same Markdown document; unsupported or failed attachments are marked as skipped. Review and release the whole result. The separate `/api/v1/mail/*` API and inbox are removed; existing database rows and attachment jobs remain. See [Email file uploads](../../docs/integrations/mail-ingestion.md).
@@ -449,6 +451,8 @@ Memory-constrained baseline:
 - `CELERY_MAX_TASKS_PER_CHILD=5`
 - `OMP_NUM_THREADS=1`
 - `ONNXRUNTIME_INTRA_OP_NUM_THREADS=1`
+
+Queue wait: every Celery message carries the header `weave_enqueued_at`, the time it was published (ISO 8601, UTC). A redelivered message keeps it; a `task.retry()` is a new publish and gets a new one. A publication tick that starts more than `PUBLICATION_TICK_SECONDS` (30 s) after it was due logs the warning `publication tick started … s late` (only the tick that holds the chain's lock): usually the default queue is backed up or no I/O worker is free, sometimes the tick was redelivered after its worker was lost. The reaper, reconcilers and deliveries run late by as much.
 
 Worker log capture (admin console): `WORKER_LOG_CAPTURE_LEVEL` (default `INFO`, independent of the console `--loglevel`) and `WORKER_LOG_RETENTION_MAX_ROWS` (default `20000`).
 

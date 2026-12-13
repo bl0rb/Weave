@@ -314,14 +314,29 @@ PodDisruptionBudgets (sobald ein Workload mehr als eine Replik haben kann,
 `maxUnavailable: 1`), und
 OCR-Pods tragen ab Werk Annotationen gegen den Knotenabbau durch
 Cluster-Autoscaler und Karpenter (Kosten und Karpenter-Drift:
-`docs/betrieb.md` §13, „Node-Drains und Spot“). Wird ein Auftrag
+`docs/betrieb.md` §13, „Node-Drains und Spot“). Ein Auftrag, der beim
+Warm-Shutdown seines Workers (Rollout, Scale-in, Drain) nicht fertig wird,
+zählt nicht als Absturz: Der Worker markiert ihn (`jobs.drained_at`), und
+der Reaper stellt ihn neu ein, ohne `recovery_count` zu erhöhen; erst nach
+mehr als 2 × `job_max_recoveries` solchen Abbrüchen endet er als FAILED.
+Wird ein Auftrag
 abgebrochen (Recreate, Eviction, Spot), ist er etwa 1,5 bis 2,5 Minuten nach
 dem harten Beenden wieder eingestellt (bei Recreate also ca. 3,5 bis 4,5
 Minuten nach SIGTERM). Er beginnt von
-vorn; beim vierten Verlust in Folge (`job_max_recoveries` = 3) endet er als
-FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
-`_structurev3`) schon nach dem zweiten Verlust mit dem Hinweis auf ein
-kleineres Profil. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
+vorn. Abbrüche nach einem Warm-Shutdown (Recreate, Rollout, Scale-in,
+Drain, Eviction) zählen nur gegen die Drain-Grenze (mehr als
+2 × `job_max_recoveries` in Folge). Abbrüche ohne vorheriges SIGTERM
+(Absturz, OOM des Containers, Spot ohne Vorwarnung, Cold Shutdown) zählen als
+Verlust: beim vierten in Folge (`job_max_recoveries` = 3) endet der Auftrag
+als FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
+`_structurev3`) schon nach dem zweiten mit dem Hinweis auf ein kleineres
+Profil. Ein Auftrag am harten Celery-Limit (1800 s) endet sofort als
+FAILED (`hard_time_limit`) statt erneut zu laufen; ein gestorbener
+Kindprozess (SIGKILL, OOM des Kindes allein) steht als `worker_died` mit
+Signal in `processing_info.attempts`. Unter cgroup v2 beendet ein OOM bei
+gesetztem Speicherlimit den ganzen Container; dann steht dort
+`heartbeat_stale`, der Grund nur am Pod (`OOMKilled`). Mit
+`CELERY_WORKER_POOL=solo` gibt es weder Zeitlimits noch diese Einträge. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
 (Helm und Compose). Im Chat-Pfad laufen begonnene Antworten samt Streams
 bei einem Rollout zu Ende: runtime 210 s, api 240 s, retrieval 30 s (Helm
 und Compose), das Chat-Frontend 240 s (nur Helm); im Helm-Pfad hält vorher

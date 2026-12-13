@@ -136,6 +136,7 @@ def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched):
         assert variant.document_version == 1 and variant.previous_job_id is None
         assert variant.lineage_id == variant.id  # never part of the document's chain
         assert variant.owner_id == user.id and variant.status == JobStatus.PENDING
+        assert variant.processing_info['execution'] == {'status': 'queued'}  # P3-05
         assert [tag.name for tag in variant.tags] == ['vertrag']
         settings_info = variant.processing_info['settings']
         assert 'collection_id' not in settings_info and 'webhook_connection_id' not in settings_info

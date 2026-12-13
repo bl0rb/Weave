@@ -288,9 +288,14 @@ ingestWorker:
   # (ohne die Vorgaben in podAnnotations unten) der Cluster-Autoscaler einen
   # Knoten abbaut. Der Reaper (publication_tick
   # im IO-Pool, alle 30 s) stellt den Auftrag job_stale_seconds (120 s)
-  # nach dem letzten Heartbeat neu ein; er beginnt von vorn, schwere
-  # Profile (ppocrv6 medium/small) enden nach zwei solchen Verlusten als
-  # FAILED mit Hinweis auf ein kleineres Profil. Lange Fristen verlaengern
+  # nach dem letzten Heartbeat neu ein; er beginnt von vorn. Ein Auftrag,
+  # den sein Worker beim Warm-Shutdown (Rollout, Scale-in, Drain, Eviction)
+  # als drainend markiert hat (jobs.drained_at), zaehlt dabei nicht als
+  # Verlust; erst nach mehr als 2 x JOB_MAX_RECOVERIES solchen Abbruechen
+  # in Folge endet er als FAILED. Abbrueche ohne vorheriges SIGTERM (OOM
+  # des Containers, Spot ohne Vorwarnung) zaehlen als Verlust: schwere
+  # Profile (ppocrv6 medium/small) enden nach zweien als FAILED mit Hinweis
+  # auf ein kleineres Profil. Lange Fristen verlaengern
   # Rollouts und Scale-in (Pods bleiben bis zu 30,5 min Terminating und
   # halten so lange ihre DB-Verbindungen).
   terminationGracePeriodSeconds: ""

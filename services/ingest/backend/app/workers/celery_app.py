@@ -1,4 +1,7 @@
+from datetime import datetime, timezone
+
 from celery import Celery
+from celery.signals import before_task_publish
 from celery.worker.control import inspect_command
 
 from app.core.config import settings
@@ -44,6 +47,50 @@ celery_app.conf.update(
 		'visibility_timeout': _visibility_timeout,
 	},
 )
+
+# P3-01: every message carries the moment it was published (ISO 8601, UTC)
+# as the message header weave_enqueued_at; a worker reads it as
+# self.request.weave_enqueued_at. A redelivered message (visibility timeout,
+# lost worker) is not published again and keeps its stamp, so its wait
+# includes the previous attempt; P3-02 marks such attempts. A countdown
+# message is stamped when sent, not when due. task.retry() publishes anew
+# and carries the old request's headers along: it gets a fresh stamp
+# (Celery's retries header is > 0), so a wait for a migration before the
+# claim does not count as queue wait. Any other stamp a caller passes in
+# headers is kept. Connected at import, so the API process stamps the jobs
+# it enqueues too.
+ENQUEUED_AT_HEADER = 'weave_enqueued_at'
+
+
+@before_task_publish.connect(weak=False, dispatch_uid='weave_ingest_enqueued_at')
+def _stamp_enqueued_at(sender=None, headers=None, **kwargs) -> None:
+    if not isinstance(headers, dict):
+        return
+    now = datetime.now(timezone.utc).isoformat()
+    if headers.get('retries'):
+        headers[ENQUEUED_AT_HEADER] = now
+    else:
+        headers.setdefault(ENQUEUED_AT_HEADER, now)
+
+
+def parse_utc(value) -> datetime | None:
+    """ISO 8601 text as an aware UTC datetime (naive means UTC); None if
+    missing or unreadable."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def enqueued_at(request) -> datetime | None:
+    """First publish time of the message behind a task request (P3-01)."""
+    return parse_utc(getattr(request, ENQUEUED_AT_HEADER, None))
+
 
 # Mirrors worker log records into worker_log_entries for the admin UI (see
 # app/workers/log_capture.py). Import-time only: this connects an

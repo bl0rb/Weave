@@ -9,11 +9,15 @@ Retrieval, Runtime, Tools und API benutzen Redis ueberhaupt nicht.
 
 Was ein Ausfall ohne redis.bundled.persistence bedeutet: die noch nicht
 abgeholten Celery-Auftraege sind weg. Ein Dokument, das schon in der
-Warteschlange stand (PENDING), bleibt in diesem Zustand stehen und muss
-neu angestossen werden (Admin: POST /api/v1/jobs/restart-pending); einen
-laufenden Auftrag, dessen Worker weg ist, holt der Reaper zurueck -- seine
-Tick-Kette liegt aber selbst in Redis und laeuft nach einem Broker-Verlust
-erst mit dem naechsten Worker-Start wieder. Fuer den
+Warteschlange stand (PENDING), schickt der PENDING-Sweep im
+Publikations-Tick neu ab: bei leerer OCR-Queue nach 10 min, sonst nach 2 h.
+Dokumente, die auf einen Start von Hand warten (Collection-Uploads ohne
+Start), bleiben liegen. Sofort geht es ueber POST
+/api/v1/jobs/restart-pending (Admin) -- das startet aber JEDEN PENDING-
+Auftrag, auch die wartenden Collection-Uploads, mit dem Standardprofil. Einen laufenden Auftrag, dessen Worker weg ist, holt der Reaper
+zurueck. Reaper und Sweep laufen in der Tick-Kette, die selbst in Redis
+liegt; nach einem Broker-Verlust laeuft sie erst mit dem naechsten
+Worker-Start wieder. Fuer den
 Produktivbetrieb gehoert redis.mode deshalb auf external, mit einer
 Instanz, die jemand anders betreibt und ueberwacht.
 
