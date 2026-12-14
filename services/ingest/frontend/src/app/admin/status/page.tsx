@@ -11,7 +11,8 @@ import { useVisiblePolling } from '@/lib/data-cache';
 import type { MessageKey, MessageVars } from '@/i18n/messages';
 import {
   loadAdminSystemStatus, versionWarning,
-  type LoadedAdminSystemStatus, type SchemaState, type SystemArea, type SystemStatusValue, type SystemVersions, type VersionState, type VersionWarning,
+  type JobActivity, type LoadedAdminSystemStatus, type QueueStatus, type SchemaState, type SystemArea, type SystemStatusValue, type SystemVersions,
+  type VersionState, type VersionWarning,
 } from '@/lib/system-status';
 
 const POLL_MS = 30_000;
@@ -107,6 +108,7 @@ function SystemStatusView() {
             </SectionCard>
           );
         })}
+        {Array.isArray(data.queues) && <QueuesSection queues={data.queues} jobs={data.jobs ?? null} t={t} />}
         <VersionsSection versions={Array.isArray(data.versions?.components) ? data.versions : undefined} t={t} />
       </div>
     </>
@@ -196,6 +198,59 @@ function VersionsSection({ versions, t }: { versions: SystemVersions | undefined
       </div>
     </SectionCard>
   );
+}
+
+/** Waiting messages per broker queue and how long the oldest one has waited (P4-05). */
+function QueuesSection({ queues, jobs, t }: { queues: QueueStatus[]; jobs: JobActivity | null; t: Translate }) {
+  return (
+    <SectionCard title={t('admin.system.queues.title')} description={t('admin.system.queues.description')}>
+      {queues.length > 0 && (
+        <div className="-mx-5 -mt-5 mb-4 overflow-x-auto border-b border-[var(--line)]">
+          <table className="w-full min-w-[640px] table-fixed text-left text-sm">
+            <thead className="text-xs uppercase tracking-wide text-[var(--muted)]">
+              <tr className="border-b border-[var(--line)]">
+                <th scope="col" className="w-[50%] px-5 py-2.5 font-semibold">{t('admin.system.queues.col.queue')}</th>
+                <th scope="col" className="w-[20%] px-5 py-2.5 font-semibold">{t('admin.system.queues.col.depth')}</th>
+                <th scope="col" className="px-5 py-2.5 font-semibold">{t('admin.system.queues.col.oldest')}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--line)]">
+              {queues.map((queue) => {
+                const label = queueLabel(t, queue.name);
+                return (
+                  <tr key={`${queue.service}:${queue.name}`}>
+                    <th scope="row" className="px-5 py-3 font-medium text-[var(--ink)]">
+                      {label}
+                      {label !== queue.name && <span className="block truncate font-mono text-xs font-normal text-[var(--muted)]">{queue.name}</span>}
+                    </th>
+                    <td className="px-5 py-3 tabular-nums text-[var(--ink-2)]">{queue.depth ?? t('admin.system.queues.unknown')}</td>
+                    <td className="px-5 py-3 tabular-nums text-[var(--ink-2)]">{queue.oldest_age_seconds === null ? '—' : formatAge(queue.oldest_age_seconds)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <p className="text-sm text-[var(--ink-2)]">
+        {jobs ? t('admin.system.queues.jobs', { running: jobs.running, stale: jobs.stale }) : t('admin.system.queues.jobsUnknown')}
+      </p>
+    </SectionCard>
+  );
+}
+
+/** Seconds as "42 s", "2 min" or "1 h 6 min". */
+function formatAge(seconds: number): string {
+  if (seconds < 60) return `${seconds} s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} min`;
+  return `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
+
+function queueLabel(t: Translate, name: string): string {
+  const messageKey = `admin.system.queue.${name}` as MessageKey;
+  const label = t(messageKey);
+  return label === messageKey ? name : label;
 }
 
 function componentLabel(t: Translate, key: string): string {

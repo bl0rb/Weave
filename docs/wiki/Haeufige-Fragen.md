@@ -225,6 +225,19 @@ Gemeint ist, wer die Ingest-Oberfläche unter `/admin` verwaltet — in den fün
 Bereichen **Konten & Zugriffe**, **Bots & KI**, **Verarbeitung & Quellen**,
 **Betrieb & Sicherheit** und **Systemstatus**.
 
+### Dokumente warten lange auf die Verarbeitung — wo staut es sich?
+
+**Administration → Systemstatus → Warteschlangen** zeigt je Queue, wie viele
+Aufträge warten und wie lange der älteste schon wartet, darunter die
+laufenden Aufträge. Wachsen bei den OCR-Queues beide Werte, sind alle
+OCR-Worker belegt oder es läuft keiner. Die Zeile „Verarbeitungs-Worker“
+oben hilft dabei nicht: Sie ist auch grün, wenn nur der IO-Pool antwortet.
+Die Zahl der OCR-Repliken zeigt `kubectl get deploy` bzw. `docker compose
+ps`. Ein einzelner sehr alter Eintrag bei sonst leerer Queue ist meist eine
+Nachricht, die nach einem Worker-Verlust erneut zugestellt wurde; ihr Alter
+schließt den abgebrochenen Versuch mit ein. Mehr dazu in
+[betrieb.md, Skalierung im Cluster](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#13-skalierung-im-cluster-helm).
+
 ### Wo sind die Teams hin?
 
 Sie heißen seit v0.7.3 **Gruppen** — unter **Administration → Konten &

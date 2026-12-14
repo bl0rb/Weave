@@ -92,3 +92,42 @@ it('suspects an older backend when it sends no versions to a release frontend', 
     delete window.__WEAVE_INGEST_ENV__;
   }
 });
+
+it('lists the broker queues with depth and the age of the oldest message', async () => {
+  api.mockResolvedValue({
+    ...status,
+    queues: [
+      { service: 'ingest', name: 'weave.ingest.ocr.interactive', depth: 0, oldest_age_seconds: null },
+      { service: 'ingest', name: 'weave.ingest.ocr', depth: 5, oldest_age_seconds: 125 },
+      { service: 'ingest', name: 'weave.ingest.default', depth: null, oldest_age_seconds: null },
+      { service: 'knowledge', name: 'weave.knowledge.index', depth: 3, oldest_age_seconds: 4000 },
+      { service: 'knowledge', name: 'weave.future', depth: 1, oldest_age_seconds: 42 },
+    ],
+    jobs: { running: 2, stale: 1 },
+  });
+  render(<AdminStatusPage />);
+  const section = within((await screen.findByRole('heading', { name: 'Warteschlangen' })).closest('section')!);
+  const row = (name: string | RegExp) => section.getByRole('rowheader', { name }).closest('tr')!;
+  expect(row(/OCR \(Sammlungen\)/).textContent).toContain('weave.ingest.ocr');
+  expect(row(/OCR \(Sammlungen\)/).textContent).toContain('5');
+  expect(row(/OCR \(Sammlungen\)/).textContent).toContain('2 min');
+  expect(row(/OCR \(Upload\)/).textContent).toContain('—');
+  expect(row(/Importe & Zustellung/).textContent).toContain('unbekannt');
+  expect(row(/Indexierung/).textContent).toContain('1 h 6 min');
+  // A queue this UI does not know yet still shows up under its name.
+  expect(row('weave.future').textContent).toContain('42 s');
+  expect(section.getByText('Laufende Aufträge: 2 · davon ohne Lebenszeichen: 1')).toBeTruthy();
+});
+
+it('says when the running jobs cannot be counted and hides queues an older backend does not send', async () => {
+  api.mockResolvedValue({ ...status, queues: [], jobs: null });
+  const { unmount } = render(<AdminStatusPage />);
+  const section = within((await screen.findByRole('heading', { name: 'Warteschlangen' })).closest('section')!);
+  expect(section.getByText('Laufende Aufträge: nicht ermittelbar (Datenbank oder Abfrage gestört, siehe Backend-Log)')).toBeTruthy();
+  unmount();
+
+  api.mockResolvedValue(status);
+  render(<AdminStatusPage />);
+  await screen.findByText('Nicht alle Dienste laufen einwandfrei – 1 betroffen.');
+  expect(screen.queryByRole('heading', { name: 'Warteschlangen' })).toBeNull();
+});

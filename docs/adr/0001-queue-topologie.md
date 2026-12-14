@@ -87,6 +87,13 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
   `weave.ingest.default` oder kein freier I/O-Worker, seltener ein nach
   Worker-Verlust erneut zugestellter Tick. Reaper, Reconciler und
   Zustellungen verspäten sich um dieselbe Zeit.
+- Tiefe und Wartezeit jeder Queue sind ohne Monitoring-Stack sichtbar
+  (P4-05): Die Systemstatus-Seite liest je Queue `LLEN` und die Nachrichten
+  an beiden Enden (`LINDEX -1` ist die nächste, Kombu reiht mit `LPUSH` ein
+  und holt mit `BRPOP`; eine nach Worker-Verlust zurückgelegte Nachricht
+  landet bei `LINDEX 0`) und zeigt das Alter des älteren Stempels
+  `weave_enqueued_at`. Die Knowledge-Queues meldet
+  Weave-Knowledge über `GET /workers`.
 - Task-Routing ist explizit und deklarativ
 - Keine gegenseitige Task-Konkurrenz zwischen Ingest und Knowledge
 

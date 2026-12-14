@@ -1,9 +1,13 @@
+import json
+from datetime import datetime, timedelta, timezone
+
 import httpx
 import pytest
+import redis as redis_lib
 
 from app.core.config import settings
-from app.models.models import User, UserRole
-from app.services import system_status
+from app.models.models import Job, JobStatus, User, UserRole
+from app.services import security, system_status
 from app.services.security import rate_limiter
 from conftest import TestingSessionLocal, create_test_user, login_as
 
@@ -339,3 +343,230 @@ def test_database_down_skips_the_revision_read(monkeypatch):
     assert response.json()['versions']['database'] == {
         'revision': None, 'head': '0075_mcp_client_certificates', 'state': 'unknown',
     }
+
+
+# P4-05: queue depth and the age of the oldest message ------------------------
+
+_INGEST_QUEUES = ('weave.ingest.ocr.interactive', 'weave.ingest.ocr', 'weave.ingest.default')
+_KNOWLEDGE_QUEUES = ('weave.knowledge.index', 'weave.knowledge.background')
+
+
+@pytest.fixture
+def broker():
+    """The conftest Redis fake, which also stands in for the Celery broker."""
+    client = security._rate_limit_redis()
+    client.delete(*_INGEST_QUEUES)
+    yield client
+    client.delete(*_INGEST_QUEUES)
+
+
+def _message(enqueued_at: datetime | None) -> str:
+    """A Celery message as Kombu's Redis transport stores it in the queue list."""
+    headers = {'task': 'process_job', 'id': 'task-1'}
+    if enqueued_at is not None:
+        headers['weave_enqueued_at'] = enqueued_at.isoformat()
+    return json.dumps({'body': 'W1tdLCB7fSwge31d', 'content-type': 'application/json', 'headers': headers,
+                       'properties': {'delivery_tag': 'tag-1'}})
+
+
+def _queues(body: dict) -> dict:
+    return {(row['service'], row['name']): (row['depth'], row['oldest_age_seconds']) for row in body['queues']}
+
+
+def test_admin_status_reports_queue_depth_and_head_age(monkeypatch, broker):
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    now = datetime.now(timezone.utc)
+    # Kombu LPUSHes and workers BRPOP: the message pushed first is the oldest
+    # and the next one delivered.
+    broker.lpush('weave.ingest.ocr', _message(now - timedelta(seconds=300)))
+    broker.lpush('weave.ingest.ocr', _message(now - timedelta(seconds=10)))
+    # A message without the P3-01 stamp (published by an older release).
+    broker.lpush('weave.ingest.default', _message(None))
+
+    body = _admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json()
+    assert [(row['service'], row['name']) for row in body['queues']] == [('ingest', name) for name in _INGEST_QUEUES]
+    rows = _queues(body)
+    assert rows[('ingest', 'weave.ingest.ocr.interactive')] == (0, None)
+    depth, age = rows[('ingest', 'weave.ingest.ocr')]
+    assert depth == 2 and 300 <= age <= 305
+    assert rows[('ingest', 'weave.ingest.default')] == (1, None)
+
+
+def test_queue_age_covers_a_message_requeued_to_the_far_end(monkeypatch, broker):
+    """A lost worker child rejects its message back with LPUSH: it lands at
+    LINDEX 0, behind newer messages, and keeps its old stamp."""
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    now = datetime.now(timezone.utc)
+    broker.lpush('weave.ingest.ocr', _message(now - timedelta(seconds=30)))
+    broker.lpush('weave.ingest.ocr', _message(now - timedelta(seconds=900)))
+    rows = _queues(_admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json())
+    depth, age = rows[('ingest', 'weave.ingest.ocr')]
+    assert depth == 2 and 900 <= age <= 905
+
+
+def test_queue_probe_failure_keeps_status_page_up(monkeypatch, broker, caplog):
+    def broken(*args, **kwargs):
+        raise redis_lib.ConnectionError('broker gone')
+
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    monkeypatch.setattr(broker, 'llen', broken)
+    client = _admin_client()
+    with caplog.at_level('WARNING', logger='app.services.system_status'):
+        response = client.get('/api/v1/auth/admin/system-status?refresh=true')
+    assert response.status_code == 200, response.text
+    # Every queue is still listed, its depth unknown; the cause is logged.
+    assert _queues(response.json()) == {('ingest', name): (None, None) for name in _INGEST_QUEUES}
+    assert any('queue depths unavailable' in record.getMessage() for record in caplog.records)
+    assert client.get('/api/v1/system-status').status_code == 200
+
+
+def test_unreadable_head_message_has_no_age(monkeypatch, broker):
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    broker.lpush('weave.ingest.ocr', 'not json')
+    broker.lpush('weave.ingest.default', json.dumps({'headers': {'weave_enqueued_at': 'yesterday'}}))
+    broker.lpush('weave.ingest.ocr.interactive', json.dumps(['no', 'envelope']))
+    rows = _queues(_admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json())
+    assert rows == {('ingest', name): (1, None) for name in _INGEST_QUEUES}
+
+
+def test_public_status_hides_queues(monkeypatch, broker):
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    broker.lpush('weave.ingest.ocr', _message(datetime.now(timezone.utc)))
+    user = create_test_user(username='status-queues-user', email='status-queues-user@example.com')
+    response = login_as(user.username).get('/api/v1/system-status')
+    assert response.status_code == 200, response.text
+    assert 'queues' not in response.json() and 'jobs' not in response.json()
+    assert 'weave.ingest' not in response.text
+
+
+def test_knowledge_queue_comes_from_workers_probe(monkeypatch, broker):
+    monkeypatch.setattr(settings, 'system_status_targets', ['knowledge=http://k:8000'])
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'knowledge-admin-secret')
+    _serve(monkeypatch, {
+        'http://k:8000/ready': (200, {'status': 'ready'}),
+        'http://k:8000/workers': (200, {'status': 'ok', 'workers': 1, 'queues': [
+            {'name': 'weave.knowledge.index', 'depth': 4, 'oldest_age_seconds': 75},
+            {'name': 'weave.knowledge.background', 'depth': 0, 'oldest_age_seconds': None},
+            # Anything else a Knowledge answer carries is not shown.
+            {'name': 'weave.knowledge.odd', 'depth': True, 'oldest_age_seconds': None},
+            {'name': 'weave.knowledge.negative', 'depth': -1, 'oldest_age_seconds': None},
+            {'name': 'weave.knowledge.text', 'depth': 1, 'oldest_age_seconds': 'old'},
+            {'depth': 1, 'oldest_age_seconds': 1},
+            'weave.knowledge.index',
+        ]}),
+    })
+    rows = _queues(_admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json())
+    assert {key: value for key, value in rows.items() if key[0] == 'knowledge'} == {
+        ('knowledge', 'weave.knowledge.index'): (4, 75),
+        ('knowledge', 'weave.knowledge.background'): (0, None),
+    }
+
+
+def test_knowledge_queue_without_any_worker_still_shows(monkeypatch, broker):
+    """No Knowledge worker answered (503), but the broker did: the waiting
+    index queue is exactly what the admin needs to see."""
+    monkeypatch.setattr(settings, 'system_status_targets', ['knowledge=http://k:8000'])
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'knowledge-admin-secret')
+    _serve(monkeypatch, {
+        'http://k:8000/ready': (200, {'status': 'ready'}),
+        'http://k:8000/workers': (503, {'status': 'unavailable', 'workers': 0, 'versions': {}, 'queues': [
+            {'name': 'weave.knowledge.index', 'depth': 7, 'oldest_age_seconds': 600},
+        ]}),
+    })
+    body = _admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json()
+    assert {item['key']: item['status'] for item in body['components']}['knowledge-worker'] == 'down'
+    assert _queues(body)[('knowledge', 'weave.knowledge.index')] == (7, 600)
+
+
+def test_knowledge_without_queue_report_adds_no_rows(monkeypatch, broker):
+    """A Knowledge predating P4-05, or one whose broker read failed, sends no
+    ``queues``; its rows are left out instead of guessed."""
+    monkeypatch.setattr(settings, 'system_status_targets', ['knowledge=http://k:8000'])
+    monkeypatch.setattr(settings, 'knowledge_admin_token', 'knowledge-admin-secret')
+    _serve(monkeypatch, {
+        'http://k:8000/ready': (200, {'status': 'ready'}),
+        'http://k:8000/workers': (200, {'status': 'ok', 'workers': 1}),
+    })
+    rows = _queues(_admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json())
+    assert {service for service, _ in rows} == {'ingest'}
+
+
+def _add_running_job(job_id: str, heartbeat_at: datetime, status: JobStatus = JobStatus.RUNNING) -> None:
+    with TestingSessionLocal() as db:
+        db.query(Job).filter(Job.id == job_id).delete()
+        db.add(Job(
+            id=job_id, original_filename=f'{job_id}.pdf', upload_path=f'{job_id}.pdf',
+            upload_mime_type='application/pdf', upload_size_bytes=1, status=status,
+            heartbeat_at=heartbeat_at,
+        ))
+        db.commit()
+
+
+def test_running_and_stale_jobs_only_with_a_reachable_database(monkeypatch, broker):
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    client = _admin_client()
+    before = client.get('/api/v1/auth/admin/system-status?refresh=true').json()['jobs']
+    now = datetime.now(timezone.utc)
+    _add_running_job('status-running', now)
+    _add_running_job('status-stale', now - timedelta(seconds=settings.job_stale_seconds + 60))
+    # Finished long ago, its last heartbeat old: neither running nor stale.
+    _add_running_job('status-finished', now - timedelta(days=1), status=JobStatus.FINISHED)
+    try:
+        after = client.get('/api/v1/auth/admin/system-status?refresh=true').json()['jobs']
+        assert after == {'running': before['running'] + 2, 'stale': before['stale'] + 1}
+
+        def down(db):
+            raise RuntimeError('database gone')
+
+        monkeypatch.setattr(system_status, '_database_check', down)
+        assert client.get('/api/v1/auth/admin/system-status?refresh=true').json()['jobs'] is None
+    finally:
+        with TestingSessionLocal() as db:
+            db.query(Job).filter(Job.id.in_(['status-running', 'status-stale', 'status-finished'])).delete()
+            db.commit()
+
+
+def test_failed_job_count_is_logged_and_keeps_the_page_up(monkeypatch, broker, caplog):
+    def broken(db):
+        raise RuntimeError('count failed')
+
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    monkeypatch.setattr(system_status, '_job_activity', broken)
+    client = _admin_client()
+    with caplog.at_level('WARNING', logger='app.services.system_status'):
+        response = client.get('/api/v1/auth/admin/system-status?refresh=true')
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body['jobs'] is None
+    # The database itself answered; only the count is missing.
+    assert {item['key']: item['status'] for item in body['components']}['database'] == 'ok'
+    assert any('running job count failed' in record.getMessage() for record in caplog.records)
+
+
+def test_queue_depths_are_read_in_one_pipelined_round_trip(monkeypatch, broker):
+    """Six commands, one round trip: sequential calls would add up the 2 s
+    socket timeout per command on a slow broker, under the status lock."""
+    monkeypatch.setattr(settings, 'system_status_targets', [])
+    opened: list[bool] = []
+    executed: list[int] = []
+    real_pipeline = broker.pipeline
+
+    def pipeline(transaction=True):
+        pipe = real_pipeline(transaction)
+        # The rate limiter's MULTI/EXEC counters are not part of this.
+        if transaction:
+            return pipe
+        opened.append(transaction)
+        real_execute = pipe.execute
+
+        def execute():
+            executed.append(1)
+            return real_execute()
+
+        pipe.execute = execute
+        return pipe
+
+    client = _admin_client()
+    monkeypatch.setattr(broker, 'pipeline', pipeline)
+    client.get('/api/v1/auth/admin/system-status?refresh=true')
+    assert opened == [False] and executed == [1]
