@@ -5073,6 +5073,145 @@
         "title": "FolderActionResponse",
         "type": "object"
       },
+      "GateListResponse": {
+        "properties": {
+          "gates": {
+            "items": {
+              "$ref": "#/components/schemas/GateResponse"
+            },
+            "title": "Gates",
+            "type": "array"
+          },
+          "statement_timeout_ms": {
+            "title": "Statement Timeout Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "gates",
+          "statement_timeout_ms"
+        ],
+        "title": "GateListResponse",
+        "type": "object"
+      },
+      "GateResponse": {
+        "properties": {
+          "group": {
+            "title": "Group",
+            "type": "string"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "measured",
+              "partial",
+              "staging",
+              "sampler",
+              "command"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "measurable": {
+            "title": "Measurable",
+            "type": "boolean"
+          },
+          "plan": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Plan",
+            "type": "array"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GateResultResponse"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "section": {
+            "title": "Section",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "group",
+          "plan",
+          "kind",
+          "section",
+          "measurable",
+          "result"
+        ],
+        "title": "GateResponse",
+        "type": "object"
+      },
+      "GateResultResponse": {
+        "description": "Last measurement of a gate. ``status`` is the verdict (ok, triggered,\nattention, insufficient, info, staging_only) or why there is none\n(timeout, error, busy, unsupported). ``rows`` holds one row list per query.",
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "duration_ms": {
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "gate_id": {
+            "title": "Gate Id",
+            "type": "string"
+          },
+          "measured_at": {
+            "format": "date-time",
+            "title": "Measured At",
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "values": {
+            "additionalProperties": true,
+            "title": "Values",
+            "type": "object"
+          }
+        },
+        "required": [
+          "gate_id",
+          "status",
+          "values",
+          "rows",
+          "measured_at",
+          "duration_ms"
+        ],
+        "title": "GateResultResponse",
+        "type": "object"
+      },
       "GlossaryEntryCreateRequest": {
         "properties": {
           "approve": {
@@ -17803,6 +17942,69 @@
         "summary": "Get Storage Usage",
         "tags": [
           "config-admin"
+        ]
+      }
+    },
+    "/api/v1/admin/gates": {
+      "get": {
+        "operationId": "list_gates_api_v1_admin_gates_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Gates",
+        "tags": [
+          "gates-admin"
+        ]
+      }
+    },
+    "/api/v1/admin/gates/{gate_id}/measure": {
+      "post": {
+        "operationId": "measure_gate_api_v1_admin_gates__gate_id__measure_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "gate_id",
+            "required": true,
+            "schema": {
+              "title": "Gate Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateResultResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Measure Gate",
+        "tags": [
+          "gates-admin"
         ]
       }
     },

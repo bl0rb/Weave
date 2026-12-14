@@ -3009,17 +3009,19 @@ SELECT processing_info->'settings'->>'profile_id' AS profil,
          FILTER (WHERE (processing_info->'execution'->'worker_memory'->>'ocr_jobs_in_child')::int = 1) AS rss_peak_p95_erster_auftrag_mb,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY (processing_info->'execution'->'pipeline_load'->>'load_seconds')::numeric)
          FILTER (WHERE processing_info->'execution'->'pipeline_load'->>'cache_hit' = 'false') AS laden_p50_s,
+       count(*) FILTER (WHERE processing_info->'execution'->'pipeline_load'->>'cache_hit' = 'false') AS ladevorgaenge,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY (processing_info->'execution'->>'duration_seconds')::numeric)
          FILTER (WHERE status = 'FINISHED') AS dauer_p50_s
 FROM jobs
-WHERE status IN ('FINISHED', 'FAILED')
+WHERE status IN ('FINISHED', 'FAILED') AND benchmark_run_id IS NULL
   AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '7 days'
   AND processing_info->'execution' ? 'worker_memory'
 GROUP BY 1 ORDER BY 1;
 ```
 
 Die Ladezeit stammt nur aus fertigen Aufträgen; ihr Anteil an der Dauer ist
-`laden_p50_s / dauer_p50_s`.
+`laden_p50_s / dauer_p50_s`, `ladevorgaenge` zählt die Aufträge, die die
+Pipeline neu gebaut haben (die Stichprobe für M1).
 
 Ob der Speicher mit den Aufträgen eines Kindprozesses wächst, zeigt
 `rss_mb` gemittelt je `ocr_jobs_in_child` (jedes Kind beginnt bei 1). Dafür
@@ -3523,6 +3525,18 @@ der etwas zu tun ist. Steht eine Änderung aus dem Umsetzungsplan dahinter
 Änderung wird erst gebaut, wenn ihre Schwelle gemessen überschritten ist.
 Die übrigen Schwellen sind Richtwerte für den Betrieb.
 
+Alle Abfragen zählen nur echte Arbeit: Profilvergleiche und Testläufe
+(`jobs.benchmark_run_id`) bleiben draußen. Was Weave-Ingest auf seiner
+eigenen Datenbank rechnen kann, misst es auch selbst: `GET
+/api/v1/admin/gates` listet jedes Gate mit seinem letzten Ergebnis, `POST
+/api/v1/admin/gates/<id>/measure` misst eines jetzt (nur Administratoren).
+Die Messung läuft nur lesend, jede ihrer
+Abfragen endet nach `GATE_MEASURE_STATEMENT_TIMEOUT_MS` (10 s), und es läuft
+immer nur eine zugleich; auf großen Installationen kann sie deshalb mit
+`timeout` enden, dann die Abfrage hier auf der Replik ausführen. Die
+Schwellen gelten für die Werte, wie die Abfragen sie gerundet liefern. Ein
+Test hält den Text der Abfragen mit diesem Kapitel (§13) gleich.
+
 **Wo die Abfragen laufen.** Jede Abfrage nennt ihre Datenbank:
 `weave_ingest`, `weave_api` oder `weave_knowledge`.
 
@@ -3613,7 +3627,7 @@ SELECT a->>'queue' AS queue,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (a->>'started_at')::timestamptz - (a->>'queued_at')::timestamptz)) AS warten_p50_s,
        percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM (a->>'started_at')::timestamptz - (a->>'queued_at')::timestamptz)) AS warten_p95_s
 FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
-WHERE updated_at > now() - interval '7 days'
+WHERE updated_at > now() - interval '7 days' AND benchmark_run_id IS NULL
   AND (a->>'queued_at')::timestamptz > now() - interval '7 days'
   AND a->>'started_at' IS NOT NULL
   AND coalesce((a->>'redelivered')::boolean, false) = false
@@ -3639,7 +3653,7 @@ WITH v AS (
          (a->>'queued_at')::timestamptz AS eingereiht,
          (a->>'started_at')::timestamptz AS begonnen
   FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
-  WHERE updated_at > now() - interval '7 days'
+  WHERE updated_at > now() - interval '7 days' AND benchmark_run_id IS NULL
     AND a->>'queue' = 'weave.ingest.ocr'
     AND (a->>'queued_at')::timestamptz > now() - interval '7 days'
     AND a->>'started_at' IS NOT NULL
@@ -3660,8 +3674,8 @@ Nachrichten je Start). Darunter bleibt es bei der Massenspur.
 
 **VL-Anteil im OCR-Pool** (Gate P5-14, `weave_ingest`). Anteil der
 VL-Aufträge (`openai_vision` und `vl:<Verbindung>`) an der Rechenzeit des
-OCR-Pools; dazu p95 der Wartezeit auf `weave.ingest.ocr` aus der Abfrage
-„Wartezeit je Queue und Profil“.
+OCR-Pools; dazu p95 der Wartezeit auf `weave.ingest.ocr` über alle Profile
+(zweite Abfrage).
 
 ```sql
 SELECT round(100 * sum(dauer) FILTER (WHERE vl) / nullif(sum(dauer), 0), 1) AS vl_anteil_prozent,
@@ -3673,6 +3687,19 @@ FROM (SELECT (processing_info->'execution'->>'duration_seconds')::numeric AS dau
       WHERE status IN ('FINISHED', 'FAILED') AND benchmark_run_id IS NULL
         AND processing_info->'execution' ? 'duration_seconds'
         AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '7 days') AS t;
+```
+
+Die p95-Wartezeit über alle Profile der Massenspur:
+
+```sql
+SELECT count(*) AS versuche,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM (a->>'started_at')::timestamptz - (a->>'queued_at')::timestamptz)) / 60 AS warten_p95_min
+FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
+WHERE updated_at > now() - interval '7 days' AND benchmark_run_id IS NULL
+  AND a->>'queue' = 'weave.ingest.ocr'
+  AND (a->>'queued_at')::timestamptz > now() - interval '7 days'
+  AND a->>'started_at' IS NOT NULL
+  AND coalesce((a->>'redelivered')::boolean, false) = false;
 ```
 
 Schwelle: Anteil über 25 % **und** p95-Wartezeit auf `weave.ingest.ocr`
@@ -3687,7 +3714,7 @@ SELECT coalesce(processing_info->'settings'->>'vl_connection_id', processing_inf
        percentile_cont(0.95) WITHIN GROUP (ORDER BY (processing_info->'execution'->'vl_timing'->>'seconds_total')::numeric
          / nullif((processing_info->'execution'->'vl_timing'->>'pages')::numeric, 0)) AS s_je_seite_p95
 FROM jobs
-WHERE processing_info->'execution' ? 'vl_timing'
+WHERE processing_info->'execution' ? 'vl_timing' AND benchmark_run_id IS NULL
   AND created_at > now() - interval '30 days'
 GROUP BY 1 ORDER BY 1;
 ```
@@ -3708,7 +3735,7 @@ SELECT round(100.0 * sum((e->>'vl_pages_done')::int) FILTER (WHERE status = 'FAI
              / nullif(count(*), 0), 1) AS abbrueche_nach_20_seiten_prozent
 FROM (SELECT status, processing_info->'execution' AS e FROM jobs
       WHERE (processing_info->'execution' ? 'vl_timing' OR processing_info->'execution' ? 'vl_pages_done')
-        AND created_at > now() - interval '30 days') AS t;
+        AND benchmark_run_id IS NULL AND created_at > now() - interval '30 days') AS t;
 ```
 
 Schwelle: über 2 % der Seiten oder über 5 % der VL-Aufträge nach mindestens
@@ -3716,8 +3743,9 @@ Schwelle: über 2 % der Seiten oder über 5 % der VL-Aufträge nach mindestens
 
 **Speicher und Laden je Profil** (Gates P5-03 und P5-04). Die Abfrage steht
 oben unter „Speicher und Modellladen je OCR-Auftrag“; sie braucht mindestens
-20 repräsentative Dokumente je Profil (tiny, small, medium und je eine
-structurev3-Variante). Dazu die CPU des OCR-Pools unter Last:
+20 repräsentative Dokumente je Profil: tiny, small, medium und eine
+structurev3-Variante (fehlt eines, ist der schwerste Wert noch offen). Dazu
+die CPU des OCR-Pools unter Last:
 
 ```bash
 kubectl -n <namespace> top pod --containers \
@@ -3726,7 +3754,8 @@ kubectl -n <namespace> top pod --containers \
 
 Schwellen: `ingestWorker.resources.limits.memory` mindestens 1,3 × p99
 `rss_peak_mb` des schwersten Vorgabeprofils (P5-03); liegt das über 8 GiB,
-gibt es kein Vorgabelimit, sondern eine Pflichtangabe. M1: `laden_p50_s`
+gibt es kein Vorgabelimit, sondern eine Pflichtangabe. M1 (nur die
+structurev3-Profile, mindestens 20 `ladevorgaenge`): `laden_p50_s`
 mindestens 2 s oder mindestens 10 % von `dauer_p50_s` → P5-04
 (PP-StructureV3-Cache), nur wenn ein Golden-Vergleich an 5
 Referenzdokumenten dieselbe Ausgabe zeigt.
@@ -3744,7 +3773,7 @@ SELECT processing_info->'settings'->>'profile_id' AS profil,
        round(regr_intercept((e->'worker_memory'->>'rss_mb')::float8, (e->'worker_memory'->>'ocr_jobs_in_child')::float8)::numeric) AS ruhe_mb,
        percentile_cont(0.95) WITHIN GROUP (ORDER BY (e->'worker_memory'->>'rss_peak_mb')::numeric) AS rss_peak_p95_mb
 FROM (SELECT processing_info, processing_info->'execution' AS e FROM jobs
-      WHERE status = 'FINISHED' AND processing_info->'execution' ? 'worker_memory'
+      WHERE status = 'FINISHED' AND benchmark_run_id IS NULL AND processing_info->'execution' ? 'worker_memory'
         AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '2 days') AS t
 GROUP BY 1 ORDER BY 1;
 ```
@@ -3782,7 +3811,7 @@ SELECT date_trunc('day', (a->>'started_at')::timestamptz) AS tag, a->>'cause' AS
        processing_info->'settings'->>'profile_id' AS profil,
        count(*) AS verluste, count(DISTINCT a->>'host') AS pods
 FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
-WHERE updated_at > now() - interval '7 days'
+WHERE updated_at > now() - interval '7 days' AND benchmark_run_id IS NULL
   AND (a->>'started_at')::timestamptz > now() - interval '7 days' AND a->>'outcome' = 'lost'
 GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
 ```
@@ -3810,12 +3839,14 @@ schon im initContainer `model-warmup` lädt (P3-23).
 
 Gezählt werden nur Pods, deren erster Versuch überhaupt im Fenster liegt;
 ein älterer Pod hätte dort nur warme Versuche. Die Abfrage liest dafür alle
-Versuche ohne Zeitfilter (auf der Replik ausführen).
+Versuche ohne Zeitfilter (auf der Replik ausführen). Profilvergleiche und
+Testläufe zählen bei der Reihenfolge mit (sie laufen auf denselben Pods),
+berichtet werden nur echte Aufträge.
 
 ```sql
 WITH v AS (
   SELECT a->>'host' AS pod, processing_info->'settings'->>'profile_id' AS profil, a->>'outcome' AS ergebnis,
-         (a->>'started_at')::timestamptz AS begonnen,
+         benchmark_run_id IS NULL AS echt, (a->>'started_at')::timestamptz AS begonnen,
          extract(epoch FROM (a->>'ended_at')::timestamptz - (a->>'started_at')::timestamptz) AS dauer_s,
          row_number() OVER (PARTITION BY a->>'host' ORDER BY (a->>'started_at')::timestamptz) AS nr,
          min((a->>'started_at')::timestamptz) OVER (PARTITION BY a->>'host') AS erster_claim
@@ -3826,7 +3857,7 @@ SELECT profil,
        percentile_cont(0.5) WITHIN GROUP (ORDER BY dauer_s) FILTER (WHERE nr > 1) AS folgende_p50_s,
        count(*) FILTER (WHERE nr = 1) AS pods
 FROM v
-WHERE ergebnis = 'finished' AND erster_claim > now() - interval '7 days'
+WHERE ergebnis = 'finished' AND echt AND erster_claim > now() - interval '7 days'
 GROUP BY 1 ORDER BY 1;
 ```
 
@@ -4111,6 +4142,19 @@ for i in $(seq 720); do
 done | awk -F'|' '{if ($1 > max) max = $1; idle += $2; all += $1} END {printf "Spitze %d, idle %.0f %%\n", max, 100 * idle / all}'
 ```
 
+Ohne `pg_read_all_stats` (so läuft die Rolle `weave_ingest`, auch die
+Messung im Admin-Bereich) zeigt `pg_stat_activity` fremde Sitzungen nur mit
+Datenbank und Rolle; `state` und `backend_type` bleiben leer. Gezählt wird
+dann jede Sitzung mit Datenbank, der Leerlauf-Anteil fehlt. Autovacuum- und
+Parallel-Worker zählen mit, obwohl sie keinen Verbindungsplatz belegen; der
+Wert ist eine Obergrenze und eine einzelne Probe, keine Spitze:
+
+```sql
+SELECT current_setting('max_connections')::int AS max_connections,
+       count(*) FILTER (WHERE datname IS NOT NULL) AS sitzungen
+FROM pg_stat_activity;
+```
+
 Je Dienst (Datenbank und Rolle):
 `SELECT datname, usename, state, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY 1, 2, 3 ORDER BY 4 DESC;`.
 Ingest-Backend und Ingest-Worker teilen die Rolle `weave_ingest` und sind
@@ -4166,7 +4210,7 @@ SELECT a->>'host' AS pod,
        round(sum((processing_info->'execution'->>'page_count')::numeric)
              / nullif(sum(extract(epoch FROM (a->>'ended_at')::timestamptz - (a->>'started_at')::timestamptz)), 0), 3) AS seiten_je_s
 FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
-WHERE a->>'outcome' = 'finished' AND updated_at > now() - interval '1 day'
+WHERE a->>'outcome' = 'finished' AND updated_at > now() - interval '1 day' AND benchmark_run_id IS NULL
   AND (a->>'started_at')::timestamptz > now() - interval '1 day'
 GROUP BY 1 ORDER BY 1;
 ```

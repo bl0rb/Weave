@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Measurement gates from the admin API:** `GET /api/v1/admin/gates` lists every measurement gate
+  of `docs/plan-aufgaben-pods.md` (the condition a Phase 5 change waits for) with its kind (measured
+  here, partly measured, staging-only, sampled, or command only), names the paragraph of
+  `docs/betrieb.md` §13.1 that holds its query or command, and returns the last result; `POST /api/v1/admin/gates/{id}/measure`
+  runs one gate now (admins only, 20 per minute). The measurement runs the documented SQL word for
+  word on a read-only session, ends at `GATE_MEASURE_STATEMENT_TIMEOUT_MS` (10 s) and runs one at a
+  time across all backend pods (each query ends at the timeout); the verdict is `ok`, `triggered`,
+  `attention`, `insufficient`, `info` or `staging_only`, or `timeout`/`error`/`busy`/`unsupported`
+  (not PostgreSQL) when there is none. Results are kept in
+  Redis. The §13.1 queries now leave profile comparisons and test runs out of every gate.
 - **Scale test and measurement collection:** `scripts/scale_test.py` (Python standard library
   only) loads a staging installation and checks the result: `ingest-burst` uploads N documents into
   a throwaway collection, queues them and records per job the wait to the first claim, the duration

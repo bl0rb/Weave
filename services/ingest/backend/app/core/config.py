@@ -192,6 +192,10 @@ class Settings(BaseSettings):
     # the admin page. A component left out is not part of this installation
     # and not shown; database, broker and the Ingest worker are always checked.
     system_status_targets: list[str] = []
+    # Admin Benchmark area (app/services/gate_measurements.py): one gate
+    # measurement scans JSON columns of the jobs table without an index; it
+    # ends at this statement timeout instead of loading the primary.
+    gate_measure_statement_timeout_ms: int = 10000
 
     # Celery worker log capture into worker_log_entries (see
     # app/workers/log_capture.py) -- lets the admin UI tail worker container
