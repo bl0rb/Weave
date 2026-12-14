@@ -20,12 +20,20 @@ _visibility_timeout = max(_hard_time_limit, int(settings.celery_broker_visibilit
 # own queue; everything else (imports, webhooks, release delivery, the tick
 # chains) runs on the default queue. Only a separate worker pool keeps that
 # work from waiting behind OCR: the Helm chart runs two (ingest-worker on
-# weave.ingest.ocr, ingest-worker-io on weave.ingest.default). A worker picks
-# its queues with -Q (CELERY_QUEUES in worker.Dockerfile, default: both); the
-# compose stack runs one worker consuming both, so there OCR and the rest
-# share its slots (INGEST_WORKER_CONCURRENCY, default 1).
+# the OCR lanes, ingest-worker-io on weave.ingest.default), and Compose too
+# (weave-ingest-worker and weave-ingest-worker-io, P3-21). A worker picks
+# its queues with -Q (CELERY_QUEUES in worker.Dockerfile, default: all).
 OCR_QUEUE = 'weave.ingest.ocr'
 DEFAULT_QUEUE = 'weave.ingest.default'
+# P3-20: a second OCR lane for jobs someone is waiting for (an upload that
+# asks for it -- the portal does for up to three files --, a restart or
+# reprocess, a retry with a lower profile, the variants of a profile
+# comparison). Every OCR worker consumes both lanes (a
+# celeryd_after_setup receiver in app/workers/tasks.py adds this one when
+# the worker's queue list predates it); Kombu takes turns between them, so
+# such a job gets at the latest the second slot that frees up per worker,
+# instead of waiting behind a collection start of hundreds of documents.
+OCR_INTERACTIVE_QUEUE = 'weave.ingest.ocr.interactive'
 
 celery_app.conf.update(
 	task_serializer='json',

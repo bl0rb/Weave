@@ -65,6 +65,34 @@ def mark_queued(info: Any) -> dict:
     return base
 
 
+LANE_INTERACTIVE = 'interactive'
+LANE_BULK = 'bulk'
+
+
+def with_lane(info: Any, interactive: bool) -> dict:
+    """processing_info with the OCR lane (P3-20) the job's next message goes
+    to, in execution.lane. Set with the queued/requeued marker before the
+    commit that precedes the send, so a re-send of a message nobody claimed
+    (PENDING sweep, restart-pending) goes to the same lane. A claim replaces
+    execution; from then on the attempt's queue tells the lane."""
+    base = dict(info) if isinstance(info, dict) else {}
+    execution = dict(base['execution']) if isinstance(base.get('execution'), dict) else {}
+    execution['lane'] = LANE_INTERACTIVE if interactive else LANE_BULK
+    base['execution'] = execution
+    return base
+
+
+def lane_is_interactive(info: Any, interactive_queue: str) -> bool:
+    """The lane of a job's last send: execution.lane while its message was
+    not claimed, else the queue of its last attempt."""
+    execution = info.get('execution') if isinstance(info, dict) and isinstance(info.get('execution'), dict) else {}
+    lane = execution.get('lane')
+    if lane in (LANE_INTERACTIVE, LANE_BULK):
+        return lane == LANE_INTERACTIVE
+    entries = attempts(info)
+    return bool(entries) and entries[-1].get('queue') == interactive_queue
+
+
 def attempts_kept() -> int:
     """Entries kept per job. At least every attempt the drained cap (P3-04,
     more than 2 x job_max_recoveries drained attempts) has to see, plus the

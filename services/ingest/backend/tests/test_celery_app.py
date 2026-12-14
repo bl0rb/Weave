@@ -84,6 +84,27 @@ def test_ocr_runs_on_its_own_queue_everything_else_on_the_default_queue() -> Non
         assert router.route({}, name)['queue'].name == 'weave.ingest.default'
 
 
+def test_interactive_jobs_go_to_their_own_ocr_lane(monkeypatch) -> None:
+    """P3-20: a single upload, a restart or a comparison variant does not
+    wait behind a bulk collection start: enqueue_process_job sends it to
+    the interactive lane, which every OCR worker also consumes."""
+    from app.workers import celery_app as celery_app_module
+    from app.workers import tasks
+
+    assert celery_app_module.OCR_INTERACTIVE_QUEUE == 'weave.ingest.ocr.interactive'
+    published: list[tuple] = []
+    monkeypatch.setattr(
+        tasks.process_job, 'apply_async',
+        lambda args=None, kwargs=None, **options: published.append((tuple(args), options.get('queue'))),
+    )
+    tasks.enqueue_process_job('j1', 'ppocrv6_tiny', 'single', None, None, interactive=True)
+    tasks.enqueue_process_job('j2', 'ppocrv6_tiny', 'collection', None, None)
+    assert published == [
+        (('j1', 'ppocrv6_tiny', 'single', None, None), 'weave.ingest.ocr.interactive'),
+        (('j2', 'ppocrv6_tiny', 'collection', None, None), None),
+    ]
+
+
 def test_publish_stamps_enqueued_at_once() -> None:
     # P3-01: every message carries the moment it was first published, so a
     # worker can tell queue wait from run time. The receiver hangs on

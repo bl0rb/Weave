@@ -11,7 +11,7 @@ Infrastructure:
 - **redis**: Redis 7 for Celery broker/result backend and caching. Used only by Weave-Ingest (logical DB 0) and Weave-Knowledge (logical DB 1) — see `docs/adr/0001`. None of Weave-Retrieval, Weave-Runtime, Weave-Tools, or Weave-API use Redis.
 
 Services, in the order they depend on each other (see "Startup order" below):
-- **weave-ingest-backend** / **weave-ingest-worker** / **weave-ingest-frontend**: document ingestion, async extraction, upload UI.
+- **weave-ingest-backend** / **weave-ingest-worker** (OCR) / **weave-ingest-worker-io** (imports, webhooks, releases, ticks) / **weave-ingest-frontend**: document ingestion, async extraction, upload UI.
 - **weave-knowledge** / **weave-knowledge-worker** / **weave-knowledge-worker-background**: consumes `document.released` events (a release is an immutable, manually approved snapshot -- see `docs/wissensportal.md`), chunks + embeds documents into its own `weave_knowledge` database (pgvector). `document.processed` is only acknowledged (`awaiting_release`) and indexes nothing.
 - **weave-retrieval**: hybrid search (pgvector KNN + tsvector ranking, RRF fusion). Owns no schema — reads Weave-Knowledge's `documents`/`chunks`/`collections` tables directly, read-only. This is the one named exception to "no shared tables" (`docs/adr/0004`), documented in full in `docs/adr/0005`.
 - **weave-runtime**: chat/agent execution — intent routing, LLM calls, retrieval-augmented answers, optional delegation of a turn to an n8n agent flow.
@@ -58,7 +58,7 @@ Services, in the order they depend on each other (see "Startup order" below):
 
 1. `postgres`, `redis`
 2. `weave-ingest-backend` (needs postgres + redis)
-3. `weave-ingest-worker`, `weave-ingest-frontend`, `weave-knowledge` (each needs weave-ingest-backend; weave-knowledge also needs postgres + redis directly)
+3. `weave-ingest-worker`, `weave-ingest-worker-io`, `weave-ingest-frontend`, `weave-knowledge` (each needs weave-ingest-backend; weave-knowledge also needs postgres + redis directly)
 4. `weave-knowledge-worker` and `weave-knowledge-worker-background` (both need weave-knowledge + redis; the background worker runs re-embedding runs and the knowledge memory build on `weave.knowledge.background`, so they never hold the index slots — start both), `weave-retrieval` (needs weave-knowledge **and** postgres directly — it reads `weave_knowledge`'s tables straight from Postgres, not through Weave-Knowledge's API)
 5. `weave-runtime` (needs weave-retrieval)
 6. `weave-api` (needs postgres + weave-runtime + weave-retrieval)
@@ -174,7 +174,9 @@ Generate each with `openssl rand -hex 32` — `WEAVE_DELEGATION_SECRET` and `WEA
 - `RATE_LIMIT_PER_MINUTE` (30), `HISTORY_MAX_MESSAGES` (20), `MAX_REQUEST_BODY_BYTES` (1048576; larger bodies get 413 — raise it for OpenAI-compatible clients replaying long histories) – Weave-API
 - `API_DOCS_ENABLED` (true) – Weave-Ingest und Weave-API: Swagger UI `/docs`, ReDoc `/redoc` und `/openapi.json`; aus = alle drei antworten `404` (z. B. für öffentliche Produktions-Hosts)
 - `SELF_SERVICE_API_TOKENS_ENABLED` (false) – Weave-API: Selbstverwaltung persönlicher API-Tokens (`/v1/me/tokens`, Knopf „API-Zugang“ im Chat); aus = Knopf ausgeblendet, Endpunkte `403`, bereits ausgestellte Tokens bleiben gültig
-- `WORKER_MEMORY_LIMIT` (3g), `WORKER_CPUS` (2.0), `INGEST_WORKER_CONCURRENCY` (1), `CELERY_PREFETCH_MULTIPLIER` (1), `CELERY_MAX_TASKS_PER_CHILD` (5) – Weave-Ingest OCR worker; rendered into the container as `CELERY_WORKER_CONCURRENCY` (matching `worker.Dockerfile`'s own default fallback), just under a different externally-facing variable name — see the `CELERY_WORKER_CONCURRENCY` entry above. Unlike the Helm chart's two pools, this one worker consumes both queues (`weave.ingest.ocr` and `weave.ingest.default`): with concurrency 1, a running OCR job delays imports, webhooks, releases and the tick chains
+- OCR model warm-up (P3-23): in the Helm chart the OCR pod's init container `model-warmup` (`ingestWorker.modelWarmup`, on by default, needs `modelCache.enabled`) downloads the models of the admin default profile and its lower-profile retry targets into the model cache before the worker starts (each job still loads its pipeline). In Compose, run it once after an image update: `docker compose -f docker-compose.weave.yml run --rm weave-ingest-worker python -m app.workers.model_warmup` (it fills the `paddlex_models` volume).
+- `WORKER_IO_MEMORY_LIMIT` (1g), `INGEST_IO_WORKER_CONCURRENCY` (2) – Compose only: the IO worker `weave-ingest-worker-io` (queue `weave.ingest.default`; `CELERY_MAX_TASKS_PER_CHILD` fixed at 100 there, stop grace 360 s, the OCR worker 120 s). Helm: `ingestWorkerIo.resources` and `ingestWorkerIo.concurrency`
+- `WORKER_MEMORY_LIMIT` (3g), `WORKER_CPUS` (2.0), `INGEST_WORKER_CONCURRENCY` (1), `CELERY_PREFETCH_MULTIPLIER` (1), `CELERY_MAX_TASKS_PER_CHILD` (5) – Weave-Ingest OCR worker; rendered into the container as `CELERY_WORKER_CONCURRENCY` (matching `worker.Dockerfile`'s own default fallback), just under a different externally-facing variable name — see the `CELERY_WORKER_CONCURRENCY` entry above. Like the Helm chart's two pools, this worker (`weave-ingest-worker`) serves only the OCR lanes (`weave.ingest.ocr` and `weave.ingest.ocr.interactive`); imports, webhooks, releases and the tick chains run in `weave-ingest-worker-io` (see the entry above).
 - `PUBLIC_API_URL`, `WEAVE_INGEST_PUBLIC_API_URL`, `CORS_ORIGINS` – Weave-Ingest frontend/OIDC URLs
 - `TRUSTED_PROXY_IPS`, `TRUSTED_PROXY_HOPS` – reverse proxies (IPs/CIDRs) allowed to set `X-Forwarded-For`/`-Proto` for Weave-Ingest. Empty behind an ingress or load balancer means every client shares one login rate-limit bucket; never wider than the proxy range (see `docs/betrieb.md`, "Stille Fallen")
 
@@ -347,8 +349,9 @@ ein `preStop`-`sleep` (5–10 s) den Pod erreichbar, bis er aus den Endpoints
 ausgetragen ist (`docs/betrieb.md` §13). Im Helm-Pfad gibt es zwei Worker-Pools
 (`ingestWorker` für OCR, `ingestWorkerIo` für alles andere; der OCR-Pool
 optional mit KEDA ab 2.14, `autoscaling.ingestWorker.engine: keda`,
-das wartende und laufende Aufträge summiert); in Compose
-konsumiert `weave-ingest-worker` beide Queues. Reserve plus maximale
+das wartende Aufträge beider OCR-Spuren und laufende summiert); in Compose
+gibt es dieselbe Trennung mit `weave-ingest-worker` (OCR-Spuren) und
+`weave-ingest-worker-io` (`weave.ingest.default`). Reserve plus maximale
 Repliken × Verbindungen je Pod müssen in `postgresql.maxConnections`
 passen, sonst bricht `helm template` ab.
 

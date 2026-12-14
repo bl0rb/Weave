@@ -65,7 +65,8 @@ def test_no_shared_storage_and_two_worker_pools() -> None:
 
     ocr = _env(deployments["t-weave-ingest-worker"])
     io = _env(deployments["t-weave-ingest-worker-io"])
-    assert ocr["CELERY_QUEUES"] == "weave.ingest.ocr"
+    # P3-20: the OCR pool serves the bulk and the interactive lane.
+    assert ocr["CELERY_QUEUES"] == "weave.ingest.ocr,weave.ingest.ocr.interactive"
     assert io["CELERY_QUEUES"] == "weave.ingest.default"
     assert io["CELERY_WORKER_CONCURRENCY"] == "4"
     assert ocr["WORKER_TMP_DIR"] == io["WORKER_TMP_DIR"] == "/scratch/tasks"
@@ -100,17 +101,19 @@ def test_keda_replaces_the_ocr_hpa_and_keeps_passwords_out_of_the_manifest() -> 
     )
     assert "t-weave-ingest-worker" not in _kinds(docs, "HorizontalPodAutoscaler")
     scaled = next(doc for doc in docs if doc["kind"] == "ScaledObject")
-    triggers = {trigger["type"]: trigger for trigger in scaled["spec"]["triggers"]}
-    assert triggers["redis"]["metadata"]["listName"] == "weave.ingest.ocr"
-    assert "RUNNING" in triggers["postgresql"]["metadata"]["query"]
+    triggers = {trigger["name"]: trigger for trigger in scaled["spec"]["triggers"]}
+    assert triggers["waiting"]["metadata"]["listName"] == "weave.ingest.ocr"
+    # P3-20: jobs waiting on the interactive lane count as work too.
+    assert triggers["interactive"]["metadata"]["listName"] == "weave.ingest.ocr.interactive"
+    assert "RUNNING" in triggers["running"]["metadata"]["query"]
     auths = [doc for doc in docs if doc["kind"] == "TriggerAuthentication"]
     assert {ref["key"] for doc in auths for ref in doc["spec"]["secretTargetRef"]} == {
         "REDIS_PASSWORD", "KEDA_DB_PASSWORD",
     }
     # The scaler logs in as the column-scoped role, not as a service role.
-    assert triggers["postgresql"]["metadata"]["userName"] == "weave_keda_ro"
+    assert triggers["running"]["metadata"]["userName"] == "weave_keda_ro"
     # In-cluster database: no TLS, like the services.
-    assert triggers["postgresql"]["metadata"]["sslmode"] == "disable"
+    assert triggers["running"]["metadata"]["sslmode"] == "disable"
 
 
 def test_keda_uses_the_external_database_ssl_mode() -> None:
@@ -139,13 +142,13 @@ def test_keda_sums_waiting_and_running_jobs() -> None:
     """KEDA adds waiting and running jobs instead of taking the larger of
     the two: 2 running plus 3 waiting need 5 replicas, not 3."""
     scaled = _scaled_object()
-    names = {trigger["type"]: trigger.get("name") for trigger in scaled["spec"]["triggers"]}
-    assert names == {"redis": "waiting", "postgresql": "running"}
+    names = sorted(trigger.get("name") for trigger in scaled["spec"]["triggers"])
+    assert names == ["interactive", "running", "waiting"]
     modifiers = scaled["spec"]["advanced"]["scalingModifiers"]
-    assert modifiers == {"formula": "waiting + running", "target": "1", "metricType": "AverageValue"}
+    assert modifiers == {"formula": "waiting + interactive + running", "target": "1", "metricType": "AverageValue"}
     # Every trigger counts: the formula names each trigger exactly once.
     terms = [term.strip() for term in modifiers["formula"].split("+")]
-    assert sorted(terms) == sorted(names.values())
+    assert sorted(terms) == names
     # The scale-down window stays next to the formula.
     assert scaled["spec"]["advanced"]["horizontalPodAutoscalerConfig"]["behavior"]
     # jobsPerReplica is the target of the summed metric, as a string.
@@ -1430,3 +1433,88 @@ def test_knowledge_background_pool_rejects_autoscaling_and_name_collisions() -> 
     assert proc.returncode != 0 and "autoscaling.knowledgeWorkerBackground" in proc.stderr
     proc = _render("fullnameOverride=" + "x" * 46)
     assert proc.returncode != 0 and "Release-Name ist zu lang" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# P3-21: Compose trennt OCR- und IO-Worker
+# ---------------------------------------------------------------------------
+
+
+def test_compose_splits_ocr_and_io_workers() -> None:
+    """Ticks, release deliveries and webhooks no longer wait behind a running
+    OCR: two worker services with disjoint queues, each with a stop grace
+    that covers its longest task, sharing one environment anchor."""
+    text = (REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text()
+    services = yaml.safe_load(text)["services"]
+    ocr, io = services["weave-ingest-worker"], services["weave-ingest-worker-io"]
+
+    ocr_queues = set(ocr["environment"]["CELERY_QUEUES"].split(","))
+    io_queues = set(io["environment"]["CELERY_QUEUES"].split(","))
+    assert io_queues == {"weave.ingest.default"}
+    # P3-20: the OCR worker serves both OCR lanes.
+    assert ocr_queues == {"weave.ingest.ocr", "weave.ingest.ocr.interactive"} and not ocr_queues & io_queues
+    # Together they consume what the image consumes without CELERY_QUEUES.
+    dockerfile = (REPO_ROOT / "services" / "ingest" / "backend" / "worker.Dockerfile").read_text()
+    image_default = dockerfile.split("CELERY_QUEUES:-", 1)[1].split("}", 1)[0]
+    assert set(image_default.split(",")) == ocr_queues | io_queues
+
+    assert ocr["stop_grace_period"] == "120s" and io["stop_grace_period"] == "360s"
+    assert io["image"] == ocr["image"]
+    assert io["environment"]["CELERY_WORKER_CONCURRENCY"] == "${INGEST_IO_WORKER_CONCURRENCY:-2}"
+    assert io["mem_limit"] == "${WORKER_IO_MEMORY_LIMIT:-1g}"
+    # No models in the IO pool: no model volume, and its children are not
+    # recycled every few ticks like an OCR child.
+    assert "volumes" not in io
+    assert io["environment"]["CELERY_MAX_TASKS_PER_CHILD"] == "100"
+    # Small pools like the chart's (dbPool 2/0): the split costs no connections.
+    for worker in (ocr, io):
+        assert worker["environment"]["DB_POOL_SIZE"] == "2" and worker["environment"]["DB_MAX_OVERFLOW"] == "0"
+
+    # One shared environment (anchor), only the pool knobs differ.
+    shared = {k: v for k, v in ocr["environment"].items()
+              if k not in {"CELERY_QUEUES", "CELERY_WORKER_CONCURRENCY", "CELERY_MAX_TASKS_PER_CHILD"}}
+    assert shared.items() <= io["environment"].items()
+    assert "x-ingest-worker-env: &ingest-worker-env" in text
+
+    local = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.local.yml").read_text())["services"]
+    for name in ("weave-ingest-worker", "weave-ingest-worker-io"):
+        assert local[name]["profiles"] == ["ocr"]
+        assert local[name]["build"]["dockerfile"] == "worker.Dockerfile"
+
+
+# ---------------------------------------------------------------------------
+# P3-23: Modell-Warmup im initContainer des OCR-Pools
+# ---------------------------------------------------------------------------
+
+
+def test_ocr_pool_warms_models_in_an_init_container_with_the_cache_mounted() -> None:
+    docs = _docs("ingestWorker.modelWarmup.profiles={ppocrv6_small_structurev3}")
+    spec = _deployment(docs, "t-weave-ingest-worker")["spec"]["template"]["spec"]
+    (init,) = spec["initContainers"]
+    worker = spec["containers"][0]
+    assert init["name"] == "model-warmup"
+    assert init["image"] == worker["image"]
+    assert init["command"] == ["python", "-m", "app.workers.model_warmup"]
+    # The models land where the worker reads them: the model cache at $HOME.
+    mounts = {m["name"]: m["mountPath"] for m in init["volumeMounts"]}
+    assert mounts["model-cache"] == "/home/weave-ingest"
+    env = {e["name"]: e.get("value") for e in init["env"]}
+    assert env["HOME"] == "/home/weave-ingest"
+    assert env["MODEL_WARMUP_PROFILES"] == "ppocrv6_small_structurev3"
+    assert env["MODEL_WARMUP_REQUIRED"] == "false"
+    # The worker's own environment (database for the admin default profile).
+    worker_env = {e["name"] for e in worker["env"]}
+    assert worker_env <= {e["name"] for e in init["env"]}
+    assert init.get("resources") == worker.get("resources")
+    # Only the OCR pool loads models.
+    io_spec = _deployment(docs, "t-weave-ingest-worker-io")["spec"]["template"]["spec"]
+    assert "initContainers" not in io_spec
+
+
+def test_model_warmup_can_be_disabled_and_needs_the_cache() -> None:
+    for sets in (("ingestWorker.modelWarmup.enabled=false",), ("ingestWorker.modelCache.enabled=false",)):
+        spec = _deployment(_docs(*sets), "t-weave-ingest-worker")["spec"]["template"]["spec"]
+        assert "initContainers" not in spec, sets
+    spec = _deployment(_docs("ingestWorker.modelWarmup.required=true"), "t-weave-ingest-worker")["spec"]["template"]["spec"]
+    env = {e["name"]: e.get("value") for e in spec["initContainers"][0]["env"]}
+    assert env["MODEL_WARMUP_REQUIRED"] == "true" and env["MODEL_WARMUP_PROFILES"] == ""

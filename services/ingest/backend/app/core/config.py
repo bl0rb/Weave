@@ -84,9 +84,6 @@ class Settings(BaseSettings):
     # Where backup archives are written (app/services/backup.py).
     backup_dir: Path = Path('backend/storage/backups')
     paddle_default_profile: str = 'ppocrv6_tiny'
-    # Recorded only (processing_info.settings.timeout_seconds, admin runtime
-    # settings); nothing enforces it -- the Celery limits below apply.
-    paddle_timeout_seconds: int = 300
     worker_concurrency: int = 1
     service_name: str = 'ingest-worker'
 

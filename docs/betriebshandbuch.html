@@ -365,9 +365,9 @@
 <span class="c"># Bauen und starten — ohne OCR-Worker, der ist mehrere GB groß</span>
 <span class="p">docker compose</span> -f docker-compose.weave.yml -f docker-compose.local.yml up -d --build
 
-<span class="c"># OCR-Worker nachziehen: lokal der einzige Ingest-Worker, ohne ihn keine Verarbeitung, keine Importe, keine Zustellung von Freigaben an Knowledge</span>
+<span class="c"># Ingest-Worker nachziehen (OCR und IO): ohne sie keine Verarbeitung, keine Importe, keine Zustellung von Freigaben an Knowledge</span>
 <span class="p">docker compose</span> -f docker-compose.weave.yml -f docker-compose.local.yml \
-  --profile ocr up -d weave-ingest-worker</pre>
+  --profile ocr up -d weave-ingest-worker weave-ingest-worker-io</pre>
   <p>Beenden mit <code>down</code>; die Daten bleiben in den Volumes. Erst <code>down -v</code> löscht auch die Datenbanken.</p>
   <div class="box warn">
     <div class="t">Port 3000</div>

@@ -12,6 +12,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Interactive OCR lane:** a restart (also the portal's reprocess), a retry with a lower profile,
+  the variants of a profile comparison and an upload of up to three files in the portal now go to
+  the queue `weave.ingest.ocr.interactive`; a collection start, a folder restart, portal bulk
+  actions, larger uploads and imports stay on `weave.ingest.ocr`. Uploads opt in with the form field
+  `interactive=true` (`POST /api/v1/upload`, `POST /api/v1/collections/{id}/upload`); without it an
+  integration that loops over many files stays on the bulk lane. Every OCR worker consumes both lanes in turn, so a document someone waits
+  for gets at the latest the second slot that frees up per worker instead of waiting behind
+  hundreds of documents. A worker whose queue list predates the lane (an older `CELERY_QUEUES`)
+  adds it by itself; the reaper, the PENDING sweep and restart-pending send a job back to the lane
+  of its last send (`execution.lane`, else its last attempt). Helm: the OCR pool's `CELERY_QUEUES` and a third KEDA trigger `interactive`
+  (formula `waiting + interactive + running`). **Rollback:** an older worker does not consume the
+  new lane; re-send its jobs with `POST /api/v1/jobs/restart-pending`.
+- **Compose: separate IO worker:** new service `weave-ingest-worker-io` (queue
+  `weave.ingest.default`: ticks, release deliveries, webhooks, imports; concurrency
+  `INGEST_IO_WORKER_CONCURRENCY`, 2; `WORKER_IO_MEMORY_LIMIT`, 1g; stop grace 360 s; no model
+  volume). `weave-ingest-worker` now serves only the OCR lanes, with a stop grace of 120 s. Both use
+  small DB pools (2 connections per child, like the chart), so the split needs fewer connections
+  than the single worker before. **Upgrade:** run `up -d` so the new service starts (about 1 GB more
+  memory); commands that name services explicitly must add `weave-ingest-worker-io`. In
+  `docker-compose.local.yml` both workers sit behind the `ocr` profile.
+- **OCR model download before the first job:** the OCR pod's init container `model-warmup`
+  (`ingestWorker.modelWarmup`, on by default, needs `modelCache.enabled`) downloads the models of the
+  admin default profile (or `modelWarmup.profiles`, the local `paddlevl` model included) and of its
+  lower-profile retry targets into the model cache before the worker takes a job; each job still
+  loads its pipeline. A failure, an unknown profile name included, is logged as ERROR per profile;
+  the pod still starts unless `modelWarmup.required: true` (then PDF/XLS(X) jobs fall back to text
+  without OCR, image jobs fail). Without it the first job of every new pod paid for the download
+  within its time limit. Compose: run
+  `docker compose ... run --rm weave-ingest-worker python -m app.workers.model_warmup` once. The
+  PP-StructureV3 pipeline is now built in one module (`app/services/ppstructure_pipeline.py`) for
+  both.
 - **Embeddings: reserved lane for search queries:** a search's query embedding (`input_type:
   "query"`, at most 8 texts) no longer queues behind a reindex's passage batches. Up to
   `EMBEDDINGS_QUERY_MAX_CONCURRENT` (1) such requests encode beside the shared slot and wait at most
@@ -277,6 +308,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **OCR time limit is shown, not edited:** the admin "Paddle" settings no longer offer an editable
+  timeout -- it was only recorded with each job and never enforced. `GET /api/v1/paddle/settings`
+  reports the Celery soft limit that actually stops a conversion
+  (`CELERY_TASK_SOFT_TIME_LIMIT_SECONDS`, 1500 s by default) as `timeout_seconds`; `PUT` saves only
+  the default profile and ignores a `timeout_seconds` sent by older clients (deprecated). The
+  setting `PADDLE_TIMEOUT_SECONDS` is gone; a stored value is ignored.
 - **Chat: the follow-up rewrite has its own short budget:** rewriting a follow-up question into a
   search query now makes one attempt, and the search waits at most 5 s for it (a shorter timeout of
   the LLM endpoint still applies: central Chat & LLM configuration, or `LLM_TIMEOUT_SECONDS`

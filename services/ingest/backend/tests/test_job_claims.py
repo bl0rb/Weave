@@ -1027,14 +1027,17 @@ def test_heartbeat_stale_loss_still_counts_when_not_drained(monkeypatch, events)
 
 
 class _FakeQueueRedis:
-    def __init__(self, length=0, broken=False):
-        self.length, self.broken = length, broken
+    """Both OCR lanes (P3-20): `length` waits in the bulk list,
+    `interactive` in the interactive one."""
+
+    def __init__(self, length=0, broken=False, interactive=0):
+        self.length, self.broken, self.interactive = length, broken, interactive
 
     def llen(self, key):
         if self.broken:
             raise ConnectionError('redis down')
-        assert key == 'weave.ingest.ocr'
-        return self.length
+        assert key in ('weave.ingest.ocr', 'weave.ingest.ocr.interactive')
+        return self.length if key == 'weave.ingest.ocr' else self.interactive
 
 
 def _pending(job_id: str, *, age_seconds: int, execution: dict | None, profile_id: str | None = 'ppocrv6_tiny') -> None:
@@ -1114,6 +1117,53 @@ def test_pending_sweep_skips_recent_jobs_and_duplicate_send_is_harmless(sweep, m
     _deliver('sweep-dup', task_id='dup')
     assert calls == []
     assert _get('sweep-dup').claim_token == 'live'
+
+
+def test_redispatch_keeps_interactive_lane(monkeypatch, process_job_lanes) -> None:
+    """P3-20: a job whose last attempt came from the interactive lane goes
+    back there when the reaper, the PENDING sweep or restart-pending re-send
+    it; any other job goes to the bulk lane."""
+    sent: list[tuple] = []
+    monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: sent.append(args))
+    _add_job('redispatch-interactive', JobStatus.PENDING)
+    _add_job('redispatch-bulk', JobStatus.PENDING)
+    _with_attempts('redispatch-interactive', [{**_running_attempt(), 'queue': 'weave.ingest.ocr.interactive', 'outcome': 'lost'}])
+    _with_attempts('redispatch-bulk', [{**_running_attempt(), 'queue': 'weave.ingest.ocr', 'outcome': 'lost'}])
+    with TestingSessionLocal() as db:
+        tasks.redispatch_job(db.get(Job, 'redispatch-interactive'))
+        tasks.redispatch_job(db.get(Job, 'redispatch-bulk'))
+    assert process_job_lanes == [('redispatch-interactive', 'weave.ingest.ocr.interactive')]
+    assert [entry[0] for entry in sent] == ['redispatch-interactive', 'redispatch-bulk']
+
+
+def test_redispatch_follows_the_lane_of_the_last_send(monkeypatch, process_job_lanes) -> None:
+    """A message nobody claimed (lost before any worker took it) goes back
+    to the lane it was sent to, not to the lane of an earlier attempt."""
+    from app.services import job_attempts
+
+    monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: None)
+    _add_job('lane-unclaimed-interactive', JobStatus.PENDING)
+    _add_job('lane-bulk-after-interactive', JobStatus.PENDING)
+    _with_attempts('lane-bulk-after-interactive', [{**_running_attempt(), 'queue': 'weave.ingest.ocr.interactive', 'outcome': 'succeeded'}])
+    with TestingSessionLocal() as db:
+        first = db.get(Job, 'lane-unclaimed-interactive')
+        first.processing_info = job_attempts.with_lane(job_attempts.mark_queued(first.processing_info), True)
+        second = db.get(Job, 'lane-bulk-after-interactive')
+        second.processing_info = job_attempts.with_lane(second.processing_info, False)
+        db.commit()
+        tasks.redispatch_job(db.get(Job, 'lane-unclaimed-interactive'))
+        tasks.redispatch_job(db.get(Job, 'lane-bulk-after-interactive'))
+    assert process_job_lanes == [('lane-unclaimed-interactive', 'weave.ingest.ocr.interactive')]
+
+
+def test_pending_sweep_counts_both_ocr_lanes_as_backlog(sweep) -> None:
+    """A message waiting on the interactive lane is not lost: with it
+    there, the sweep treats the queue as busy and leaves younger jobs."""
+    sent, state = sweep
+    _pending('sweep-two-lanes', age_seconds=900, execution={'status': 'queued'})
+    state['redis'] = _FakeQueueRedis(0, interactive=1)
+    assert tasks.requeue_lost_pending_jobs() == 0
+    assert sent == []
 
 
 def test_redispatch_translates_vl_profile(monkeypatch) -> None:

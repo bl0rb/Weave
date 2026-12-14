@@ -206,3 +206,50 @@ def test_watchdog_covers_every_tick_chain():
     ticks = {name for name in celery_app.tasks if name.endswith('_tick')}
     assert ticks == {name for name, _ in worker_tasks._tick_chains()}
     assert {name for name, _ in worker_tasks._tick_chains()} == set(_all_chain_locks())
+
+
+# --- P3-20: interactive OCR lane --------------------------------------------
+
+
+class _Queues:
+    def __init__(self, consumed):
+        self.consume_from = {name: object() for name in consumed}
+        self.added: list[str] = []
+
+    def select_add(self, name):
+        self.added.append(name)
+        self.consume_from[name] = object()
+
+
+def _worker_instance(consumed):
+    from types import SimpleNamespace
+
+    queues = _Queues(consumed)
+    return SimpleNamespace(app=SimpleNamespace(amqp=SimpleNamespace(queues=queues))), queues
+
+
+def test_worker_adds_interactive_lane_when_consuming_ocr():
+    """A worker started with an older queue list (CELERY_QUEUES=weave.ingest.ocr)
+    still serves the interactive lane; an IO worker does not."""
+    from celery.signals import celeryd_after_setup
+
+    receivers = [ref() for _, ref in celeryd_after_setup.receivers]
+    assert worker_tasks._add_interactive_lane in receivers
+
+    instance, queues = _worker_instance(['weave.ingest.ocr'])
+    worker_tasks._add_interactive_lane(sender='w', instance=instance)
+    assert queues.added == ['weave.ingest.ocr.interactive']
+
+    instance, queues = _worker_instance(['weave.ingest.ocr', 'weave.ingest.ocr.interactive'])
+    worker_tasks._add_interactive_lane(sender='w', instance=instance)
+    assert queues.added == []
+
+    instance, queues = _worker_instance(['weave.ingest.default'])
+    worker_tasks._add_interactive_lane(sender='w', instance=instance)
+    assert queues.added == []
+
+
+def test_worker_image_default_consumes_all_ingest_queues():
+    dockerfile = Path(__file__).resolve().parents[1] / 'worker.Dockerfile'
+    default = re.search(r'CELERY_QUEUES:-([^}]+)}', dockerfile.read_text()).group(1)
+    assert set(default.split(',')) == {'weave.ingest.ocr', 'weave.ingest.ocr.interactive', 'weave.ingest.default'}

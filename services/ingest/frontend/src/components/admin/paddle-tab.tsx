@@ -12,7 +12,6 @@ import {
   ErrorNotice,
   errorMessage,
   Field,
-  inputClass,
   LoadingState,
   SectionCard,
 } from '@/components/admin/admin-shared';
@@ -68,7 +67,8 @@ export function PaddleTab() {
       const payload = await apiJson<PaddleSettings>(SETTINGS_PATH, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(settings),
+        // The time limit is read-only (P3-22): only the profile is saved.
+        body: JSON.stringify({ default_profile: settings.default_profile }),
       });
       const nextSettings: PaddleSettings = {
         default_profile: payload.default_profile,
@@ -107,21 +107,9 @@ export function PaddleTab() {
           <ProfileChoices name="default-profile" profiles={capabilities.profiles} selected={[settings.default_profile]}
             onToggle={(value) => setSettings((prev) => (prev ? { ...prev, default_profile: value } : prev))}
             label={t('admin.paddle.defaultProfileLabel')} />
-          <div className="grid gap-4 md:grid-cols-2">
-            <Field label={t('admin.paddle.timeoutLabel')}>
-              <input
-                type="number"
-                min={1}
-                className={inputClass}
-                value={settings.timeout_seconds}
-                onChange={(event) =>
-                  setSettings((prev) =>
-                    prev ? { ...prev, timeout_seconds: Number(event.target.value) || 1 } : prev,
-                  )
-                }
-              />
-            </Field>
-          </div>
+          <Field label={t('admin.paddle.timeoutLabel')} hint={t('admin.paddle.timeoutHint')}>
+            <p className="text-sm">{t('admin.paddle.timeoutValue', { seconds: settings.timeout_seconds })}</p>
+          </Field>
           <div className="flex items-center gap-3">
             <Button size="sm" onClick={saveSettings} disabled={saving}>
               {saving ? t('admin.paddle.saving') : t('admin.paddle.saveSettings')}

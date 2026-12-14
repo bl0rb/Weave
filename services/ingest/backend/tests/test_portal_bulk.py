@@ -251,7 +251,7 @@ def _failed(job_id: str, *, error: str = '(psycopg.errors.UndefinedColumn) colum
         db.close()
 
 
-def test_bulk_retry_requeues_failed_documents_with_their_profile(monkeypatch):
+def test_bulk_retry_requeues_failed_documents_with_their_profile(monkeypatch, process_job_lanes):
     """Regression: a failed document offered only "delete" in the portal; the
     bulk `retry` action requeues it with its previous profile and clears the
     stored error."""
@@ -280,6 +280,8 @@ def test_bulk_retry_requeues_failed_documents_with_their_profile(monkeypatch):
             assert job.processing_info['settings']['profile_id'] == 'ppocrv6_tiny'
     finally:
         db.close()
+    # P3-20: a bulk action stays on the bulk lane.
+    assert process_job_lanes == []
 
 
 def test_bulk_retry_refuses_documents_that_did_not_fail(monkeypatch):

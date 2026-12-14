@@ -12,7 +12,7 @@ from billiard.einfo import ExceptionWithTraceback
 from billiard.exceptions import WorkerLostError
 from celery import bootsteps
 from celery.exceptions import SoftTimeLimitExceeded
-from celery.signals import worker_process_init, worker_ready, worker_shutting_down
+from celery.signals import celeryd_after_setup, worker_process_init, worker_ready, worker_shutting_down
 from celery.worker import state as worker_state
 from celery.worker.request import Request
 from redis import Redis
@@ -38,10 +38,23 @@ from app.services.paddle_service import (
 # tests.
 from app.services import job_attempts, object_store, reingest, security, transcript_refine
 from app.workers import log_capture, schema_guard, webhook_tasks
-from app.workers.celery_app import OCR_QUEUE, celery_app, enqueued_at
+from app.workers.celery_app import OCR_INTERACTIVE_QUEUE, OCR_QUEUE, celery_app, enqueued_at
 
 
 logger = logging.getLogger(__name__)
+
+
+@celeryd_after_setup.connect
+def _add_interactive_lane(sender=None, instance=None, **kwargs) -> None:
+    """P3-20: a worker that consumes the OCR queue also consumes the
+    interactive OCR lane, even when its queue list (CELERY_QUEUES of an
+    older Compose file or chart) does not name it yet. A worker without
+    the OCR queue (the IO pool) is left alone."""
+    queues = instance.app.amqp.queues
+    consumed = set(queues.consume_from or ())
+    if OCR_QUEUE in consumed and OCR_INTERACTIVE_QUEUE not in consumed:
+        queues.select_add(OCR_INTERACTIVE_QUEUE)
+        logger.info('Worker %s also consumes the interactive OCR lane %s', sender, OCR_INTERACTIVE_QUEUE)
 
 
 @worker_process_init.connect
@@ -489,12 +502,31 @@ def _dispatch_args(job: Job) -> tuple:
     return (job.id, effective_pipeline_profile_id(text('profile_id')), text('mode'), text('email'), text('department'))
 
 
+def enqueue_process_job(
+    job_id: str, profile_id: str | None, mode: str | None, email: str | None, department: str | None,
+    *, interactive: bool = False,
+) -> None:
+    """Sends process_job. `interactive` (P3-20): someone is waiting for this
+    one job -- it goes to the interactive OCR lane instead of the bulk lane,
+    so it never waits behind a collection start."""
+    args = (job_id, profile_id, mode, email, department)
+    if interactive:
+        process_job.apply_async(args=args, queue=OCR_INTERACTIVE_QUEUE)
+    else:
+        process_job.delay(*args)
+
+
+
+
 def redispatch_job(job: Job) -> None:
     """Sends process_job for a job that is PENDING again, with the arguments
     its settings hold (K2(d), P3-05): reaper, startup recovery, the PENDING
     sweep and restart-pending all go through here. A duplicate send is
-    harmless: the claim turns it into a no-op."""
-    process_job.delay(*_dispatch_args(job))
+    harmless: the claim turns it into a no-op. P3-20: the job goes back to
+    the lane of its last send (job_attempts.lane_is_interactive)."""
+    enqueue_process_job(
+        *_dispatch_args(job), interactive=job_attempts.lane_is_interactive(job.processing_info, OCR_INTERACTIVE_QUEUE),
+    )
 
 
 # P3-05: a PENDING job whose message was sent ('queued'/'requeued') but that
@@ -507,11 +539,11 @@ _PENDING_LOST_HARD = timedelta(seconds=7200)
 
 
 def _ocr_queue_length() -> int | None:
-    """Messages waiting in weave.ingest.ocr; None if Redis does not answer
-    within 2 s."""
+    """Messages waiting on both OCR lanes (P3-20); None if Redis does not
+    answer within 2 s."""
     try:
         client = Redis.from_url(settings.redis_url, socket_timeout=2, socket_connect_timeout=2)
-        return int(client.llen(OCR_QUEUE))
+        return int(client.llen(OCR_QUEUE)) + int(client.llen(OCR_INTERACTIVE_QUEUE))
     except Exception:
         logger.warning('PENDING sweep: OCR queue length unknown (Redis unreachable); only very old jobs are re-sent')
         return None

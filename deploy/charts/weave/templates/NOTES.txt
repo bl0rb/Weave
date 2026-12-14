@@ -106,7 +106,8 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
    neue Installationen). Jeder Pod hat nur sein eigenes fluechtiges
    /scratch.
 
-   Worker-Pools: ingest-worker (OCR, Queue weave.ingest.ocr) und
+   Worker-Pools: ingest-worker (OCR, Queues weave.ingest.ocr und
+   weave.ingest.ocr.interactive) und
    ingest-worker-io (alles andere, weave.ingest.default).
 {{- if and .Values.autoscaling.ingestWorker.enabled (eq (.Values.autoscaling.ingestWorker.engine | default "hpa") "keda") }}
    Der OCR-Pool skaliert per KEDA nach wartenden und laufenden Auftraegen.

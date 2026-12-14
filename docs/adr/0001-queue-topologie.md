@@ -24,7 +24,12 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
 
 1. **Pro Dienst eigene benannte Celery-Queues:**
    - Weave-Ingest (`app/workers/celery_app.py`): `weave.ingest.ocr` für die
-     OCR-Verarbeitung (`process_job`, im Helm-Chart eigener Worker-Pool) und
+     OCR-Verarbeitung (`process_job`, eigener Worker-Pool), dazu seit P3-20
+     die interaktive Spur `weave.ingest.ocr.interactive` für Aufträge, auf
+     die jemand wartet (Upload von bis zu drei Dateien im Portal, sonst
+     Opt-in `interactive=true`; Neuverarbeitung, Rückfall auf ein
+     kleineres Profil, Profilvergleich; jeder OCR-Worker bedient beide
+     Spuren abwechselnd, ein Collection-Start bleibt auf der Massenspur), und
      `weave.ingest.default` für alles andere (Import, Webhooks,
      Release-Auslieferung, Ticks; ein Watchdog im Hauptprozess jedes
      Workers startet alle 120 s Tick-Ketten ohne lebendes Lock neu). Ein Worker wählt seine Queues mit `-Q`
@@ -56,12 +61,15 @@ Redis (Weave-API begrenzt Raten in der eigenen Datenbank).
 ## Konsequenzen
 
 **Positiv:**
-- Im Helm-Chart blockiert OCR die übrigen Ingest-Aufgaben nicht: zwei Pools
-  (`ingest-worker` nur für `weave.ingest.ocr`, `ingest-worker-io` mit
-  Concurrency 4 für `weave.ingest.default`), die sich getrennt skalieren
-  lassen. In Compose bedient ein `weave-ingest-worker` ohne `CELERY_QUEUES`
-  beide Queues mit `INGEST_WORKER_CONCURRENCY` (Standard 1); dort wartet
-  bei Concurrency 1 alles andere hinter einer laufenden OCR.
+- OCR blockiert die übrigen Ingest-Aufgaben nicht: zwei Pools
+  (`ingest-worker` für die beiden OCR-Spuren, `ingest-worker-io` für
+  `weave.ingest.default`, im Chart mit Concurrency 4), die sich getrennt
+  skalieren lassen. Seit P3-21 auch in Compose: `weave-ingest-worker`
+  (OCR, `INGEST_WORKER_CONCURRENCY`, Standard 1) und `weave-ingest-worker-io`
+  (`INGEST_IO_WORKER_CONCURRENCY`, Standard 2).
+- Ein einzelner Auftrag, auf den jemand wartet, bekommt spätestens den
+  zweiten frei werdenden OCR-Platz je Worker, auch hinter einem
+  Collection-Start mit Hunderten Dokumenten (P3-20).
 - Innerhalb von `weave.ingest.default` belegt ein Import-Chunk einen Platz
   höchstens etwa `IMPORT_CHUNK_BUDGET_SECONDS` (300 s) plus eine Seite und
   reiht seine Fortsetzung hinten ein. Ticks und Auslieferungen warten

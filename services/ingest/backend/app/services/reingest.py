@@ -827,7 +827,7 @@ def _new_version(db, job: Job) -> Job:
         status=JobStatus.PENDING,
         processing_info={
             'settings': job_settings,
-            'execution': {'status': 'requeued', 'detail': 'Re-Ingest (Administration)'},
+            'execution': {'status': 'requeued', 'detail': 'Re-Ingest (Administration)', 'lane': 'bulk'},
             'source_uploaded_at': _info(job).get('source_uploaded_at') or job.created_at.isoformat(),
         },
         owner_id=job.owner_id,
@@ -935,7 +935,7 @@ def _start_document(db, run: ReingestRun, item: ReingestItem) -> Job | None:
         # Running jobs are skipped above; should one have started since,
         # its attempt is fenced out by the claim_token reset below (P3-02).
         target.processing_info = job_attempts.close_attempt(
-            {**info, 'execution': {**execution, 'status': 'requeued', 'detail': 'Re-Ingest (Administration)'}},
+            {**info, 'execution': {**execution, 'status': 'requeued', 'detail': 'Re-Ingest (Administration)', 'lane': 'bulk'}},
             outcome=job_attempts.LOST, cause=job_attempts.CAUSE_ADMIN_REQUEUE, ended_at=_now(),
         )
         target.status = JobStatus.PENDING

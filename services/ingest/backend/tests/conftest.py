@@ -366,3 +366,27 @@ def postgres_url(monkeypatch):
         with admin.connect() as connection:
             connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
         admin.dispose()
+
+
+# P3-20: an interactive job (single upload, restart, reprocess, comparison
+# variant) goes out with process_job.apply_async(queue=<interactive lane>).
+# Tests stub process_job.delay; this sends those calls there as well, so a
+# stub sees every job, and records the lane: process_job_lanes lists
+# (job_id, queue) of every interactive send. A plain delay() -- whose real
+# implementation calls apply_async without a queue -- passes through.
+@pytest.fixture(autouse=True)
+def process_job_lanes(monkeypatch):
+    from app.workers import tasks as worker_tasks
+
+    lanes: list[tuple[str, str]] = []
+    original = worker_tasks.process_job.apply_async
+
+    def apply_async(args=None, kwargs=None, **options):
+        queue = options.get('queue')
+        if queue is None:
+            return original(args, kwargs, **options)
+        lanes.append((args[0], queue))
+        return worker_tasks.process_job.delay(*(args or ()), **(kwargs or {}))
+
+    monkeypatch.setattr(worker_tasks.process_job, 'apply_async', apply_async)
+    return lanes

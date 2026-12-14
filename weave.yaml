@@ -1000,7 +1000,22 @@ services:
         value: 2.0
         type: float
         required: false
-        comment: "Container cpus limit for the OCR Celery worker."
+        comment: "Container cpus limit for the OCR Celery worker (Compose: the IO worker too)."
+      WORKER_IO_MEMORY_LIMIT:
+        secret: false
+        value: "1g"
+        type: string
+        required: false
+        comment: "Container mem_limit for the IO Celery worker (Compose weave-ingest-worker-io; it loads no OCR models)."
+      INGEST_IO_WORKER_CONCURRENCY:
+        secret: false
+        value: 2
+        type: int
+        required: false
+        comment: >
+          Process concurrency of the Compose IO worker
+          (weave-ingest-worker-io: ticks, release deliveries, webhooks,
+          imports). In the Helm chart ingestWorkerIo.concurrency applies.
       INGEST_WORKER_CONCURRENCY:
         secret: false
         value: 1

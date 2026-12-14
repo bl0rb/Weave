@@ -1369,7 +1369,8 @@ Usage: {{- include "weave.validate" . }}
 Ingest braucht beide Worker-Pools
 ===========================================================================
 
-Das Chart setzt CELERY_QUEUES je Pool selbst (ingestWorker: weave.ingest.ocr,
+Das Chart setzt CELERY_QUEUES je Pool selbst (ingestWorker: weave.ingest.ocr und
+weave.ingest.ocr.interactive,
 ingestWorkerIo: weave.ingest.default); einen Einzelpool-Betrieb gibt es hier
 nicht. Fehlt ein Pool, bleibt seine Queue ohne Konsument: ohne OCR-Pool
 bleibt jeder Upload liegen, ohne IO-Pool laufen weder Importe noch Webhooks,

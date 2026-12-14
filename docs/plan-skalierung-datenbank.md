@@ -145,11 +145,11 @@ SELECT claim_token FROM jobs WHERE id = :job_id FOR UPDATE;
 
 ### E4 Queues nach ADR 0001
 
-- `weave.ingest.ocr` für `process_job`.
+- `weave.ingest.ocr` für `process_job`; seit P3-20 dazu `weave.ingest.ocr.interactive` für kleine Portal-Uploads (bis drei Dateien, sonst Opt-in), Neuverarbeitung und Profilvergleich (dieselben Worker, abwechselnd bedient).
 - `weave.ingest.default` für Confluence-Import, Webhooks, Release-Zustellung, Ticks und Rücknahmen.
 - Zwei Worker-Deployments: OCR (schwer, Concurrency 1, skaliert nach Queue-Länge) und I/O (leicht, Concurrency 4–8).
 - Damit blockiert eine 30-min-OCR keine Webhooks und keine Freigaben mehr (`docs/adr/0001-queue-topologie.md`).
-- Stand 2026-12-12: So umgesetzt nur im Helm-Chart. Der OCR-Pool skaliert ab Werk nicht (`autoscaling.ingestWorker.enabled: false`). Eingeschaltet skaliert die Standard-Engine `hpa` nach CPU, nach Queue-Länge nur mit dem optionalen KEDA (E7). Der I/O-Pool hat Concurrency 4. Ein Import-Chunk (bis `import_chunk_pages` = 25 Seiten) belegt dort einen Platz höchstens etwa `IMPORT_CHUNK_BUDGET_SECONDS` (300 s, die API-Auflistung eingerechnet) plus eine Seite (seit P2-05; vorher ohne Zeitbudget bis zum Soft-Limit von 1500 s), siehe `docs/betrieb.md` §13. In Compose bedient ein Worker beide Queues mit Concurrency 1 (`INGEST_WORKER_CONCURRENCY`), dort wartet alles hinter einer laufenden OCR.
+- Stand 2026-12-14: Compose trennt seit P3-21 ebenfalls (`weave-ingest-worker`, `weave-ingest-worker-io`). Stand 2026-12-12: So umgesetzt nur im Helm-Chart. Der OCR-Pool skaliert ab Werk nicht (`autoscaling.ingestWorker.enabled: false`). Eingeschaltet skaliert die Standard-Engine `hpa` nach CPU, nach Queue-Länge nur mit dem optionalen KEDA (E7). Der I/O-Pool hat Concurrency 4. Ein Import-Chunk (bis `import_chunk_pages` = 25 Seiten) belegt dort einen Platz höchstens etwa `IMPORT_CHUNK_BUDGET_SECONDS` (300 s, die API-Auflistung eingerechnet) plus eine Seite (seit P2-05; vorher ohne Zeitbudget bis zum Soft-Limit von 1500 s), siehe `docs/betrieb.md` §13. Bis P3-21 bediente in Compose ein Worker beide Queues mit Concurrency 1 (`INGEST_WORKER_CONCURRENCY`), dort wartete alles hinter einer laufenden OCR.
 
 ### E5 Migrationen
 
@@ -224,7 +224,7 @@ autoscaling:
       scaleDownStabilizationSeconds: null # veraltet; gesetzt überschreibt es behavior.scaleDown (vorher 600)
 ```
 
-Seit P2-08 hat jede HPA einen `behavior`-Block: Worker bauen nach 600 s niedriger Last höchstens 1 Pod je 120 s ab, HTTP-Dienste nach 300 s 1 Pod je 60 s, aufgebaut werden höchstens 4 Pods je 30 s. Die OCR-HPA nach CPU verlangt `ingestWorker.resources.limits.cpu` und wird erst empfohlen, wenn die Modelle im initContainer laden (P3-23); bis dahin KEDA oder feste Repliken. Die Entscheidungstabelle je Pool steht in `templates/hpa.yaml` und `docs/betrieb.md` §13.
+Seit P2-08 hat jede HPA einen `behavior`-Block: Worker bauen nach 600 s niedriger Last höchstens 1 Pod je 120 s ab, HTTP-Dienste nach 300 s 1 Pod je 60 s, aufgebaut werden höchstens 4 Pods je 30 s. Die OCR-HPA nach CPU verlangt `ingestWorker.resources.limits.cpu` und wird erst empfohlen, wenn die Modelle im initContainer laden. Stand 2026-12-14: P3-23 lädt sie im initContainer herunter (`ingestWorker.modelWarmup`), aber jeder Auftrag baut seine Pipeline weiter selbst (Cache je Prozess erst mit P5-04); die Empfehlung bleibt deshalb offen. Die Entscheidungstabelle je Pool steht in `templates/hpa.yaml` und `docs/betrieb.md` §13.
 
 Template-Regeln (`templates/hpa.yaml`, neu `templates/keda-scaledobject.yaml`):
 
@@ -235,8 +235,9 @@ Template-Regeln (`templates/hpa.yaml`, neu `templates/keda-scaledobject.yaml`):
 - **Startwert:** `replicas` des Deployments startet wie heute mit `minReplicas`. (Umgesetzt anders: Bei aktivem Autoscaling lässt jedes Deployment `replicas` weg, seit P2-09 auch api, chat, runtime, tools-backend und tools-mcp; sonst setzte jedes `helm upgrade` die Zahl der HPA zurück.)
 - **Zwei Trigger, KEDA summiert sie (seit P2-07; vorher der größere Wert):**
   - `waiting` (`redis`): wartende Nachrichten in der Liste `weave.ingest.ocr`.
+  - `interactive` (`redis`, seit P3-20): dasselbe für `weave.ingest.ocr.interactive`; die Formel lautet seitdem `waiting + interactive + running`.
   - `running` (`postgresql`): laufende Aufträge, `SELECT count(*) FROM jobs WHERE status = 'RUNNING'`.
-  - `advanced.scalingModifiers` mit Formel `waiting + running`, Ziel `jobsPerReplica`, `metricType: AverageValue`. Bei `jobsPerReplica: 1` ergeben 2 laufende und 3 wartende Aufträge 5 Repliken. Ist eine der beiden Quellen nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Setzt KEDA ab 2.14 voraus: `scalingModifiers` gibt es seit 2.12, aber 2.12 und 2.13 zählen eine ausgefallene Quelle als 0. Vor 2.12 bricht Helm 4 am unbekannten Feld ab, Helm 3 verwirft es mit einer Warnung (dann wieder der größere Wert).
+  - `advanced.scalingModifiers` mit Formel `waiting + running` (seit P3-20 `waiting + interactive + running`), Ziel `jobsPerReplica`, `metricType: AverageValue`. Bei `jobsPerReplica: 1` ergeben 2 laufende und 3 wartende Aufträge 5 Repliken. Ist eine der beiden Quellen nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Setzt KEDA ab 2.14 voraus: `scalingModifiers` gibt es seit 2.12, aber 2.12 und 2.13 zählen eine ausgefallene Quelle als 0. Vor 2.12 bricht Helm 4 am unbekannten Feld ab, Helm 3 verwirft es mit einer Warnung (dann wieder der größere Wert).
 
   Die Redis-Liste allein enthält nur wartende Nachrichten; ohne den zweiten Trigger würde KEDA Worker abbauen, die gerade OCR machen. PENDING-Jobs zählen bewusst nicht: manche warten auf einen manuellen Start (Uploads in eine Collection) und haben noch keine Nachricht in der Queue. KEDA belegt dabei kurz 1 Verbindung pro Abfrage aus der Reserve in E6.
 - **Zugangsdaten:** über `TriggerAuthentication` aus dem vorhandenen Chart-Secret (`POSTGRES_PASSWORD`), also kein Passwort im Manifest. Später eine eigene Lese-Rolle (6.2).
@@ -303,9 +304,9 @@ Umgesetzt im Chart (`deploy/charts/weave`), in `deploy/docker-compose.weave.yml`
 
 - 3.4: kein Migrations-Job, siehe E5.
 - `Recreate` galt schon vorher nur bei einem RWO-PVC als Modell-Cache; daran ändert sich nichts.
-- Queues: `process_job` → `weave.ingest.ocr`, alles andere → `weave.ingest.default` (`app/workers/celery_app.py`). Das Image wählt sie über `CELERY_QUEUES`; ohne Angabe bedient ein Worker beide (Compose).
+- Queues: `process_job` → `weave.ingest.ocr`, alles andere → `weave.ingest.default` (`app/workers/celery_app.py`). Das Image wählt sie über `CELERY_QUEUES`; ohne Angabe bedient ein Worker alle drei. Compose setzt sie seit P3-21 je Worker.
 - Zweiter Pool `ingestWorkerIo` (Concurrency 4) im selben Template wie der OCR-Pool.
-- Verbindungen: `<workload>.dbPool` je Dienst, Log-Spiegelung 1 + 0 (`WORKER_LOG_DB_POOL_SIZE`/`WORKER_LOG_DB_MAX_OVERFLOW`), der Celery-Hauptprozess gibt seine Verbindung nach der Startwiederherstellung zurück. `weave.requireDbBudget` bricht das Rendern bei Überschreitung mit einer Aufstellung ab. Die Pool-Werte der Tabelle in E6 gelten nur im Helm-Chart; ohne Chart (etwa in Compose, das `DB_POOL_SIZE`/`DB_MAX_OVERFLOW` nicht setzt) gelten die Code-Vorgaben 10 + 10 je Prozess.
+- Verbindungen: `<workload>.dbPool` je Dienst, Log-Spiegelung 1 + 0 (`WORKER_LOG_DB_POOL_SIZE`/`WORKER_LOG_DB_MAX_OVERFLOW`), der Celery-Hauptprozess gibt seine Verbindung nach der Startwiederherstellung zurück. `weave.requireDbBudget` bricht das Rendern bei Überschreitung mit einer Aufstellung ab. Die Pool-Werte der Tabelle in E6 gelten nur im Helm-Chart; ohne Chart gelten die Code-Vorgaben 10 + 10 je Prozess. Compose setzt seit P3-21 für beide Ingest-Worker 2 + 0 je Prozess, wie das Chart.
 - `postgresql.maxConnections` (200) und `postgresql.reservedConnections` (15).
 - HPA für `tools-mcp` (nutzbar, seit der MCP-Server mit 4.1 zustandslos läuft).
 - Stand 2026-12-12: Alle Autoscaler sind ab Werk aus (`autoscaling.*.enabled: false`), und alle `resources` sind leer (`{}`; seit P2-02 haben alle Pods Requests ab Werk, siehe `docs/betrieb.md` §13). Eine eingeschaltete CPU-HPA ohne `resources.requests.cpu` meldet „missing request for cpu“ und skaliert nie. `ingestWorkerIo` hat eine Stop-Frist von 60 s statt 120 s (seit P2-05: 360 s). Nach der Frist stellen Reaper bzw. Lease OCR-Jobs, Importe, Freigaben und Nutzer-Webhooks wieder her (Webhooks per Lease und Abgleich im Publikations-Tick).

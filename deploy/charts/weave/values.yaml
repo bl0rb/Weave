@@ -154,6 +154,10 @@ env:
     # ingestWorker.resources.
     - WORKER_CPUS
     - WORKER_MEMORY_LIMIT
+    # Compose-IO-Worker (P3-21); im Chart ingestWorkerIo.resources bzw.
+    # ingestWorkerIo.concurrency.
+    - WORKER_IO_MEMORY_LIMIT
+    - INGEST_IO_WORKER_CONCURRENCY
 
 # Cluster-interne Adressen, unter denen die Dienste einander erreichen.
 # Diese Adressen stehen bewusst NICHT in weave.yaml: dort steht der
@@ -258,8 +262,10 @@ ingestBackend:
       failureThreshold: 3
 
 # Zwei Worker-Pools aus demselben Image (ADR-0001): ingestWorker
-# verarbeitet nur die OCR-Queue weave.ingest.ocr -- ein Auftrag belegt einen
-# Platz minutenlang --, ingestWorkerIo alles andere (Confluence-Import,
+# verarbeitet nur die OCR-Queues weave.ingest.ocr und (P3-20) die
+# interaktive Spur weave.ingest.ocr.interactive -- ein Auftrag belegt einen
+# Platz minutenlang; Einzel-Uploads, Neuverarbeitungen und Vergleiche
+# warten nicht hinter einem Collection-Start --, ingestWorkerIo alles andere (Confluence-Import,
 # Webhooks, Freigaben, die Tick-Ketten) auf weave.ingest.default. So
 # blockiert keine OCR die kurzen Auftraege, und beide skalieren getrennt.
 ingestWorker:
@@ -382,6 +388,27 @@ ingestWorker:
       # true: alle Repliken laufen sicher auf einem Knoten (Einzelknoten,
       # Affinity) -- dann genuegt ReadWriteOnce, und die Pruefung schweigt.
       sameNodeReplicas: false
+  # P3-23: ein initContainer (model-warmup, dasselbe Image) laedt die
+  # OCR-Modelle in den Modell-Cache herunter, bevor der Worker seinen ersten
+  # Auftrag annimmt. Sonst bezahlte der erste Auftrag jedes neuen Pods den
+  # Download (mehrere hundert MB) in seinem eigenen Zeitlimit. Geladen wird
+  # die Pipeline weiter je Auftrag. Nur mit modelCache.enabled. Kosten: der
+  # Pod startet spaeter, bei strategyType Recreate verlaengert das das
+  # Upgrade-Fenster.
+  modelWarmup:
+    enabled: true
+    # Leer: das in der Administration eingestellte Standardprofil. Dazu
+    # immer die kleineren Profile, mit denen ein Auftrag erneut versucht
+    # werden kann. Entfernte Profile (openai_vision, vl:*) haben hier nichts
+    # zu laden; ein unbekannter Name zaehlt als Fehler.
+    profiles: []
+    # false: ein Fehler (etwa ohne Zugang zu den Modell-Hosts) steht als
+    # ERROR im Log des initContainers, der Pod startet trotzdem. Seine
+    # Auftraege koennen dann keine Modelle laden: PDF und XLS(X) fallen auf
+    # Text ohne OCR zurueck (bei Scans leer, WARNING je Auftrag), Bilder
+    # scheitern. true: der Pod startet erst, wenn alle Profile geladen
+    # sind -- ohne Egress steht dann die gesamte Dokumentverarbeitung.
+    required: false
 
 ingestWorkerIo:
   enabled: true
@@ -1697,8 +1724,9 @@ autoscaling:
   # Der OCR-Pool. engine waehlt, wer skaliert:
   #   hpa   die eingebaute HorizontalPodAutoscaler nach CPU (Vorgabe).
   #   keda  ein KEDA-ScaledObject (templates/keda-scaledobject.yaml) nach
-  #         Arbeit statt CPU: wartende Nachrichten in der Redis-Queue
-  #         weave.ingest.ocr plus laufende Auftraege in der Datenbank
+  #         Arbeit statt CPU: wartende Nachrichten in den Redis-Queues
+  #         weave.ingest.ocr und weave.ingest.ocr.interactive plus
+  #         laufende Auftraege in der Datenbank
   #         (Summe ueber scalingModifiers, je jobsPerReplica eine Replik).
   #         Die laufenden zaehlen mit, damit KEDA die Replikenzahl nicht
   #         unter den Bedarf der laufenden Auftraege senkt; welcher Pod beim

@@ -25,7 +25,7 @@ wird, worauf es gebaut ist, und womit man sich bei ihm ausweist.
 
 | Dienst | Verwaltung | Technik | Ausweis am Dienst |
 |---|---|---|---|
-| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout (der Timeout wird derzeit nur am Auftrag vermerkt, nicht durchgesetzt; die Laufzeit eines Auftrags begrenzen die Celery-Zeitlimits, Vorgabe Soft 25 min, hart 30 min), VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
+| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil (das dort angezeigte Zeitlimit ist das wirksame Celery-Soft-Limit, `CELERY_TASK_SOFT_TIME_LIMIT_SECONDS`, Vorgabe 25 min, hart 30 min; in der Oberfläche nicht änderbar), VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
 | Weave-Knowledge | Keine Oberfläche, nur `deploy/.env`. Collections kommen per Registry-Sync aus Ingest, werden hier nie gepflegt | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 1) · pgvector | Zwei Eingänge, zwei Verfahren: der Webhook prüft HMAC-SHA256 über den **rohen** Rumpf (er nimmt Schreibzugriffe an — ein Bearer würde nichts darüber sagen, ob der Rumpf unterwegs verändert wurde), die Lese-Endpunkte verlangen `KNOWLEDGE_API_TOKEN` als Bearer. Ohne gesetzten Wert `503`. `/health` bleibt frei |
 | Weave-Retrieval | Keine Oberfläche, nur `deploy/.env` | FastAPI · SQLAlchemy auf einer reinen `SELECT`-Rolle · pgvector + tsvector · RRF · Cross-Encoder über HTTP | Dienst-Token `RETRIEVAL_API_TOKEN` als Bearer, konstante-Zeit-Vergleich, `503` wenn nicht gesetzt |
 | Weave-Runtime | **Zwei Quellen, eine Liste:** YAML-Dateien im Volume `runtime_bots`, bei jedem Aufruf frisch von der Platte gelesen, plus die in Ingest gepflegten n8n-Bots, bei jedem Aufruf frisch über `/api/v1/internal/bots` geholt. Gleiche `id` heißt: der zentrale Eintrag gewinnt. Eine Änderung wirkt auf beiden Wegen ohne Neustart. Eigene Oberfläche hat der Dienst keine; alles Übrige `deploy/.env` | FastAPI · httpx · SSE · PyYAML. Ohne Datenbank | `RUNTIME_API_TOKEN` als Bearer. Stellt seinerseits Delegations-Token aus: HMAC-SHA256, fünf Minuten, mit dem erlaubten Collection-Umfang darin |
@@ -86,16 +86,23 @@ cp .env.example .env    # Werte füllen, siehe Abschnitt 4
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml up -d --build
 ```
 
-Der OCR-Worker bringt PaddleOCR mit und ist mehrere GB groß; er hängt hinter
-einem Profil, damit der Rest in Minuten hochkommt. In Compose ist er zugleich
-der einzige Ingest-Worker: Er bedient beide Queues (`weave.ingest.ocr` und
-`weave.ingest.default`) mit `INGEST_WORKER_CONCURRENCY` (Vorgabe 1) Plätzen.
-Ohne ihn laufen auch Importe, Freigaben an Knowledge und die Tick-Ketten
-nicht, und mit einem Platz wartet all das hinter einer laufenden OCR:
+Das Worker-Image bringt PaddleOCR mit und ist mehrere GB groß; beide
+Ingest-Worker hängen hinter einem Profil, damit der Rest in Minuten hochkommt.
+Seit P3-21 trennt Compose sie wie das Helm-Chart: `weave-ingest-worker`
+bedient die OCR-Spuren (`weave.ingest.ocr` und die interaktive Spur
+`weave.ingest.ocr.interactive`) mit `INGEST_WORKER_CONCURRENCY` (Vorgabe 1)
+Plätzen und hat 120 s Stop-Frist; `weave-ingest-worker-io` bedient
+`weave.ingest.default` (Importe, Freigaben an Knowledge, Webhooks, die
+Tick-Ketten) mit `INGEST_IO_WORKER_CONCURRENCY` (Vorgabe 2) Plätzen,
+`WORKER_IO_MEMORY_LIMIT` (Vorgabe 1g) Speicher und 360 s Stop-Frist, ohne
+Modell-Volume. Eine Freigabe wartet so nicht mehr hinter einer laufenden OCR.
+Beide nutzen je Kindprozess einen kleinen DB-Pool (2 Verbindungen, wie im
+Chart). Nach dem Update `up -d` ausführen, damit der neue Dienst startet;
+er braucht etwa 1 GB zusätzlichen Speicher:
 
 ```bash
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
-  --profile ocr up -d weave-ingest-worker
+  --profile ocr up -d weave-ingest-worker weave-ingest-worker-io
 ```
 
 Beenden mit `down` (Daten bleiben in den Volumes), `down -v` löscht auch die
@@ -2101,11 +2108,11 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
 
    ```bash
    COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="${CF:?}" docker compose -p "${PROJ:?}" --env-file deploy/.env \
-     up -d --force-recreate --no-deps weave-ingest-worker weave-ingest-frontend weave-knowledge \
+     up -d --force-recreate --no-deps weave-ingest-worker weave-ingest-worker-io weave-ingest-frontend weave-knowledge \
      weave-knowledge-worker weave-knowledge-worker-background weave-retrieval weave-embeddings \
      weave-reranker weave-runtime weave-tools-backend weave-tools-mcp weave-tools-frontend
    docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}}' | sort | uniq -c
-   # Erwartet: postgres, redis und genau diese zwölf Dienste, kein weiterer Container des Projekts
+   # Erwartet: postgres, redis und genau diese dreizehn Dienste, kein weiterer Container des Projekts
    # Postgres und Redis laufen auf ihren bisherigen Volumes: Dokumente und Bots sind wieder da.
    # Helm: rendert ausschliesslich die neuen Werte. Jedes Deployment des Charts
    # setzt seine Replikatzahl selbst, der Upgrade hebt den Stopp aus Schritt 2 auf.
@@ -2812,12 +2819,12 @@ docker compose -f docker-compose.weave.yml exec weave-ingest-backend sh -c \
 # Das Archiv liegt im Volume `backups` und übersteht das Neuerstellen des
 # Containers; zusätzlich eine Kopie sicher ablegen (docker compose cp ...).
 # 2. Ingest stoppen (Backend und Worker): ab hier Ausfallzeit
-docker compose -f docker-compose.weave.yml stop weave-ingest-backend weave-ingest-worker
+docker compose -f docker-compose.weave.yml stop weave-ingest-backend weave-ingest-worker weave-ingest-worker-io
 # 3. Neuen Schlüssel setzen: WEAVE_INGEST_SECRET_KEY=$(openssl rand -hex 32),
 #    dann `python scripts/weave_config.py render` (Abschnitt 11). Helm: den
 #    Wert im Secret des Releases ersetzen.
 # 4. Ingest mit dem neuen Schlüssel starten
-docker compose -f docker-compose.weave.yml up -d weave-ingest-backend weave-ingest-worker
+docker compose -f docker-compose.weave.yml up -d weave-ingest-backend weave-ingest-worker weave-ingest-worker-io
 # 5. Einspielen -- --force, weil das Ziel nicht frisch ist; <admin> ist ein Administrator der Installation
 docker compose -f docker-compose.weave.yml exec weave-ingest-backend sh -c \
   'read -rs WEAVE_BACKUP_PASSPHRASE && export WEAVE_BACKUP_PASSPHRASE && python -m app.cli backup import --file /app/backend/storage/backups/schluesselwechsel.weave-backup --admin-username <admin> --force'
@@ -2879,7 +2886,7 @@ Verbrauchern zusammen neu erstellen:
 
 ```bash
 python scripts/weave_config.py render && python scripts/weave_config.py check
-docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
+docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-ingest-worker-io weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
 ```
 
 Der Redis-Inhalt (Volume `redisdata`) bleibt erhalten. Bis alle Verbraucher
@@ -2899,7 +2906,7 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 
 | Stellschraube | Wirkung |
 |---|---|
-| `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
+| `ingestWorker` | OCR-Pool, bedient die Queues `weave.ingest.ocr` und `weave.ingest.ocr.interactive` (P3-20). Mit `modelCache.enabled` lädt der initContainer `model-warmup` (`modelWarmup`, P3-23) vor dem Worker die Modelle des Standardprofils (oder `modelWarmup.profiles`) samt der kleineren Profile für einen erneuten Versuch in den Cache herunter; geladen wird die Pipeline weiter je Auftrag. Ein Fehler (auch ein unbekannter Profilname) steht als ERROR in dessen Log; der Pod startet nur mit `modelWarmup.required: true` nicht. Ohne Warmup bezahlte der erste Auftrag jedes neuen Pods den Download. In Compose einmalig: `docker compose -f docker-compose.weave.yml run --rm weave-ingest-worker python -m app.workers.model_warmup`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
 | `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
 | `knowledgeWorkerBackground` | Eigener Pool für `reindex_all` und `build_memory` auf `weave.knowledge.background` (P3-11), 1 Replik, Concurrency `config.knowledge.KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (Vorgabe 1), `terminationGracePeriodSeconds` 120, Recreate, ohne Autoscaling, mit `safe-to-evict: "false"`. Keine Frist deckt einen stundenlangen Lauf: Ein abgebrochenes `reindex_all` wird nach dem `visibility_timeout` (7200 s) erneut zugestellt und übernimmt seinen Lauf; ein Build läuft mit dem nächsten Claim neu. `enabled: false` lässt `knowledgeWorker` beide Queues abarbeiten (wie vor P3-11). Compose: `weave-knowledge-worker-background`, `stop_grace_period: 120s`; der Dienst muss mitgestartet werden. |
 | `runtime`, `api`, `retrieval`, `chat`: `terminationGracePeriodSeconds`, `preStopSleepSeconds` | Abschalten im Chat-Pfad. Ab Werk runtime 210/10, api 240/10, retrieval 30/5, chat 240/10 (Frist/Pause in Sekunden). Vor SIGTERM hält `preStop` (`sleep`) den Pod erreichbar, bis Endpoints und Ingress ihn ausgetragen haben; danach nimmt uvicorn bzw. Next.js nichts Neues mehr an und lässt laufende Antworten samt Chat-Streams zu Ende laufen. Die Pause zählt in die Frist und muss kleiner sein (sonst bricht das Rendern ab); 0 schaltet sie ab. 210 s decken einen Agenten-Turn (Recherche bis 120 s, Endantwort, Vorschläge 12 s); die api wartet mindestens so lange wie die runtime, von der sie streamt. n8n-Bots mit längerem `timeout_seconds` werden beim Rollout weiter abgebrochen. Prüfen mit dem p99 von `trace.timings_ms.total_ms` der Assistenten-Antworten der letzten 14 Tage (Tabelle `messages` in `weave_api`, `role = 'ASSISTANT'`): p99 plus runtime-Pause muss unter der runtime-Frist liegen (ab Werk p99 unter 200 s), und p99 plus etwa 15 s für den Titel plus api-Pause unter der api-Frist; sonst die Fristen anheben. Mit `strategy: Recreate` bei der runtime (`botsPersistence` ohne `ReadWriteMany`) entfällt deren Pause, und ein Upgrade hält den Chat an, bis laufende Turns enden. Ob Next.js unter `npm run start` offene Streams bei SIGTERM sauber abwartet, ist noch nicht im Cluster geprüft. Compose: `stop_grace_period` runtime 210 s, api 240 s, retrieval 30 s (ohne Pause; das Chat-Frontend gibt es nur im Helm-Pfad). Rollouts und Scale-in dieser Dienste dauern entsprechend länger. |

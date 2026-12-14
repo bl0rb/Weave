@@ -130,10 +130,15 @@ Drei Dinge, die man dazu wissen sollte:
 - **OCR hat einen eigenen Worker-Pool.** Lange OCR-Aufträge laufen auf der
   Queue `weave.ingest.ocr`; Confluence-Import, Webhooks und Freigaben auf
   `weave.ingest.default` in einem zweiten Pool. Ein Import wartet so nie
-  hinter einem Scan. Im Compose-Stack bedient der eine Worker weiter beide
-  Queues, ab Werk mit einem Platz (`INGEST_WORKER_CONCURRENCY`, Standard 1);
-  dort warten Importe, Freigaben und Webhooks also doch hinter einem
-  laufenden Scan.
+  hinter einem Scan, im Helm-Chart wie im Compose-Stack
+  (`weave-ingest-worker` und `weave-ingest-worker-io`).
+- **Einzelne Dokumente überholen Massen-Starts.** Ein Upload von bis zu drei
+  Dateien im Portal, eine Neuverarbeitung oder ein Profilvergleich läuft auf
+  der interaktiven Spur
+  `weave.ingest.ocr.interactive`. Jeder OCR-Worker bedient beide Spuren
+  abwechselnd: Startet jemand einen Wissensbereich mit 500 Dokumenten, ist
+  ein einzelnes Dokument trotzdem spätestens am zweiten frei werdenden Platz
+  dran.
 - **Abgebrochene Aufträge kommen von selbst wieder.** Jeder laufende Auftrag
   meldet sich alle 30 Sekunden in der Datenbank. Bleibt das Lebenszeichen zwei
   Minuten aus, stellt der Reaper den Auftrag beim nächsten Publication-Tick

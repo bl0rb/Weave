@@ -109,7 +109,7 @@ from app.services import job_attempts, object_store, transcript_refine
 from app.services.storage import inspect_upload
 from app.workers import publication_tasks
 from app.workers.celery_app import celery_app
-from app.workers.tasks import active_running_job_ids, lost_running_job_filter, process_job, redispatch_job
+from app.workers.tasks import active_running_job_ids, enqueue_process_job, lost_running_job_filter, process_job, redispatch_job
 
 logger = logging.getLogger(__name__)
 
@@ -1570,6 +1570,10 @@ def upload_document_to_collection(
     # large batches PENDING forever once the limit was hit. Empty = upload
     # only (start later via POST /collections/{id}/start).
     profile_id: str = Form(''),
+    # P3-20: someone waits for this document (the portal sends it for an
+    # upload of a few files): it goes to the interactive OCR lane instead of
+    # queueing behind a collection start. Default: the bulk lane.
+    interactive: bool = Form(False),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> UploadResponse:
@@ -1633,14 +1637,16 @@ def upload_document_to_collection(
     except DuplicateUploadError as exc:
         return _duplicate_upload_response(exc.predecessor)
     if start_profile_id is not None:
-        # The PENDING sweep re-sends it should the message be lost (P3-05).
-        job.processing_info = job_attempts.mark_queued(job.processing_info)
+        # The PENDING sweep re-sends it should the message be lost (P3-05),
+        # to the same lane (P3-20).
+        job.processing_info = job_attempts.with_lane(job_attempts.mark_queued(job.processing_info), interactive)
     db.commit()
 
     if start_profile_id is not None:
         try:
-            process_job.delay(
-                job.id, effective_pipeline_profile_id(start_profile_id), 'collection', collection.email, collection.department
+            enqueue_process_job(
+                job.id, effective_pipeline_profile_id(start_profile_id), 'collection', collection.email,
+                collection.department, interactive=interactive,
             )
         except Exception:
             logger.exception('could not queue uploaded job %s', job.id)
@@ -1721,7 +1727,8 @@ def start_collection_processing(
         # Only a PENDING job is started by the send below (the claim ignores
         # the others): only it gets the marker, which replaces execution.
         job.processing_info = (
-            job_attempts.mark_queued(started_info) if job.status == JobStatus.PENDING else started_info
+            job_attempts.with_lane(job_attempts.mark_queued(started_info), False)
+            if job.status == JobStatus.PENDING else started_info
         )
         process_job.delay(
             job.id,
@@ -1754,6 +1761,9 @@ def upload_document(
     tags: str = Form(''),
     password: str = Form(''),
     webhook_connection_id: str = Form(''),
+    # P3-20: opt-in, like the collection upload: an integration that loops
+    # over many files stays on the bulk lane unless it asks.
+    interactive: bool = Form(False),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> UploadResponse:
@@ -1812,10 +1822,12 @@ def upload_document(
     except DuplicateUploadError as exc:
         return _duplicate_upload_response(exc.predecessor)
     # The PENDING sweep re-sends it should the message be lost (P3-05).
-    job.processing_info = job_attempts.mark_queued(job.processing_info)
+    job.processing_info = job_attempts.with_lane(job_attempts.mark_queued(job.processing_info), interactive)
     db.commit()
 
-    process_job.delay(file_id, effective_pipeline_profile_id(profile_id), 'single', email_clean, None)
+    enqueue_process_job(
+        file_id, effective_pipeline_profile_id(profile_id), 'single', email_clean, None, interactive=interactive,
+    )
     return UploadResponse(job_id=job.id, status=job.status)
 
 
@@ -2008,7 +2020,8 @@ def _fence_out_attempt(job: Job) -> None:
 
 
 def _prepare_requeue(
-    db: Session, job: Job, requested_profile_id: str | None, detail: str = 'Job was manually restarted from the jobs list.'
+    db: Session, job: Job, requested_profile_id: str | None, detail: str = 'Job was manually restarted from the jobs list.',
+    *, interactive: bool = False,
 ) -> tuple[str | None, str | None, str | None, str | None]:
     """Resets ``job`` for another processing run (outputs deleted, PENDING,
     error cleared) without committing. Returns the ``(profile_id, mode,
@@ -2062,14 +2075,23 @@ def _prepare_requeue(
                 'detail': detail,
             },
         }
+    # P3-20: the lane of this send, for a re-send of an unclaimed message.
+    job.processing_info = job_attempts.with_lane(job.processing_info, interactive)
     job.status = JobStatus.PENDING
     _fence_out_attempt(job)
     job.error_message = None
     return profile_id, mode, email, department
 
 
-def _enqueue_requeued(job_id: str, profile_id: str | None, mode: str | None, email: str | None, department: str | None) -> None:
-    process_job.delay(job_id, effective_pipeline_profile_id(profile_id), mode, email, department)
+def _enqueue_requeued(
+    job_id: str, profile_id: str | None, mode: str | None, email: str | None, department: str | None,
+    *, interactive: bool = False,
+) -> None:
+    """`interactive` (P3-20) for a restart of one job (also the portal's
+    reprocess); a bulk action leaves it on the bulk lane."""
+    enqueue_process_job(
+        job_id, effective_pipeline_profile_id(profile_id), mode, email, department, interactive=interactive,
+    )
 
 
 @router.post('/jobs/{job_id}/restart')
@@ -2111,10 +2133,10 @@ def restart_job(
                 detail=f"Unknown profile '{requested_profile_id}'",
             )
 
-    profile_id, mode, email, department = _prepare_requeue(db, job, requested_profile_id)
+    profile_id, mode, email, department = _prepare_requeue(db, job, requested_profile_id, interactive=True)
     db.commit()
 
-    _enqueue_requeued(job.id, profile_id, mode, email, department)
+    _enqueue_requeued(job.id, profile_id, mode, email, department, interactive=True)
 
     return {
         'job_id': job.id,
@@ -2187,6 +2209,7 @@ def retry_job_with_lower_profile(
             **execution,
             'status': 'requeued',
             'detail': f'Job retried manually with lower profile {lower_profile} (previous: {current_profile}).',
+            'lane': job_attempts.LANE_INTERACTIVE,
         },
     }
     job.status = JobStatus.PENDING
@@ -2194,7 +2217,7 @@ def retry_job_with_lower_profile(
     job.error_message = None
     db.commit()
 
-    process_job.delay(job.id, lower_profile, mode, email, department)
+    enqueue_process_job(job.id, lower_profile, mode, email, department, interactive=True)
     return {
         'job_id': job.id,
         'status': 'queued',
@@ -2261,6 +2284,7 @@ def restart_folder(
                 **execution,
                 'status': 'requeued',
                 'detail': 'Job was manually restarted from the folder action.',
+                'lane': job_attempts.LANE_BULK,
             },
         }
         job.status = JobStatus.PENDING
@@ -2741,11 +2765,7 @@ def get_paddle_capability_options(db: Session = Depends(get_db)) -> PaddleCapabi
 def update_paddle_runtime_settings(
     payload: PaddleSettingsUpdate, db: Session = Depends(get_db), user: User = Depends(require_admin)
 ) -> PaddleSettingsResponse:
-    update_paddle_settings(
-        db,
-        default_profile=payload.default_profile,
-        timeout_seconds=payload.timeout_seconds,
-    )
+    update_paddle_settings(db, default_profile=payload.default_profile)
     return PaddleSettingsResponse(**get_paddle_settings(db))
 
 

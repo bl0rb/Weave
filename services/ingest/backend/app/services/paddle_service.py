@@ -32,6 +32,7 @@ import yaml
 from app.core.config import settings
 from app.database import session as db_session
 from app.models.models import RuntimeSetting, VlConnection
+from app.services import ppstructure_pipeline
 from app.services import safe_fetch as safe_fetch_module
 from app.services.quality_gate import evaluate_document_quality
 from app.services.form_latex import normalize_form_latex
@@ -192,9 +193,13 @@ _VL_PROFILE_PREFIX = 'vl:'
 
 
 def _default_runtime_settings() -> dict[str, str | int]:
+    """`timeout_seconds` (P3-22) is not a setting: it reports the Celery soft
+    time limit that actually stops a conversion
+    (CELERY_TASK_SOFT_TIME_LIMIT_SECONDS). A stored value from before is
+    ignored."""
     return {
         'default_profile': settings.paddle_default_profile,
-        'timeout_seconds': settings.paddle_timeout_seconds,
+        'timeout_seconds': int(settings.celery_task_soft_time_limit_seconds),
     }
 
 
@@ -1169,23 +1174,8 @@ def _paddleocr_to_structure(
     profile: dict[str, str],
     capability: dict,
 ) -> tuple[list[dict], dict]:
-    from paddleocr import PPStructureV3  # noqa: PLC0415
-
-    use_table_recognition = profile.get('use_table_recognition', 'false').lower() == 'true'
-
-    pipeline = PPStructureV3(
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-        use_formula_recognition=False,
-        use_table_recognition=use_table_recognition,
-        use_seal_recognition=False,
-        use_chart_recognition=False,
-        text_detection_model_name=profile['text_detection_model_name'],
-        text_recognition_model_name=profile['text_recognition_model_name'],
-        engine='onnxruntime',
-        device='cpu',
-    )
+    # P3-23: one builder for the conversion and the OCR pod's model warm-up.
+    pipeline = ppstructure_pipeline.build(profile)
     page_structures: list[dict] = []
     raw_outputs: list[dict] = []
 
@@ -1914,22 +1904,13 @@ def get_paddle_settings(db: Session | None = None) -> dict[str, str | int]:
     runtime = dict(defaults)
     if payload.get('default_profile'):
         runtime['default_profile'] = payload['default_profile']
-    timeout_value = payload.get('timeout_seconds')
-    if timeout_value is not None:
-        try:
-            runtime['timeout_seconds'] = max(1, int(timeout_value))
-        except ValueError:
-            runtime['timeout_seconds'] = defaults['timeout_seconds']
     return runtime
 
 
-def update_paddle_settings(db: Session, *, default_profile: str, timeout_seconds: int) -> None:
+def update_paddle_settings(db: Session, *, default_profile: str) -> None:
     global _runtime_settings_cache
     selected_profile = default_profile.strip() if default_profile.strip() in _PADDLE_PROFILES else _DEFAULT_PROFILE_ID
-    payload = {
-        'default_profile': selected_profile,
-        'timeout_seconds': str(timeout_seconds),
-    }
+    payload = {'default_profile': selected_profile}
     row = db.get(RuntimeSetting, _RUNTIME_SETTINGS_KEY)
     if row is None:
         db.add(RuntimeSetting(key=_RUNTIME_SETTINGS_KEY, value=payload))

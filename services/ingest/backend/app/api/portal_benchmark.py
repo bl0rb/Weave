@@ -64,7 +64,7 @@ from app.services.paddle_service import effective_pipeline_profile_id, get_paddl
 from app.services.publications import PublicationValidationError, _parse_frontmatter, canonical_snapshot
 from app.services.security import enforce_rate_limit
 from app.workers import webhook_tasks
-from app.workers.tasks import process_job
+from app.workers.tasks import enqueue_process_job, process_job  # noqa: F401 (process_job: tests patch its delay here)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix='/api/v1/portal')
@@ -328,7 +328,7 @@ def start_portal_benchmark(
             upload_size_bytes=job.upload_size_bytes,
             status=JobStatus.PENDING,
             # Sent right after the commit below; the PENDING sweep re-sends a lost one (P3-05).
-            processing_info=job_attempts.mark_queued({'settings': variant_settings}),
+            processing_info=job_attempts.with_lane(job_attempts.mark_queued({'settings': variant_settings}), True),
             owner_id=job.owner_id,
             content_sha256=job.content_sha256,
             # Its own lineage (no previous_job_id/lineage_id): never part of
@@ -343,7 +343,10 @@ def start_portal_benchmark(
     db.commit()
 
     for variant, profile_id in variants:
-        process_job.delay(variant.id, effective_pipeline_profile_id(profile_id), mode, email, department)
+        # P3-20: someone waits for the comparison: the interactive lane.
+        enqueue_process_job(
+            variant.id, effective_pipeline_profile_id(profile_id), mode, email, department, interactive=True,
+        )
     return _response(db, job, run)
 
 

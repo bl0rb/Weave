@@ -114,7 +114,7 @@ def _fail(variant_id: str) -> None:
     _set_job(variant_id, status=JobStatus.FAILED, error_message='VL connection is no longer available')
 
 
-def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched):
+def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched, process_job_lanes):
     user, collection, job, client = _document('bench-start')
     preview = _preview(client, job.id)
     assert preview['can_benchmark'] is True and preview['can_reprocess'] is True
@@ -137,7 +137,7 @@ def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched):
         assert variant.document_version == 1 and variant.previous_job_id is None
         assert variant.lineage_id == variant.id  # never part of the document's chain
         assert variant.owner_id == user.id and variant.status == JobStatus.PENDING
-        assert variant.processing_info['execution'] == {'status': 'queued'}  # P3-05
+        assert variant.processing_info['execution'] == {'status': 'queued', 'lane': 'interactive'}  # P3-05, P3-20
         assert [tag.name for tag in variant.tags] == ['vertrag']
         settings_info = variant.processing_info['settings']
         assert 'collection_id' not in settings_info and 'webhook_connection_id' not in settings_info
@@ -165,6 +165,8 @@ def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched):
     assert stats.status_code == 200 and sum(space['total'] for space in stats.json()['spaces']) == 1
     assert client.post(f'/api/v1/jobs/{variants[0].id}/restart').status_code == 409
     assert client.delete(f'/api/v1/jobs/{variants[0].id}').status_code == 409
+    # P3-20: the comparison's variants run on the interactive lane.
+    assert sorted(process_job_lanes) == sorted((variant['job_id'], 'weave.ingest.ocr.interactive') for variant in body['variants'])
 
 
 @pytest.mark.parametrize('profiles', [
