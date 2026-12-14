@@ -1807,6 +1807,849 @@
         "title": "BackupRunResponse",
         "type": "object"
       },
+      "BenchmarkTestRunBound": {
+        "properties": {
+          "max": {
+            "title": "Max",
+            "type": "integer"
+          },
+          "min": {
+            "title": "Min",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "min",
+          "max"
+        ],
+        "title": "BenchmarkTestRunBound",
+        "type": "object"
+      },
+      "BenchmarkTestRunCheck": {
+        "properties": {
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Detail"
+          },
+          "id": {
+            "enum": [
+              "enabled",
+              "profiles",
+              "active_test_run",
+              "reingest",
+              "restore",
+              "quota",
+              "ocr_worker"
+            ],
+            "title": "Id",
+            "type": "string"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "ok",
+          "detail"
+        ],
+        "title": "BenchmarkTestRunCheck",
+        "type": "object"
+      },
+      "BenchmarkTestRunCounts": {
+        "description": "planned == waiting + dispatched + running + finished + failed + cancelled;\nfinalized runs have waiting == dispatched == running == 0.",
+        "properties": {
+          "cancelled": {
+            "title": "Cancelled",
+            "type": "integer"
+          },
+          "deferred": {
+            "title": "Deferred",
+            "type": "integer"
+          },
+          "dispatched": {
+            "title": "Dispatched",
+            "type": "integer"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "finished": {
+            "title": "Finished",
+            "type": "integer"
+          },
+          "planned": {
+            "title": "Planned",
+            "type": "integer"
+          },
+          "running": {
+            "title": "Running",
+            "type": "integer"
+          },
+          "waiting": {
+            "title": "Waiting",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "planned",
+          "waiting",
+          "dispatched",
+          "running",
+          "finished",
+          "failed",
+          "cancelled",
+          "deferred"
+        ],
+        "title": "BenchmarkTestRunCounts",
+        "type": "object"
+      },
+      "BenchmarkTestRunFile": {
+        "properties": {
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "page_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Count"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "test_set",
+              "upload"
+            ],
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "filename",
+          "size_bytes",
+          "page_count"
+        ],
+        "title": "BenchmarkTestRunFile",
+        "type": "object"
+      },
+      "BenchmarkTestRunLimits": {
+        "properties": {
+          "allowed_suffixes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Suffixes",
+            "type": "array"
+          },
+          "max_repetitions": {
+            "title": "Max Repetitions",
+            "type": "integer"
+          },
+          "max_upload_bytes": {
+            "title": "Max Upload Bytes",
+            "type": "integer"
+          },
+          "max_uploads": {
+            "title": "Max Uploads",
+            "type": "integer"
+          },
+          "run_timeout_seconds": {
+            "title": "Run Timeout Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_uploads",
+          "max_upload_bytes",
+          "allowed_suffixes",
+          "max_repetitions",
+          "run_timeout_seconds"
+        ],
+        "title": "BenchmarkTestRunLimits",
+        "type": "object"
+      },
+      "BenchmarkTestRunListResponse": {
+        "properties": {
+          "active_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Run Id"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkTestRunResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items",
+          "active_run_id"
+        ],
+        "title": "BenchmarkTestRunListResponse",
+        "type": "object"
+      },
+      "BenchmarkTestRunOptions": {
+        "properties": {
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkTestRunFile"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "planned": {
+            "title": "Planned",
+            "type": "integer"
+          },
+          "profile_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Profile Ids",
+            "type": "array"
+          },
+          "repetitions": {
+            "title": "Repetitions",
+            "type": "integer"
+          },
+          "use_test_set": {
+            "title": "Use Test Set",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "profile_ids",
+          "repetitions",
+          "use_test_set",
+          "files",
+          "planned"
+        ],
+        "title": "BenchmarkTestRunOptions",
+        "type": "object"
+      },
+      "BenchmarkTestRunPreflight": {
+        "description": "Advisory: the start checks everything again.",
+        "properties": {
+          "active_run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active Run Id"
+          },
+          "checked_at": {
+            "format": "date-time",
+            "title": "Checked At",
+            "type": "string"
+          },
+          "checks": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkTestRunCheck"
+            },
+            "title": "Checks",
+            "type": "array"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/BenchmarkTestRunLimits"
+          },
+          "max_jobs_now": {
+            "title": "Max Jobs Now",
+            "type": "integer"
+          },
+          "profiles": {
+            "items": {
+              "$ref": "#/components/schemas/PaddleOption"
+            },
+            "title": "Profiles",
+            "type": "array"
+          },
+          "quota": {
+            "$ref": "#/components/schemas/BenchmarkTestRunQuota"
+          },
+          "ready": {
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/BenchmarkTestRunSettings"
+          },
+          "test_set": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkTestSetFile"
+            },
+            "title": "Test Set",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ready",
+          "checks",
+          "settings",
+          "quota",
+          "max_jobs_now",
+          "profiles",
+          "test_set",
+          "limits",
+          "active_run_id",
+          "checked_at"
+        ],
+        "title": "BenchmarkTestRunPreflight",
+        "type": "object"
+      },
+      "BenchmarkTestRunProfileReport": {
+        "description": "Seconds, MiB and pages per second; None means no input value, 0 a measured zero.\nplanned == finished + failed + cancelled; losses are attempts a worker\nlost (a lost job retried can still finish), fallback counts finished jobs.",
+        "properties": {
+          "cancelled": {
+            "title": "Cancelled",
+            "type": "integer"
+          },
+          "duration_p50_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration P50 S"
+          },
+          "duration_p95_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration P95 S"
+          },
+          "failed": {
+            "title": "Failed",
+            "type": "integer"
+          },
+          "fallback": {
+            "title": "Fallback",
+            "type": "integer"
+          },
+          "finished": {
+            "title": "Finished",
+            "type": "integer"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "losses": {
+            "title": "Losses",
+            "type": "integer"
+          },
+          "m1": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "M1"
+          },
+          "n": {
+            "title": "N",
+            "type": "integer"
+          },
+          "pages_per_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pages Per S"
+          },
+          "pipeline_load_p50_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pipeline Load P50 S"
+          },
+          "pipeline_loads": {
+            "title": "Pipeline Loads",
+            "type": "integer"
+          },
+          "planned": {
+            "title": "Planned",
+            "type": "integer"
+          },
+          "profile_id": {
+            "title": "Profile Id",
+            "type": "string"
+          },
+          "rss_peak_p95_mb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rss Peak P95 Mb"
+          },
+          "rss_peak_p99_mb": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rss Peak P99 Mb"
+          },
+          "sample_sufficient": {
+            "title": "Sample Sufficient",
+            "type": "boolean"
+          },
+          "suggested_memory_limit_mb": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Suggested Memory Limit Mb"
+          },
+          "wait_p50_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P50 S"
+          },
+          "wait_p95_s": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait P95 S"
+          }
+        },
+        "required": [
+          "profile_id",
+          "label",
+          "planned",
+          "finished",
+          "failed",
+          "cancelled",
+          "n",
+          "sample_sufficient",
+          "wait_p50_s",
+          "wait_p95_s",
+          "duration_p50_s",
+          "duration_p95_s",
+          "pages_per_s",
+          "rss_peak_p95_mb",
+          "rss_peak_p99_mb",
+          "pipeline_loads",
+          "pipeline_load_p50_s",
+          "losses",
+          "fallback",
+          "suggested_memory_limit_mb",
+          "m1"
+        ],
+        "title": "BenchmarkTestRunProfileReport",
+        "type": "object"
+      },
+      "BenchmarkTestRunQuota": {
+        "properties": {
+          "limit": {
+            "title": "Limit",
+            "type": "integer"
+          },
+          "next_release_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Release At"
+          },
+          "remaining": {
+            "title": "Remaining",
+            "type": "integer"
+          },
+          "used": {
+            "title": "Used",
+            "type": "integer"
+          },
+          "window_hours": {
+            "title": "Window Hours",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "limit",
+          "used",
+          "remaining",
+          "window_hours",
+          "next_release_at"
+        ],
+        "title": "BenchmarkTestRunQuota",
+        "type": "object"
+      },
+      "BenchmarkTestRunReport": {
+        "properties": {
+          "generated_at": {
+            "format": "date-time",
+            "title": "Generated At",
+            "type": "string"
+          },
+          "m1_load_seconds": {
+            "title": "M1 Load Seconds",
+            "type": "number"
+          },
+          "m1_load_share": {
+            "title": "M1 Load Share",
+            "type": "number"
+          },
+          "memory_limit_factor": {
+            "title": "Memory Limit Factor",
+            "type": "number"
+          },
+          "min_jobs_per_profile": {
+            "title": "Min Jobs Per Profile",
+            "type": "integer"
+          },
+          "profiles": {
+            "items": {
+              "$ref": "#/components/schemas/BenchmarkTestRunProfileReport"
+            },
+            "title": "Profiles",
+            "type": "array"
+          },
+          "version": {
+            "const": 1,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "generated_at",
+          "min_jobs_per_profile",
+          "memory_limit_factor",
+          "m1_load_seconds",
+          "m1_load_share",
+          "profiles"
+        ],
+        "title": "BenchmarkTestRunReport",
+        "type": "object"
+      },
+      "BenchmarkTestRunResponse": {
+        "properties": {
+          "cancel_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "admin",
+                  "timeout",
+                  "disabled"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancel Reason"
+          },
+          "cancelled_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled At"
+          },
+          "cancelled_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cancelled By"
+          },
+          "counts": {
+            "$ref": "#/components/schemas/BenchmarkTestRunCounts"
+          },
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "created_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created By"
+          },
+          "deadline_at": {
+            "format": "date-time",
+            "title": "Deadline At",
+            "type": "string"
+          },
+          "finalized_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finalized At"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "options": {
+            "$ref": "#/components/schemas/BenchmarkTestRunOptions"
+          },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/BenchmarkTestRunReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "enum": [
+              "running",
+              "cancelling",
+              "completed",
+              "cancelled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "title": "Updated At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "status",
+          "cancel_reason",
+          "options",
+          "counts",
+          "report",
+          "created_by",
+          "created_at",
+          "updated_at",
+          "deadline_at",
+          "cancelled_at",
+          "cancelled_by",
+          "finalized_at"
+        ],
+        "title": "BenchmarkTestRunResponse",
+        "type": "object"
+      },
+      "BenchmarkTestRunSettings": {
+        "properties": {
+          "bounds": {
+            "$ref": "#/components/schemas/BenchmarkTestRunSettingsBounds"
+          },
+          "daily_job_quota": {
+            "title": "Daily Job Quota",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "max_jobs_per_run": {
+            "title": "Max Jobs Per Run",
+            "type": "integer"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          }
+        },
+        "required": [
+          "enabled",
+          "max_jobs_per_run",
+          "daily_job_quota",
+          "bounds",
+          "updated_at"
+        ],
+        "title": "BenchmarkTestRunSettings",
+        "type": "object"
+      },
+      "BenchmarkTestRunSettingsBounds": {
+        "properties": {
+          "daily_job_quota": {
+            "$ref": "#/components/schemas/BenchmarkTestRunBound"
+          },
+          "max_jobs_per_run": {
+            "$ref": "#/components/schemas/BenchmarkTestRunBound"
+          }
+        },
+        "required": [
+          "max_jobs_per_run",
+          "daily_job_quota"
+        ],
+        "title": "BenchmarkTestRunSettingsBounds",
+        "type": "object"
+      },
+      "BenchmarkTestRunSettingsUpdate": {
+        "description": "PUT body, replaces all three values. The quota must cover one full run.",
+        "properties": {
+          "daily_job_quota": {
+            "maximum": 2880.0,
+            "minimum": 1.0,
+            "title": "Daily Job Quota",
+            "type": "integer"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "max_jobs_per_run": {
+            "maximum": 500.0,
+            "minimum": 1.0,
+            "title": "Max Jobs Per Run",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "enabled",
+          "max_jobs_per_run",
+          "daily_job_quota"
+        ],
+        "title": "BenchmarkTestRunSettingsUpdate",
+        "type": "object"
+      },
+      "BenchmarkTestSetFile": {
+        "description": "One file of the committed synthetic test set.",
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[a-z0-9][a-z0-9-]{0,63}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "page_count": {
+            "minimum": 1.0,
+            "title": "Page Count",
+            "type": "integer"
+          },
+          "size_bytes": {
+            "minimum": 1.0,
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "filename",
+          "description",
+          "page_count",
+          "size_bytes"
+        ],
+        "title": "BenchmarkTestSetFile",
+        "type": "object"
+      },
       "BlockedTopic": {
         "additionalProperties": false,
         "properties": {
@@ -1923,6 +2766,44 @@
           "file"
         ],
         "title": "Body_import_managed_bot_api_v1_auth_admin_bots_import_post",
+        "type": "object"
+      },
+      "Body_start_test_run_api_v1_admin_benchmark_test_runs_runs_post": {
+        "properties": {
+          "files": {
+            "default": [],
+            "items": {
+              "contentMediaType": "application/octet-stream",
+              "format": "binary",
+              "type": "string"
+            },
+            "title": "Files",
+            "type": "array"
+          },
+          "profile_ids": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Profile Ids",
+            "type": "array"
+          },
+          "repetitions": {
+            "default": 1,
+            "maximum": 50.0,
+            "minimum": 1.0,
+            "title": "Repetitions",
+            "type": "integer"
+          },
+          "use_test_set": {
+            "default": true,
+            "title": "Use Test Set",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "profile_ids"
+        ],
+        "title": "Body_start_test_run_api_v1_admin_benchmark_test_runs_runs_post",
         "type": "object"
       },
       "Body_upload_branding_asset_api_v1_auth_admin_branding_assets__kind__put": {
@@ -17790,6 +18671,232 @@
         "summary": "Get Target State",
         "tags": [
           "backup-admin"
+        ]
+      }
+    },
+    "/api/v1/admin/benchmark/test-runs/preflight": {
+      "get": {
+        "operationId": "test_run_preflight_api_v1_admin_benchmark_test_runs_preflight_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkTestRunPreflight"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "429": {
+            "description": "Ratenbegrenzung"
+          },
+          "501": {
+            "description": "Noch nicht verf\u00fcgbar"
+          }
+        },
+        "summary": "Test Run Preflight",
+        "tags": [
+          "benchmark-test-runs-admin"
+        ]
+      }
+    },
+    "/api/v1/admin/benchmark/test-runs/runs": {
+      "get": {
+        "operationId": "list_test_runs_api_v1_admin_benchmark_test_runs_runs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkTestRunListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "501": {
+            "description": "Noch nicht verf\u00fcgbar"
+          }
+        },
+        "summary": "List Test Runs",
+        "tags": [
+          "benchmark-test-runs-admin"
+        ]
+      },
+      "post": {
+        "operationId": "start_test_run_api_v1_admin_benchmark_test_runs_runs_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_start_test_run_api_v1_admin_benchmark_test_runs_runs_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkTestRunResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "409": {
+            "description": "Ausgeschaltet, ein anderer Testlauf, Re-Ingest oder Wiederherstellung l\u00e4uft, Kontingent reicht nicht"
+          },
+          "413": {
+            "description": "Anfrage oder eine Datei zu gro\u00df"
+          },
+          "422": {
+            "description": "Ung\u00fcltige Eingabe (Feldfehler als Liste, sonst Text)"
+          },
+          "429": {
+            "description": "Ratenbegrenzung"
+          },
+          "501": {
+            "description": "Noch nicht verf\u00fcgbar"
+          },
+          "503": {
+            "description": "Kein OCR-Worker antwortet"
+          }
+        },
+        "summary": "Start Test Run",
+        "tags": [
+          "benchmark-test-runs-admin"
+        ]
+      }
+    },
+    "/api/v1/admin/benchmark/test-runs/runs/{run_id}/cancel": {
+      "post": {
+        "operationId": "cancel_test_run_api_v1_admin_benchmark_test_runs_runs__run_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "title": "Run Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkTestRunResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Testlauf nicht gefunden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "501": {
+            "description": "Noch nicht verf\u00fcgbar"
+          }
+        },
+        "summary": "Cancel Test Run",
+        "tags": [
+          "benchmark-test-runs-admin"
+        ]
+      }
+    },
+    "/api/v1/admin/benchmark/test-runs/settings": {
+      "get": {
+        "operationId": "get_test_run_settings_api_v1_admin_benchmark_test_runs_settings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkTestRunSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Test Run Settings",
+        "tags": [
+          "benchmark-test-runs-admin"
+        ]
+      },
+      "put": {
+        "operationId": "update_test_run_settings_api_v1_admin_benchmark_test_runs_settings_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BenchmarkTestRunSettingsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BenchmarkTestRunSettings"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "description": "Feldfehler als Liste; Tageskontingent unter einem vollen Lauf als Text"
+          },
+          "429": {
+            "description": "Ratenbegrenzung"
+          }
+        },
+        "summary": "Update Test Run Settings",
+        "tags": [
+          "benchmark-test-runs-admin"
         ]
       }
     },

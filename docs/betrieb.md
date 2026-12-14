@@ -4364,3 +4364,56 @@ python3 scripts/scale_test.py report --ingest burst.json --chat chat.json --base
 Eine Prüfung ohne Daten (kein Turn mit Suche, kein geclaimter Auftrag) gilt
 als verfehlt. Ergebnisdateien, Bericht und die Werte aus §13.1 gehören ins
 Abnahmeprotokoll; erst damit sind die Gates aus Phase 5 messbar.
+
+### 13.3 Testlauf (Administration → Benchmark)
+
+**Stand:** Einstellungen und API-Vertrag sind da; die Ausführung der
+Testläufe folgt mit dem nächsten Release. Bis dahin antworten Preflight,
+Start, Liste und Abbruch mit 501, und das Einschalten bewirkt noch nichts.
+
+Der Testlauf soll die Stichproben je OCR-Profil liefern, die P5-03 und
+M1/P5-04 verlangen, ohne auf echte Last zu warten: Er verarbeitet den
+mitgelieferten synthetischen Testsatz gescannter PDFs und/oder bis zu fünf
+eigene Dateien (PDF, PNG, JPEG) mit den gewählten CPU-Profilen
+(`ppocrv6_tiny`, `_small`, `_medium` und je `_structurev3`; nie VL, kein
+LLM-Aufruf, keine Freigabe, kein Webhook). Die Aufträge laufen einzeln und
+nur auf freien OCR-Slots; sie zählen in keiner Liste, Statistik und keinem
+Gate aus §13.1 (`jobs.benchmark_run_id`). Die Gates bleiben also bei echten
+Aufträgen; für P5-03 und M1 ist der Bericht des Testlaufs der Beleg fürs
+Abnahmeprotokoll (§13.2). Ob der synthetische Testsatz die eigenen Dokumente
+repräsentiert, entscheidet der Betrieb; im Zweifel eigene Dateien mitgeben.
+
+**Einstellungen** (nur Administratoren, gespeichert in `runtime_settings`
+unter `benchmark_test_runs`, von jedem Pod bei jedem Zugriff frisch gelesen):
+
+| Einstellung | Standard | Bereich |
+|---|---|---|
+| Testläufe eingeschaltet | aus | an/aus |
+| Höchstzahl Aufträge je Testlauf | 120 (6 Profile × 20) | 1–500 |
+| Tageskontingent (Aufträge, 24 h rollend, ohne vor dem Start abgebrochene) | 240 | 1–2880, mindestens ein voller Lauf |
+
+Ein unlesbarer gespeicherter Wert gilt feldweise als Standard; ein
+Kontingent unter einem vollen Lauf gilt als die Höchstzahl je Lauf. Jede
+Änderung steht im Audit-Log (`app.audit`, `benchmark_test_run_audit`).
+API: `GET`/`PUT /api/v1/admin/benchmark/test-runs/settings`.
+
+**Ablauf (folgt):** `GET …/preflight` prüft vor dem Start, ob Testläufe
+eingeschaltet sind, die erlaubten Profile angeboten werden, weder ein
+anderer Testlauf noch ein Re-Ingest noch eine Wiederherstellung läuft, das
+Kontingent reicht und ein OCR-Worker antwortet. `POST …/runs` (multipart:
+`profile_ids`, `repetitions` 1–50, `use_test_set`, `files`) startet einen
+Lauf; höchstens einer läuft gleichzeitig, längstens 6 Stunden.
+`GET …/runs` zeigt Fortschritt und Verlauf, `POST …/runs/<id>/cancel` bricht
+ohne Ratenbegrenzung ab. Jeder Abbruch – durch einen Administrator, nach
+6 Stunden oder durch Ausschalten (beim nächsten Publikations-Tick) – lässt
+einen gerade laufenden Auftrag zu Ende laufen; er zählt im Bericht. Der
+Bericht nennt je Profil Wartezeit, Dauer p50/p95, Seiten/s, Peak-RSS
+p95/p99, Pipeline-Ladezeit, Verluste und Fallbacks und daraus den Vorschlag
+`limits.memory` = 1,3 × p99 und das M1-Urteil. Start, Abweisung, Abbruch und
+Abschluss kommen ins Audit-Log.
+
+Abweisungen: 409 (ausgeschaltet, anderer Testlauf, Re-Ingest,
+Wiederherstellung, Kontingent reicht nicht), 503 (kein OCR-Worker antwortet),
+422 (ungültige Eingabe, mehr Aufträge als erlaubt), 413 (zu groß), 404
+(unbekannter Lauf), 429 nur bei der Ratenbegrenzung. Ein Abbruch eines schon
+abgebrochenen oder abgeschlossenen Laufs antwortet 200 mit dem Lauf.

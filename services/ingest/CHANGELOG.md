@@ -12,6 +12,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Benchmark test run, contract and settings:** `GET`/`PUT /api/v1/admin/benchmark/test-runs/settings`
+  switch test runs on or off (off by default) and bound them: at most 120 jobs per run (1–500) and
+  a daily quota of 240 jobs over a rolling 24 h (1–2880, at least one full run). Stored in
+  `runtime_settings` (`benchmark_test_runs`), read fresh by every pod; a malformed stored value
+  reads field by field as its default, a quota below one full run as the run maximum; every change
+  is audited (`benchmark_test_run_audit`). The
+  run routes (`GET …/preflight`, `POST …/runs` as multipart with up to 5 own PDF/PNG/JPEG files,
+  `GET …/runs`, `POST …/runs/{id}/cancel`) carry their final contract in `contracts/openapi.json`
+  including their refusal statuses (409 conflict, 503 no OCR worker, 422 invalid, 404 unknown run,
+  429 only for the rate limit; cancelling a stopped run answers 200) and answer 501 until the test
+  run itself ships; switching test runs on has no effect yet. The start route gets a body limit of
+  five uploads. The frontend types and calls are in `src/lib/benchmark-test-runs.ts`.
 - **Admin area "Benchmark", tab "Gates":** Administration → Benchmark lists every measurement gate
   by group with its verdict (no action, change due, guideline exceeded, not enough data, values
   only, staging only), its values, the plan tasks behind it and when it was last measured;

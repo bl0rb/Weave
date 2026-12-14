@@ -89,8 +89,12 @@ def test_upload_routes_get_the_upload_limit_and_json_routes_ten_mib():
     assert body_limit_for_path('/api/v1/upload') == upload
     assert body_limit_for_path('/api/v1/collections/abc-123/upload') == upload
     assert body_limit_for_path('/api/v1/admin/backup/imports') == settings.backup_max_upload_bytes + MIB
+    # Starting a benchmark test run carries up to MAX_UPLOADS own files.
+    test_runs = '/api/v1/admin/benchmark/test-runs'
+    assert body_limit_for_path(f'{test_runs}/runs') == 5 * settings.max_upload_bytes + MIB
     json_paths = (
         '/api/v1/collections', '/api/v1/collections/a/b/upload', '/api/v1/uploads', '/api/v1/admin/backup/s3/imports',
+        f'{test_runs}/settings', f'{test_runs}/preflight', f'{test_runs}/runs/abc/cancel', f'{test_runs}/runs/',
     )
     for path in json_paths:
         assert body_limit_for_path(path) == 10 * MIB
