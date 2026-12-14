@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Admin area "Benchmark", tab "Gates":** Administration → Benchmark lists every measurement gate
+  by group with its verdict (no action, change due, guideline exceeded, not enough data, values
+  only, staging only), its values, the plan tasks behind it and when it was last measured;
+  "Messen" measures one gate, "Alle messen" all measurable ones one after the other (stopping at the
+  rate limit). Gates Weave-Ingest cannot reach name their paragraph in `docs/betrieb.md` §13.1. The
+  IO and knowledge queue wait (P5-08) is sampled by the page from the system status every 30 s for
+  one hour while the tab is visible, with p95 per queue against 60 s; failed requests and gaps
+  (a throttled background tab) are reported. A measurement that finds another one running keeps the
+  last result on screen and ends "Alle messen".
 - **Measurement gates from the admin API:** `GET /api/v1/admin/gates` lists every measurement gate
   of `docs/plan-aufgaben-pods.md` (the condition a Phase 5 change waits for) with its kind (measured
   here, partly measured, staging-only, sampled, or command only), names the paragraph of

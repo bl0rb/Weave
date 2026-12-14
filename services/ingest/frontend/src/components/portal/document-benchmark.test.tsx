@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, apiJson } from '@/lib/api';
 import type { BenchmarkRun } from '@/lib/portal-benchmark';
@@ -183,6 +183,10 @@ it('polls a running comparison until every variant is terminal', async () => {
     vi.advanceTimersByTime(BENCHMARK_POLL_MS);
     await waitFor(() => expect(screen.getAllByRole('button', { name: 'Diese Version übernehmen' })).toHaveLength(2));
     expect(polls()).toBe(3);
+    // The interval ends in the effect cleanup after this render; let React run
+    // its effects before the clock moves on (a loaded CI runner can lag here,
+    // a browser never does within a 3 s tick).
+    await act(async () => {});
     vi.advanceTimersByTime(BENCHMARK_POLL_MS * 3);
     expect(polls()).toBe(3);
   } finally {

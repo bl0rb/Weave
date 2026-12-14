@@ -1188,6 +1188,7 @@ export const portal: Record<keyof typeof de, string> = {
   'nav.admin.knowledge': 'Bots & AI',
   'nav.admin.processing': 'Processing & sources',
   'nav.admin.operations': 'Operations & security',
+  'nav.admin.benchmark': 'Benchmark',
   'nav.admin.systemStatus': 'System status',
   'chrome.portalSubtitle': 'Knowledge portal',
   'chrome.adminSubtitle': 'Administration',

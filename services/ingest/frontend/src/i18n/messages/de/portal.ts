@@ -1187,6 +1187,7 @@ export const portal = {
   'nav.admin.knowledge': 'Bots & KI',
   'nav.admin.processing': 'Verarbeitung & Quellen',
   'nav.admin.operations': 'Betrieb & Sicherheit',
+  'nav.admin.benchmark': 'Benchmark',
   'nav.admin.systemStatus': 'Systemstatus',
   'chrome.portalSubtitle': 'Wissensportal',
   'chrome.adminSubtitle': 'Administration',

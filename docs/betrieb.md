@@ -3527,9 +3527,16 @@ Die übrigen Schwellen sind Richtwerte für den Betrieb.
 
 Alle Abfragen zählen nur echte Arbeit: Profilvergleiche und Testläufe
 (`jobs.benchmark_run_id`) bleiben draußen. Was Weave-Ingest auf seiner
-eigenen Datenbank rechnen kann, misst es auch selbst: `GET
-/api/v1/admin/gates` listet jedes Gate mit seinem letzten Ergebnis, `POST
-/api/v1/admin/gates/<id>/measure` misst eines jetzt (nur Administratoren).
+eigenen Datenbank rechnen kann, misst es auch selbst: unter
+**Administration → Benchmark → Gates** steht jedes Gate mit Urteil, Werten
+und Zeitpunkt der letzten Messung, mit „Messen“ je Gate und „Alle messen“;
+Gates, die Ingest nicht erreicht, nennen den Absatz hier mit ihrem Befehl.
+Die Wartezeit der IO- und knowledge-Queue (P5-08) sammelt die Seite selbst
+als Stichproben aus dem Systemstatus, eine Stunde lang alle 30 s, solange
+der Tab offen und sichtbar ist; ein verdeckter Tab wird vom Browser
+gebremst, der Lauf meldet die Lücken. Dieselben Daten
+liefert `GET /api/v1/admin/gates`, `POST /api/v1/admin/gates/<id>/measure`
+misst eines jetzt (nur Administratoren).
 Die Messung läuft nur lesend, jede ihrer
 Abfragen endet nach `GATE_MEASURE_STATEMENT_TIMEOUT_MS` (10 s), und es läuft
 immer nur eine zugleich; auf großen Installationen kann sie deshalb mit
@@ -3578,7 +3585,7 @@ Pod-Logs reichen nur so weit zurück, wie der Pod lebt.
 | Verluste nach Ursache | `weave_ingest`, `kubectl` | `worker_died` oder `heartbeat_stale` > 0: OOM prüfen; Skalierungstest 0 |
 | Kaltstart des OCR-Pods (Gate M3) | `weave_ingest`, `kubectl` | P5-06, P5-10 |
 | Tick-Verspätung und Pool-Trennung (Gate) | `weave_ingest` (`worker_log_entries`) | p95 > 2 × `PUBLICATION_TICK_SECONDS`, d. h. über 5 % der erwarteten Ticks so spät |
-| Wartezeit IO- und knowledge-Queue (Gate) | Admin-Systemstatus | p95 > 60 s → P5-08 |
+| Wartezeit IO- und knowledge-Queue (Gate) | Admin-Systemstatus; Administration → Benchmark → Gates (Stichproben) | p95 > 60 s → P5-08 |
 | `index_document`-Dauer und Sperren (Gate) | Worker-Logs, `pg_stat_activity`, `weave_ingest` | P3-10-Formel; P5-15 |
 | `embedding_error` und `rerank_error` (Gates) | `weave_api`, §7.7 | ≥ 1 % (Skalierungstest); P5-09, P5-18 |
 | Reranker im Agentenmodus (Gate) | `weave_api` | > 2 % oder p95 > 3000 ms |
@@ -3935,7 +3942,8 @@ geht über eine Header-Datei, nicht über die Kommandozeile.
 for i in $(seq 120); do
   curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$WEAVE_INGEST_TOKEN") \
     "$INGEST_URL/api/v1/auth/admin/system-status?refresh=true" \
-    | jq -r '.queues[] | "\(.name) \(.oldest_age_seconds // 0)"'
+    | jq -r '.queues[] | select(.depth == 0 or (.depth != null and .oldest_age_seconds != null))
+             | "\(.name) \(.oldest_age_seconds // 0)"'
   sleep 30
 done > queue-alter.txt
 sort -k1,1 -k2,2n queue-alter.txt | awk '
