@@ -354,6 +354,7 @@ Abweichungen und Ergänzungen:
   - Alle Jobs FINISHED.
   - `recovery_count = 0` nach Abschluss; kein Job lief doppelt.
   - Pro Job ein `document.processed`.
+  - Last und Auswertung: `scripts/scale_test.py ingest-burst --count 20` gegen den Compose-Stack, danach `report --ingest … --skip wait` (zwei Worker arbeiten 20 gleichzeitig eingereihte Aufträge nacheinander ab; geprüft werden hier nur abgebrochene Aufträge und verlorene Versuche, Ablauf in `docs/betrieb.md` §13.2).
 
 ### 5.2 Worker-Abbruch
 
@@ -362,6 +363,7 @@ Abweichungen und Ergänzungen:
 - SIGTERM beim Herunterskalieren: Der Job wird nicht FAILED, sondern übernommen (`recovery_count = 1` während des zweiten Laufs).
 - Unit-Test: Nach Erfolg und nach Fehler ist das Task-Verzeichnis leer.
 - Broker-Nachricht nach Ablauf der Visibility-Timeout erneut zugestellt: kein zweiter Lauf, weil der Claim fehlschlägt.
+- Während eines `scripts/scale_test.py ingest-burst` ausgeführt, zeigt die Ergebnisdatei je Auftrag die verlorenen Versuche mit Ursache (`worker_died`, `drained`, `heartbeat_stale`); die Abfrage „Verluste nach Ursache“ in `docs/betrieb.md` §13.1 zählt sie über alle Aufträge.
 
 ### 5.3 Wechselnde MCP-Replikas
 
@@ -388,7 +390,7 @@ Abweichungen und Ergänzungen:
 - `engine: keda` ohne KEDA-API: Rendering bricht mit verständlicher Meldung ab.
 - `engine: keda` mit `--api-versions keda.sh/v1alpha1`: `ScaledObject` und `TriggerAuthentication` werden erzeugt, keine HPA; das Passwort kommt aus dem Secret und steht nicht im Manifest.
 - `maxReplicas` über dem Verbindungsbudget: Rendering bricht ab.
-- Optional, sobald ein Testcluster mit KEDA existiert (z. B. kind plus KEDA-Helm-Chart): 10 Jobs einstellen → hochskalieren auf `maxReplicas`. Während der Läufe kein Herunterskalieren; nach dem Abarbeiten zurück auf `minReplicas`.
+- Optional, sobald ein Testcluster mit KEDA existiert (z. B. kind plus KEDA-Helm-Chart): 10 Jobs einstellen → hochskalieren auf `maxReplicas`. Während der Läufe kein Herunterskalieren; nach dem Abarbeiten zurück auf `minReplicas`. Die Jobs stellt `scripts/scale_test.py ingest-burst --count 10` ein; den vollständigen Skalierungstest auf Staging mit Schwellen beschreibt `docs/betrieb.md` §13.2.
 
 ## 6. Später
 

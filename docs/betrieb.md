@@ -3508,3 +3508,807 @@ Prüferinnerungen (`document.review_due`) bleiben in dieser Zeit offen und
 gehen mit dem ersten Tick nach der Migration hinaus. Wird eine Verbindung
 gelöscht, während ein Worker gerade einen Job abschließt, wartet das Löschen
 auf diesen Commit, statt den Abschluss scheitern zu lassen.
+
+### 13.1 Messen ohne Monitoring-Stack
+
+Weave bringt keinen Monitoring-Stack mit. Was die Entscheidungen über
+Ressourcen, Repliken und Topologie braucht, steht trotzdem in den
+Datenbanken und Logs: Ingest schreibt jeden Versuch eines Auftrags nach
+`processing_info.attempts` und das Ergebnis nach `processing_info.execution`,
+Weave-API speichert zu jeder Antwort den Trace der Runtime, Embeddings und
+Reranker loggen Warte- und Rechenzeit je Anfrage. Dieser Abschnitt sammelt
+je Messung eine lauffähige Abfrage oder einen Befehl und die Schwelle, ab
+der etwas zu tun ist. Steht eine Änderung aus dem Umsetzungsplan dahinter
+(`docs/plan-aufgaben-pods.md`, Phase 5), nennt die Schwelle sie: Eine solche
+Änderung wird erst gebaut, wenn ihre Schwelle gemessen überschritten ist.
+Die übrigen Schwellen sind Richtwerte für den Betrieb.
+
+**Wo die Abfragen laufen.** Jede Abfrage nennt ihre Datenbank:
+`weave_ingest`, `weave_api` oder `weave_knowledge`.
+
+```bash
+# Compose
+docker compose -f deploy/docker-compose.weave.yml exec postgres psql -U weave -d weave_ingest
+# Helm mit CloudNativePG: Abfragen auf Tabellen lieber auf einer Replik ...
+kubectl -n <namespace> get pods -l cnpg.io/cluster=<cluster>,cnpg.io/instanceRole=replica
+kubectl -n <namespace> exec -it <replik-pod> -- psql -d weave_ingest
+# ... alles mit pg_stat_activity auf dem Primary: eine Replik sieht nur ihre eigenen Sitzungen
+kubectl -n <namespace> get pods -l cnpg.io/cluster=<cluster>,cnpg.io/instanceRole=primary
+```
+
+Die JSON-Felder sind nicht indiziert. Der Zeitfilter jeder Abfrage begrenzt
+das Ergebnis, nicht den Scan: Auf großen Tabellen läuft sie deshalb auf der
+Replik (CNPG-Service `<cluster>-ro`) und außerhalb der Hauptlast. Abfragen
+über `attempts` filtern auf die Zeit des Versuchs; `updated_at` (jeder
+geschriebene Versuch setzt es neu) grenzt die Aufträge vorher ein. Das
+Fenster steht als `interval` in der Abfrage. Perzentile rechnet
+`percentile_cont`, die Log-Befehle den nächsten Rang wie in §7.7; bei
+wenigen Werten weichen beide leicht ab. `worker_log_entries` behält nur
+`WORKER_LOG_RETENTION_MAX_ROWS` Zeilen (20 000); für längere Fenster die
+Zeilen vorher exportieren (`\copy (SELECT …) TO 'datei.csv' CSV HEADER`).
+Pod-Logs reichen nur so weit zurück, wie der Pod lebt.
+
+**Übersicht.** Gate = Messung, an die eine Änderung aus Phase 5 gebunden ist.
+
+| Messung | Datenbank bzw. Quelle | Schwelle (Folge) |
+|---|---|---|
+| Auftragsdauer je Profil und Seitenzahl | `weave_ingest` | Richtwert: p95 einer Klasse über 50 % von `CELERY_TASK_SOFT_TIME_LIMIT_SECONDS` |
+| Wartezeit je Queue und Profil | `weave_ingest` | Skalierungstest p95 ≤ 120 s ab maxReplicas; Gates P5-13, P5-14 |
+| Massen- gegen Massenstart (Gate) | `weave_ingest` | p95 > 30 min → P5-13 |
+| VL-Anteil im OCR-Pool (Gate) | `weave_ingest` | Anteil > 25 % und p95-Wartezeit > 15 min → P5-14 |
+| VL-Seitenlatenz je Verbindung (Gate) | `weave_ingest` | ab 50 Aufträgen bzw. 500 Seiten → P5-01 |
+| Verlorene bezahlte VL-Seiten (Gate) | `weave_ingest` | > 2 % der Seiten oder > 5 % Abbrüche nach ≥ 20 Seiten → P5-02 |
+| Speicher und Laden je Profil (Gates M1, Speicher) | `weave_ingest`, `kubectl top` | P5-03, P5-04 |
+| Speicherverlauf im Kindprozess (Gate M2) | `weave_ingest` | Steigung ≤ 5 MB je Auftrag → P5-05 |
+| Fallback-Anteil | `weave_ingest` | Richtwert: > 1 % der PDF-Aufträge |
+| Verluste nach Ursache | `weave_ingest`, `kubectl` | `worker_died` oder `heartbeat_stale` > 0: OOM prüfen; Skalierungstest 0 |
+| Kaltstart des OCR-Pods (Gate M3) | `weave_ingest`, `kubectl` | P5-06, P5-10 |
+| Tick-Verspätung und Pool-Trennung (Gate) | `weave_ingest` (`worker_log_entries`) | p95 > 2 × `PUBLICATION_TICK_SECONDS`, d. h. über 5 % der erwarteten Ticks so spät |
+| Wartezeit IO- und knowledge-Queue (Gate) | Admin-Systemstatus | p95 > 60 s → P5-08 |
+| `index_document`-Dauer und Sperren (Gate) | Worker-Logs, `pg_stat_activity`, `weave_ingest` | P3-10-Formel; P5-15 |
+| `embedding_error` und `rerank_error` (Gates) | `weave_api`, §7.7 | ≥ 1 % (Skalierungstest); P5-09, P5-18 |
+| Reranker im Agentenmodus (Gate) | `weave_api` | > 2 % oder p95 > 3000 ms |
+| Turn-Dauer für die Chat-Grace (Gate) | `weave_api` | p99 + 15 s + preStop > api-Grace |
+| `prepare_context_ms` und interne Aufrufe (Gate) | `weave_api`, Backend-Log | p95 > 250 ms oder > 30 % → P5-17 |
+| Verwaiste Doppel-Konversationen (Gate) | `weave_api` | > 0,5 % je Woche → P5-16 |
+| DB-Zeit von Retrieval und Primärlast (Gate) | `weave_api`, `kubectl top` | p95 > 300 ms oder CPU > 70 % → P5-12 |
+| Verbindungen und Bedarf (Gate) | `pg_stat_activity` (Primary), `helm template` | Spitze ≤ maxConnections − 3; Bedarf > 300 → P5-11 |
+| Requests und Limits (Gate) | `kubectl top` | Abweichung > 30 % vom Startwert |
+| OCR-Threads (Gate) | `cpu.stat`, `weave_ingest` | P5-07 |
+
+**Auftragsdauer je Profil und Seitenzahl** (`weave_ingest`). Klasse 1 sind
+0–24 Seiten, Klasse 8 175–199, Klasse 9 ab 200. Aufträge, die am Soft- oder
+Hard-Limit endeten, haben keine Seitenzahl (sie wird nur bei Erfolg
+geschrieben); sie stehen in der Zeile ohne Klasse unter `am_limit`.
+
+```sql
+SELECT processing_info->'settings'->>'profile_id' AS profil,
+       width_bucket((processing_info->'execution'->>'page_count')::int, 0, 200, 8) AS seitenklasse,
+       count(*) FILTER (WHERE status = 'FINISHED') AS fertig,
+       count(*) FILTER (WHERE processing_info->'execution'->>'failure_kind' IN ('soft_time_limit', 'hard_time_limit')) AS am_limit,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (processing_info->'execution'->>'duration_seconds')::numeric)
+         FILTER (WHERE status = 'FINISHED') AS dauer_p50_s,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (processing_info->'execution'->>'duration_seconds')::numeric)
+         FILTER (WHERE status = 'FINISHED') AS dauer_p95_s
+FROM jobs
+WHERE status IN ('FINISHED', 'FAILED') AND benchmark_run_id IS NULL
+  AND coalesce((processing_info->'execution'->>'finished_at')::timestamptz, updated_at) > now() - interval '7 days'
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+Richtwert: Liegt p95 einer Klasse über der Hälfte von
+`CELERY_TASK_SOFT_TIME_LIMIT_SECONDS` (Vorgabe 1500 s), enden die größten
+Dokumente dieser Klasse bald am Soft-Limit; kleineres Profil oder Limit
+prüfen. Jeder Auftrag in `am_limit` hat die Grenze schon erreicht.
+
+**Wartezeit je Queue und Profil** (`weave_ingest`). Ein Versuch wartet vom
+ersten Einreihen (`queued_at`, Header `weave_enqueued_at`) bis zum Claim
+(`started_at`). Erneut zugestellte Versuche tragen kein `queued_at` und
+fallen heraus; sie würden die Laufzeit des verlorenen Versuchs mitzählen.
+
+```sql
+SELECT a->>'queue' AS queue,
+       processing_info->'settings'->>'profile_id' AS profil,
+       count(*) AS versuche,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM (a->>'started_at')::timestamptz - (a->>'queued_at')::timestamptz)) AS warten_p50_s,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM (a->>'started_at')::timestamptz - (a->>'queued_at')::timestamptz)) AS warten_p95_s
+FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
+WHERE updated_at > now() - interval '7 days'
+  AND (a->>'queued_at')::timestamptz > now() - interval '7 days'
+  AND a->>'started_at' IS NOT NULL
+  AND coalesce((a->>'redelivered')::boolean, false) = false
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+Schwelle: Im Skalierungstest (§13.2) bleibt p95 auf `weave.ingest.ocr` ab
+dem Moment, in dem der Pool `maxReplicas` erreicht, bei höchstens 120 s.
+Die interaktive Spur (`weave.ingest.ocr.interactive`) soll auch unter
+einem Massenstart nicht länger warten als ein Auftrag dauert. Die Gates
+P5-13 und P5-14 folgen.
+
+**Massen- gegen Massenstart** (Gate P5-13, `weave_ingest`). Wie lange warten
+kleine Starts (bis 10 Dokumente) auf `weave.ingest.ocr`, während ein Start
+mit mehr als 100 Dokumenten in der Queue liegt? Ein Start ist hier alles,
+was eine Sammlung in derselben Minute eingereiht hat; ein Start über eine
+Minutengrenze zählt als zwei, und Uploads ohne Sammlung (Einzel-Uploads,
+Mail-Anhänge) einer Minute zählen zusammen als ein Start.
+
+```sql
+WITH v AS (
+  SELECT processing_info->'settings'->>'collection_id' AS sammlung,
+         (a->>'queued_at')::timestamptz AS eingereiht,
+         (a->>'started_at')::timestamptz AS begonnen
+  FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
+  WHERE updated_at > now() - interval '7 days'
+    AND a->>'queue' = 'weave.ingest.ocr'
+    AND (a->>'queued_at')::timestamptz > now() - interval '7 days'
+    AND a->>'started_at' IS NOT NULL
+    AND coalesce((a->>'redelivered')::boolean, false) = false),
+starts AS (
+  SELECT sammlung, date_trunc('minute', eingereiht) AS minute, count(*) AS groesse,
+         min(eingereiht) AS von, max(begonnen) AS bis
+  FROM v GROUP BY 1, 2)
+SELECT count(*) AS kleine_auftraege,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM v.begonnen - v.eingereiht)) / 60 AS warten_p95_min
+FROM v JOIN starts s ON s.sammlung IS NOT DISTINCT FROM v.sammlung AND s.minute = date_trunc('minute', v.eingereiht)
+WHERE s.groesse <= 10
+  AND EXISTS (SELECT 1 FROM starts g WHERE g.groesse > 100 AND g.von < v.eingereiht AND g.bis > v.eingereiht);
+```
+
+Schwelle: p95 über 30 min in 7 Tagen → P5-13 (Obergrenze laufender
+Nachrichten je Start). Darunter bleibt es bei der Massenspur.
+
+**VL-Anteil im OCR-Pool** (Gate P5-14, `weave_ingest`). Anteil der
+VL-Aufträge (`openai_vision` und `vl:<Verbindung>`) an der Rechenzeit des
+OCR-Pools; dazu p95 der Wartezeit auf `weave.ingest.ocr` aus der Abfrage
+„Wartezeit je Queue und Profil“.
+
+```sql
+SELECT round(100 * sum(dauer) FILTER (WHERE vl) / nullif(sum(dauer), 0), 1) AS vl_anteil_prozent,
+       count(*) FILTER (WHERE vl) AS vl_auftraege, count(*) AS auftraege
+FROM (SELECT (processing_info->'execution'->>'duration_seconds')::numeric AS dauer,
+             (processing_info->'settings'->>'profile_id' = 'openai_vision'
+              OR processing_info->'settings'->>'profile_id' LIKE 'vl:%') AS vl
+      FROM jobs
+      WHERE status IN ('FINISHED', 'FAILED') AND benchmark_run_id IS NULL
+        AND processing_info->'execution' ? 'duration_seconds'
+        AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '7 days') AS t;
+```
+
+Schwelle: Anteil über 25 % **und** p95-Wartezeit auf `weave.ingest.ocr`
+über 15 min → P5-14 (eigene VL-Spur).
+
+**VL-Seitenlatenz je Verbindung** (Gate P5-01, `weave_ingest`).
+
+```sql
+SELECT coalesce(processing_info->'settings'->>'vl_connection_id', processing_info->'settings'->>'profile_id') AS verbindung,
+       count(*) AS auftraege,
+       sum((processing_info->'execution'->'vl_timing'->>'pages')::int) AS seiten,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (processing_info->'execution'->'vl_timing'->>'seconds_total')::numeric
+         / nullif((processing_info->'execution'->'vl_timing'->>'pages')::numeric, 0)) AS s_je_seite_p95
+FROM jobs
+WHERE processing_info->'execution' ? 'vl_timing'
+  AND created_at > now() - interval '30 days'
+GROUP BY 1 ORDER BY 1;
+```
+
+Schwelle: Ab 50 VL-Aufträgen oder 500 Seiten gilt der Wert. P5-01 setzt
+die statische Seitenobergrenze mit dem Schätzwert `s_je_seite_p95 × 1,25`.
+Liegen die p95-Werte der Verbindungen um mehr als Faktor 2 auseinander,
+bekommt jede Verbindung einen eigenen Wert (Feld mit Migration).
+
+**Verlorene bezahlte VL-Seiten** (Gate P5-02, `weave_ingest`). Seiten, die
+ein gescheiterter VL-Auftrag schon bezahlt hatte, im Verhältnis zu allen
+VL-Seiten.
+
+```sql
+SELECT round(100.0 * sum((e->>'vl_pages_done')::int) FILTER (WHERE status = 'FAILED')
+             / nullif(sum(coalesce((e->>'vl_pages_done')::int, (e->'vl_timing'->>'pages')::int)), 0), 1) AS verlorene_seiten_prozent,
+       round(100.0 * count(*) FILTER (WHERE status = 'FAILED' AND (e->>'vl_pages_done')::int >= 20)
+             / nullif(count(*), 0), 1) AS abbrueche_nach_20_seiten_prozent
+FROM (SELECT status, processing_info->'execution' AS e FROM jobs
+      WHERE (processing_info->'execution' ? 'vl_timing' OR processing_info->'execution' ? 'vl_pages_done')
+        AND created_at > now() - interval '30 days') AS t;
+```
+
+Schwelle: über 2 % der Seiten oder über 5 % der VL-Aufträge nach mindestens
+20 Seiten gescheitert → P5-02 (Seiten-Checkpoints). Sonst nicht umsetzen.
+
+**Speicher und Laden je Profil** (Gates P5-03 und P5-04). Die Abfrage steht
+oben unter „Speicher und Modellladen je OCR-Auftrag“; sie braucht mindestens
+20 repräsentative Dokumente je Profil (tiny, small, medium und je eine
+structurev3-Variante). Dazu die CPU des OCR-Pools unter Last:
+
+```bash
+kubectl -n <namespace> top pod --containers \
+  -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=ingest-worker
+```
+
+Schwellen: `ingestWorker.resources.limits.memory` mindestens 1,3 × p99
+`rss_peak_mb` des schwersten Vorgabeprofils (P5-03); liegt das über 8 GiB,
+gibt es kein Vorgabelimit, sondern eine Pflichtangabe. M1: `laden_p50_s`
+mindestens 2 s oder mindestens 10 % von `dauer_p50_s` → P5-04
+(PP-StructureV3-Cache), nur wenn ein Golden-Vergleich an 5
+Referenzdokumenten dieselbe Ausgabe zeigt.
+
+**Speicherverlauf im Kindprozess** (Gate M2, P5-05, `weave_ingest`). Auf
+einer Staging-Installation mit `CELERY_MAX_TASKS_PER_CHILD=1000` je Profil
+30 gleiche Aufträge verarbeiten; dann je Profil Steigung und Ruhewert von
+`rss_mb` über die Zahl der Aufträge im Kindprozess. Nur ein reiner OCR-Pool
+zählt sauber (siehe oben).
+
+```sql
+SELECT processing_info->'settings'->>'profile_id' AS profil,
+       count(*) AS auftraege,
+       round(regr_slope((e->'worker_memory'->>'rss_mb')::float8, (e->'worker_memory'->>'ocr_jobs_in_child')::float8)::numeric, 2) AS mb_je_auftrag,
+       round(regr_intercept((e->'worker_memory'->>'rss_mb')::float8, (e->'worker_memory'->>'ocr_jobs_in_child')::float8)::numeric) AS ruhe_mb,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (e->'worker_memory'->>'rss_peak_mb')::numeric) AS rss_peak_p95_mb
+FROM (SELECT processing_info, processing_info->'execution' AS e FROM jobs
+      WHERE status = 'FINISHED' AND processing_info->'execution' ? 'worker_memory'
+        AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '2 days') AS t
+GROUP BY 1 ORDER BY 1;
+```
+
+Schwelle: Bis 5 MB je Auftrag gilt ein Backstop von 100 Aufträgen plus eine
+Speichergrenze von 1,25 × `rss_peak_p95_mb`, höchstens 0,85 × Limit (P5-05).
+Darüber ist die Auftragszahl (Grenze − `ruhe_mb`) / `mb_je_auftrag`,
+mindestens 5. Für den IO-Pool gilt die Prüfung unter „Concurrency oder
+Repliken“: wächst der Speicher je Pod in 24 h um mehr als 20 %,
+`maxTasksPerChild` auf 50.
+
+**Fallback-Anteil** (`weave_ingest`). PDF-Aufträge, die ohne OCR fertig
+wurden (P1-02: Modelle fehlen, Paddle nicht ladbar); andere Formate haben
+eigene Wege und zählen nicht mit.
+
+```sql
+SELECT e->>'engine' AS engine, coalesce(e->>'fallback_reason', '-') AS grund, count(*) AS auftraege,
+       round(100.0 * count(*) / sum(count(*)) OVER (), 2) AS prozent_der_pdf
+FROM (SELECT processing_info->'execution' AS e FROM jobs
+      WHERE status = 'FINISHED' AND benchmark_run_id IS NULL AND lower(original_filename) LIKE '%.pdf'
+        AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '7 days') AS t
+GROUP BY 1, 2 ORDER BY 3 DESC;
+```
+
+Richtwert: `pypdf-fallback` über 1 % der PDF-Aufträge heißt, dass OCR für
+diese Dokumente nicht lief; `grund` nennt die Ursache, die Warnung
+`Conversion of … fell back to …` im Worker-Log den Auftrag.
+
+**Verluste nach Ursache** (`weave_ingest`). Verlorene Versuche je Tag,
+Ursache und Profil; `attempts` entsteht nur auf den OCR-Spuren, jeder `host`
+ist also ein OCR-Pod.
+
+```sql
+SELECT date_trunc('day', (a->>'started_at')::timestamptz) AS tag, a->>'cause' AS ursache,
+       processing_info->'settings'->>'profile_id' AS profil,
+       count(*) AS verluste, count(DISTINCT a->>'host') AS pods
+FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
+WHERE updated_at > now() - interval '7 days'
+  AND (a->>'started_at')::timestamptz > now() - interval '7 days' AND a->>'outcome' = 'lost'
+GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
+```
+
+Schwelle: `worker_died` oder `heartbeat_stale` über 0 → OOM prüfen. Unter
+Kubernetes mit cgroup v2 beendet ein OOM den ganzen Container: Dann
+schreibt kein Hauptprozess mehr `worker_died`, der Versuch erscheint später
+als `heartbeat_stale` (während einer Grace-Frist als `drained`). Der Befehl
+zeigt je OCR-Pod den Grund des letzten Container-Endes (`OOMKilled`):
+
+```bash
+kubectl -n <namespace> get pods -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=ingest-worker \
+  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.containerStatuses[0].lastState.terminated.reason}{"\n"}{end}'
+```
+
+Im Skalierungstest ist das Ziel 0 Verluste: Ein Abbau lässt laufende
+Aufträge fertig werden (`drained` ohne Neustart). `heartbeat_stale` ohne
+OOM, `reclaimed` und `admin_requeue` folgen aus Hängern bzw. Eingriffen,
+`hard_time_limit` aus zu großen Dokumenten.
+
+**Kaltstart des OCR-Pods** (Gate M3: P5-06, P5-10). In der Datenbank: Der
+erste Versuch jedes Pods gegen die späteren desselben Profils. Den
+Unterschied macht das Laden der Modelle aus, solange der Pod sie nicht
+schon im initContainer `model-warmup` lädt (P3-23).
+
+Gezählt werden nur Pods, deren erster Versuch überhaupt im Fenster liegt;
+ein älterer Pod hätte dort nur warme Versuche. Die Abfrage liest dafür alle
+Versuche ohne Zeitfilter (auf der Replik ausführen).
+
+```sql
+WITH v AS (
+  SELECT a->>'host' AS pod, processing_info->'settings'->>'profile_id' AS profil, a->>'outcome' AS ergebnis,
+         (a->>'started_at')::timestamptz AS begonnen,
+         extract(epoch FROM (a->>'ended_at')::timestamptz - (a->>'started_at')::timestamptz) AS dauer_s,
+         row_number() OVER (PARTITION BY a->>'host' ORDER BY (a->>'started_at')::timestamptz) AS nr,
+         min((a->>'started_at')::timestamptz) OVER (PARTITION BY a->>'host') AS erster_claim
+  FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
+  WHERE a->>'started_at' IS NOT NULL)
+SELECT profil,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY dauer_s) FILTER (WHERE nr = 1) AS erster_p50_s,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY dauer_s) FILTER (WHERE nr > 1) AS folgende_p50_s,
+       count(*) FILTER (WHERE nr = 1) AS pods
+FROM v
+WHERE ergebnis = 'finished' AND erster_claim > now() - interval '7 days'
+GROUP BY 1 ORDER BY 1;
+```
+
+Im Cluster: Zeitpunkte eines neuen OCR-Pods von der Anlage bis zum ersten
+Claim. Der erste Claim ist `min(started_at)` der Versuche mit
+`host = '<pod>'`.
+
+```bash
+POD=<pod>
+kubectl -n <namespace> get pod "$POD" -o jsonpath='{.metadata.creationTimestamp} angelegt{"\n"}{.status.conditions[?(@.type=="PodScheduled")].lastTransitionTime} eingeplant{"\n"}{.status.initContainerStatuses[0].state.terminated.startedAt} warmup-start{"\n"}{.status.initContainerStatuses[0].state.terminated.finishedAt} warmup-ende{"\n"}{.status.containerStatuses[0].state.running.startedAt} worker-start{"\n"}'
+kubectl -n <namespace> get events --field-selector involvedObject.name="$POD" | grep -E 'Scheduled|Pulled'
+kubectl -n <namespace> logs "$POD" -c model-warmup | grep 'model warm-up'
+```
+
+Schwellen: Download- bzw. Warmup-Anteil p50 ≥ 60 s oder ≥ 30 % des
+Kaltstarts, oder der Zielcluster hat keinen Egress → P5-06 (Modelle ins
+Image). Dauert die Bereitstellung eines Knotens (angelegt bis eingeplant)
+im p50 über 60 s → P5-10 (Pausen-Pods). Braucht schon der Image-Pull
+(`Successfully pulled image … in …`) über 60 s, zuerst das Image und P5-06.
+
+**Tick-Verspätung und Pool-Trennung** (`weave_ingest`). Ein Tick, der mehr
+als `PUBLICATION_TICK_SECONDS` (30 s) zu spät startet, schreibt eine Warnung
+in `worker_log_entries`; pünktliche Ticks schreiben nichts. Das p95 über
+alle Ticks liegt über 2 × `PUBLICATION_TICK_SECONDS`, wenn mehr als 5 % der
+im Fenster gelaufenen Ticks so spät kamen. Weil jeder Tick den nächsten
+erst nach seinem Ende einreiht, laufen weniger Ticks als Fensterdauer /
+`PUBLICATION_TICK_SECONDS`; die Abfrage zieht die Verspätungen davon ab,
+der Wert bleibt eine Schätzung (`verspaetet` und `max_s` mitlesen). Das
+Fenster ist der Testlauf mit den Großimporten (`von`, `bis` und der
+Tick-Abstand stehen oben in der Abfrage).
+
+```sql
+WITH fenster AS (SELECT now() - interval '2 hours' AS von, now() AS bis, 30 AS tick_s),
+spaet AS (
+  SELECT substring(message FROM 'started ([0-9]+) s late')::numeric AS s
+  FROM worker_log_entries, fenster
+  WHERE message LIKE 'publication tick started % s late%' AND created_at BETWEEN von AND bis)
+SELECT round(gelaufen) AS gelaufene_ticks,
+       (SELECT count(*) FROM spaet) AS verspaetet,
+       (SELECT count(*) FROM spaet WHERE s > 2 * tick_s) AS ueber_2x,
+       round(100.0 * (SELECT count(*) FROM spaet WHERE s > 2 * tick_s) / nullif(gelaufen, 0), 2) AS ueber_2x_prozent,
+       (SELECT max(s) FROM spaet) AS max_s
+FROM fenster,
+     LATERAL (SELECT (extract(epoch FROM bis - von) - (SELECT coalesce(sum(s), 0) FROM spaet)) / tick_s AS gelaufen) AS g;
+```
+
+Schwelle: Mit 4 gleichzeitigen Großimporten `ueber_2x_prozent` über 5 %
+(also p95 über 2 × `PUBLICATION_TICK_SECONDS`) → zuerst
+`IMPORT_CHUNK_BUDGET_SECONDS` auf 120 senken; bleibt es darüber, braucht es
+einen eigenen Tick-Pool (neuer Entwurf). Die Pools trennt im Helm-Chart der
+Pod-Name in `worker_name` (`<fullname>-ingest-worker-io-…` vor
+`<fullname>-ingest-worker-…` prüfen, sonst zählt der IO-Pool als OCR-Pool).
+In Compose ist der Hostname die Container-ID, dort trennt nur `task_name`.
+
+```sql
+SELECT CASE WHEN worker_name LIKE '%-ingest-worker-io-%' THEN 'io'
+            WHEN worker_name LIKE '%-ingest-worker-%' THEN 'ocr'
+            ELSE worker_name END AS pool,
+       level, count(*) AS zeilen
+FROM worker_log_entries
+WHERE created_at > now() - interval '1 day'
+GROUP BY 1, 2 ORDER BY 1, 2;
+```
+
+**Wartezeit IO- und knowledge-Queue** (Gate P5-08). Für diese Queues gibt
+es keine `attempts`; gemessen wird das Alter der ältesten Nachricht, das
+der Admin-Systemstatus zeigt (P4-05; ältere Releases liefern kein
+`queues`). Das Alter zählt ab der ersten Veröffentlichung: Eine nach
+Worker-Verlust erneut zugestellte Nachricht bringt ihren früheren Versuch
+mit, eine `countdown`-Nachricht zählt ab dem Absenden. Eine Stunde lang
+alle 30 s eine Probe, dann p95 je Queue. Das Token (ein Ingest-API-Token eines Administrators)
+geht über eine Header-Datei, nicht über die Kommandozeile.
+
+```bash
+for i in $(seq 120); do
+  curl -fsS -H @<(printf 'Authorization: Bearer %s\n' "$WEAVE_INGEST_TOKEN") \
+    "$INGEST_URL/api/v1/auth/admin/system-status?refresh=true" \
+    | jq -r '.queues[] | "\(.name) \(.oldest_age_seconds // 0)"'
+  sleep 30
+done > queue-alter.txt
+sort -k1,1 -k2,2n queue-alter.txt | awk '
+  function out() { p = int(n * 0.95); if (p < n * 0.95) p++; print q, "n=" n, "p95=" v[p] }
+  $1 != q { if (n) out(); q = $1; n = 0 } { v[++n] = $2 } END { if (n) out() }'
+```
+
+Schwelle: p95 über 60 s auf `weave.ingest.default` oder
+`weave.knowledge.index` bei ausgelasteten festen Repliken → P5-08 (KEDA für
+IO und knowledge). Vorbedingung KEDA ab 2.14 (2.12 und 2.13 zählen eine
+ausgefallene Quelle als 0, siehe die Stellschrauben oben):
+`kubectl -n keda get deploy keda-operator -o jsonpath='{.spec.template.spec.containers[0].image}'`.
+
+**`index_document`-Dauer und Sperren** (Gate P5-15, Soft-Limit P3-10). Die
+Dauer steht nur in der Erfolgszeile von Celery im Log des Index-Pools:
+
+```bash
+kubectl -n <namespace> logs -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=knowledge-worker \
+    --since=168h --tail=-1 --max-log-requests=20 \
+  | grep -o 'Task weave.knowledge.index_document\[[^]]*\] succeeded in [0-9.]*s' \
+  | grep -o '[0-9.]*s$' | tr -d s | sort -n \
+  | awk '{v[NR]=$1} END {if (!NR) exit; p=int(NR*0.95); if (p<NR*0.95) p++; q=int(NR*0.99); if (q<NR*0.99) q++;
+         print "n=" NR, "p95=" v[p], "p99=" v[q], "max=" v[NR]}'
+# Compose: docker compose -f deploy/docker-compose.weave.yml logs --since 168h weave-knowledge-worker | grep -o …
+```
+
+Offene Transaktionen in `weave_knowledge`, eine Stunde lang alle 5 s, auf
+dem Primary:
+
+```bash
+for i in $(seq 720); do
+  psql -d weave_knowledge -Atc "SELECT count(*) FILTER (WHERE state = 'idle in transaction' AND now() - state_change > interval '120 seconds')
+                                FROM pg_stat_activity WHERE datname = 'weave_knowledge'"
+  sleep 5
+done | awk '$1 > 0 {n++} END {printf "Proben mit Sperre > 120 s: %.2f %%\n", 100 * n / NR}'
+```
+
+Wiederholte Rückzüge stehen in Ingest (`weave_ingest`):
+
+```sql
+SELECT count(*) FILTER (WHERE attempts > 1 OR (status = 'pending' AND error_message IS NOT NULL)) AS mit_wiederholung,
+       count(*) AS rueckzuege
+FROM knowledge_withdrawals
+WHERE created_at > now() - interval '7 days';
+```
+
+Schwellen: Das Soft-Limit von `index_document`
+(`INDEX_TASK_SOFT_TIME_LIMIT_SECONDS`) ist max(1800, 3 × p99, 2 × max), P3-10.
+P5-15 (Embedding außerhalb der Sperren) bei p95 über 60 s **oder** p99 über
+600 s **oder** Sperren über 120 s in mehr als 1 % der Proben **oder** mehr
+als 0 wiederholten Rückzügen je Woche.
+
+**`embedding_error` und `rerank_error`** (Gates P5-09, P5-18, `weave_api`).
+Gespeichert ist nur die Antwort eines abgeschlossenen Turns; ein Turn, der
+mit einem Fehler endet, hinterlässt nur die Frage. Rollen stehen als
+Enum-Name (`'ASSISTANT'`), `trace` ist `json`.
+
+```sql
+SELECT date_trunc('hour', created_at) AS stunde,
+       count(*) AS turns_mit_suche,
+       round(100.0 * count(*) FILTER (WHERE trace->'retrieval'->'search'->>'embedding_error' = 'true') / count(*), 2) AS embedding_error_prozent,
+       round(100.0 * count(*) FILTER (WHERE trace->'retrieval'->'search'->>'rerank_error' = 'true') / count(*), 2) AS rerank_error_prozent,
+       round(avg((trace->'retrieval'->'search'->'timings_ms'->>'embed')::numeric), 1) AS embed_ms_mittel
+FROM messages
+WHERE role = 'ASSISTANT' AND created_at > now() - interval '7 days'
+  AND json_typeof(trace->'retrieval'->'search') = 'object'
+GROUP BY 1 ORDER BY 1;
+```
+
+Daneben die Wartezeit der Query-Spur aus den Logs (§7.7, „Wartezeit und
+Rechendauer messen“), der Anteil der Abweisungen (503) und der Kaltstart
+eines Embeddings-Pods von der Anlage bis `Ready`:
+
+```bash
+kubectl -n <namespace> logs -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=embeddings \
+    --since=1h --tail=-1 --max-log-requests=20 \
+  | awk '/embeddings encoded lane=query/ {ok++} /embeddings busy, rejected lane=query/ {no++}
+         END {if (ok + no) printf "Abweisungen %.2f %% (%d von %d)\n", 100 * no / (ok + no), no, ok + no}'
+# Reranker: component=reranker, Muster /rerank scored/ und /busy, rejected|not scored/
+kubectl -n <namespace> get pod <embeddings-pod> \
+  -o jsonpath='{.metadata.creationTimestamp} angelegt{"\n"}{.status.conditions[?(@.type=="Ready")].lastTransitionTime} bereit{"\n"}'
+```
+
+Den Anteil Modellladen am Kaltstart zeigt die Logzeile
+`embeddings model … ready in …s`.
+
+Schwellen: `embedding_error` ab 1 % der Turns mit Suche verfehlt den
+Skalierungstest. Unter Indexlast: Abweisungen unter 1 % → die
+Hintergrund-Concurrency von knowledge von 1 auf 2 (P3-11). P5-09
+(Embeddings und Reranker horizontal), wenn der Kaltstart höchstens 60 s
+dauert **und** die Wartezeit der Query-Spur im p95 über 500 ms oder die
+Abweisungen über 1 % liegen. P5-18 (Request-ID durch die Chat-Kette), wenn
+`embedding_error` und `rerank_error` zusammen über 1 % liegen und sich die
+Stunden nicht über die Log-Zeitfenster einer Ursache zuordnen lassen.
+
+**Reranker im Agentenmodus** (`weave_api`). Im Agentenmodus summiert
+`timings_ms.rerank` alle Suchen eines Turns.
+
+```sql
+SELECT count(*) AS agenten_turns,
+       round(100.0 * count(*) FILTER (WHERE trace->'retrieval'->'search'->>'rerank_error' = 'true') / nullif(count(*), 0), 2) AS rerank_error_prozent,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (trace->'retrieval'->'search'->'timings_ms'->>'rerank')::numeric) AS rerank_ms_p95
+FROM messages
+WHERE role = 'ASSISTANT' AND created_at > now() - interval '7 days'
+  AND json_typeof(trace->'agent') = 'object'
+  AND json_typeof(trace->'retrieval'->'search') = 'object';
+```
+
+Schwelle: über 2 % oder p95 über 3000 ms → `RERANKER_MAX_CONCURRENT` und
+CPU erhöhen oder den Reranker horizontal betreiben (P5-09).
+
+**Turn-Dauer für die Chat-Grace** (`weave_api`).
+
+```sql
+SELECT count(*) AS turns,
+       round((percentile_cont(0.99) WITHIN GROUP (ORDER BY (trace->'timings_ms'->>'total_ms')::numeric) / 1000)::numeric, 1) AS total_p99_s
+FROM messages
+WHERE role = 'ASSISTANT' AND created_at > now() - interval '14 days'
+  AND trace->'timings_ms'->>'total_ms' IS NOT NULL;
+```
+
+Schwelle: `total_p99_s` + 15 s (Titel) + Pause (`api.preStopSleepSeconds`,
+10 s) über `api.terminationGracePeriodSeconds` (240 s) → die Fristen nach
+der Tabelle am Anfang von §13 anheben (P2-11); die 15 s sind die Titelzeit
+aus dieser Tabelle. Für die runtime gilt `total_p99_s` + Pause unter ihrer
+Frist.
+
+**`prepare_context_ms` und interne Aufrufe** (Gate P5-17). In `weave_api`:
+
+```sql
+SELECT count(*) AS turns,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (trace->'timings_ms'->>'prepare_context_ms')::numeric) AS prepare_context_p95_ms
+FROM messages
+WHERE role = 'ASSISTANT' AND created_at > now() - interval '7 days'
+  AND trace->'timings_ms'->>'prepare_context_ms' IS NOT NULL;
+```
+
+Anteil der internen Konfigurationsaufrufe der Runtime an allen Anfragen
+des Ingest-Backends ohne die Health- und Readiness-Proben des Kubelets, aus
+dessen Zugriffslog (es enthält keine Dauer):
+
+```bash
+kubectl -n <namespace> logs -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=ingest-backend \
+    --since=24h --tail=-1 --max-log-requests=20 \
+  | awk '/ HTTP\/1\.[01]" [0-9][0-9][0-9]/ && !/"GET \/api\/v1\/(health|ready)[ ?]/ {
+           n++; if ($0 ~ /"GET \/api\/v1\/internal\/(bots|chat-provider|glossary)/) i++ }
+         END {if (n) printf "intern: %d von %d (%.1f %%)\n", i, n, 100 * i / n}'
+```
+
+Schwelle: p95 über 250 ms oder über 30 % der Anfragen → P5-17 (Cache für
+die Chat-Konfiguration).
+
+**Verwaiste Doppel-Konversationen** (`weave_api`). Konversationen mit einer
+Frage und keiner Antwort, deren Frage derselbe Nutzer binnen 60 s in einer
+zweiten Konversation wieder gestellt hat. P5-16 ist umgesetzt; die Abfrage
+prüft, dass es so bleibt.
+
+```sql
+WITH k AS (
+  SELECT c.id, c.user_id, c.created_at,
+         count(*) FILTER (WHERE m.role = 'USER') AS fragen,
+         count(*) FILTER (WHERE m.role = 'ASSISTANT') AS antworten,
+         min(m.content) FILTER (WHERE m.role = 'USER') AS frage
+  FROM conversations c JOIN messages m ON m.conversation_id = c.id
+  WHERE c.created_at > now() - interval '7 days'
+  GROUP BY c.id, c.user_id, c.created_at)
+SELECT count(*) FILTER (WHERE k.fragen = 1 AND k.antworten = 0 AND EXISTS (
+         SELECT 1 FROM k AS w JOIN messages AS m2 ON m2.conversation_id = w.id AND m2.role = 'USER'
+         WHERE w.user_id = k.user_id AND w.id <> k.id AND m2.content = k.frage
+           AND w.created_at BETWEEN k.created_at AND k.created_at + interval '60 seconds')) AS verwaist,
+       count(*) AS neue_konversationen
+FROM k;
+```
+
+Schwelle: über 0,5 % der neuen Konversationen je Woche → P5-16 erneut
+prüfen.
+
+**DB-Zeit von Retrieval und Primärlast** (Gate P5-12). DB-Zeit einer Suche
+ist `vector_search` + `fulltext_search` aus dem Trace (`weave_api`);
+Agenten-Turns fallen heraus, weil sie mehrere Suchen summieren.
+
+```sql
+SELECT count(*) AS suchen,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY coalesce((trace->'retrieval'->'search'->'timings_ms'->>'vector_search')::numeric, 0)
+         + coalesce((trace->'retrieval'->'search'->'timings_ms'->>'fulltext_search')::numeric, 0)) AS db_ms_p95
+FROM messages
+WHERE role = 'ASSISTANT' AND created_at > now() - interval '1 day'
+  AND json_typeof(trace->'retrieval'->'search') = 'object'
+  AND coalesce(json_typeof(trace->'agent'), 'null') <> 'object';
+```
+
+Die CPU des Primary unter Such- und Indexlast (Skalierungstest):
+`kubectl -n <namespace> top pod -l cnpg.io/cluster=<cluster>,cnpg.io/instanceRole=primary`.
+Schwelle: Primär-CPU über 70 % der Requests oder `db_ms_p95` über 300 ms
+→ P5-12 (Retrieval von der Replik lesen).
+
+**Verbindungen und Bedarf** (Gate P5-11). Unter Last alle 5 s eine Probe
+auf dem Primary; die Spitze zählt gegen den Server.
+
+```bash
+for i in $(seq 720); do
+  psql -d postgres -Atc "SELECT count(*), count(*) FILTER (WHERE state = 'idle') FROM pg_stat_activity WHERE backend_type = 'client backend'"
+  sleep 5
+done | awk -F'|' '{if ($1 > max) max = $1; idle += $2; all += $1} END {printf "Spitze %d, idle %.0f %%\n", max, 100 * idle / all}'
+```
+
+Je Dienst (Datenbank und Rolle):
+`SELECT datname, usename, state, count(*) FROM pg_stat_activity WHERE backend_type = 'client backend' GROUP BY 1, 2, 3 ORDER BY 4 DESC;`.
+Ingest-Backend und Ingest-Worker teilen die Rolle `weave_ingest` und sind
+hier nicht zu trennen. Den Bedarf nach dem Verbindungsbudget (oben) nennt
+das Chart nicht als Zahl; er ist das kleinste `postgresql.maxConnections`,
+mit dem die eigenen Werte noch rendern (die Schleife rundet auf 5 auf):
+
+```bash
+for n in $(seq 20 5 600); do
+  helm template weave deploy/charts/weave -f <eigene-values.yaml> --set postgresql.maxConnections="$n" >/dev/null 2>&1 \
+    && { echo "Bedarf: $n Verbindungen"; break; }
+done
+```
+
+Mit den Vorgabewerten des Charts sind es 70. Kommt keine Zahl, scheitert
+das Rendern aus einem anderen Grund (`helm template` einmal ohne die
+Schleife aufrufen).
+
+Schwellen: Spitze höchstens `postgresql.maxConnections` − 3, kein `too many
+clients` in den Logs (P2-06). P5-11 (Pooler), wenn der Bedarf über 300
+liegt oder der idle-Anteil über 60 % bei Speicherdruck auf dem
+Datenbankserver. Sonst genügt `maxConnections` 250 bzw. 300.
+
+**Requests und Limits** (Gate P5-03). Sieben Tage lang oder über den
+Skalierungstest samt Wiederherstellung je Minute eine Probe, dann je
+Workload und Container p95 der CPU und Maximum des Speichers
+(`kubectl top` zeigt das Working Set):
+
+```bash
+while sleep 60; do
+  kubectl -n <namespace> top pod -l app.kubernetes.io/instance=<release> --containers --no-headers \
+    | sed "s/^/$(date -u +%FT%TZ) /"
+done >> top.txt
+awk '{w = $2; sub(/-[a-z0-9]+-[a-z0-9]+$/, "", w); c = $4; sub(/m$/, "", c); m = $5; sub(/Mi$/, "", m); print w "/" $3, c, m}' top.txt > top-werte.txt
+for spalte in 2 3; do   # 2 = CPU in m, 3 = Speicher in Mi
+  sort -k1,1 -k${spalte},${spalte}n top-werte.txt | awk -v s="$spalte" '
+    function out() { p = int(n * 0.95); if (p < n * 0.95) p++; print k, (s == 2 ? "cpu" : "speicher"), "p95=" v[p], "max=" v[n] }
+    $1 != k { if (n) out(); k = $1; n = 0 } { v[++n] = $s } END { if (n) out() }'
+done
+```
+
+Schwelle: `requests.cpu` = CPU-p95 × 1,2, `requests.memory` = Speicher-p95 ×
+1,2, `limits.memory` = Speicher-Maximum × 1,5; anpassen, wenn ein Startwert
+aus der Tabelle oben um mehr als 30 % abweicht.
+Das Ingest-Backend misst sich erst mit einer Wiederherstellung (§13.2).
+
+**OCR-Threads** (Gate P5-07). Zwei OCR-Pods mit je 2 Kernen auf einem
+Knoten, eine Messreihe mit der Vorgabe und eine mit `OCR_CPU_THREADS=2`;
+je Reihe Seiten pro Sekunde je Pod und die Drosselung.
+
+```sql
+SELECT a->>'host' AS pod,
+       round(sum((processing_info->'execution'->>'page_count')::numeric)
+             / nullif(sum(extract(epoch FROM (a->>'ended_at')::timestamptz - (a->>'started_at')::timestamptz)), 0), 3) AS seiten_je_s
+FROM jobs, jsonb_array_elements(processing_info->'attempts') AS a
+WHERE a->>'outcome' = 'finished' AND updated_at > now() - interval '1 day'
+  AND (a->>'started_at')::timestamptz > now() - interval '1 day'
+GROUP BY 1 ORDER BY 1;
+```
+
+```bash
+# vor und nach der Messreihe; Drosselung = Δnr_throttled / Δnr_periods (cgroup v2)
+kubectl -n <namespace> exec <ocr-pod> -- cat /sys/fs/cgroup/cpu.stat
+```
+
+Schwelle: P5-07 (Threads an den CPU-Request binden), wenn der Durchsatz je
+Kern mit `OCR_CPU_THREADS=2` mindestens so hoch ist wie mit der Vorgabe und
+die Drosselung unter 10 % liegt.
+
+### 13.2 Skalierungstest
+
+Der Test prüft auf einer Staging-Installation, ob die Skalierung trägt:
+OCR-Pool unter einem Burst, Chat daneben, Abbau und Rollouts mitten in der
+Last. Er läuft nie gegen Produktion. `scripts/scale_test.py` (nur die
+Python-Standardbibliothek) erzeugt die Last und prüft die Schwellen; die
+Werte aus dem Cluster kommen aus den Befehlen in §13.1. Tokens kommen nur
+aus der Umgebung und werden nie ausgegeben: `WEAVE_INGEST_TOKEN` ist ein
+Ingest-API-Token (`pd_…`) eines Nutzers, der Sammlungen anlegen darf,
+`WEAVE_API_TOKEN` ein Weave-API-Token (`python -m app.cli create-token
+--username <name>` im API-Container). Klartext-http nimmt das Skript nur für
+diesen Rechner an (Loopback, `localhost`, Namen auf `.localhost` und
+`.test`; Compose veröffentlicht seine Ports dort), sonst `--allow-http`.
+Weiterleitungen folgt es nie: Sie trügen das Token zur neuen Adresse.
+
+**Vorbereitung.**
+
+- 100 repräsentative PDFs in einem Verzeichnis (das Skript wiederholt
+  Dateien, wenn `--count` größer ist; jede bekommt einen eigenen Namen).
+- Ein Bot mit Suche und Wissensbereich; die Fragen in einer Datei, eine je
+  Zeile.
+- `RATE_LIMIT_PER_MINUTE` von Weave-API (Vorgabe 30 je Nutzer und Minute)
+  auf Staging über die Turns je Minute heben, oder mehrere Nutzer.
+- OCR-Pool mit `maxReplicas` 6 (HPA bzw. KEDA), alle Pods bereit;
+  `postgresql.maxConnections` notieren.
+- Die Verbindungsprobe aus §13.1 („Verbindungen“) und `kubectl get
+  hpa,scaledobject,deploy -w` laufen über den ganzen Test mit.
+
+**Ablauf.**
+
+1. **Baseline** ohne Indexlast:
+
+   ```bash
+   python3 scripts/scale_test.py chat-load --api-url "$API_URL" --bot-id <bot> \
+     --turns 20 --concurrency 4 --message-file fragen.txt --out baseline.json
+   ```
+
+2. **Burst mit Chat-Last.** Den Burst starten und, sobald die Queue gefüllt
+   ist, dieselbe Chat-Last daneben. Den Zeitpunkt notieren, zu dem der
+   OCR-Pool `maxReplicas` erreicht (`--wait-from`, mit Zeitzone, z. B. aus
+   `date -u +%FT%TZ`).
+
+   ```bash
+   python3 scripts/scale_test.py ingest-burst --ingest-url "$INGEST_URL" \
+     --files pdfs/ --count 100 --profile ppocrv6_tiny --out burst.json 2> burst.log & BURST=$!
+   # erst hochladen und starten, dann die Chat-Last (endet auch, wenn der Burst vorher scheitert)
+   until grep -q 'Sammlung gestartet' burst.log || ! kill -0 "$BURST" 2>/dev/null; do sleep 5; done
+   python3 scripts/scale_test.py chat-load --api-url "$API_URL" --bot-id <bot> \
+     --turns 20 --concurrency 4 --message-file fragen.txt --out chat.json
+   wait; cat burst.log
+   ```
+
+   `ingest-burst` legt eine Sammlung `scale-test-<Zeit>` an, lädt hoch,
+   startet sie auf der Massenspur, wartet auf alle Aufträge (höchstens
+   `--timeout`, 3600 s) und löscht die Sammlung samt Inhalt wieder
+   (`--keep` lässt sie stehen; ein gescheitertes Löschen nennt den Namen).
+   Während der Burst läuft, auf dem Primary die CPU messen und danach die
+   Abfrage „DB-Zeit von Retrieval und Primärlast“ (§13.1) für das Fenster
+   ausführen (Gate P5-12).
+
+3. **Abbau.** Vom Ende des Bursts bis `minReplicas` die Zeit messen und die
+   abgebauten Repliken n zählen. In `kubectl get hpa -w` liegen zwischen zwei
+   Abbauschritten mindestens 120 s, und es geht je Schritt höchstens ein Pod
+   (P2-08). Die Abfrage „Verluste nach Ursache“ zeigt danach keine Verluste:
+   Abgebaute Pods lassen ihre Aufträge fertig werden. Ein Einzelauftrag
+   (`ingest-burst --count 1`) auf dem ruhenden Pool hält höchstens 2 Repliken.
+
+4. **OCR-Rollout im Burst.** Einen zweiten Burst starten und mittendrin
+   `kubectl -n <namespace> rollout restart deploy/<fullname>-ingest-worker`.
+   Alle Aufträge enden `FINISHED`; verlorene Versuche tragen nur die Ursache
+   `drained` und laufen weiter (Bericht mit `--allowed-lost-causes drained`;
+   jede andere Ursache bleibt ein Fehler).
+
+5. **IO- und knowledge-Rollouts unter Last.** Während eines Bursts
+   `deploy/<fullname>-ingest-worker-io` und `deploy/<fullname>-knowledge-worker`
+   neu ausrollen. Die Verbindungsspitze bleibt bei höchstens
+   `maxConnections` − 3, die Logs zeigen kein `too many clients`.
+
+6. **Wiederherstellung zur Kalibrierung.** Eine Sicherung auf Staging
+   wiederherstellen (§12) und dabei `kubectl top` mitschreiben (§13.1,
+   „Requests und Limits“); daraus kommen Request und Limit des
+   Ingest-Backends (P2-02).
+
+7. **60 Turns gegen einen runtime-Pod.** runtime und api auf je eine
+   Replik festhalten (HPA: `minReplicas` = `maxReplicas` = 1) und 60 Turns
+   gleichzeitig schicken. Geprüft wird die Annahme, dass die runtime
+   synchrone Teile in einem Thread-Pool mit 40 Plätzen (anyio-Vorgabe)
+   abarbeitet, in runtime und api je Prozess: Die Turns 41 bis 60 sollen
+   warten, nicht scheitern. Hier entscheidet nur „Chat-Fehler“; ohne
+   `--baseline` ist die TTFT nur Anzeige, denn längeres Warten ist hier
+   erwartet, und `--skip embedding` lässt die Prüfung der Suche aus.
+
+   ```bash
+   python3 scripts/scale_test.py chat-load --api-url "$API_URL" --bot-id <bot> \
+     --turns 60 --concurrency 60 --message-file fragen.txt --out runtime60.json
+   python3 scripts/scale_test.py report --chat runtime60.json --max-chat-error-rate 0 --skip embedding
+   ```
+
+8. **Chat-Oberfläche beim Rollout.** Zwei, drei Turns mit langer Antwort in
+   der Chat-Oberfläche starten und währenddessen
+   `kubectl -n <namespace> rollout restart deploy/<fullname>-chat` (danach
+   ebenso api und runtime). Jeder offene Stream endet mit der vollständigen
+   Antwort, keiner bricht ab. Diesen Weg (Next.js) nimmt `chat-load` nicht,
+   er spricht Weave-API direkt an; die Prüfung ist Handarbeit.
+
+9. **Optional: KEDA in kind** nach `docs/plan-skalierung-datenbank.md`
+   Abschnitt 5.5, lokal und nicht in der CI.
+
+**Auswertung.** Der Bericht prüft alle Schwellen zusammen und endet mit
+Exit-Code 1, wenn eine verfehlt ist (2 bei unbrauchbarer Eingabe):
+
+```bash
+python3 scripts/scale_test.py report --ingest burst.json --chat chat.json --baseline baseline.json \
+  --wait-from <Zeitpunkt maxReplicas, ISO 8601> \
+  --pg-peak <Spitze> --max-connections <maxConnections> \
+  --scale-back-seconds <s bis minReplicas> --scale-in-pods <n>
+```
+
+| Prüfung | Schwelle |
+|---|---|
+| Wartezeit p95 ab `maxReplicas` (Aufträge, die danach geclaimt wurden; gezählt ab dem späteren von erstem Einreihen und `--wait-from`) | ≤ 120 s |
+| Abgebrochene Aufträge (nicht `FINISHED`, auch nach `--timeout` offen) | 0 |
+| Verlorene Versuche (Abbau ohne Neustart) | 0 |
+| Chat-TTFT p95 (erstes Token, beim Client gemessen) | ≤ 1,5 × Baseline |
+| `embedding_error` unter den Turns mit Suche | < 1 % |
+| Fehlgeschlagene Turns (`--max-chat-error-rate`) | ≤ 1 % |
+| Verbindungsspitze | ≤ `maxConnections` − 3 |
+| Rückbau bis `minReplicas` | ≤ 600 s + n × 120 s |
+
+Eine Prüfung ohne Daten (kein Turn mit Suche, kein geclaimter Auftrag) gilt
+als verfehlt. Ergebnisdateien, Bericht und die Werte aus §13.1 gehören ins
+Abnahmeprotokoll; erst damit sind die Gates aus Phase 5 messbar.
