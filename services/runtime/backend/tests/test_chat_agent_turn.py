@@ -613,3 +613,27 @@ def test_central_provider_override_with_declared_tool_support_runs_agent_mode(tm
     assert body['trace']['agent'] is not None
     assert body['trace']['agent']['subagents'][0]['id'] == 'it-support'
     assert body['answer'] == 'Agenten-Antwort'
+
+
+def test_agent_trace_ors_embedding_error_across_searches():
+    """The agent turn's summed search trace marks `embedding_error` as soon as
+    one search answered without its vector leg, like `rerank_error`; a
+    search without a trace does not count, and none set leaves it False."""
+    from app.services.chat import _aggregate_search_trace
+
+    def record(trace):
+        return agents_service.SearchRecord(query='q', collections=['it-docs'], returned=1, trace=trace)
+
+    ok = {'vector_candidates': 4, 'fulltext_candidates': 2, 'embedding_error': False}
+    failed = {'vector_candidates': 0, 'fulltext_candidates': 3, 'embedding_error': True}
+
+    # The failed search first: a later clean search must not clear the flag.
+    mixed = _aggregate_search_trace([record(failed), record(ok), record(None)])
+    assert mixed.embedding_error is True
+    assert mixed.rerank_error is False
+    assert (mixed.vector_candidates, mixed.fulltext_candidates) == (4, 5)
+
+    assert _aggregate_search_trace([record(ok), record({'vector_candidates': 1})]).embedding_error is False
+    # Only `True` counts, the way rerank_error is read: a malformed value
+    # from a foreign Retrieval does not mark the turn.
+    assert _aggregate_search_trace([record({'embedding_error': 'yes'})]).embedding_error is False

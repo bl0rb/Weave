@@ -2049,8 +2049,9 @@ _SEARCH_INFO_KEYS = ('rerank_provider', 'rerank_model', 'embedding_model', 'rrf_
 def _aggregate_search_trace(searches: list[agents_service.SearchRecord]) -> RetrievalSearchTrace | None:
     """Weave-Retrieval's search traces of an agent turn's searches, summed:
     candidate counts, `returned` and timings add up, reranker/embedding
-    details come from the first search that reports them, `rerank_error` is
-    set if any search's reranking failed. Only searches that came back with
+    details come from the first search that reports them, `rerank_error` and
+    `embedding_error` are set if any search's reranking or query embedding
+    failed (only a literal `true` counts). Only searches that came back with
     a trace count -- a failed search or an older Weave-Retrieval reports
     none; `None` if not one did, rather than a trace of zeros."""
     searches = [search for search in searches if isinstance(search.trace, dict)]
@@ -2059,7 +2060,7 @@ def _aggregate_search_trace(searches: list[agents_service.SearchRecord]) -> Retr
     counts = dict.fromkeys(_SEARCH_COUNT_KEYS, 0)
     info: dict = {}
     timings: dict[str, float] = {}
-    rerank_error = False
+    rerank_error = embedding_error = False
     for search in searches:
         raw = search.trace or {}
         for key in _SEARCH_COUNT_KEYS:
@@ -2070,6 +2071,7 @@ def _aggregate_search_trace(searches: list[agents_service.SearchRecord]) -> Retr
             if info.get(key) is None and raw.get(key) is not None:
                 info[key] = raw[key]
         rerank_error = rerank_error or raw.get('rerank_error') is True
+        embedding_error = embedding_error or raw.get('embedding_error') is True
         raw_timings = raw.get('timings_ms')
         if isinstance(raw_timings, dict):
             for key, value in raw_timings.items():
@@ -2078,7 +2080,7 @@ def _aggregate_search_trace(searches: list[agents_service.SearchRecord]) -> Retr
     try:
         return RetrievalSearchTrace.model_validate({
             **counts, 'returned': sum(search.returned for search in searches), 'rerank_error': rerank_error,
-            **info, 'timings_ms': timings,
+            'embedding_error': embedding_error, **info, 'timings_ms': timings,
         })
     except ValidationError:
         logger.warning('ignoring malformed Weave-Retrieval search trace')

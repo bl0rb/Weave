@@ -213,7 +213,9 @@ class Source(BaseModel):
 class RetrievalSearchTrace(BaseModel):
     """Weave-Retrieval's own `SearchResponse.trace` for the search this turn
     actually used, copied best-effort (an older Retrieval omits the newer
-    fields; every field is defaulted)."""
+    fields; every field is defaulted). `embedding_error` is True when the
+    query embedding failed and the search answered from the fulltext leg
+    alone (Weave-Retrieval's own flag; False from an older Retrieval)."""
 
     vector_candidates: int = 0
     fulltext_candidates: int = 0
@@ -221,6 +223,7 @@ class RetrievalSearchTrace(BaseModel):
     reranked: int = 0
     returned: int = 0
     rerank_error: bool = False
+    embedding_error: bool = False
     rerank_provider: str | None = None
     rerank_model: str | None = None
     embedding_model: str | None = None

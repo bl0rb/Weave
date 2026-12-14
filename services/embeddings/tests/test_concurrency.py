@@ -257,3 +257,81 @@ def test_query_lane_settings_reject_values_that_would_break_it():
         with pytest.raises(ValidationError):
             Settings(_env_file=None, **{field: value})
     assert Settings(_env_file=None, embeddings_query_max_concurrent=0).embeddings_query_max_concurrent == 0
+
+
+# --- per-request timing (P4-03) ----------------------------------------------
+
+
+def _server_timing(response) -> dict[str, float]:
+    """`Server-Timing: queue;dur=1.2, encode;dur=30.0` -> {'queue': 1.2, ...}."""
+    metrics = {}
+    for part in response.headers['Server-Timing'].split(','):
+        name, _, dur = part.strip().partition(';dur=')
+        metrics[name] = float(dur)
+    return metrics
+
+
+def test_server_timing_reports_queue_and_encode(monkeypatch, caplog):
+    monkeypatch.setattr(settings, 'embeddings_max_concurrent_requests', 1)
+    monkeypatch.setattr(settings, 'embeddings_queue_timeout_seconds', 10)
+    test_client, _fake = _run_with_slow_embedder(monkeypatch, delay=0.3)
+    try:
+        with caplog.at_level('INFO', logger='app.main'), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(_post, test_client)
+            _fake.started['passage'].wait(5)
+            second = pool.submit(_post, test_client)  # waits behind the first for the one slot
+            responses = [first.result(), second.result()]
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+
+    assert [response.status_code for response in responses] == [200, 200]
+    timings = [_server_timing(response) for response in responses]
+    assert all(set(timing) == {'queue', 'encode'} for timing in timings)
+    assert all(timing['encode'] >= 250 for timing in timings)
+    # The second request queued behind the first one's encode; its encode
+    # time does not include that wait.
+    assert timings[0]['queue'] < 100 <= timings[1]['queue']
+    assert abs(timings[0]['encode'] - timings[1]['encode']) < 150
+
+    lines = [record.getMessage() for record in caplog.records if 'encode_ms=' in record.getMessage()]
+    assert len(lines) == 2
+    assert all(record.levelname == 'INFO' for record in caplog.records if 'encode_ms=' in record.getMessage())
+    assert all('queue_ms=' in line and 'lane=shared' in line and 'inputs=1' in line for line in lines)
+
+
+def test_query_lane_requests_are_logged_with_their_lane(monkeypatch, caplog):
+    test_client, _fake = _lane_client(monkeypatch)
+    try:
+        with caplog.at_level('INFO', logger='app.main'):
+            response, _elapsed = _post_typed(test_client, 'query')
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+
+    assert response.status_code == 200
+    assert set(_server_timing(response)) == {'queue', 'encode'}
+    assert any('lane=query' in record.getMessage() and 'encode_ms=' in record.getMessage() for record in caplog.records)
+
+
+def test_busy_rejection_logs_queue_wait(monkeypatch, caplog):
+    monkeypatch.setattr(settings, 'embeddings_max_concurrent_requests', 1)
+    monkeypatch.setattr(settings, 'embeddings_queue_timeout_seconds', 0.1)
+    test_client, _fake = _run_with_slow_embedder(monkeypatch, delay=0.5)
+    try:
+        with caplog.at_level('INFO', logger='app.main'), ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(_post, test_client)
+            _fake.started['passage'].wait(5)
+            rejected = pool.submit(_post, test_client).result()
+            first.result()
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+
+    assert rejected.status_code == 503
+    warnings = [record for record in caplog.records if record.levelname == 'WARNING' and 'queue_ms=' in record.getMessage()]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert 'busy' in message and 'lane=shared' in message
+    queue_ms = float(message.split('queue_ms=')[1].split()[0])
+    assert queue_ms >= 90

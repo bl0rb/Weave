@@ -12,6 +12,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Chat trace: `embedding_error`:** a turn whose search answered from the fulltext leg alone
+  because the query embedding failed now says so in `trace.retrieval.search.embedding_error`
+  (runtime, both the direct and the agent path; in agent mode it is set as soon as one search
+  reports it). The Weave API search endpoint `POST /v1/search` passes the same flag in its `trace`.
+  An older Weave-Retrieval sends no flag, it then reads `false`. A stopped embeddings service is
+  thus visible in `messages.trace` without a monitoring stack.
+- **Embeddings and reranker: queue wait and compute time per request:** every served request logs
+  one INFO line with `queue_ms` (waiting for a slot) and `encode_ms` (embeddings, with the `lane`)
+  or `score_ms` (reranker), and returns the same values in a `Server-Timing` header. A request
+  rejected as busy (503), and a reranker request that is no longer scored, logs a WARNING with its
+  `queue_ms`. `docs/betrieb.md` §7.7 shows how to get p50/p95 from the logs.
 - **Interactive OCR lane:** a restart (also the portal's reprocess), a retry with a lower profile,
   the variants of a profile comparison and an upload of up to three files in the portal now go to
   the queue `weave.ingest.ocr.interactive`; a collection start, a folder restart, portal bulk

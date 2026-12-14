@@ -127,6 +127,13 @@ Siehe `.env.example` fuer alle Variablen mit ausfuehrlicher Begruendung. Kurzfas
 | `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` | `8` | Mehr Texte in einer Query-Anfrage: gemeinsame Warteschlange. Eine Anfrage ohne `input_type` zählt als `passage` |
 | `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` | `1.0` | Max. Wartezeit auf einen freien Spur-Slot (größer 0), danach `503` mit `Retry-After: 1`. Zwei Wartezeiten passen in Retrievals Embedding-Budget von 2,5 s (ein Retry nach 0,2 s) |
 
+**Wartezeit und Rechendauer je Anfrage.** Jede kodierte Anfrage schreibt eine INFO-Zeile
+`embeddings encoded lane=<shared|query> input_type=… inputs=… queue_ms=… encode_ms=…` und liefert
+dieselben Werte im Antwort-Header `Server-Timing: queue;dur=…, encode;dur=…`. `queue_ms` ist die
+Wartezeit auf einen Slot (gemeinsame Warteschlange oder Query-Spur), `encode_ms` die Modellrechnung.
+Eine abgewiesene Anfrage (`503 embeddings busy`) schreibt eine WARNING mit derselben `lane` und ihrem
+`queue_ms`. p50/p95 ohne Monitoring-Stack: `docs/betrieb.md` §7.7.
+
 ## Entwicklung
 
 ```bash

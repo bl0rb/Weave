@@ -333,10 +333,11 @@ def test_default_queue_wait_leaves_retrievals_retry_window():
     assert defaults.reranker_max_concurrent == 1
 
 
-def test_expired_request_is_not_scored(monkeypatch):
+def test_expired_request_is_not_scored(monkeypatch, caplog):
     """A request that got the slot only after its caller's wait is spent
     (here: a slow model warm-up) frees it again at once with 503 instead of
     scoring for nobody."""
+    caplog.set_level('INFO', logger='app.api.rerank')
     monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
     monkeypatch.setattr(settings, 'reranker_queue_wait_seconds', 0.05)
     monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
@@ -361,6 +362,8 @@ def test_expired_request_is_not_scored(monkeypatch):
     assert response.status_code == 503
     assert response.headers.get('Retry-After') == '5'
     assert scored == []
+    expired = [record.getMessage() for record in caplog.records if 'not scored' in record.getMessage()]
+    assert len(expired) == 1 and 'queue_ms=' in expired[0]
     # The slot was released: the next request (model warm now) is scored.
     reranker_model._ready.set()
     try:
@@ -369,6 +372,129 @@ def test_expired_request_is_not_scored(monkeypatch):
         if not was_warm:
             reranker_model._ready.clear()
     assert scored == ['q2']
+
+
+# --- per-request timing (P4-03) ----------------------------------------------
+
+
+def _server_timing(response) -> dict[str, float]:
+    """`Server-Timing: queue;dur=0.1, score;dur=20.0` -> {'queue': 0.1, ...}."""
+    metrics = {}
+    for part in response.headers['Server-Timing'].split(','):
+        name, _, dur = part.strip().partition(';dur=')
+        metrics[name] = float(dur)
+    return metrics
+
+
+def test_rerank_server_timing_header(client, monkeypatch, caplog):
+    def slow_score(query, documents):
+        time.sleep(0.1)
+        return [0.5 for _ in documents]
+
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(reranker_model, 'score', slow_score)
+    with caplog.at_level('INFO', logger='app.api.rerank'):
+        response = client.post('/rerank', json={'query': 'q', 'documents': ['a', 'b']}, headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    timing = _server_timing(response)
+    assert set(timing) == {'queue', 'score'}
+    assert timing['score'] >= 90
+    assert 0 <= timing['queue'] < 90
+    lines = [record for record in caplog.records if 'score_ms=' in record.getMessage()]
+    assert len(lines) == 1
+    assert lines[0].levelname == 'INFO'
+    assert 'queue_ms=' in lines[0].getMessage() and 'documents=2' in lines[0].getMessage()
+
+
+def test_rerank_queue_wait_excludes_the_model_warm_wait(monkeypatch):
+    """queue_ms is the wait for the scoring slot; time spent waiting for a
+    still-loading model before that is not queueing."""
+    monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(reranker_model, 'score', lambda query, documents: [0.5])
+
+    def slow_warm(timeout):
+        time.sleep(0.2)
+        return True
+
+    was_warm = reranker_model.warm
+    reranker_model._ready.clear()
+    monkeypatch.setattr(reranker_model, 'wait_until_warm', slow_warm)
+    try:
+        response = TestClient(app).post('/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+    finally:
+        if was_warm:
+            reranker_model._ready.set()
+
+    assert response.status_code == 200
+    assert _server_timing(response)['queue'] < 100
+
+
+def test_rerank_score_ms_excludes_the_queue_wait(monkeypatch):
+    """Two requests for the one slot: the second waits for the first one's
+    scoring, and that wait is queue_ms, not score_ms."""
+    monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(reranker_model, 'load', reranker_model._ready.set)
+    started = threading.Event()
+
+    def slow_score(query, documents):
+        started.set()
+        time.sleep(0.3)
+        return [0.5 for _ in documents]
+
+    monkeypatch.setattr(reranker_model, 'score', slow_score)
+    was_warm = reranker_model.warm
+    try:
+        with TestClient(app) as test_client, ThreadPoolExecutor(max_workers=2) as pool:
+            assert reranker_model.wait_until_warm(timeout=5)
+            first = pool.submit(test_client.post, '/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+            assert started.wait(5)
+            second = test_client.post('/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+            responses = [first.result(), second]
+    finally:
+        if not was_warm:
+            reranker_model._ready.clear()
+
+    assert [response.status_code for response in responses] == [200, 200]
+    timings = [_server_timing(response) for response in responses]
+    assert timings[0]['queue'] < 100 <= timings[1]['queue']
+    assert abs(timings[0]['score'] - timings[1]['score']) < 150
+
+
+def test_rerank_busy_rejection_logs_queue_wait(monkeypatch, caplog):
+    monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(settings, 'reranker_queue_wait_seconds', 0.1)
+    monkeypatch.setattr(reranker_model, 'load', reranker_model._ready.set)
+    started = threading.Event()
+
+    def slow_score(query, documents):
+        started.set()
+        time.sleep(0.5)
+        return [0.5 for _ in documents]
+
+    monkeypatch.setattr(reranker_model, 'score', slow_score)
+    was_warm = reranker_model.warm
+    try:
+        with caplog.at_level('INFO', logger='app.api.rerank'), TestClient(app) as test_client, \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            assert reranker_model.wait_until_warm(timeout=5)
+            first = pool.submit(test_client.post, '/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+            assert started.wait(5)
+            rejected = test_client.post('/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+            first.result()
+    finally:
+        if not was_warm:
+            reranker_model._ready.clear()
+
+    assert rejected.status_code == 503
+    warnings = [record for record in caplog.records if record.levelname == 'WARNING' and 'queue_ms=' in record.getMessage()]
+    assert len(warnings) == 1
+    message = warnings[0].getMessage()
+    assert 'busy' in message
+    assert float(message.split('queue_ms=')[1].split()[0]) >= 90
 
 
 def test_bearer_comparison_is_constant_time():

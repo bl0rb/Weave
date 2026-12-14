@@ -175,6 +175,9 @@ export interface RetrievalSearchTrace {
   reranked: number;
   returned: number;
   rerank_error: boolean;
+  /** The query embedding failed; the results came from the fulltext leg
+   * alone. Optional: older traces lack it. */
+  embedding_error?: boolean;
   rerank_provider: string | null;
   rerank_model: string | null;
   embedding_model: string | null;

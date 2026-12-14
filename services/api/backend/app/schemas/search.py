@@ -65,7 +65,9 @@ class SearchHit(BaseModel):
 
 class SearchTrace(BaseModel):
     """Subset of Weave-Retrieval's search trace (counts, effective k values,
-    timings) -- no query embedding, no chunk text."""
+    timings) -- no query embedding, no chunk text. `embedding_error` is True
+    when the query embedding failed and the results come from the fulltext
+    leg alone (False from an older Weave-Retrieval)."""
 
     top_k: int | None = None
     final_k: int | None = None
@@ -75,6 +77,7 @@ class SearchTrace(BaseModel):
     reranked: int = 0
     returned: int = 0
     rerank_error: bool = False
+    embedding_error: bool = False
     timings_ms: dict[str, float] = {}
 
 
