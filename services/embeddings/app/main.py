@@ -28,9 +28,10 @@ hanging the request until it is.
 import asyncio
 import logging
 import threading
+import time
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Response, status
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
@@ -161,7 +162,7 @@ def list_models() -> ModelsResponse:
 
 
 @app.post('/v1/embeddings', response_model=EmbeddingsResponse, dependencies=[Depends(require_api_token)])
-async def create_embeddings(payload: EmbeddingsRequest) -> EmbeddingsResponse:
+async def create_embeddings(payload: EmbeddingsRequest, response: Response) -> EmbeddingsResponse:
     if not encoder_state.warm or encoder_state.embedder is None:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='model is still loading')
 
@@ -216,25 +217,43 @@ async def create_embeddings(payload: EmbeddingsRequest) -> EmbeddingsResponse:
     # semaphore and a short wait), so a reindex holding the shared slots
     # does not push searches past Weave-Retrieval's embedding budget.
     if _uses_query_lane(input_type, len(texts)):
+        lane = 'query'
         semaphore = _get_query_semaphore()
         wait_seconds = settings.embeddings_query_queue_timeout_seconds
         retry_after = '1'
     else:
+        lane = 'shared'
         semaphore = _get_encode_semaphore()
         wait_seconds = settings.embeddings_queue_timeout_seconds
         retry_after = '5'
+    # queue_ms (waiting for a slot) and encode_ms (the model run) go into
+    # one log line per request and into Server-Timing, so a saturated
+    # encoder shows up in `kubectl logs | grep queue_ms` without metrics.
+    queued = time.monotonic()
     try:
         await asyncio.wait_for(semaphore.acquire(), timeout=wait_seconds)
     except TimeoutError as exc:
+        logger.warning(
+            'embeddings busy, rejected lane=%s input_type=%s inputs=%d queue_ms=%.1f',
+            lane, input_type, len(texts), (time.monotonic() - queued) * 1000,
+        )
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail='embeddings busy',
             headers={'Retry-After': retry_after},
         ) from exc
+    started = time.monotonic()
+    queue_ms = (started - queued) * 1000
     try:
         result = await run_in_threadpool(embedder.encode, texts, input_type=input_type)
     finally:
         semaphore.release()
+    encode_ms = (time.monotonic() - started) * 1000
+    logger.info(
+        'embeddings encoded lane=%s input_type=%s inputs=%d queue_ms=%.1f encode_ms=%.1f',
+        lane, input_type, len(texts), queue_ms, encode_ms,
+    )
+    response.headers['Server-Timing'] = f'queue;dur={queue_ms:.1f}, encode;dur={encode_ms:.1f}'
 
     data = [EmbeddingItem(index=index, embedding=vector) for index, vector in enumerate(result.vectors)]
     total_tokens = sum(result.token_counts)

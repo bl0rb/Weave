@@ -167,6 +167,7 @@ def test_search_forwards_final_k_and_maps_scores_metadata_and_trace(retrieval, c
         'reranked': 24,
         'returned': 1,
         'rerank_error': False,
+        'embedding_error': False,
         'timings_ms': {'total': 12.5},
         'embedding_model': 'not-copied',
     }
@@ -186,6 +187,22 @@ def test_search_forwards_final_k_and_maps_scores_metadata_and_trace(retrieval, c
     assert source['tags'] == ['hr']
     assert (source['source_kind'], source['legal_status']) == ('confluence', 'approved')
     assert response.json()['trace'] == {key: value for key, value in trace.items() if key != 'embedding_model'}
+
+
+def test_search_trace_passes_embedding_error(retrieval, caller):
+    # The query embedding failed, so Weave-Retrieval answered from the
+    # fulltext leg alone; a caller can tell that apart from "no vector hits".
+    retrieval([{'slug': 'hr'}], [_HIT], {'vector_candidates': 0, 'fulltext_candidates': 3, 'embedding_error': True})
+    response = client.post('/v1/search', json={'query': 'x'}, headers=caller)
+    assert response.status_code == 200
+    assert response.json()['trace']['embedding_error'] is True
+
+
+def test_search_trace_without_embedding_error_defaults_to_false(retrieval, caller):
+    # An older Weave-Retrieval sends no such field.
+    retrieval([{'slug': 'hr'}], [_HIT], {'vector_candidates': 2})
+    response = client.post('/v1/search', json={'query': 'x'}, headers=caller)
+    assert response.json()['trace']['embedding_error'] is False
 
 
 def test_search_tolerates_malformed_trace(retrieval, caller):

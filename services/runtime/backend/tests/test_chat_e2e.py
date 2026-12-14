@@ -296,7 +296,7 @@ def test_knowledge_flow_traces_search_settings_retrieval_stats_and_hits(monkeypa
     assert (retrieval['top_k'], retrieval['final_k'], retrieval['rerank']) == (20, 5, True)
     assert retrieval['search'] == {
         'vector_candidates': 20, 'fulltext_candidates': 7, 'fused': 24, 'reranked': 20, 'returned': 2,
-        'rerank_error': False, 'rerank_provider': 'cohere', 'rerank_model': 'rerank-v3.5',
+        'rerank_error': False, 'embedding_error': False, 'rerank_provider': 'cohere', 'rerank_model': 'rerank-v3.5',
         'embedding_model': 'bge-m3', 'rrf_k': 60, 'semantic_weight': 1.0, 'lexical_weight': 1.0,
         'timings_ms': {'embed_ms': 3.5, 'total_ms': 41.0},
     }
@@ -320,6 +320,30 @@ def test_knowledge_flow_traces_search_settings_retrieval_stats_and_hits(monkeypa
         },
     ]
     assert 'text' not in retrieval['hits'][0]  # never the chunk text
+
+
+def test_knowledge_flow_trace_keeps_embedding_error(monkeypatch):
+    """A search that answered from the fulltext leg alone because the query
+    embedding failed: Weave-Retrieval's `embedding_error` reaches the turn's
+    trace, so a stopped embeddings service shows up in messages.trace."""
+    def _fake_get(url, headers=None, params=None, timeout=None):
+        return _readable_collections_response()
+
+    def _fake_post(url, headers=None, json=None, timeout=None):
+        payload = _search_response(_chunk())
+        payload['trace'] = {
+            'vector_candidates': 0, 'fulltext_candidates': 3, 'fused': 3, 'reranked': 3,
+            'embedding_error': True, 'vector_backend': None,
+        }
+        return _FakeResponse(200, payload)
+
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _fake_get)
+    monkeypatch.setattr('app.services.retrieval_client.httpx.post', _fake_post)
+
+    retrieval = client.post('/internal/chat', json=_LEGAL_BODY, headers=AUTH_HEADERS).json()['trace']['retrieval']
+
+    assert retrieval['search']['embedding_error'] is True
+    assert retrieval['search']['vector_candidates'] == 0
 
 
 def test_knowledge_flow_sources_carry_source_job_id_heading_path_and_chunk_index(monkeypatch):
@@ -348,6 +372,7 @@ def test_knowledge_flow_search_trace_defaults_when_retrieval_sends_only_the_old_
 
     assert retrieval['search']['returned'] == 1  # falls back to the number of hits
     assert retrieval['search']['rerank_provider'] is None
+    assert retrieval['search']['embedding_error'] is False
     assert retrieval['search']['timings_ms'] == {}
 
 

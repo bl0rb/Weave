@@ -1231,6 +1231,39 @@ ab:
   neustartenden Embeddings-Pod übersteht, bevor es endgültig auf `failed`
   gesetzt wird. Details: `services/knowledge/README.md`.
 
+**Wartezeit und Rechendauer messen.** `weave-embeddings` und `weave-reranker`
+schreiben je bedienter Anfrage eine INFO-Zeile mit `queue_ms` (Wartezeit auf
+einen Platz) und `encode_ms` bzw. `score_ms` (Modellrechnung); dieselben Werte
+stehen im Antwort-Header `Server-Timing`. Eine wegen Auslastung abgewiesene
+Anfrage (`503`, `busy`) schreibt eine WARNING mit ihrem `queue_ms`; ein `503`,
+weil das Modell noch lädt, wird nicht geloggt. Embeddings nennt zusätzlich die
+Spur: `lane=query` für Suchanfragen mit höchstens
+`EMBEDDINGS_QUERY_LANE_MAX_INPUTS` Texten bei eingeschalteter Query-Spur,
+`lane=shared` für alles andere. p50 und p95 der Wartezeit der Query-Spur aus
+der letzten Stunde, über alle Repliken:
+
+```bash
+kubectl -n <namespace> logs -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=embeddings \
+    --since=1h --tail=-1 --max-log-requests=20 \
+  | grep 'embeddings encoded lane=query' | grep -o 'queue_ms=[0-9.]*' | cut -d= -f2 | sort -n \
+  | awk '{v[NR]=$1} END {if (!NR) exit; p=int(NR*0.95); if (p<NR*0.95) p++; print "n=" NR, "p50=" v[int((NR+1)/2)], "p95=" v[p]}'
+```
+
+`--tail=-1` ist nötig, weil `kubectl logs` mit Label-Selektor sonst nur die
+letzten 10 Zeilen je Pod liefert. Für `encode_ms` `queue_ms` im `grep -o`
+ersetzen; für den Reranker `component=reranker` und `rerank scored`; in
+Compose `docker compose -f deploy/docker-compose.weave.yml logs --since 1h
+weave-embeddings` statt `kubectl … logs`. Die Perzentile zählen nur bediente
+Anfragen: Eine Anfrage der Query-Spur wartet höchstens
+`EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` (1 s), danach wird sie abgewiesen.
+Eine gesättigte Spur zeigt sich deshalb vor allem in der Abweisungsrate:
+Zeilen mit `busy, rejected lane=query` geteilt durch diese plus die Zeilen
+`encoded lane=query` im selben Fenster. Beim Reranker zählen
+`grep -cE 'busy, rejected|not scored'` als Abweisungen. Liegt p95 der
+Query-Spur über 500 ms oder die Abweisungsrate über 1 %, warten Suchen auf
+ihren Slot (Gate für P5-09, `EMBEDDINGS_QUERY_MAX_CONCURRENT`); ein hohes
+`queue_ms` bei `lane=shared` während eines Reindex ist dagegen gewollt.
+
 **Dokument hängt in `pending`.** Geht die Index-Nachricht eines freigegebenen
 Dokuments verloren (Redis ohne Persistenz neu gestartet, ein Versand nach dem
 Commit gescheitert), schickt der `collection_sync_tick` sie neu ab: Ein

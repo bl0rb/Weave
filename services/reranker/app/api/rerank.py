@@ -8,7 +8,7 @@ import asyncio
 import logging
 import time
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import require_service_token
@@ -67,7 +67,9 @@ def _busy() -> HTTPException:
 
 
 @router.post('/rerank', response_model=RerankResponse)
-async def rerank(request: RerankRequest, _: None = Depends(require_service_token)) -> RerankResponse:
+async def rerank(
+    request: RerankRequest, response: Response, _: None = Depends(require_service_token),
+) -> RerankResponse:
     arrived = time.monotonic()
     # Checked BEFORE touching the model at all -- a cross-encoder scores
     # every document individually (see app/core/config.py's
@@ -97,22 +99,35 @@ async def rerank(request: RerankRequest, _: None = Depends(require_service_token
     ):
         raise HTTPException(status_code=503, detail='reranker model is still loading; retry shortly')
 
+    # queue_ms (waiting for the slot, after the warm wait) and score_ms go
+    # into one log line per request and into Server-Timing, so a saturated
+    # reranker shows up in `kubectl logs | grep queue_ms` without metrics.
     semaphore = _get_rerank_semaphore()
     queue_wait = settings.reranker_queue_wait_seconds
+    queued = time.monotonic()
     try:
         await asyncio.wait_for(semaphore.acquire(), timeout=queue_wait)
     except TimeoutError as exc:
+        logger.warning(
+            'reranker busy, rejected documents=%d queue_ms=%.1f',
+            len(request.documents), (time.monotonic() - queued) * 1000,
+        )
         raise _busy() from exc
+    started = time.monotonic()
+    queue_ms = (started - queued) * 1000
     try:
-        if time.monotonic() - arrived > queue_wait + _SCORING_RESERVE_SECONDS:
+        if started - arrived > queue_wait + _SCORING_RESERVE_SECONDS:
             logger.warning(
-                'rerank request waited %.0f ms before getting the slot; not scored',
-                (time.monotonic() - arrived) * 1000,
+                'rerank request got the slot %.0f ms after it arrived; not scored documents=%d queue_ms=%.1f',
+                (started - arrived) * 1000, len(request.documents), queue_ms,
             )
             raise _busy()
         scores = await run_in_threadpool(reranker_model.score, request.query, request.documents)
     finally:
         semaphore.release()
+    score_ms = (time.monotonic() - started) * 1000
+    logger.info('rerank scored documents=%d queue_ms=%.1f score_ms=%.1f', len(request.documents), queue_ms, score_ms)
+    response.headers['Server-Timing'] = f'queue;dur={queue_ms:.1f}, score;dur={score_ms:.1f}'
 
     top_n = len(request.documents) if request.top_n is None else min(request.top_n, len(request.documents))
     ranked = sorted(enumerate(scores), key=lambda pair: pair[1], reverse=True)[:top_n]

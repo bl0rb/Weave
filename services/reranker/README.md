@@ -153,6 +153,12 @@ Ergebnis-Reihenfolge. Deshalb:
   seinen Platz erst spaet innerhalb seiner eigenen Wartezeit bekommt, wird
   noch bewertet und kann nach Retrievals Aufgabe fertig werden. Unter Last kommt der 503 damit frueher, Retrieval faellt wie
   bisher auf die RRF-Reihenfolge zurueck (`rerank_error`).
+- Jede bewertete Anfrage schreibt eine INFO-Zeile `rerank scored documents=… queue_ms=…
+  score_ms=…` und liefert dieselben Werte im Antwort-Header `Server-Timing: queue;dur=…,
+  score;dur=…`. `queue_ms` ist die Wartezeit auf den Platz (nach einem etwaigen Warten auf das
+  Modell), `score_ms` die Bewertung. Ein abgewiesener Request (`reranker busy`) und einer, der nicht
+  mehr bewertet wird (`not scored`), schreiben eine WARNING mit `queue_ms`. p50/p95 ohne
+  Monitoring-Stack: `docs/betrieb.md` §7.7.
 - Wer sich auf Reranking als Qualitaetsmerkmal verlaesst, sollte dessen
   Verfuegbarkeit getrennt von der Verfuegbarkeit der Suche selbst
   ueberwachen -- ein Dashboard, das nur "Suche antwortet" misst, wird einen
