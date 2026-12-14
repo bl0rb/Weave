@@ -1579,12 +1579,20 @@ class RunHolder:
         self._connection = connection
 
     def release(self) -> None:
-        """Idempotent. Closing the detached connection ends its server
-        session, which releases the advisory lock."""
+        """Idempotent. Unlocks the advisory lock explicitly, then closes the
+        detached connection. Closing alone also releases it, but only once
+        the server has ended the session, which happens after close()
+        returns: a check right afterwards on another connection could still
+        see the run as live."""
         with _live_runs_lock:
             _live_runs.discard(self.run_id)
         connection, self._connection = self._connection, None
         if connection is not None:
+            try:
+                connection.execute(text('SELECT pg_advisory_unlock(:key)'), {'key': RUN_HOLDER_LOCK_KEY})
+                connection.commit()
+            except Exception:  # noqa: BLE001 -- closing the session below releases it anyway
+                logger.warning('unlocking the backup run holder failed', exc_info=True)
             try:
                 connection.close()
             except Exception:  # noqa: BLE001 -- the lock goes with the session anyway
