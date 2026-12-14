@@ -33,6 +33,7 @@ from app.api.system_status import router_admin as system_status_admin_router
 from app.api.knowledge_maintenance import router as knowledge_maintenance_router
 from app.api.reingest import router as reingest_admin_router
 from app.api.admin_statistics import router as admin_statistics_router
+from app.api.benchmark_test_runs import router as benchmark_test_runs_admin_router
 from app.api.gates import router as gates_admin_router
 from app.api.review_tasks import router as review_tasks_router
 from app.api.document_freshness import router as document_freshness_router
@@ -66,6 +67,7 @@ from app.api.webhook_routes import router as webhook_router
 from app.core.config import settings
 from app.database.session import SessionLocal, get_db
 from app.schemas.jobs import HealthResponse
+from app.services import benchmark_test_runs
 from app.services.security import _rate_limit_redis
 
 # Request bodies are read (form data spooled to disk, JSON into memory)
@@ -73,11 +75,13 @@ from app.services.security import _rate_limit_redis
 # size limit has to sit in front of the app. JSON routes get a fixed 10 MiB
 # (the largest, a 2,000,000-character markdown save, is at most 8 MB as
 # UTF-8 JSON); the two document upload routes and the backup restore upload
-# get their own file limit plus 1 MiB for the multipart framing and fields.
+# get their own file limit plus 1 MiB for the multipart framing and fields,
+# the benchmark test run start up to MAX_UPLOADS such files.
 _DEFAULT_BODY_LIMIT_BYTES = 10 * 1024 * 1024
 _MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 _DOCUMENT_UPLOAD_PATH_RE = re.compile(r'^/api/v1/(?:collections/[^/]+/)?upload$')
 _BACKUP_UPLOAD_PATH = '/api/v1/admin/backup/imports'
+_BENCHMARK_TEST_RUN_START_PATH = '/api/v1/admin/benchmark/test-runs/runs'
 
 
 class _BodyTooLarge(HTTPException):
@@ -91,6 +95,8 @@ def body_limit_for_path(path: str) -> int:
         return settings.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES
     if path == _BACKUP_UPLOAD_PATH:
         return settings.backup_max_upload_bytes + _MULTIPART_OVERHEAD_BYTES
+    if path == _BENCHMARK_TEST_RUN_START_PATH:
+        return benchmark_test_runs.MAX_UPLOADS * settings.max_upload_bytes + _MULTIPART_OVERHEAD_BYTES
     return _DEFAULT_BODY_LIMIT_BYTES
 
 
@@ -289,6 +295,7 @@ app.include_router(knowledge_maintenance_router)
 app.include_router(reingest_admin_router)
 app.include_router(admin_statistics_router)
 app.include_router(gates_admin_router)
+app.include_router(benchmark_test_runs_admin_router)
 app.include_router(technical_identities_admin_router)
 app.include_router(technical_identities_internal_router)
 app.include_router(client_certificates_admin_router)
