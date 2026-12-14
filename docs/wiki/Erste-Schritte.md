@@ -99,14 +99,15 @@ Widerspruch.
 ## 3. OCR-Worker starten
 
 Derselbe Aufruf noch einmal, nur endet er auf
-`--profile ocr up -d weave-ingest-worker` statt auf `up -d --build`.
+`--profile ocr up -d weave-ingest-worker weave-ingest-worker-io` statt auf
+`up -d --build`.
 
-Der Worker bringt PaddleOCR mit und ist mehrere Gigabyte groß. Er hängt hinter
-einem eigenen Profil, damit der übrige Stack in Minuten hochkommt. Ohne ihn
-bleiben hochgeladene Aufträge in `PENDING` stehen — auch das ohne
-Fehlermeldung. Er ist im Compose-Stack zugleich der einzige Worker für alle
-übrigen Hintergrundaufgaben von Ingest: ohne ihn laufen auch keine Importe,
-und Freigaben erreichen Knowledge erst, wenn er gestartet ist.
+Das Worker-Image bringt PaddleOCR mit und ist mehrere Gigabyte groß. Beide
+Ingest-Worker hängen deshalb hinter einem eigenen Profil, damit der übrige
+Stack in Minuten hochkommt. Ohne den OCR-Worker bleiben hochgeladene Aufträge
+in `PENDING` stehen — auch das ohne Fehlermeldung. Ohne den IO-Worker
+(`weave-ingest-worker-io`) laufen keine Importe, keine Webhooks und keine
+Tick-Ketten, und Freigaben erreichen Knowledge erst, wenn er gestartet ist.
 
 ## 4. Ersten Administrator anlegen
 

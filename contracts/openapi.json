@@ -194,13 +194,17 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "versions": {
+            "$ref": "#/components/schemas/VersionReportResponse"
           }
         },
         "required": [
           "status",
           "checked_at",
           "areas",
-          "components"
+          "components",
+          "versions"
         ],
         "title": "AdminSystemStatusResponse",
         "type": "object"
@@ -1935,6 +1939,11 @@
             "title": "Folder",
             "type": "string"
           },
+          "interactive": {
+            "default": false,
+            "title": "Interactive",
+            "type": "boolean"
+          },
           "mode": {
             "default": "single",
             "title": "Mode",
@@ -1984,6 +1993,11 @@
             "default": "",
             "title": "Folder",
             "type": "string"
+          },
+          "interactive": {
+            "default": false,
+            "title": "Interactive",
+            "type": "boolean"
           },
           "profile_id": {
             "default": "",
@@ -4329,6 +4343,54 @@
         "title": "ComponentStatusResponse",
         "type": "object"
       },
+      "ComponentVersionResponse": {
+        "properties": {
+          "instance": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instance"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "ok",
+              "outdated",
+              "dev",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "key",
+          "instance",
+          "version",
+          "state"
+        ],
+        "title": "ComponentVersionResponse",
+        "type": "object"
+      },
       "ContainerState": {
         "properties": {
           "detail": {
@@ -4572,6 +4634,49 @@
           "errors"
         ],
         "title": "DashboardStatsResponse",
+        "type": "object"
+      },
+      "DatabaseVersionResponse": {
+        "properties": {
+          "head": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "state": {
+            "enum": [
+              "ok",
+              "pending",
+              "ahead",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "head",
+          "state"
+        ],
+        "title": "DatabaseVersionResponse",
         "type": "object"
       },
       "DirectoryTeamEntry": {
@@ -10155,14 +10260,21 @@
             "type": "string"
           },
           "timeout_seconds": {
-            "minimum": 1.0,
-            "title": "Timeout Seconds",
-            "type": "integer"
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "deprecated": true,
+            "title": "Timeout Seconds"
           }
         },
         "required": [
-          "default_profile",
-          "timeout_seconds"
+          "default_profile"
         ],
         "title": "PaddleSettingsUpdate",
         "type": "object"
@@ -10688,6 +10800,11 @@
       },
       "PortalBenchmarkVariant": {
         "properties": {
+          "cancelled": {
+            "default": false,
+            "title": "Cancelled",
+            "type": "boolean"
+          },
           "duration_seconds": {
             "anyOf": [
               {
@@ -10802,7 +10919,8 @@
               "skip",
               "park",
               "unskip",
-              "delete"
+              "delete",
+              "retry"
             ],
             "title": "Action",
             "type": "string"
@@ -11838,6 +11956,11 @@
             "additionalProperties": true,
             "title": "Field Validation",
             "type": "object"
+          },
+          "native_text": {
+            "default": false,
+            "title": "Native Text",
+            "type": "boolean"
           },
           "noise_penalty": {
             "default": 0.0,
@@ -16354,6 +16477,44 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VersionReportResponse": {
+        "description": "Release versions of all components; ``mismatch`` flags a half-finished update.",
+        "properties": {
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/ComponentVersionResponse"
+            },
+            "title": "Components",
+            "type": "array"
+          },
+          "database": {
+            "$ref": "#/components/schemas/DatabaseVersionResponse"
+          },
+          "expected": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected"
+          },
+          "mismatch": {
+            "title": "Mismatch",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "expected",
+          "mismatch",
+          "components",
+          "database"
+        ],
+        "title": "VersionReportResponse",
+        "type": "object"
+      },
       "VlConnectionAdminListResponse": {
         "properties": {
           "items": {
@@ -19164,7 +19325,7 @@
     },
     "/api/v1/auth/admin/system-status": {
       "get": {
-        "description": "Every component with latency and detail; ``refresh`` skips the short cache.",
+        "description": "Every component with latency and detail; ``refresh`` skips the short cache.\n\n``frontend_version`` is the portal's own WEAVE_VERSION (it has no health\nroute to probe) and joins the version comparison.",
         "operationId": "get_admin_system_status_api_v1_auth_admin_system_status_get",
         "parameters": [
           {
@@ -19175,6 +19336,24 @@
               "default": false,
               "title": "Refresh",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "frontend_version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "pattern": "^[0-9A-Za-z.+-]+$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Frontend Version"
             }
           }
         ],
@@ -25543,6 +25722,55 @@
           }
         },
         "summary": "Adopt Portal Benchmark"
+      }
+    },
+    "/api/v1/portal/documents/{job_id}/benchmark/variants/{variant_id}/cancel": {
+      "post": {
+        "description": "Stop one variant that is still queued or running. It ends FAILED\n(execution.status 'cancelled', `cancelled` in the response) and its claim\nis withdrawn: the worker stops the conversion at its next page or chunk,\nand neither its result nor a still queued message is written. The same\npeople who may start a comparison may cancel.",
+        "operationId": "cancel_portal_benchmark_variant_api_v1_portal_documents__job_id__benchmark_variants__variant_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "variant_id",
+            "required": true,
+            "schema": {
+              "title": "Variant Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalBenchmarkResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Portal Benchmark Variant"
       }
     },
     "/api/v1/portal/documents/{job_id}/diff": {

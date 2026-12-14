@@ -2208,3 +2208,22 @@ def test_0077_webhook_delivery_lease_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'lease_until' in {column['name'] for column in inspect(engine).get_columns('webhook_deliveries')}
     engine.dispose()
+
+
+
+def test_0078_job_drained_at_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "drained_at.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0077_webhook_delivery_lease')
+    command.upgrade(cfg, '0078_job_drained_at')
+    columns = {column['name']: column for column in inspect(engine).get_columns('jobs')}
+    assert columns['drained_at']['nullable'] is True
+    command.downgrade(cfg, '0077_webhook_delivery_lease')
+    assert 'drained_at' not in {column['name'] for column in inspect(engine).get_columns('jobs')}
+    command.upgrade(cfg, 'head')
+    assert 'drained_at' in {column['name'] for column in inspect(engine).get_columns('jobs')}
+    engine.dispose()

@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_EMBEDDINGS_MODEL = 'intfloat/multilingual-e5-small'
@@ -110,6 +111,23 @@ class Settings(BaseSettings):
     # app/main.py's create_embeddings. Must stay below Knowledge's
     # EMBEDDING_REQUEST_TIMEOUT_SECONDS client read timeout.
     embeddings_queue_timeout_seconds: float = 90
+
+    # --- Reserved query lane ----------------------------------------------
+    # A search embeds one short query (input_type "query") and has a budget
+    # of 2.5 s in Weave-Retrieval; behind a reindex's passage batches in the
+    # shared queue above it would wait far longer and search fulltext only.
+    # Up to this many small query requests encode beside the shared slots
+    # instead. 0 turns the lane off (every request uses the shared queue).
+    embeddings_query_max_concurrent: int = Field(1, ge=0)
+
+    # A query request with more inputs than this uses the shared queue: the
+    # lane is for searches, not for batches labelled "query".
+    embeddings_query_lane_max_inputs: int = Field(8, ge=1)
+
+    # How long a lane request waits for a free lane slot before 503 (with
+    # Retry-After: 1). Short on purpose: Weave-Retrieval retries once after
+    # 0.2 s within its 2.5 s budget, so two waits must fit into it.
+    embeddings_query_queue_timeout_seconds: float = Field(1.0, gt=0)
 
     def resolved_model_revision(self) -> str | None:
         """Revision passed to hf_hub_download; None means its default, `main`."""

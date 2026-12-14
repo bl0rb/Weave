@@ -283,7 +283,7 @@ def test_concurrent_reranks_are_serialized_and_overflow_gets_503_retry_after(mon
     `with TestClient(app)` gives all requests one event loop, like uvicorn."""
     monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
     monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
-    monkeypatch.setattr(rerank_module, '_QUEUE_WAIT_SECONDS', 0.05)
+    monkeypatch.setattr(settings, 'reranker_queue_wait_seconds', 0.05)
     # Lifespan starts the loader thread: never touch the real model here.
     monkeypatch.setattr(reranker_model, 'load', reranker_model._ready.set)
     lock, current, peak = threading.Lock(), [0], [0]
@@ -318,6 +318,57 @@ def test_concurrent_reranks_are_serialized_and_overflow_gets_503_retry_after(mon
     assert overflow.headers.get('Retry-After') == '5'
     assert overflow.json()['detail'] == 'reranker busy'
     assert peak[0] == 1
+
+
+def test_default_queue_wait_leaves_retrievals_retry_window():
+    """Weave-Retrieval's HttpReranker has 3.5 s for the whole call and
+    retries a 503 once after 0.2 s, if at least 1.0 s is left for it
+    (services/retrieval/backend/app/services/reranker.py). A busy first
+    attempt must answer early enough for that retry; one slot by default."""
+    from app.core.config import Settings
+
+    defaults = Settings(_env_file=None)
+    retrieval_budget, retry_backoff, min_attempt = 3.5, 0.2, 1.0
+    assert defaults.reranker_queue_wait_seconds + retry_backoff + min_attempt <= retrieval_budget
+    assert defaults.reranker_max_concurrent == 1
+
+
+def test_expired_request_is_not_scored(monkeypatch):
+    """A request that got the slot only after its caller's wait is spent
+    (here: a slow model warm-up) frees it again at once with 503 instead of
+    scoring for nobody."""
+    monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
+    monkeypatch.setattr(settings, 'reranker_queue_wait_seconds', 0.05)
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(rerank_module, '_SCORING_RESERVE_SECONDS', 0.05)
+    scored = []
+    monkeypatch.setattr(reranker_model, 'score', lambda query, documents: scored.append(query) or [0.5])
+
+    def slow_warm(timeout):
+        time.sleep(0.3)
+        return True
+
+    was_warm = reranker_model.warm
+    reranker_model._ready.clear()
+    monkeypatch.setattr(reranker_model, 'wait_until_warm', slow_warm)
+    try:
+        test_client = TestClient(app)
+        response = test_client.post('/rerank', json={'query': 'q', 'documents': ['a']}, headers=AUTH_HEADERS)
+    finally:
+        if was_warm:
+            reranker_model._ready.set()
+
+    assert response.status_code == 503
+    assert response.headers.get('Retry-After') == '5'
+    assert scored == []
+    # The slot was released: the next request (model warm now) is scored.
+    reranker_model._ready.set()
+    try:
+        assert test_client.post('/rerank', json={'query': 'q2', 'documents': ['a']}, headers=AUTH_HEADERS).status_code == 200
+    finally:
+        if not was_warm:
+            reranker_model._ready.clear()
+    assert scored == ['q2']
 
 
 def test_bearer_comparison_is_constant_time():

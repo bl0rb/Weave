@@ -196,9 +196,12 @@ images in PostgreSQL instead of on a shared file volume, so backend and
 worker pods share no files; the Helm chart no longer creates the
 `ingest-storage` PVC. In the chart, OCR runs in its own worker pool on the
 queue `weave.ingest.ocr`; imports, webhooks and releases run in a second pool on
-`weave.ingest.default` and never wait behind an OCR job. In Compose, the
-`weave-ingest-worker` consumes both queues (concurrency 1 by default), so an
-OCR job there does delay the other tasks. Each job carries a
+`weave.ingest.default` and never wait behind an OCR job; Compose has the same
+split (`weave-ingest-worker` and `weave-ingest-worker-io`). An upload of up
+to three files in the portal (API uploads opt in with `interactive=true`), a
+reprocess or a profile comparison runs on the interactive OCR lane
+`weave.ingest.ocr.interactive`, which every OCR worker serves in turn with the
+bulk lane, so it does not wait behind a collection start. Each job carries a
 claim token with a heartbeat, so a job interrupted by a crash or a scale-down
 is requeued automatically and starts over. Autoscaling is off by default; when
 enabled, the pools scale through a CPU HPA (it needs CPU `requests`, which the
@@ -306,11 +309,12 @@ docker compose --env-file deploy/.env \
   -f deploy/docker-compose.local.yml \
   up -d --build
 
-# 3. Start the OCR worker. Without it, uploaded jobs remain PENDING.
+# 3. Start both ingest workers (OCR and IO). Without them, uploaded jobs remain
+#    PENDING and imports, webhooks and releases do not run.
 docker compose --env-file deploy/.env \
   -f deploy/docker-compose.weave.yml \
   -f deploy/docker-compose.local.yml \
-  --profile ocr up -d weave-ingest-worker
+  --profile ocr up -d weave-ingest-worker weave-ingest-worker-io
 ```
 
 If port 3000 is already in use, export `FRONTEND_PORT=3002` and

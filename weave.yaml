@@ -1000,7 +1000,22 @@ services:
         value: 2.0
         type: float
         required: false
-        comment: "Container cpus limit for the OCR Celery worker."
+        comment: "Container cpus limit for the OCR Celery worker (Compose: the IO worker too)."
+      WORKER_IO_MEMORY_LIMIT:
+        secret: false
+        value: "1g"
+        type: string
+        required: false
+        comment: "Container mem_limit for the IO Celery worker (Compose weave-ingest-worker-io; it loads no OCR models)."
+      INGEST_IO_WORKER_CONCURRENCY:
+        secret: false
+        value: 2
+        type: int
+        required: false
+        comment: >
+          Process concurrency of the Compose IO worker
+          (weave-ingest-worker-io: ticks, release deliveries, webhooks,
+          imports). In the Helm chart ingestWorkerIo.concurrency applies.
       INGEST_WORKER_CONCURRENCY:
         secret: false
         value: 1
@@ -1072,7 +1087,33 @@ services:
           (incident 2026-09-22: 3 attempts at 1/2/4s could not outlast a
           ~15s pod restart). Backoff beyond the first quick retries is
           scheduled via Celery's countdown retry path (30s, 2m, 10m, 30m,
-          60m), not in-process sleeps.
+          60m), not in-process sleeps. The worker's broker visibility
+          timeout (CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS) outlasts the
+          longest of these countdowns plus an index run, so a retry that gets
+          a worker slot within about half an hour of its due time runs once.
+      CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS:
+        secret: false
+        value: 7200
+        type: int
+        required: false
+        comment: >
+          Seconds after which Redis hands an unacknowledged Weave-Knowledge
+          task out again although a worker still holds it. Raised by the
+          worker to at least 3600 s (the longest embedding retry countdown)
+          plus INDEX_TASK_SOFT_TIME_LIMIT_SECONDS plus 360 s, or a retry runs
+          twice. Higher means a task of a killed worker is redelivered later
+          (a re-embedding run: up to this long).
+      INDEX_TASK_SOFT_TIME_LIMIT_SECONDS:
+        secret: false
+        value: 1800
+        type: int
+        required: false
+        comment: >
+          index_document stops after this many seconds (including the wait for
+          the lineage and row locks; hard limit 60 s later). A new document then
+          ends failed with "indexing exceeded the time limit", an already
+          indexed one keeps its index. Raise it for very large documents; the
+          visibility timeout above follows.
       REINDEX_STALE_SECONDS:
         secret: false
         value: 300
@@ -1098,6 +1139,18 @@ services:
           above is the unrelated OCR worker's own knob, kept under a
           different name so the two cannot collide in the shared deploy/.env
           variable pool.
+      KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY:
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Celery worker process concurrency for weave-knowledge-worker-background,
+          the pool for the long background tasks (reindex_all, the knowledge
+          memory build) on the queue weave.knowledge.background, so they never
+          hold the slots that index new releases. One slot is enough: a build
+          that waits behind a long reindex is skipped once the tick claimed its
+          collection again.
       KNOWLEDGE_VECTOR_BACKEND:
         secret: false
         value: pgvector
@@ -1730,6 +1783,33 @@ services:
           Retry-After: 5 -- must stay below knowledge's
           EMBEDDING_REQUEST_TIMEOUT_SECONDS or a caller times out before
           this service even replies.
+      EMBEDDINGS_QUERY_MAX_CONCURRENT:
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Reserved query lane: this many small search queries
+          (input_type "query", at most EMBEDDINGS_QUERY_LANE_MAX_INPUTS
+          texts) encode beside the shared slots instead of queueing behind
+          a reindex. 0 turns the lane off.
+      EMBEDDINGS_QUERY_LANE_MAX_INPUTS:
+        secret: false
+        value: 8
+        type: int
+        required: false
+        comment: >
+          A query request with more texts than this uses the shared queue.
+      EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS:
+        secret: false
+        value: 1.0
+        type: float
+        required: false
+        comment: >
+          Max wait for a free query-lane slot before 503 (Retry-After: 1);
+          must be > 0.
+          Two waits must fit into retrieval's 2.5 s embedding budget (one
+          retry after 0.2 s).
       WEAVE_EMBEDDINGS_TAG:
         secret: false
         value: latest
@@ -1778,6 +1858,24 @@ services:
           retrieval.SEARCH_TOP_K's comment -- `check` flags the pair
           whenever retrieval.SEARCH_TOP_K exceeds this AND
           retrieval.RERANK_PROVIDER is 'api'.
+      RERANKER_MAX_CONCURRENT:
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Scorings at once (at least 1). Each already uses RERANKER_THREADS
+          cores of one onnxruntime session.
+      RERANKER_QUEUE_WAIT_SECONDS:
+        secret: false
+        value: 1.5
+        type: float
+        required: false
+        comment: >
+          Max wait for a free scoring slot before 503 (Retry-After: 5).
+          Must leave retrieval's retry window: 3.5 s per call, one retry
+          after 0.2 s with at least 1.0 s left. A request that got the slot
+          only later than this plus 0.5 s after it arrived is not scored.
       WEAVE_RERANKER_TAG:
         secret: false
         value: latest

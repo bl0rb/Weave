@@ -23,6 +23,7 @@ from app.models.models import (
     KnowledgeWithdrawal,
     MailMessage,
     Team,
+    User,
     UserRole,
     user_teams,
 )
@@ -1635,3 +1636,364 @@ def test_retry_of_a_withdrawn_release_is_refused(monkeypatch):
     assert response.status_code == 409 and 'withdrawn' in response.text
     with _db() as db:
         assert db.get(DocumentRelease, release_id).status == 'failed'
+
+
+# --- P3-06: auto-release safety net ---------------------------------------------
+
+# The sweep is global over the shared test database. Its clock runs 30 days
+# ahead here, so rows other tests left behind are long out of its window;
+# the rows below are aged against this clock.
+_SWEEP_NOW = datetime.now(timezone.utc) + timedelta(days=30)
+
+
+def _auto_run(owner_id: str, *, finished_ago: timedelta | None = timedelta(minutes=10), status: ImportRunStatus = ImportRunStatus.FINISHED, auto_release: bool = True) -> ImportRun:
+    run = _import_run(status, owner_id=owner_id)
+    with _db() as db:
+        row = db.get(ImportRun, run.id)
+        row.options = {'auto_release': True} if auto_release else {}
+        row.finished_at = _SWEEP_NOW - finished_ago if finished_ago is not None else None
+        db.commit()
+    return run
+
+
+def _set_info(job: Job, **sections) -> None:
+    with _db() as db:
+        row = db.get(Job, job.id)
+        info = dict(row.processing_info)
+        for key, value in sections.items():
+            info[key] = {**info.get(key, {}), **value} if isinstance(value, dict) else value
+        row.processing_info = info
+        db.commit()
+
+
+def _finished_after_run(job: Job, ago: timedelta) -> None:
+    """A document process_job finished after its run (late attachment);
+    that write also set updated_at."""
+    _set_info(job, execution={'status': 'finished', 'finished_at': (_SWEEP_NOW - ago).isoformat()})
+    with _db() as db:
+        db.get(Job, job.id).updated_at = _SWEEP_NOW - ago
+        db.commit()
+
+
+def _released_ids() -> set[str]:
+    with _db() as db:
+        return set(db.scalars(select(DocumentRelease.job_id)).all())
+
+
+@pytest.fixture
+def sweep_redis(monkeypatch):
+    from tests.conftest import _FakeRedis
+
+    _configure(monkeypatch)
+    monkeypatch.setattr('app.api.portal.publication_tasks.deliver_release.delay', lambda release_id: None)
+    monkeypatch.setattr(publication_tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(publication_tasks, '_now', lambda: _SWEEP_NOW)
+
+    class _SweepRedis(_FakeRedis):
+        def __init__(self) -> None:
+            super().__init__()
+            self.sets: dict[str, set] = {}
+            self.hashes: dict[str, dict] = {}
+
+        def sadd(self, key, *values):
+            self.sets.setdefault(key, set()).update(values)
+            return len(values)
+
+        def smembers(self, key):
+            return set(self.sets.get(key, set()))
+
+        def hincrby(self, key, field, amount=1):
+            values = self.hashes.setdefault(key, {})
+            values[field] = values.get(field, 0) + amount
+            return values[field]
+
+    fake = _SweepRedis()
+    monkeypatch.setattr(publication_tasks.Redis, 'from_url', lambda *a, **kw: fake)
+    return fake
+
+
+def _auto_user(prefix: str) -> User:
+    suffix = uuid.uuid4().hex[:8]
+    return create_test_user(username=f'{prefix}-{suffix}', email=f'{prefix}-{suffix}@example.com')
+
+
+def test_auto_release_sweep_releases_finished_jobs_missed_by_the_inline_call(sweep_redis):
+    user = _auto_user('portal-sweep')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    missed = _job(user.id, collection, import_run_id=run.id)
+    # A long run: this page finished hours before the run did; the clock is
+    # the run's end, when the inline release should have happened.
+    early_page = _job(user.id, collection, import_run_id=run.id)
+    with _db() as db:
+        db.get(Job, early_page.id).updated_at = _SWEEP_NOW - timedelta(hours=3)
+        db.commit()
+
+    assert publication_tasks.sweep_auto_release() == 2
+    assert {missed.id, early_page.id} <= _released_ids()
+
+    # Throttled to one sweep per 300 s across replicas: a document missed
+    # right after this sweep waits for the next one.
+    late_run = _auto_run(user.id)
+    late = _job(user.id, collection, import_run_id=late_run.id)
+    assert publication_tasks.sweep_auto_release() == 0
+    assert late.id not in _released_ids()
+    sweep_redis._counts.clear()
+    assert publication_tasks.sweep_auto_release() == 1
+    assert late.id in _released_ids()
+
+
+def test_auto_release_sweep_catches_up_attachments_finished_after_their_run(sweep_redis):
+    user = _auto_user('portal-sweep-late')
+    collection = _collection(user.id)
+    run = _auto_run(user.id, finished_ago=timedelta(hours=3))
+    overdue = _job(user.id, collection, import_run_id=run.id)
+    just_finished = _job(user.id, collection, import_run_id=run.id)  # its process_job may still be releasing it
+    long_ago = _job(user.id, collection, import_run_id=run.id)
+    _finished_after_run(overdue, timedelta(minutes=10))
+    _finished_after_run(just_finished, timedelta(minutes=2))
+    _finished_after_run(long_ago, timedelta(hours=2))
+    page = _job(user.id, collection, import_run_id=run.id)  # finished with the run, 3 h ago
+
+    assert publication_tasks.sweep_auto_release() == 1
+    released = _released_ids()
+    assert overdue.id in released
+    assert not {just_finished.id, long_ago.id, page.id} & released
+
+
+def test_auto_release_skips_reviewer_skipped_or_parked_documents(sweep_redis):
+    user = _auto_user('portal-auto-decided')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    clean = _job(user.id, collection, import_run_id=run.id)
+    decided = {}
+    for decision in ('skipped', 'parked'):
+        job = _job(user.id, collection, import_run_id=run.id)
+        # Decided while the run was still going, before the release reached it.
+        _set_info(job, portal_review={'decision': decision, 'by': user.id})
+        decided[decision] = job
+
+    with _db() as db:
+        assert publication_tasks.auto_release_import_jobs(db, run.id) == 1
+    released = _released_ids()
+    assert clean.id in released
+    assert not {job.id for job in decided.values()} & released
+
+    # The sweep never even picks them.
+    with _db() as db:
+        candidates = {job_id for _, job_id in publication_tasks._auto_release_candidates(db, _SWEEP_NOW)}
+    assert not {job.id for job in decided.values()} & candidates
+    assert publication_tasks.sweep_auto_release() == 0
+
+
+def test_auto_release_sweep_ignores_runs_without_auto_release_and_recent_jobs(sweep_redis):
+    user = _auto_user('portal-sweep-ignore')
+    collection = _collection(user.id)
+    manual_run = _auto_run(user.id, auto_release=False)
+    running_run = _auto_run(user.id, status=ImportRunStatus.RUNNING)
+    too_recent_run = _auto_run(user.id, finished_ago=timedelta(minutes=2))  # its inline call may still run
+    too_old_run = _auto_run(user.id, finished_ago=timedelta(hours=2))
+    no_end_run = _auto_run(user.id, finished_ago=None)
+    auto_run = _auto_run(user.id)
+    ignored = [
+        _job(user.id, collection, import_run_id=run.id)
+        for run in (manual_run, running_run, too_recent_run, too_old_run, no_end_run)
+    ]
+    unfinished = _job(user.id, collection, import_run_id=auto_run.id)
+    with _db() as db:
+        db.get(Job, unfinished.id).status = JobStatus.PENDING
+        db.commit()
+
+    with _db() as db:
+        candidates = {job_id for _, job_id in publication_tasks._auto_release_candidates(db, _SWEEP_NOW)}
+    assert not {job.id for job in (*ignored, unfinished)} & candidates
+    assert publication_tasks.sweep_auto_release() == 0
+
+
+def test_auto_release_sweep_never_releases_portal_edit_versions(sweep_redis):
+    user = _auto_user('portal-sweep-edit')
+    collection = _collection(user.id)
+    earlier_run = _auto_run(user.id, finished_ago=timedelta(days=2))
+    run = _auto_run(user.id)
+    original = _job(user.id, collection, import_run_id=run.id)
+    with _db() as db:
+        db.add(DocumentRelease(job_id=original.id, owner_id=user.id, markdown_snapshot='# x', markdown_sha256='0' * 64, payload={}, status='sent'))
+        db.commit()
+    # A portal edit (or admin re-ingest version) stays in its predecessor's run.
+    edit = _job(user.id, collection, import_run_id=run.id, previous=original)
+    # A changed page of a later run chains onto a job of an earlier run: an
+    # ordinary auto-released version.
+    old_page = _job(user.id, collection, import_run_id=earlier_run.id)
+    changed_page = _job(user.id, collection, import_run_id=run.id, previous=old_page)
+    for job, previous, version in ((edit, original, 2), (changed_page, old_page, 2)):
+        with _db() as db:
+            row = db.get(Job, job.id)
+            row.lineage_id, row.document_version = db.get(Job, previous.id).lineage_id, version
+            db.commit()
+
+    assert publication_tasks.sweep_auto_release() == 1
+    released = _released_ids()
+    assert edit.id not in released
+    assert changed_page.id in released
+
+
+def test_auto_release_sweep_skips_held_back_documents_and_caps_each_sweep(sweep_redis, caplog):
+    """Documents a release would refuse anyway never take one of the 20
+    slots; more than 20 overdue ones are released over several sweeps."""
+    user = _auto_user('portal-sweep-cap')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    held_back = [_job(user.id, collection, import_run_id=run.id) for _ in range(6)]
+    _set_info(held_back[0], settings={'import': {'forced_reimport': True}})
+    _set_info(held_back[1], execution={'quality_gate': {'grade': 'C', 'recommendation': 'review'}})
+    _set_info(held_back[2], execution={'quality_gate': {'grade': 'B', 'recommendation': 'block'}})
+    _set_info(held_back[3], portal_review={'decision': 'parked'})
+    # Withdrawn from Knowledge.
+    with _db() as db:
+        db.add(KnowledgeWithdrawal(job_id=held_back[4].id, status='sent'))
+        db.commit()
+    # Superseded: a later version of its lineage exists (in another run,
+    # released, so it is no candidate either).
+    other_run = _auto_run(user.id)
+    newer = _job(user.id, collection, import_run_id=other_run.id, previous=held_back[5])
+    with _db() as db:
+        db.add(DocumentRelease(job_id=newer.id, owner_id=user.id, markdown_snapshot='# x', markdown_sha256='0' * 64, payload={}, status='sent'))
+        db.commit()
+    overdue = [_job(user.id, collection, import_run_id=run.id) for _ in range(21)]
+
+    with _db() as db:
+        candidates = publication_tasks._auto_release_candidates(db, _SWEEP_NOW)
+    assert len(candidates) == 21
+    assert not {job.id for job in held_back} & {job_id for _, job_id in candidates}
+
+    with caplog.at_level('WARNING', logger=publication_tasks.logger.name):
+        assert publication_tasks.sweep_auto_release() == 20
+    assert 'more than 20 documents' in caplog.text
+    sweep_redis._counts.clear()
+    assert publication_tasks.sweep_auto_release() == 1
+    released = _released_ids()
+    assert {job.id for job in overdue} <= released
+    assert not {job.id for job in held_back} & released
+
+
+def test_auto_release_sweep_is_not_reopened_by_a_reviewer_touching_an_old_document(sweep_redis):
+    """Un-parking, an AI analysis or a tag edit changes updated_at; the
+    sweep's clock is the run's end, so an old document stays in review."""
+    user = _auto_user('portal-sweep-touch')
+    collection = _collection(user.id)
+    run = _auto_run(user.id, finished_ago=timedelta(days=3))
+    old = _job(user.id, collection, import_run_id=run.id)
+    with _db() as db:
+        db.get(Job, old.id).updated_at = _SWEEP_NOW - timedelta(minutes=10)
+        db.commit()
+
+    assert publication_tasks.sweep_auto_release() == 0
+    assert old.id not in _released_ids()
+
+
+def test_auto_release_sweep_counts_only_documents_it_released(sweep_redis, caplog):
+    """A candidate the release still refuses (here: no known collection) is
+    neither counted nor logged as a catch-up."""
+    user = _auto_user('portal-sweep-refused')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    orphan = _job(user.id, collection, import_run_id=run.id)
+    _set_info(orphan, settings={'collection_id': 'no-such-collection'})
+
+    with caplog.at_level('WARNING', logger=publication_tasks.logger.name):
+        assert publication_tasks.sweep_auto_release() == 0
+    assert orphan.id not in _released_ids()
+    assert 'auto-release sweep released' not in caplog.text
+
+
+def test_auto_release_sweep_tries_a_refused_document_only_once(sweep_redis, monkeypatch):
+    user = _auto_user('portal-sweep-once')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    orphan = _job(user.id, collection, import_run_id=run.id)
+    _set_info(orphan, settings={'collection_id': 'no-such-collection'})
+    tried: list[list[str]] = []
+    real = publication_tasks.auto_release_import_jobs
+
+    def spy(db, run_id, job_ids=None, errors=None):
+        tried.append(list(job_ids or []))
+        return real(db, run_id, job_ids, errors)
+
+    monkeypatch.setattr(publication_tasks, 'auto_release_import_jobs', spy)
+
+    assert publication_tasks.sweep_auto_release() == 0
+    sweep_redis._counts.clear()
+    assert publication_tasks.sweep_auto_release() == 0
+    assert [ids for ids in tried if orphan.id in ids] == [[orphan.id]]
+
+
+def test_auto_release_sweep_retries_a_document_after_a_transient_error(sweep_redis, monkeypatch):
+    """A database blip or an object-store timeout is no refusal: the next
+    sweep tries the document again and releases it."""
+    import app.api.portal as portal_api
+
+    user = _auto_user('portal-sweep-blip')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    blipped = _job(user.id, collection, import_run_id=run.id)
+    real = portal_api.release_portal_document
+    calls: list[str] = []
+
+    def flaky(job_id, *args, **kwargs):
+        calls.append(job_id)
+        if len(calls) == 1:
+            raise RuntimeError('could not connect to the object store')
+        return real(job_id, *args, **kwargs)
+
+    monkeypatch.setattr(portal_api, 'release_portal_document', flaky)
+
+    assert publication_tasks.sweep_auto_release() == 0
+    assert blipped.id not in sweep_redis.smembers(publication_tasks._AUTO_RELEASE_REFUSED_KEY)
+    sweep_redis._counts.clear()
+    assert publication_tasks.sweep_auto_release() == 1
+    assert blipped.id in _released_ids()
+
+
+def test_auto_release_sweep_gives_up_on_a_document_that_keeps_failing(sweep_redis, monkeypatch):
+    """Still bounded: after three failed tries the document is refused like
+    any other, so it cannot hold the head of the queue for the whole hour."""
+    import app.api.portal as portal_api
+
+    user = _auto_user('portal-sweep-broken')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    broken = _job(user.id, collection, import_run_id=run.id)
+    calls: list[str] = []
+
+    def failing(job_id, *args, **kwargs):
+        calls.append(job_id)
+        raise RuntimeError('still broken')
+
+    monkeypatch.setattr(portal_api, 'release_portal_document', failing)
+    for _ in range(5):
+        publication_tasks.sweep_auto_release()
+        sweep_redis._counts.clear()
+
+    assert calls == [broken.id] * 3
+    assert broken.id in sweep_redis.smembers(publication_tasks._AUTO_RELEASE_REFUSED_KEY)
+    # The shared test database outlives this test's Redis: take the
+    # document out of later sweeps.
+    with _db() as db:
+        db.get(Job, broken.id).status = JobStatus.FAILED
+        db.commit()
+
+
+def test_auto_release_sweep_ignores_documents_adopted_from_a_profile_comparison(sweep_redis):
+    """Adoption copies the variant's fresh finished_at but never had an
+    inline release; the document stays in review."""
+    user = _auto_user('portal-sweep-adopt')
+    collection = _collection(user.id)
+    run = _auto_run(user.id, finished_ago=timedelta(days=3))
+    adopted = _job(user.id, collection, import_run_id=run.id)
+    _set_info(adopted, execution={'finished_at': (_SWEEP_NOW - timedelta(minutes=10)).isoformat(), 'adopted_from_comparison': 'cmp-1'})
+    with _db() as db:
+        db.get(Job, adopted.id).updated_at = _SWEEP_NOW - timedelta(minutes=8)
+        db.commit()
+
+    assert publication_tasks.sweep_auto_release() == 0
+    assert adopted.id not in _released_ids()

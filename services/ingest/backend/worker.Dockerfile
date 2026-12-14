@@ -88,4 +88,4 @@ ENV HOME=/home/weave-ingest
 # running task, then exit) within terminationGracePeriodSeconds /
 # stop_grace_period. Without exec, whether sh forwards the signal is not
 # guaranteed.
-CMD ["sh", "-c", "exec celery -A app.workers.tasks worker --loglevel=${CELERY_LOG_LEVEL:-info} --pool=${CELERY_WORKER_POOL:-prefork} --queues=${CELERY_QUEUES:-weave.ingest.ocr,weave.ingest.default} --concurrency=${CELERY_WORKER_CONCURRENCY:-1} --prefetch-multiplier=${CELERY_PREFETCH_MULTIPLIER:-1} -Ofair --max-tasks-per-child=${CELERY_MAX_TASKS_PER_CHILD:-5}"]
+CMD ["sh", "-c", "exec celery -A app.workers.tasks worker --loglevel=${CELERY_LOG_LEVEL:-info} --pool=${CELERY_WORKER_POOL:-prefork} --queues=${CELERY_QUEUES:-weave.ingest.ocr,weave.ingest.ocr.interactive,weave.ingest.default} --concurrency=${CELERY_WORKER_CONCURRENCY:-1} --prefetch-multiplier=${CELERY_PREFETCH_MULTIPLIER:-1} -Ofair --max-tasks-per-child=${CELERY_MAX_TASKS_PER_CHILD:-5}"]

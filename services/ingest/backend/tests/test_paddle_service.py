@@ -2648,3 +2648,243 @@ def test_openai_vision_records_timing_for_a_single_image(monkeypatch, tmp_path):
     _structures, meta = paddle_service._openai_vision_to_structure(source, {}, vl_override=None)
 
     assert meta['vl_timing'] == {'pages': 1, 'seconds_total': 7.0, 'seconds_max': 7.0}
+
+
+# --- P3-13: cooperative cancel when the job's claim is gone ------------------------
+
+
+def test_openai_vision_stops_between_pages_when_cancelled(monkeypatch, tmp_path):
+    import threading
+
+    source, fallbacks = _vl_pdf_conversion(monkeypatch, tmp_path, pages=4)
+    cancel = threading.Event()
+    calls: list[int] = []
+
+    def fake(url, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            cancel.set()  # the heartbeat found the claim gone during page 2
+        return paddle_service.safe_fetch_module.SafeFetchResponse(
+            status_code=200, headers={}, body=b'{"choices": [{"message": {"content": "page text"}}]}', final_url=url,
+        )
+
+    monkeypatch.setattr(paddle_service.safe_fetch_module, 'safe_fetch', fake)
+    with pytest.raises(paddle_service.ConversionCancelled):
+        paddle_service.convert_to_markdown_with_details(str(source), profile_id='openai_vision', cancel_event=cancel)
+    assert len(calls) == 2  # no VL call after the page in flight
+    assert fallbacks == []
+
+
+def _fake_ppstructure(monkeypatch, on_predict):
+    class _Result:
+        json = {'res': {'parsing_res_list': []}}
+        markdown = {}
+
+    class FakePipeline:
+        def __init__(self, **kwargs):
+            pass
+
+        def predict(self, path):
+            on_predict(path)
+            return [_Result()]
+
+    fake = type(sys)('paddleocr')
+    fake.PPStructureV3 = FakePipeline
+    monkeypatch.setitem(sys.modules, 'paddleocr', fake)
+    monkeypatch.setattr(
+        paddle_service, '_adaptive_pdf_chunk_page_size',
+        lambda **kwargs: (1, {'enabled': True, 'chunk_page_size': 1}),
+    )
+
+
+def test_ppstructure_stops_between_pdf_chunks_when_cancelled(monkeypatch, tmp_path):
+    import threading
+
+    source = tmp_path / 'scan.pdf'
+    _blank_pdf(source, 3)
+    cancel = threading.Event()
+    chunks: list[str] = []
+
+    def on_predict(path):
+        chunks.append(path)
+        cancel.set()
+
+    _fake_ppstructure(monkeypatch, on_predict)
+    token = paddle_service._CANCEL_EVENT.set(cancel)
+    try:
+        with pytest.raises(paddle_service.ConversionCancelled):
+            paddle_service._paddleocr_to_structure(
+                source, 'ppocrv6_tiny', paddle_service._PADDLE_PROFILES['ppocrv6_tiny'], {},
+            )
+    finally:
+        paddle_service._CANCEL_EVENT.reset(token)
+    assert len(chunks) == 1
+
+
+def test_cancelled_pdf_conversion_does_not_fall_back(monkeypatch, tmp_path):
+    import threading
+
+    source = tmp_path / 'scan.pdf'
+    source.write_bytes(b'%PDF-1.4 placeholder')
+    fallbacks = _ocr_raises(monkeypatch, paddle_service.ConversionCancelled('claim gone'))
+
+    with pytest.raises(paddle_service.ConversionCancelled):
+        paddle_service.convert_to_markdown_with_details(
+            str(source), profile_id='ppocrv6_tiny', cancel_event=threading.Event(),
+        )
+    assert fallbacks == []
+
+
+def test_cancelled_eml_attachment_is_not_skipped(monkeypatch, tmp_path):
+    original_convert = paddle_service.convert_to_markdown_with_details
+
+    def convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            raise paddle_service.ConversionCancelled('claim gone')
+        return original_convert(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', convert)
+    _paddle_settings(monkeypatch)
+    source = tmp_path / 'mail.eml'
+    source.write_bytes(_mail_with_attachments('Mail with a PDF', [('scan.pdf', b'%PDF-1.4 x')]))
+
+    with pytest.raises(paddle_service.ConversionCancelled):
+        original_convert(str(source), profile_id='ppocrv6_tiny')
+
+
+def test_a_set_cancel_event_stops_before_any_work(monkeypatch, tmp_path):
+    import threading
+
+    source = tmp_path / 'note.md'
+    source.write_text('# Hallo\n')
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(paddle_service.ConversionCancelled):
+        paddle_service.convert_to_markdown_with_details(str(source), cancel_event=cancel)
+
+
+def test_vl_retry_wait_ends_early_when_cancelled(monkeypatch):
+    import threading
+
+    cancel = threading.Event()
+    cancel.set()
+    token = paddle_service._CANCEL_EVENT.set(cancel)
+    slept = []
+    monkeypatch.setattr(paddle_service, '_sleep', lambda seconds: slept.append(seconds))
+    try:
+        with pytest.raises(paddle_service.ConversionCancelled):
+            paddle_service._retry_wait(30)
+    finally:
+        paddle_service._CANCEL_EVENT.reset(token)
+    assert slept == []
+
+
+def test_transcript_refinement_stops_between_chunks_when_cancelled(monkeypatch):
+    import threading
+
+    from app.services import transcript_refine
+
+    cancel = threading.Event()
+    calls: list[int] = []
+
+    def complete(refinement, chunk, index, total):
+        calls.append(index)
+        cancel.set()
+        return chunk
+
+    monkeypatch.setattr(transcript_refine, '_complete', complete)
+    monkeypatch.setattr(transcript_refine, 'split_into_chunks', lambda markdown: ['a', 'b', 'c'])
+    token = paddle_service._CANCEL_EVENT.set(cancel)
+    try:
+        with pytest.raises(paddle_service.ConversionCancelled):
+            transcript_refine.refine_transcript('text', object())
+    finally:
+        paddle_service._CANCEL_EVENT.reset(token)
+    assert calls == [1]
+
+
+# --- .eml attachments under a VL connection (review after v0.7.39) -----------
+
+
+def _eml_with_pdf_attachment(tmp_path):
+    from email.mime.application import MIMEApplication
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart()
+    msg['Subject'] = 'Vertrag'
+    msg['From'] = 'sender@example.com'
+    msg['To'] = 'recipient@example.com'
+    msg.attach(MIMEText('Anbei der Vertrag.', 'plain'))
+    pdf = MIMEApplication(b'%PDF-1.4 fake', _subtype='pdf')
+    pdf.add_header('Content-Disposition', 'attachment', filename='vertrag.pdf')
+    msg.attach(pdf)
+    eml = tmp_path / 'mail.eml'
+    eml.write_bytes(msg.as_bytes())
+    return eml
+
+
+def test_eml_attachments_use_the_jobs_vl_connection(tmp_path, monkeypatch):
+    """A 'vl:<connection>' job sends its mail attachments to the chosen
+    connection, never to the endpoint from the environment."""
+    eml = _eml_with_pdf_attachment(tmp_path)
+    original = paddle_service.convert_to_markdown_with_details
+    seen = []
+
+    def _convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            seen.append(vl_override)
+            return '# Vertrag\n\nText', {'page_count': 2}
+        return original(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', _convert)
+    override = {'base_url': 'https://internal-vllm.example', 'token': 't', 'model': 'm'}
+    markdown, _ = original(str(eml), profile_id='ppocrv6_tiny', vl_override=override)
+
+    assert seen == [override]
+    assert 'Vertrag' in markdown
+
+
+def test_eml_pdf_attachment_vl_failure_fails_the_mail(tmp_path, monkeypatch):
+    """Like a PDF uploaded on its own (P1-03): a VL failure on a PDF
+    attachment fails the job instead of dropping the attachment."""
+    eml = _eml_with_pdf_attachment(tmp_path)
+    original = paddle_service.convert_to_markdown_with_details
+
+    def _convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            raise paddle_service.VlExtractionError('VL endpoint returned HTTP 503', kind='vl_time_budget')
+        return original(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', _convert)
+    with pytest.raises(paddle_service.VlExtractionError, match='Attachment vertrag.pdf: VL endpoint') as raised:
+        original(str(eml), profile_id='ppocrv6_tiny')
+    assert raised.value.kind == 'vl_time_budget'
+
+
+def test_eml_image_attachment_vl_failure_is_skipped_as_before(tmp_path, monkeypatch):
+    """Only a PDF (or a nested mail) fails the mail: an image attachment the
+    VL endpoint rejects (a tiny logo) stays a skipped line."""
+    from email.mime.image import MIMEImage
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart()
+    msg['Subject'] = 'Logo'
+    msg.attach(MIMEText('Text der Mail.', 'plain'))
+    logo = MIMEImage(b'\x89PNG\r\n\x1a\n' + b'0' * 32, _subtype='png')
+    logo.add_header('Content-Disposition', 'attachment', filename='logo.png')
+    msg.attach(logo)
+    eml = tmp_path / 'logo.eml'
+    eml.write_bytes(msg.as_bytes())
+    original = paddle_service.convert_to_markdown_with_details
+
+    def _convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.png'):
+            raise paddle_service.VlExtractionError('VL endpoint returned HTTP 400')
+        return original(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', _convert)
+    markdown, _ = original(str(eml), profile_id='ppocrv6_tiny')
+    assert '(skipped: logo.png — conversion error: VL endpoint returned HTTP 400)' in markdown
+    assert 'Text der Mail.' in markdown

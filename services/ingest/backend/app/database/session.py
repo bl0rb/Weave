@@ -38,6 +38,20 @@ def _engine_kwargs(database_url: str) -> dict:
     return kwargs
 
 
+def bounded_connect_args(database_url: str, statement_timeout_ms: int) -> dict:
+    """connect_args that bound how long one connection can hang on
+    PostgreSQL: connect, a statement, a lock wait, and unacknowledged TCP
+    data (a blackholed server). For code that must never stall for long --
+    writes and log lines from the Celery master (K13). Empty on sqlite."""
+    if database_url.startswith('sqlite'):
+        return {}
+    return {
+        'connect_timeout': 3,
+        'tcp_user_timeout': statement_timeout_ms + 1000,
+        'options': f'-c statement_timeout={statement_timeout_ms} -c lock_timeout=2000',
+    }
+
+
 engine = create_engine(settings.database_url, **_engine_kwargs(settings.database_url))
 SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
 

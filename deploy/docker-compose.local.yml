@@ -5,9 +5,10 @@
 #   docker compose -f docker-compose.weave.yml -f docker-compose.local.yml up -d
 #
 # Paths are relative to this file (deploy/), pointing into ../services/<dienst>.
-# The OCR worker carries PaddleOCR and is several GB; it sits behind the "ocr"
-# profile so the rest of the stack comes up in a couple of minutes:
-#   docker compose ... --profile ocr up -d weave-ingest-worker
+# The worker image carries PaddleOCR and is several GB; both ingest workers
+# (OCR and IO, P3-21) sit behind the "ocr" profile so the rest of the stack
+# comes up in a couple of minutes:
+#   docker compose ... --profile ocr up -d weave-ingest-worker weave-ingest-worker-io
 services:
   weave-ingest-backend:
     build:
@@ -16,9 +17,13 @@ services:
 
   weave-ingest-worker:
     profiles: ["ocr"]
-    build:
+    build: &ingest_worker_build
       context: ../services/ingest/backend
       dockerfile: worker.Dockerfile
+
+  weave-ingest-worker-io:
+    profiles: ["ocr"]
+    build: *ingest_worker_build
 
   weave-ingest-frontend:
     build:
@@ -31,6 +36,9 @@ services:
       dockerfile: Dockerfile
 
   weave-knowledge-worker:
+    build: *knowledge_build
+
+  weave-knowledge-worker-background:
     build: *knowledge_build
 
   weave-retrieval:

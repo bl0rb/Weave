@@ -748,6 +748,88 @@ describe('ChatApp answer feedback', () => {
     expect(await screen.findByRole('button', { name: 'Hilfreich', pressed: false })).toBeTruthy();
   });
 
+  it('keeps one conversation when the first turn fails: fallback and retry reuse its id', async () => {
+    const chatBodies: Array<Record<string, unknown>> = [];
+    const unreachable = (conversationId: string) => new Response(
+      JSON.stringify({ kind: 'gateway_unreachable', message: 'nicht erreichbar', detail: null, conversationId }),
+      { status: 502, headers: { 'content-type': 'application/json' } },
+    );
+    vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>((input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(jsonResponse([BOTS[0]]));
+      if (url.endsWith('/api/chat/stream') || url.endsWith('/api/chat')) {
+        chatBodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(unreachable('conv-new'));
+      }
+      return Promise.resolve(jsonResponse([]));
+    }));
+
+    render(<ChatApp />);
+    await screen.findByRole('option', { name: 'Bot A' });
+    await ask('Frage');
+    await waitFor(() => expect(chatBodies).toHaveLength(2));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Nachricht senden' })).toBeTruthy());
+
+    // The stream created the conversation: the fallback continues it.
+    expect(chatBodies[0].conversation_id ?? null).toBeNull();
+    expect(chatBodies[1].conversation_id).toBe('conv-new');
+
+    // So does the user's retry.
+    await ask('Frage');
+    await waitFor(() => expect(chatBodies.length).toBeGreaterThanOrEqual(3));
+    expect(chatBodies[2].conversation_id).toBe('conv-new');
+  });
+
+  it('continues the stored conversation after a rejected first turn (no fallback)', async () => {
+    const chatBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>((input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(jsonResponse([BOTS[0]]));
+      if (url.endsWith('/api/chat/stream')) {
+        chatBodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(new Response(
+          JSON.stringify({ kind: 'no_access', message: 'kein Zugriff', detail: null, conversationId: 'conv-403' }),
+          { status: 403, headers: { 'content-type': 'application/json' } },
+        ));
+      }
+      return Promise.resolve(jsonResponse([]));
+    }));
+
+    render(<ChatApp />);
+    await screen.findByRole('option', { name: 'Bot A' });
+    await ask('Frage');
+    await waitFor(() => expect(chatBodies).toHaveLength(1));
+    await ask('Frage');
+    await waitFor(() => expect(chatBodies).toHaveLength(2));
+    expect(chatBodies[1].conversation_id).toBe('conv-403');
+  });
+
+  it('continues the conversation a failed fallback names when the stream never reached the server', async () => {
+    const chatBodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>((input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/bots')) return Promise.resolve(jsonResponse([BOTS[0]]));
+      if (url.endsWith('/api/chat/stream')) return Promise.reject(new TypeError('fetch failed'));
+      if (url.endsWith('/api/chat')) {
+        chatBodies.push(JSON.parse(String(init?.body)));
+        return Promise.resolve(new Response(
+          JSON.stringify({ kind: 'gateway_unreachable', message: 'nicht erreichbar', detail: null, conversationId: 'conv-fb' }),
+          { status: 502, headers: { 'content-type': 'application/json' } },
+        ));
+      }
+      return Promise.resolve(jsonResponse([]));
+    }));
+
+    render(<ChatApp />);
+    await screen.findByRole('option', { name: 'Bot A' });
+    await ask('Frage');
+    await waitFor(() => expect(chatBodies).toHaveLength(1));
+    await ask('Frage');
+    await waitFor(() => expect(chatBodies).toHaveLength(2));
+    expect(chatBodies[0].conversation_id ?? null).toBeNull();
+    expect(chatBodies[1].conversation_id).toBe('conv-fb');
+  });
+
   it('replays the stored rating of a reopened conversation', async () => {
     window.history.replaceState(null, '', '/?conversation=conv-1');
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {

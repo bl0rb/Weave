@@ -988,3 +988,97 @@ def test_successful_index_marks_the_collection_memory_for_a_rebuild(monkeypatch)
         db.commit()
     finally:
         db.close()
+
+
+# --- P3-10: soft time limit -------------------------------------------------------
+
+
+def test_soft_time_limit_marks_first_index_failed_with_reason():
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(db, frontmatter=SAMPLE_FRONTMATTER)
+    finally:
+        db.close()
+
+    markdown = _sample_markdown(SAMPLE_FRONTMATTER)
+    with (
+        patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown),
+        patch('app.workers.tasks.embed_chunks', side_effect=SoftTimeLimitExceeded()),
+        patch.object(tasks_module.celery_app, 'send_task') as mock_send_task,
+    ):
+        index_document(str(document.id))
+
+    mock_send_task.assert_not_called()
+    db = TestingSessionLocal()
+    try:
+        refreshed = db.get(Document, document.id)
+        assert refreshed.status == DocumentStatus.FAILED
+        assert f'{settings.index_task_soft_time_limit_seconds} s' in refreshed.error
+        assert 'time limit' in refreshed.error
+        assert db.query(Chunk).filter_by(document_id=document.id).count() == 0
+    finally:
+        db.close()
+
+
+def test_soft_time_limit_during_reindex_keeps_previous_index():
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.INDEXED,
+            chunk_count=1, indexed_at=datetime.now(timezone.utc),
+        )
+        db.add(Chunk(document_id=document.id, chunk_index=0, text='kept chunk', heading_path=[], char_count=10, meta={}))
+        db.commit()
+    finally:
+        db.close()
+
+    markdown = _sample_markdown(SAMPLE_FRONTMATTER)
+    with (
+        patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown),
+        patch('app.workers.tasks.embed_chunks', side_effect=SoftTimeLimitExceeded()),
+    ):
+        index_document(str(document.id), reindex=True)
+
+    db = TestingSessionLocal()
+    try:
+        refreshed = db.get(Document, document.id)
+        assert refreshed.status == DocumentStatus.INDEXED
+        assert [chunk.text for chunk in db.query(Chunk).filter_by(document_id=document.id)] == ['kept chunk']
+    finally:
+        db.close()
+
+
+def test_soft_time_limit_during_a_stalled_reindex_resets_its_retry_counters():
+    """A reindex that keeps running into the limit must not be re-sent by
+    the stalled-retry redrive forever: the counters go back to 0."""
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.INDEXED,
+            chunk_count=1, indexed_at=datetime.now(timezone.utc),
+        )
+        document.embedding_attempts = 1
+        db.commit()
+    finally:
+        db.close()
+
+    markdown = _sample_markdown(SAMPLE_FRONTMATTER)
+    with (
+        patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown),
+        patch('app.workers.tasks.embed_chunks', side_effect=SoftTimeLimitExceeded()),
+    ):
+        index_document(str(document.id), reindex=True)
+
+    db = TestingSessionLocal()
+    try:
+        refreshed = db.get(Document, document.id)
+        assert refreshed.status == DocumentStatus.INDEXED
+        assert (refreshed.embedding_attempts, refreshed.index_attempts) == (0, 0)
+    finally:
+        db.close()

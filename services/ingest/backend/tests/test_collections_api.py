@@ -970,3 +970,84 @@ def test_collection_list_size_is_one_aggregate_query_ready_for_postgres():
     group_by_sql = compiled.split('group by', 1)[1]
     assert "->>" in group_by_sql or "#>>" in group_by_sql
     assert 'processing_info' in group_by_sql and 'upload_size_bytes' not in group_by_sql
+
+
+
+def test_collection_uploads_are_marked_dispatched_only_when_sent(monkeypatch, process_job_lanes):
+    # P3-05: a collection upload without a start waits for a manual start and
+    # carries no marker (the PENDING sweep must never start it); an upload
+    # with a start profile and POST /start mark the job as queued.
+    from app.api import routes
+
+    sent: list[tuple] = []
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args, **kwargs: sent.append(args))
+    owner = _user('marker-owner')
+    owner_client = login_as(owner.username)
+    collection_id = owner_client.post(
+        '/api/v1/collections', json={'description': 'Test purpose', 'name': 'Marker Collection'}
+    ).json()['collection_id']
+
+    def upload(name, **data):
+        response = owner_client.post(
+            f'/api/v1/collections/{collection_id}/upload',
+            files={'file': (name, _minimal_text_pdf_bytes(name), 'application/pdf')},
+            data=data,
+        )
+        assert response.status_code == 200, response.text
+        return response.json()['job_id']
+
+    waiting = upload('waiting.pdf')
+    started = upload('started.pdf', profile_id='ppocrv6_tiny')
+    db = TestingSessionLocal()
+    try:
+        assert 'execution' not in (db.get(Job, waiting).processing_info or {})
+        assert db.get(Job, started).processing_info['execution'] == {'status': 'queued', 'lane': 'bulk'}
+    finally:
+        db.close()
+
+    assert owner_client.post(f'/api/v1/collections/{collection_id}/start', json={'profile_id': 'ppocrv6_tiny'}).status_code == 200
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Job, waiting).processing_info['execution'] == {'status': 'queued', 'lane': 'bulk'}
+    finally:
+        db.close()
+    assert {entry[0] for entry in sent} == {waiting, started}
+    # P3-20: a collection upload with a start and POST /start stay on the bulk lane ...
+    assert process_job_lanes == []
+    # ... unless the uploader asks for the interactive lane (the portal does for a few files).
+    interactive_job = upload('interactive.pdf', profile_id='ppocrv6_tiny', interactive='true')
+    assert process_job_lanes == [(interactive_job, 'weave.ingest.ocr.interactive')]
+
+
+def test_collection_start_keeps_the_result_of_finished_jobs(monkeypatch):
+    # P3-05: /start marks only the PENDING jobs it starts; a finished job
+    # keeps its execution (quality gate, timings) untouched.
+    from app.api import routes
+
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args, **kwargs: None)
+    owner = _user('marker-finished-owner')
+    owner_client = login_as(owner.username)
+    collection_id = owner_client.post(
+        '/api/v1/collections', json={'description': 'Test purpose', 'name': 'Finished Collection'}
+    ).json()['collection_id']
+    job_id = owner_client.post(
+        f'/api/v1/collections/{collection_id}/upload',
+        files={'file': ('done.pdf', _minimal_text_pdf_bytes('done'), 'application/pdf')},
+    ).json()['job_id']
+    execution = {'status': 'finished', 'quality_gate': {'grade': 'C'}, 'duration_seconds': 3.0}
+    db = TestingSessionLocal()
+    try:
+        job = db.get(Job, job_id)
+        job.status = JobStatus.FINISHED
+        job.processing_info = {**job.processing_info, 'execution': execution}
+        db.commit()
+    finally:
+        db.close()
+
+    assert owner_client.post(f'/api/v1/collections/{collection_id}/start', json={'profile_id': 'ppocrv6_tiny'}).status_code == 200
+
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Job, job_id).processing_info['execution'] == execution
+    finally:
+        db.close()

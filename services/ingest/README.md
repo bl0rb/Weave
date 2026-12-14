@@ -217,6 +217,8 @@ Browse all jobs with folder tree, All/Running/Completed/Failed filter chips with
 
 Review metadata, quality gate, and processing info; preview or edit markdown (an "Edit markdown" toolbar button jumps straight into edit mode); download the result as Markdown or JSON; re-run with a different profile. The **Versions** table shows the full history of the document — who uploaded which version when, with content hashes — and links to every prior version.
 
+The job's `processing_info.attempts` (API: `GET /api/v1/jobs/{id}`) lists every processing attempt: worker host, queue, publish time, start and end, and how it ended (`finished`, `fallback`, `failed`, `stopped`, or `lost` with a cause: `heartbeat_stale`, `reclaimed`, `worker_died` with its signal, `hard_time_limit` or `admin_requeue`). `execution.recoveries` counts the worker losses in a row that count toward `JOB_MAX_RECOVERIES` (`heartbeat_stale`, `reclaimed`, `worker_died`); manual requeues show only in `attempts`.
+
 ### Email uploads
 
 Upload individual `.eml` files through `/sources/new`. Supported attachments are processed into the same Markdown document; unsupported or failed attachments are marked as skipped. Review and release the whole result. The separate `/api/v1/mail/*` API and inbox are removed; existing database rows and attachment jobs remain. See [Email file uploads](../../docs/integrations/mail-ingestion.md).
@@ -237,7 +239,7 @@ Create personal API tokens for programmatic access. Tokens are shown exactly onc
 
 ### Admin Console (`/admin`)
 
-Tabs: **Knowledge Areas** (all collections including other owners' and empty ones), **Users** (roles, teams, activation, password resets, assigning legacy ownerless jobs), **Teams**, **Bots** (n8n-backed bots and agent-mode subagents), **Technical Identities** (standalone MCP/REST credentials — granted collections, one-time token, rotation, revocation, audit log), **Identity Providers**, **Chat & LLM** (the central chat-provider configuration Weave Runtime reads, ADR-0007), **Search & Models** (embedding/reranker provider, the lexical/semantic slider, and **Index Maintenance** — re-embed everything or rebuild the index from stored releases), **Logs**, **VL Connections**, **Paddle** (default OCR profile and a timeout value that is only recorded with each job, not enforced — the Celery task limits, by default 1500/1800 s, apply), **Backup & Restore** (disaster-recovery export/import as a download or to S3, see `docs/betrieb.md` section 12), **Configuration** (running settings with secrets masked, UI-managed settings, checks for database/Redis/S3/backup directory, an S3 test with a copyable env block, `.env`/JSON export; see `docs/betrieb.md` section 11.1), and **Tools**.
+Tabs: **Knowledge Areas** (all collections including other owners' and empty ones), **Users** (roles, teams, activation, password resets, assigning legacy ownerless jobs), **Teams**, **Bots** (n8n-backed bots and agent-mode subagents), **Technical Identities** (standalone MCP/REST credentials — granted collections, one-time token, rotation, revocation, audit log), **Identity Providers**, **Chat & LLM** (the central chat-provider configuration Weave Runtime reads, ADR-0007), **Search & Models** (embedding/reranker provider, the lexical/semantic slider, and **Index Maintenance** — re-embed everything or rebuild the index from stored releases), **Logs**, **VL Connections**, **Paddle** (default OCR profile; the time limit shown read-only is the enforced Celery soft limit, `CELERY_TASK_SOFT_TIME_LIMIT_SECONDS`, by default 1500 s, hard 1800 s), **Backup & Restore** (disaster-recovery export/import as a download or to S3, see `docs/betrieb.md` section 12), **Configuration** (running settings with secrets masked, UI-managed settings, checks for database/Redis/S3/backup directory, an S3 test with a copyable env block, `.env`/JSON export; see `docs/betrieb.md` section 11.1), and **Tools**.
 
 **Registering an OIDC provider (Keycloak, Microsoft Entra ID, ...):** add it under **Admin → Identity Providers** with the issuer URL, client ID/secret and scopes from your IdP. In the IdP's app registration, set the redirect URI / callback URL to:
 
@@ -353,7 +355,7 @@ flowchart LR
 
 Runtime first resolves the intersection of user permissions, bot scope, and the optional per-request filter. It signs exactly that result into a short-lived Delegations-Token. n8n can then call Weave-Tools over MCP or REST, but it cannot widen the signed Collection scope. Runtime validates the sources reported by n8n against the same scope before returning an answer to the chat. See [`contracts/n8n-flow.md`](../../contracts/n8n-flow.md).
 
-Generic user-managed webhooks remain available as an optional export adapter for explicitly selected jobs and import runs. They do not receive Collection ACL changes and are not required for the platform's indexing or chat flow. A job's or import run's delivery row is written in the same commit as its final status and enqueued only after it (outbox); a pending row whose message was lost is re-sent by the publication tick. Over the per-user pending cap an event leaves a `failed` row with `pending-delivery cap reached`.
+Generic user-managed webhooks remain available as an optional export adapter for explicitly selected jobs and import runs. They do not receive Collection ACL changes and are not required for the platform's indexing or chat flow. A job's or import run's delivery row is written in the same commit as its final status and enqueued only after it (outbox); a pending row whose message was lost is re-sent by the publication tick. Every attempt of one delivery carries the same `X-Weave-Ingest-Delivery-Id` header (the row id, not signed), the receiver's key for spotting a repeat; a manual resend is a new delivery with a new id. Over the per-user pending cap an event leaves a `failed` row with `pending-delivery cap reached`.
 
 Portal-backed RAG ingestion still requires an explicit manual `document.released` snapshot after processing. Downloading an export or receiving `document.processed` does not grant publication.
 
@@ -449,6 +451,8 @@ Memory-constrained baseline:
 - `CELERY_MAX_TASKS_PER_CHILD=5`
 - `OMP_NUM_THREADS=1`
 - `ONNXRUNTIME_INTRA_OP_NUM_THREADS=1`
+
+Queue wait: every Celery message carries the header `weave_enqueued_at`, the time it was published (ISO 8601, UTC). A redelivered message keeps it; a `task.retry()` is a new publish and gets a new one. A publication tick that starts more than `PUBLICATION_TICK_SECONDS` (30 s) after it was due logs the warning `publication tick started … s late` (only the tick that holds the chain's lock): usually the default queue is backed up or no I/O worker is free, sometimes the tick was redelivered after its worker was lost. The reaper, reconcilers and deliveries run late by as much.
 
 Worker log capture (admin console): `WORKER_LOG_CAPTURE_LEVEL` (default `INFO`, independent of the console `--loglevel`) and `WORKER_LOG_RETENTION_MAX_ROWS` (default `20000`).
 

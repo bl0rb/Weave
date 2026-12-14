@@ -43,6 +43,8 @@ autoscaling-Block. Schalter: podDisruptionBudgets.enabled.
       (dict "key" "ingestFrontend"  "component" "ingest-frontend")
       (dict "key" "knowledge"       "component" "knowledge")
       (dict "key" "knowledgeWorker" "component" "knowledge-worker")
+      (dict "key" "knowledgeWorkerBackground" "component" "knowledge-worker-background"
+            "parentEnabled" .Values.knowledgeWorker.enabled)
       (dict "key" "retrieval"       "component" "retrieval")
       (dict "key" "runtime"         "component" "runtime")
       (dict "key" "api"             "component" "api")

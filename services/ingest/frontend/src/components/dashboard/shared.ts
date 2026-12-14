@@ -28,6 +28,7 @@ export type Job = {
 
 export type PaddleSettings = {
   default_profile: string;
+  /** The Celery soft time limit that stops a conversion; read-only (P3-22). */
   timeout_seconds: number;
 };
 

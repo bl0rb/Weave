@@ -78,9 +78,12 @@ CONTAINERS: dict[str, tuple[str, ...]] = {
     "ingest-backend": ("ingest",),
     "ingest-worker": ("ingest",),
     "ingest-worker-io": ("ingest",),
+    # P3-23: initContainer des OCR-Pools, dieselbe Umgebung wie der Worker.
+    "model-warmup": ("ingest",),
     "ingest-frontend": ("ingest", "chat"),
     "knowledge": ("knowledge",),
     "knowledge-worker": ("knowledge",),
+    "knowledge-worker-background": ("knowledge",),
     "retrieval": ("retrieval",),
     "runtime": ("runtime",),
     "api": ("api",),
@@ -117,7 +120,9 @@ RENAMES: dict[str, dict[str, str]] = {
     "ingest": {"INGEST_WORKER_CONCURRENCY": "CELERY_WORKER_CONCURRENCY"},
 }
 RENAMES["knowledge-worker"] = RENAMES["knowledge"]
+RENAMES["knowledge-worker-background"] = RENAMES["knowledge"]
 RENAMES["ingest-worker"] = RENAMES["ingest"]
+RENAMES["model-warmup"] = RENAMES["ingest"]
 RENAMES["ingest-worker-io"] = RENAMES["ingest"]
 
 
@@ -199,8 +204,8 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
         "CELERY_QUEUES": Deviation(
             "chart",
             "Welche Queue ein Worker-Pool bedient (ADR-0001), ist die "
-            "Aufteilung des Charts in ingest-worker und ingest-worker-io. "
-            "Compose laesst einen Worker beide bedienen (Image-Vorgabe).",
+            "Aufteilung des Charts in ingest-worker und ingest-worker-io "
+            "(in Compose ebenso, als feste Werte der beiden Dienste).",
         ),
         "TMPDIR": Deviation("chart", "wie ingest-backend"),
         "WORKER_TMP_DIR": Deviation(
@@ -452,12 +457,21 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
 }
 # Der I/O-Pool ist derselbe Worker mit anderer Queue -- dieselben Gruende,
 # nur ohne Modell-Cache (kein HOME).
+# P3-11: same image, environment and chart wiring as knowledge-worker.
+DEVIATIONS["knowledge-worker-background"] = dict(DEVIATIONS["knowledge-worker"])
 DEVIATIONS["ingest-worker-io"] = {
     k: v for k, v in DEVIATIONS["ingest-worker"].items() if k != "HOME"
 }
+# P3-23: der Warmup-initContainer bekommt die Umgebung des OCR-Workers plus
+# seine zwei Schalter aus ingestWorker.modelWarmup (keine weave.yaml-Werte).
+DEVIATIONS["model-warmup"] = {
+    **DEVIATIONS["ingest-worker"],
+    "MODEL_WARMUP_PROFILES": Deviation("chart", "ingestWorker.modelWarmup.profiles"),
+    "MODEL_WARMUP_REQUIRED": Deviation("chart", "ingestWorker.modelWarmup.required"),
+}
 for _container in (
-    "ingest-backend", "ingest-worker", "ingest-worker-io",
-    "knowledge", "knowledge-worker", "retrieval", "api",
+    "ingest-backend", "ingest-worker", "ingest-worker-io", "model-warmup",
+    "knowledge", "knowledge-worker", "knowledge-worker-background", "retrieval", "api",
 ):
     DEVIATIONS.setdefault(_container, {}).update(DB_POOL)
 

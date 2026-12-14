@@ -4,6 +4,8 @@ mocked -- no real HTTP calls), iter_text_deltas/iter_chat_stream, and
 get_llm().
 """
 
+import threading
+import time
 from unittest.mock import patch
 
 import httpx
@@ -625,3 +627,130 @@ def test_openai_compatible_llm_chat_with_tools_retries_5xx_then_succeeds(monkeyp
         result = _provider().chat_with_tools([{'role': 'user', 'content': 'q'}], tools=[])
     assert result.content == 'ok'
     assert mock_post.call_count == 2
+
+
+# --- iter_chat_stream: client cancel (P3-16) ------------------------------------
+
+
+class _ClosingStreamCtx(_FakeStreamCtx):
+    """Records whether the `with httpx.stream(...)` block was left, which is
+    what closes the provider's HTTP response."""
+
+    exited = False
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.exited = True
+        return False
+
+
+class _KeepingProvider(OpenAICompatibleLLM):
+    """Keeps its own stream generator alive, so only an explicit close (not
+    garbage collection) can end the HTTP stream."""
+
+    inner = None
+
+    def chat_stream(self, messages, model=None, temperature=None):
+        self.inner = super().chat_stream(messages, model=model, temperature=temperature)
+        return self.inner
+
+
+def test_iter_chat_stream_stops_and_closes_the_provider_stream_on_cancel():
+    ctx = _ClosingStreamCtx(_FakeStreamResponse(200, _sse_lines('Hel', 'lo', ' world')))
+    provider = _KeepingProvider(base_url='https://llm.example.com', api_key='sk-test', model='default-model')
+    cancel = threading.Event()
+    received = []
+    with patch('app.services.llm.httpx.stream', return_value=ctx):
+        for delta in iter_chat_stream(provider, [{'role': 'user', 'content': 'hi'}], cancel=cancel):
+            received.append(delta)
+            cancel.set()
+        # Closed as soon as the loop above ended, not at garbage collection.
+        assert ctx.exited is True
+
+    assert received == ['Hel']
+
+
+def test_iter_chat_stream_starts_no_request_once_cancelled():
+    cancel = threading.Event()
+    cancel.set()
+    with patch('app.services.llm.httpx.stream') as mock_stream:
+        assert list(iter_chat_stream(_provider(), [{'role': 'user', 'content': 'hi'}], cancel=cancel)) == []
+    mock_stream.assert_not_called()
+
+    fallback = _ChatOnlyStubProvider('whole answer')
+    assert list(iter_chat_stream(fallback, [{'role': 'user', 'content': 'hi'}], cancel=cancel)) == []
+    assert fallback.chat_calls == []
+
+
+def test_iter_chat_stream_closes_the_provider_stream_when_its_caller_stops_early():
+    ctx = _ClosingStreamCtx(_FakeStreamResponse(200, _sse_lines('Hel', 'lo')))
+    provider = _KeepingProvider(base_url='https://llm.example.com', api_key='sk-test', model='default-model')
+    with patch('app.services.llm.httpx.stream', return_value=ctx):
+        stream = iter_chat_stream(provider, [{'role': 'user', 'content': 'hi'}])
+        assert next(stream) == 'Hel'
+        stream.close()
+        assert ctx.exited is True
+
+
+# --- with_limits (P3-19) -------------------------------------------------------
+
+
+def test_with_limits_never_raises_the_timeout_and_keeps_the_endpoint():
+    base = _provider(timeout=30.0, max_attempts=3)
+    limited = base.with_limits(5.0, 1)
+
+    assert limited is not base
+    assert (limited._base_url, limited._api_key, limited._default_model) == (
+        base._base_url, base._api_key, base._default_model,
+    )
+    assert (limited._timeout, limited._max_attempts) == (5.0, 1)
+    # The original keeps its own budget.
+    assert (base._timeout, base._max_attempts) == (30.0, 3)
+    # A tighter configured budget is never loosened.
+    tight = _provider(timeout=2.0, max_attempts=1).with_limits(5.0, 3)
+    assert (tight._timeout, tight._max_attempts) == (2.0, 1)
+
+    with patch('app.services.llm.httpx.post', return_value=_FakeResponse(503, text='busy')) as mock_post:
+        with pytest.raises(LLMError):
+            limited.chat([{'role': 'user', 'content': 'hi'}])
+    assert mock_post.call_count == 1
+    assert mock_post.call_args.kwargs['timeout'] == 5.0
+
+
+def test_iter_chat_stream_cancel_stops_a_stream_that_sends_no_content_yet():
+    """Reasoning deltas carry no `content`: the provider itself watches the
+    cancel Event per line, so the stream ends while the model still thinks."""
+    cancel = threading.Event()
+    read = []
+
+    def _lines():
+        for index in range(50):
+            read.append(index)
+            if index == 2:
+                cancel.set()
+            yield 'data: {"choices":[{"delta":{"reasoning_content":"hmm"}}]}'
+        yield 'data: {"choices":[{"delta":{"content":"late"}}]}'
+        yield 'data: [DONE]'
+
+    response = _FakeStreamResponse(200)
+    response.iter_lines = _lines
+    ctx = _ClosingStreamCtx(response)
+    with patch('app.services.llm.httpx.stream', return_value=ctx):
+        assert list(iter_chat_stream(_provider(), [{'role': 'user', 'content': 'hi'}], cancel=cancel)) == []
+    assert read == [0, 1, 2]
+    assert ctx.exited is True
+
+
+def test_chat_stream_cancel_during_retry_backoff_sends_no_second_request(monkeypatch):
+    cancel = threading.Event()
+    monkeypatch.setattr('app.services.llm._backoff_seconds', lambda attempt: 5.0)
+
+    def _first_call(*args, **kwargs):
+        cancel.set()  # the client leaves while the first attempt fails
+        return _FakeStreamCtx(_FakeStreamResponse(503, text='busy'))
+
+    with patch('app.services.llm.httpx.stream', side_effect=_first_call) as mock_stream:
+        started = time.monotonic()
+        deltas = list(_provider(max_attempts=3).chat_stream([{'role': 'user', 'content': 'hi'}], cancel=cancel))
+    assert deltas == []
+    assert mock_stream.call_count == 1
+    assert time.monotonic() - started < 1.0

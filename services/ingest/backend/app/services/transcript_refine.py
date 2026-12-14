@@ -161,8 +161,14 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
 def refine_transcript(markdown: str, refinement: TranscriptRefinement) -> str:
     """Apply the instructions to the rendered transcript body, chunk by
     chunk. Raises RuntimeError when nothing at all comes back."""
+    # P3-13: a job whose claim is gone stops before its next paid call.
+    from app.services.paddle_service import _raise_if_cancelled  # noqa: PLC0415 - paddle_service imports this module
+
     chunks = split_into_chunks(markdown)
-    results = [_complete(refinement, chunk, index, len(chunks)) for index, chunk in enumerate(chunks, start=1)]
+    results = []
+    for index, chunk in enumerate(chunks, start=1):
+        _raise_if_cancelled()
+        results.append(_complete(refinement, chunk, index, len(chunks)))
     body = '\n\n'.join(part for part in results if part).strip()
     if not body:
         raise RuntimeError(

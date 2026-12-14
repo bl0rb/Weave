@@ -66,13 +66,16 @@ export class GatewayError extends Error {
   readonly kind: GatewayErrorKind;
   readonly status: number | null;
   readonly detail: string | null;
+  /** Weave-API's X-Conversation-Id on a failed chat turn, if any. */
+  readonly conversationId: string | null;
 
-  constructor(kind: GatewayErrorKind, status: number | null, detail: string | null) {
+  constructor(kind: GatewayErrorKind, status: number | null, detail: string | null, conversationId: string | null = null) {
     super(`Weave-API ${kind}${status ? ` (HTTP ${status})` : ''}${detail ? `: ${detail}` : ''}`);
     this.name = 'GatewayError';
     this.kind = kind;
     this.status = status;
     this.detail = detail;
+    this.conversationId = conversationId;
   }
 }
 
@@ -160,11 +163,12 @@ export async function weaveApiFetchJson<T>(path: string, credential: SessionCred
   if (response.status === 401) {
     throw new GatewayError('unauthorized', 401, await extractDetail(response));
   }
+  const conversationId = response.headers.get('x-conversation-id');
   if (response.status >= 500) {
-    throw new GatewayError('unreachable', response.status, await extractDetail(response));
+    throw new GatewayError('unreachable', response.status, await extractDetail(response), conversationId);
   }
   if (!response.ok) {
-    throw new GatewayError('rejected', response.status, await extractDetail(response));
+    throw new GatewayError('rejected', response.status, await extractDetail(response), conversationId);
   }
 
   return (await response.json()) as T;

@@ -27,6 +27,9 @@ import { ApiEndpointEditor, ApiPreview } from './api-endpoint-editor';
 type UploadResult = { name: string; id?: string; ok: boolean; message: string };
 
 /** files: upload · confluence: Confluence page/space · website: a website / intranet start page · catalog: a curated catalog entry · api: records of a REST/JSON API. */
+// P3-20: up to this many files per upload count as waited for (the interactive OCR lane).
+const INTERACTIVE_UPLOAD_MAX_FILES = 3;
+
 export type SourceFormKind = 'files' | 'confluence' | 'website' | 'catalog' | 'api';
 
 const SOURCE_DRAFT_KEY = 'weave-source-form-draft';
@@ -277,6 +280,9 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
             // other (possibly already approved) files in this collection -- and, unlike a separate
             // rate-limited restart per file, a batch of 100+ files never leaves jobs unstarted.
             body.append('profile_id', selectedProfile.value);
+            // P3-20: a few files are waited for -- they go to the interactive OCR lane and do not
+            // queue behind a collection start; a larger batch stays on the bulk lane.
+            if (files.length <= INTERACTIVE_UPLOAD_MAX_FILES) body.append('interactive', 'true');
             const upload = await apiJson<{ job_id: string; start_error?: string | null }>(`/api/v1/collections/${encodeURIComponent(collectionId)}/upload`, { method: 'POST', body });
             jobId = upload.job_id;
             if (upload.start_error) throw new Error(upload.start_error);

@@ -194,6 +194,39 @@ x-s3vectors-env: &s3vectors-env
 
 name: weave-ingest
 
+# Shared environment of the two ingest worker services (P3-21):
+# weave-ingest-worker (OCR) and weave-ingest-worker-io (everything else).
+# Each adds only its queues and pool knobs.
+x-ingest-worker-env: &ingest-worker-env
+  POSTGRES_HOST: postgres
+  POSTGRES_PORT: ${POSTGRES_PORT:-5432}
+  POSTGRES_DB: ${POSTGRES_DB:-weave_ingest}
+  # Own login role, never the superuser.
+  POSTGRES_USER: weave_ingest
+  POSTGRES_PASSWORD: ${INGEST_DB_PASSWORD:?INGEST_DB_PASSWORD is required}
+  REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required — it encrypts sessions and stored credentials}
+  SERVICE_NAME: ${SERVICE_NAME:-ingest-worker}
+  OBJECT_STORAGE_BACKEND: ${OBJECT_STORAGE_BACKEND:-db}
+  S3_BUCKET: ${S3_BUCKET:-}
+  S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+  S3_REGION: ${S3_REGION:-}
+  S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
+  S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
+  S3_KEY_PREFIX: ${S3_KEY_PREFIX:-weave-ingest/}
+  S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
+  S3_SSE: ${S3_SSE:-}
+  S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-}
+  CELERY_PREFETCH_MULTIPLIER: ${CELERY_PREFETCH_MULTIPLIER:-1}
+  PORTAL_KNOWLEDGE_BASE_URL: ${PORTAL_KNOWLEDGE_BASE_URL:-http://weave-knowledge:8000}
+  PORTAL_KNOWLEDGE_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:-}
+  WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
+  IMPORT_PRIVATE_HOST_ALLOWLIST: '${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}'
+  # Small pools like the Helm chart's (ingestWorker.dbPool 2/0): a
+  # Celery child runs one task at a time and needs few connections.
+  DB_POOL_SIZE: '2'
+  DB_MAX_OVERFLOW: '0'
+
 services:
   # --- Infrastructure Services ---
 
@@ -450,9 +483,9 @@ services:
       - weave_data
 
   weave-ingest-worker:
-    # Celery worker for async task processing (document extraction, cleanup,
-    # format conversion). Mirrors the backend environment to ensure parity
-    # in config loading and dependency versions.
+    # OCR worker (P3-21): only the OCR queue, so ticks, release deliveries and
+    # webhooks never wait behind a running conversion -- those run in
+    # weave-ingest-worker-io below. Same image and environment.
     security_opt:
       - no-new-privileges:true
     cap_drop:
@@ -460,42 +493,24 @@ services:
     image: ghcr.io/bl0rb/weave-ingest-worker:${WEAVE_INGEST_TAG:-latest}
     restart: always
     # No container_name: `docker compose up --scale weave-ingest-worker=2`
-    # needs compose to name the replicas. Without CELERY_QUEUES the image
-    # consumes both queues (weave.ingest.ocr and weave.ingest.default).
+    # needs compose to name the replicas.
     mem_limit: ${WORKER_MEMORY_LIMIT:-3g}
     cpus: ${WORKER_CPUS:-2.0}
+    # Warm shutdown: a running OCR may finish (the Celery hard limit stops it
+    # anyway); a job cut off is requeued uncounted (P3-04).
+    stop_grace_period: 120s
     environment:
-      POSTGRES_HOST: postgres
-      POSTGRES_PORT: ${POSTGRES_PORT:-5432}
-      POSTGRES_DB: ${POSTGRES_DB:-weave_ingest}
-      # Own login role, never the superuser.
-      POSTGRES_USER: weave_ingest
-      POSTGRES_PASSWORD: ${INGEST_DB_PASSWORD:?INGEST_DB_PASSWORD is required}
-      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/0
-      SECRET_KEY: ${SECRET_KEY:?SECRET_KEY is required — it encrypts sessions and stored credentials}
-      SERVICE_NAME: ${SERVICE_NAME:-ingest-worker}
-      OBJECT_STORAGE_BACKEND: ${OBJECT_STORAGE_BACKEND:-db}
-      S3_BUCKET: ${S3_BUCKET:-}
-      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
-      S3_REGION: ${S3_REGION:-}
-      S3_ACCESS_KEY_ID: ${S3_ACCESS_KEY_ID:-}
-      S3_SECRET_ACCESS_KEY: ${S3_SECRET_ACCESS_KEY:-}
-      S3_KEY_PREFIX: ${S3_KEY_PREFIX:-weave-ingest/}
-      S3_ADDRESSING_STYLE: ${S3_ADDRESSING_STYLE:-auto}
-      S3_SSE: ${S3_SSE:-}
-      S3_KMS_KEY_ID: ${S3_KMS_KEY_ID:-}
+      <<: *ingest-worker-env
+      # Both OCR lanes: bulk and (P3-20) interactive -- single uploads,
+      # restarts and comparisons do not wait behind a collection start.
+      CELERY_QUEUES: weave.ingest.ocr,weave.ingest.ocr.interactive
       # Container reads CELERY_WORKER_CONCURRENCY (worker.Dockerfile's CMD
       # default); the deploy/.env override is named INGEST_WORKER_CONCURRENCY
       # instead so it cannot collide with weave-knowledge-worker's own
       # CELERY_WORKER_CONCURRENCY below in this shared variable pool (docs
       # incident 2026-09-22).
       CELERY_WORKER_CONCURRENCY: ${INGEST_WORKER_CONCURRENCY:-1}
-      CELERY_PREFETCH_MULTIPLIER: ${CELERY_PREFETCH_MULTIPLIER:-1}
       CELERY_MAX_TASKS_PER_CHILD: ${CELERY_MAX_TASKS_PER_CHILD:-5}
-      PORTAL_KNOWLEDGE_BASE_URL: ${PORTAL_KNOWLEDGE_BASE_URL:-http://weave-knowledge:8000}
-      PORTAL_KNOWLEDGE_WEBHOOK_SECRET: ${WEAVE_KNOWLEDGE_WEBHOOK_SECRET:-}
-      WEBHOOK_PRIVATE_HOST_ALLOWLIST: '${WEBHOOK_PRIVATE_HOST_ALLOWLIST:-["weave-knowledge:8000"]}'
-      IMPORT_PRIVATE_HOST_ALLOWLIST: '${IMPORT_PRIVATE_HOST_ALLOWLIST:-[]}'
     volumes:
       # No shared storage with the backend: the worker copies each job's
       # original from PostgreSQL into its own per-task temp directory.
@@ -505,6 +520,37 @@ services:
       # A volume mounted anywhere else leaves them in the container's
       # writable layer, so every recreate re-downloads several hundred MB.
       - paddlex_models:/home/weave-ingest:rw
+    depends_on:
+      weave-ingest-backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - weave_netbridge
+      - weave_data
+
+  weave-ingest-worker-io:
+    # IO worker (P3-21): the default queue -- ticks and reapers, release
+    # deliveries, webhooks, imports, reingest. Same image as the OCR worker,
+    # no models loaded, so no model volume and a small memory limit.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    image: ghcr.io/bl0rb/weave-ingest-worker:${WEAVE_INGEST_TAG:-latest}
+    restart: always
+    mem_limit: ${WORKER_IO_MEMORY_LIMIT:-1g}
+    cpus: ${WORKER_CPUS:-2.0}
+    # An import chunk has a time budget of 300 s; the grace lets it finish.
+    stop_grace_period: 360s
+    environment:
+      <<: *ingest-worker-env
+      CELERY_QUEUES: weave.ingest.default
+      CELERY_WORKER_CONCURRENCY: ${INGEST_IO_WORKER_CONCURRENCY:-2}
+      # Children are replaced after this many tasks; with the OCR value 5 the
+      # 30-s tick alone would rebuild every child (and its DB pool) every
+      # few minutes. Same as the chart's ingestWorkerIo.maxTasksPerChild.
+      CELERY_MAX_TASKS_PER_CHILD: '100'
     depends_on:
       weave-ingest-backend:
         condition: service_healthy
@@ -648,6 +694,8 @@ services:
   weave-knowledge-worker:
     # Celery worker consuming the `weave.knowledge.index` queue (docs/adr/0001:
     # every service gets its own named queue on the shared Redis instance).
+    # The long background tasks (reindex_all, the memory build) run in
+    # weave-knowledge-worker-background below (P3-11) -- start both.
     # Same image as weave-knowledge -- only the command differs, mirroring
     # how weave-ingest-worker/weave-ingest-backend split today.
     security_opt:
@@ -673,7 +721,8 @@ services:
     # Docker's default of 10 s killed them; same value as the Helm chart's
     # knowledgeWorker.terminationGracePeriodSeconds.
     stop_grace_period: 300s
-    environment:
+    # Anchored: weave-knowledge-worker-background gets exactly this environment.
+    environment: &knowledge-worker-env
       DATABASE_URL: postgresql+psycopg://weave_knowledge:${KNOWLEDGE_DB_PASSWORD:?KNOWLEDGE_DB_PASSWORD is required}@postgres:${POSTGRES_PORT:-5432}/weave_knowledge
       REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD is required}@redis:6379/1
       WEAVE_INGEST_BASE_URL: http://weave-ingest-backend:8000
@@ -688,6 +737,9 @@ services:
       # Re-embedding run lock (guided embedding change): orphaned after this
       # long without a heartbeat. API and worker must agree.
       REINDEX_STALE_SECONDS: ${REINDEX_STALE_SECONDS:-300}
+      # P3-10: broker visibility timeout and index time limit (weave.yaml).
+      CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS: ${CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS:-7200}
+      INDEX_TASK_SOFT_TIME_LIMIT_SECONDS: ${INDEX_TASK_SOFT_TIME_LIMIT_SECONDS:-1800}
       # ADR-0009 knowledge memory, built by this worker ('off' | 'extractive' | 'llm').
       KNOWLEDGE_MEMORY_MODE: ${KNOWLEDGE_MEMORY_MODE:-off}
       # Same shared `x-embedding-env` anchor as weave-knowledge above --
@@ -697,6 +749,33 @@ services:
       # The worker is what writes the S3 Vectors index after each index run
       # -- same switch as weave-knowledge above.
       VECTOR_BACKEND: ${KNOWLEDGE_VECTOR_BACKEND:-pgvector}
+    depends_on:
+      weave-knowledge:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - weave_netbridge
+      - weave_data
+
+  weave-knowledge-worker-background:
+    # P3-11: the long background tasks of Weave-Knowledge -- reindex_all
+    # (re-embedding everything, hours) and the knowledge memory build (up to
+    # an hour of model calls) -- on their own queue weave.knowledge.background,
+    # so they never hold the slots that index new releases. Same image and
+    # environment as weave-knowledge-worker. Without this service running,
+    # re-embedding runs and memory builds wait in their queue.
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    image: ghcr.io/bl0rb/weave-knowledge:${WEAVE_KNOWLEDGE_TAG:-latest}
+    restart: always
+    command: ["celery", "-A", "app.workers.tasks", "worker", "--loglevel=info", "--concurrency=${KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY:-1}", "-Q", "weave.knowledge.background"]
+    # No grace covers an hours-long reindex; an interrupted run is redelivered
+    # after the broker visibility timeout (7200 s), a build with the next claim.
+    stop_grace_period: 120s
+    environment: *knowledge-worker-env
     depends_on:
       weave-knowledge:
         condition: service_healthy
@@ -858,6 +937,12 @@ services:
       # EMBEDDING_REQUEST_TIMEOUT_SECONDS below, or a caller times out
       # before this service even replies.
       EMBEDDINGS_QUEUE_TIMEOUT_SECONDS: ${EMBEDDINGS_QUEUE_TIMEOUT_SECONDS:-90}
+      # Reserved query lane: small search queries encode beside the shared
+      # slot instead of queueing behind a reindex (0 = off). The lane's own
+      # short wait keeps two attempts inside retrieval's 2.5 s budget.
+      EMBEDDINGS_QUERY_MAX_CONCURRENT: ${EMBEDDINGS_QUERY_MAX_CONCURRENT:-1}
+      EMBEDDINGS_QUERY_LANE_MAX_INPUTS: ${EMBEDDINGS_QUERY_LANE_MAX_INPUTS:-8}
+      EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS: ${EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS:-1.0}
     volumes:
       # Named volume, never baked into the image -- the ~448MiB ONNX
       # download (see that service's README "Erster Start") must survive a
@@ -914,6 +999,11 @@ services:
       RERANKER_BATCH_SIZE: ${RERANKER_BATCH_SIZE:-16}
       RERANKER_THREADS: ${RERANKER_THREADS:-4}
       RERANKER_MAX_DOCUMENTS: ${RERANKER_MAX_DOCUMENTS:-50}
+      # One scoring at a time; a request waits at most 1.5 s for the slot
+      # (then 503), inside weave-retrieval's 3.5 s rerank budget and its
+      # one retry.
+      RERANKER_MAX_CONCURRENT: ${RERANKER_MAX_CONCURRENT:-1}
+      RERANKER_QUEUE_WAIT_SECONDS: ${RERANKER_QUEUE_WAIT_SECONDS:-1.5}
     volumes:
       # Named volume for the ~341MB model weights (see that service's
       # README "Docker") -- without it, every container recreation

@@ -8,8 +8,10 @@ Same architecture as app/workers/session_cleanup_tasks.py -- see that
 module's docstring: no Celery Beat, each tick is a self-re-enqueuing chain
 kicked off by the `worker_ready` hook in app/workers/tasks.py and registered
 via an explicit import at the bottom of tasks.py; a Redis SET-NX-EX lock per
-chain (held and renewed for the chain's lifetime, its token threaded
-through the re-enqueues) keeps exactly one chain alive across replicas.
+chain (held and renewed for the chain's lifetime, handed over to a fresh
+token on every re-enqueue -- app/workers/tick_lock.py, which also keeps the
+hourly review chain's countdowns below the broker's visibility timeout)
+keeps exactly one chain alive across replicas.
 Both passes are idempotent (one active task per document, one
 notification per subscription and job, `subscribers_notified_at` marks
 progress), so the lock only avoids redundant work.
@@ -28,6 +30,7 @@ from app.core.config import settings
 from app.database.session import SessionLocal
 from app.models.models import Collection, Job
 from app.services import change_feed, document_freshness
+from app.workers import tick_lock
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -39,8 +42,6 @@ _LOCK_KEYS = {
     REVIEW_TICK_TASK_NAME: 'worker:document-review:tick-lock',
     CHANGE_TICK_TASK_NAME: 'worker:change-notification:tick-lock',
 }
-_LOCK_TTL_MULTIPLIER = 3
-_LOCK_TTL_FLOOR_SECONDS = 60
 _REENQUEUE_MAX_ATTEMPTS = 3
 _REENQUEUE_RETRY_SECONDS = (1, 2)
 
@@ -52,34 +53,42 @@ def _interval(task_name: str) -> int:
 
 
 def _lock_ttl(task_name: str) -> int:
-    return max(_interval(task_name) * _LOCK_TTL_MULTIPLIER, _LOCK_TTL_FLOOR_SECONDS)
+    return tick_lock.lock_ttl(_interval(task_name))
 
 
 def _client() -> Redis:
     return Redis.from_url(settings.redis_url, decode_responses=True)
 
 
-def _acquire_or_renew(task_name: str, lock_token: str | None) -> str | None:
+def _acquire_or_renew(task_name: str, lock_token: str | None, prev_token: str | None = None) -> str | None:
     """The token this execution owns the chain's lock with, or None when
-    another live chain holds it (stand down, do not re-enqueue)."""
+    another live chain holds it (stand down, do not re-enqueue). Also
+    completes the predecessor's hand-over if it never happened."""
     client = _client()
     key = _LOCK_KEYS[task_name]
-    if lock_token is not None and client.get(key) == lock_token:
-        client.expire(key, _lock_ttl(task_name))
+    if lock_token is not None and tick_lock.renew_or_take_over(client, key, lock_token, prev_token, _lock_ttl(task_name)):
         return lock_token
     token = str(uuid.uuid4())
     return token if client.set(key, token, nx=True, ex=_lock_ttl(task_name)) else None
 
 
-def _reenqueue(task, task_name: str, token: str | None) -> None:
+def _hand_over(task_name: str, token: str, next_token: str) -> bool:
+    """Moves the chain's lock to the token of the next tick (tick_lock)."""
+    return tick_lock.hand_over(_client(), _LOCK_KEYS[task_name], token, next_token, _lock_ttl(task_name))
+
+
+def _reenqueue(task, task_name: str, token: str | None, prev_token: str | None = None, due_at: str | None = None, countdown: int | None = None) -> bool:
     for attempt in range(1, _REENQUEUE_MAX_ATTEMPTS + 1):
         try:
-            task.app.send_task(task_name, args=[token], countdown=_interval(task_name))
-            return
+            task.app.send_task(
+                task_name, args=[token], headers=tick_lock.headers(prev_token, due_at),
+                countdown=countdown if countdown is not None else tick_lock.cadence(_interval(task_name)),
+            )
+            return True
         except Exception:
             if attempt >= _REENQUEUE_MAX_ATTEMPTS:
                 logger.error('%s chain ended -- failed to re-enqueue after %s attempt(s)', task_name, attempt, exc_info=True)
-                return
+                return False
             time.sleep(_REENQUEUE_RETRY_SECONDS[min(attempt - 1, len(_REENQUEUE_RETRY_SECONDS) - 1)])
 
 
@@ -126,26 +135,34 @@ def run_change_notification_pass() -> int:
         db.close()
 
 
-def _tick(task, task_name: str, lock_token: str | None, body) -> None:
+def _tick(task, task_name: str, lock_token: str | None, body, prev_token: str | None = None, due_at: str | None = None) -> None:
+    prev_token, due_at = tick_lock.from_request(task.request, prev_token, due_at)
     try:
-        token = _acquire_or_renew(task_name, lock_token)
+        token = _acquire_or_renew(task_name, lock_token, prev_token)
     except Exception:
         logger.exception('%s: acquire/renew of the leadership lock failed; retrying next tick', task_name)
-        _reenqueue(task, task_name, lock_token)
+        _reenqueue(task, task_name, lock_token, prev_token, due_at)
         return
     if token is None:
         logger.info('%s: leadership lock held elsewhere; standing down', task_name)
         return
+    # The work runs every interval; the chain ticks at most every half
+    # visibility timeout in between (tick_lock.schedule).
+    run, next_due, countdown = tick_lock.schedule(_interval(task_name), due_at)
     try:
-        body()
+        if run:
+            body()
     except Exception:
         logger.exception('%s failed', task_name)
     finally:
-        _reenqueue(task, task_name, token)
+        tick_lock.continue_chain(
+            task_name, token, lambda next_token: _reenqueue(task, task_name, next_token, token, next_due, countdown),
+            lambda current, next_token: _hand_over(task_name, current, next_token),
+        )
 
 
 @celery_app.task(name=REVIEW_TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
-def document_review_tick(self, lock_token: str | None = None) -> None:
+def document_review_tick(self, lock_token: str | None = None, prev_token: str | None = None, due_at: str | None = None) -> None:
     def body() -> None:
         result = run_document_review_pass()
         if result['created'] or result['dismissed']:
@@ -154,14 +171,14 @@ def document_review_tick(self, lock_token: str | None = None) -> None:
                 len(result['created']), result['dismissed'], result['webhooks'],
             )
 
-    _tick(self, REVIEW_TICK_TASK_NAME, lock_token, body)
+    _tick(self, REVIEW_TICK_TASK_NAME, lock_token, body, prev_token, due_at)
 
 
 @celery_app.task(name=CHANGE_TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
-def change_notification_tick(self, lock_token: str | None = None) -> None:
+def change_notification_tick(self, lock_token: str | None = None, prev_token: str | None = None, due_at: str | None = None) -> None:
     def body() -> None:
         created = run_change_notification_pass()
         if created:
             logger.info('change feed: %s notification(s) created', created)
 
-    _tick(self, CHANGE_TICK_TASK_NAME, lock_token, body)
+    _tick(self, CHANGE_TICK_TASK_NAME, lock_token, body, prev_token, due_at)

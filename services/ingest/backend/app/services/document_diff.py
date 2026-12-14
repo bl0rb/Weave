@@ -243,8 +243,9 @@ def diff_markdown(base_markdown: str | None, target_markdown: str | None) -> dic
 def align_sections(markdowns: list[str | None]) -> dict:
     """Section-by-section alignment of several results of one document (the
     profile comparison, app/api/portal_benchmark.py). `None` stands for a
-    variant without a result (failed); its cells are never present and it
-    does not count when deciding whether a row differs.
+    variant without a result (failed, or still processing -- the comparison
+    shows sections from the first finished variant on); its cells are never
+    present and it does not count when deciding whether a row differs.
 
     Sections are keyed like diff_markdown (heading path, duplicates paired by
     order). Rows keep each variant's own order: a section missing from the

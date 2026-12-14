@@ -34,7 +34,7 @@ Wrapper-Chart eigene Policies mitbringt.
 {{- if .Values.networkPolicy.enabled }}
 {{- $v := .Values }}
 {{- $ingestWorkers := list "ingest-worker" "ingest-worker-io" }}
-{{- $knowledgePods := list "knowledge" "knowledge-worker" }}
+{{- $knowledgePods := list "knowledge" "knowledge-worker" "knowledge-worker-background" }}
 {{- $kedaOn := eq (include "weave.kedaEnabled" .) "true" }}
 {{- $policies := list
       (dict "component" "knowledge" "port" "http" "on" $v.knowledge.enabled

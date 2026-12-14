@@ -122,7 +122,10 @@ Siehe `.env.example` fuer alle Variablen mit ausfuehrlicher Begruendung. Kurzfas
 | `EMBEDDINGS_MAX_INPUTS` | `256` | Max. Eintraege in `input`, sonst `413` |
 | `EMBEDDINGS_NORMALIZE` | `true` | Ob Vektoren L2-normalisiert zurueckgegeben werden |
 | `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` | `1` | Max. gleichzeitige `encoder.encode()`-Aufrufe (OOM-Vorfall 2026-09-22) |
-| `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `90` | Max. Wartezeit auf einen freien Slot, danach `503` mit `Retry-After: 5`. Zeigen Weave-Knowledge und Weave-Retrieval auf diesen Dienst, warten Passagen-Batches und Query-Embeddings in derselben Warteschlange; Weave-Retrieval gibt selbst nach 2,5 s auf, sucht dann nur im Volltext (`trace.embedding_error`) und fragt den Provider 10 s lang nicht |
+| `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` | `90` | Max. Wartezeit auf einen freien Slot der gemeinsamen Warteschlange, danach `503` mit `Retry-After: 5`. Passagen-Batches und alle Anfragen ohne Query-Spur warten hier |
+| `EMBEDDINGS_QUERY_MAX_CONCURRENT` | `1` | Reservierte Query-Spur: so viele Anfragen mit `input_type: "query"` und höchstens `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` Texten kodieren neben den gemeinsamen Slots, statt hinter einem Reindex zu warten. Bei eingeschalteter Spur läuft so ein kleiner Encode zusätzlich parallel (Speicher des Pods im Blick behalten). `0` schaltet die Spur ab: Suchanfragen warten wieder in der gemeinsamen Warteschlange, Weave-Retrieval gibt nach 2,5 s auf, sucht nur im Volltext (`trace.embedding_error`) und fragt den Provider 10 s lang nicht |
+| `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` | `8` | Mehr Texte in einer Query-Anfrage: gemeinsame Warteschlange. Eine Anfrage ohne `input_type` zählt als `passage` |
+| `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` | `1.0` | Max. Wartezeit auf einen freien Spur-Slot (größer 0), danach `503` mit `Retry-After: 1`. Zwei Wartezeiten passen in Retrievals Embedding-Budget von 2,5 s (ein Retry nach 0,2 s) |
 
 ## Entwicklung
 

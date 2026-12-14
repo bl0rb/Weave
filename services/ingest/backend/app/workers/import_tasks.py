@@ -61,7 +61,7 @@ from app.models.models import (
     User,
 )
 from app.schemas.import_ import ApiEndpointConfig
-from app.services import object_store, security
+from app.services import job_attempts, object_store, security
 from app.services.api_source import (
     ApiAuthError,
     ApiClient,
@@ -1203,6 +1203,8 @@ def _store_attachments(
                         # creation in import_routes.py).
                         **vl_settings_for_worker(db, options.get('ocr_profile_id')),
                     },
+                    # Sent after the commit; the PENDING sweep re-sends a lost one (P3-05).
+                    'execution': {'status': job_attempts.QUEUED},
                 },
             )
             db.add(child)

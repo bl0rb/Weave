@@ -53,7 +53,7 @@ def _job_state(job_id: str) -> tuple[JobStatus, str | None, dict]:
         db.close()
 
 
-def test_portal_reprocess_queues_selected_profile_and_clears_previous_result(monkeypatch, tmp_path):
+def test_portal_reprocess_queues_selected_profile_and_clears_previous_result(monkeypatch, tmp_path, process_job_lanes):
     _configure(monkeypatch)
     user = _user('portal-reprocess-owner')
     collection = _collection(user.id)
@@ -106,6 +106,8 @@ def test_portal_reprocess_queues_selected_profile_and_clears_previous_result(mon
     assert updated['markdown_sha256'] != preview['markdown_sha256']
     assert client.post(release_url, json={'markdown_sha256': preview['markdown_sha256']}).status_code == 409
     assert client.post(release_url, json={'markdown_sha256': updated['markdown_sha256']}).status_code == 202
+    # P3-20: reprocessing one document from the portal is interactive.
+    assert process_job_lanes == [(job.id, 'weave.ingest.ocr.interactive')]
 
 
 def test_portal_reprocess_allows_poor_quality_and_configured_vl_profile(monkeypatch):

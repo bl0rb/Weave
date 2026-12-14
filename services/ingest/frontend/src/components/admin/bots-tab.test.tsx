@@ -280,11 +280,14 @@ it('shows follow-up rewrite as on and suggestions as off by default and sends th
   const rewrite = screen.getByRole('switch', { name: /^Folgefragen vor der Suche/ });
   const suggestions = screen.getByRole('switch', { name: /^Nach belegten Antworten Folgefragen vorschlagen/ });
   expect(rewrite.getAttribute('aria-checked')).toBe('true');
-  // Unset follows the Runtime default, which is off.
+  // Unset follows the Runtime default, which is off unless an operator
+  // turned it on -- the editor says so instead of claiming "off".
   expect(suggestions.getAttribute('aria-checked')).toBe('false');
+  expect(screen.getByText(/Nicht festgelegt: Es gilt der Plattform-Standard \(CHAT_SUGGESTIONS_DEFAULT/)).toBeTruthy();
   fireEvent.click(rewrite);
   fireEvent.click(suggestions);
   expect(suggestions.getAttribute('aria-checked')).toBe('true');
+  expect(screen.queryByText(/Nicht festgelegt: Es gilt der Plattform-Standard/)).toBeNull();
   step(/Überprüfen/);
 
   fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));

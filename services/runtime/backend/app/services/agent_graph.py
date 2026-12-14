@@ -530,6 +530,7 @@ def _answer(
     state: GraphState, *, bot: BotConfig, subagents_by_id: dict[str, SubagentConfig],
     main_llm_provider: llm_service.LLMProvider,
     progress_cb: ProgressCallback | None = None,
+    cancel: threading.Event | None = None,
 ) -> dict:
 
     results = state['results']
@@ -567,8 +568,11 @@ def _answer(
         # (one blocking `chat()` call, chunked back out after the fact).
         pieces: list[str] = []
         answer_model = bot.model.model
+        # A client that left ends the stream between deltas (`cancel`); the
+        # partial answer is kept as this node's result.
         for delta in llm_service.iter_chat_stream(
             main_llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+            cancel=cancel,
         ):
             pieces.append(delta)
             _emit(progress_cb, 'delta', delta)
@@ -612,7 +616,7 @@ def _answer_node(state: GraphState, runtime: Runtime[AgentContext]) -> dict:
     ctx = runtime.context
     return _answer(
         state, bot=ctx.bot, subagents_by_id=ctx.subagents_by_id, main_llm_provider=ctx.main_llm_provider,
-        progress_cb=ctx.progress_cb,
+        progress_cb=ctx.progress_cb, cancel=ctx.cancel,
     )
 
 

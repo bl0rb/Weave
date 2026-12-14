@@ -348,6 +348,8 @@ def _knowledge_step(state: TurnState, ctx: TurnContext, messages: list[dict[str,
     timings = _timing(state, 'retrieval_ms', retrieval_start)
     if result.memory_ms is not None:
         timings['memory_ms'] = result.memory_ms
+    if result.rewrite_ms is not None:
+        timings['rewrite_ms'] = result.rewrite_ms
 
     if result.guard_triggered:
         # `'filter_excluded_all'` gets its OWN fixed reply, never
@@ -767,6 +769,7 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         try:
             for delta in llm_service.iter_chat_stream(
                 ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+                cancel=ctx.cancel,
             ):
                 parts.append(delta)
                 _write_delta(runtime, delta)
@@ -784,6 +787,10 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             else:
                 detail = 'Das Sprachmodell hat die Anfrage nicht beantwortet.'
             writer(ChatStreamErrorEvent(detail=detail))
+            return {'errored': True, 'streamed': True}
+        if ctx.cancel.is_set():
+            # The client is gone and the LLM stream was closed early: no
+            # closing trace/sources/done, no follow-up suggestions.
             return {'errored': True, 'streamed': True}
         answer = ''.join(parts)
         return {

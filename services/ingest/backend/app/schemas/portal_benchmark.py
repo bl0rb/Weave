@@ -47,6 +47,8 @@ class PortalBenchmarkVariant(BaseModel):
     # FINISHED through the pypdf fallback, not through the chosen profile.
     used_fallback: bool | None = None
     output_chars: int | None = None
+    # FAILED because someone cancelled it (P3-14), not because it failed.
+    cancelled: bool = False
 
 
 class PortalBenchmarkCell(BaseModel):
@@ -73,5 +75,6 @@ class PortalBenchmarkResponse(BaseModel):
     adopted_at: datetime | None = None
     adopted_by: str | None = None
     variants: list[PortalBenchmarkVariant]
-    # Only once every variant is terminal (null while one is still processing).
+    # From the first FINISHED variant on (P3-15); cells of a variant that is
+    # still processing or failed are not present. Null until then.
     sections: list[PortalBenchmarkSection] | None = None

@@ -84,9 +84,6 @@ class Settings(BaseSettings):
     # Where backup archives are written (app/services/backup.py).
     backup_dir: Path = Path('backend/storage/backups')
     paddle_default_profile: str = 'ppocrv6_tiny'
-    # Recorded only (processing_info.settings.timeout_seconds, admin runtime
-    # settings); nothing enforces it -- the Celery limits below apply.
-    paddle_timeout_seconds: int = 300
     worker_concurrency: int = 1
     service_name: str = 'ingest-worker'
 
@@ -97,7 +94,12 @@ class Settings(BaseSettings):
     # import_tasks.py hands the run to a continuation; process_job fails the
     # job with failure_kind 'soft_time_limit' -- paddle_service's
     # _NEVER_FALLBACK keeps it out of the pypdf/spreadsheet fallback);
-    # hard SIGKILLs the worker child. Defaults: 25min/30min.
+    # hard: the Celery master fails the job right away (tasks.JobRequest.
+    # on_timeout, failure_kind 'hard_time_limit') and then terminates the
+    # child (SIGTERM, SIGKILL after 0.1 s) instead of leaving the job to the
+    # reaper, which would only run it into the limit again; the child's
+    # writes are fenced by claim_token. Prefork pool only: the solo pool
+    # enforces neither limit. Defaults: 25min/30min.
     celery_task_soft_time_limit_seconds: int = 1500
     celery_task_time_limit_seconds: int = 1800
     # Redis broker visibility_timeout: how long a task can be "invisible"
@@ -373,7 +375,10 @@ class Settings(BaseSettings):
     # touched by that path and would otherwise accumulate in the `sessions`
     # table forever. How often the self-re-enqueuing sweep tick runs --
     # default once/day, same "cadence knob read by the tick" role as
-    # confluence_refresh_tick_seconds above.
+    # confluence_refresh_tick_seconds above. These *_tick_seconds are how
+    # often the work runs; a chain whose interval exceeds half the broker
+    # visibility timeout ticks more often in between and only passes its
+    # lock on until the work is due (app/workers/tick_lock.py).
     session_cleanup_tick_seconds: int = 86400
 
     # --- Document freshness (app/workers/freshness_tasks.py, same

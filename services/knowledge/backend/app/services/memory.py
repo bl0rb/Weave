@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session, defer
 from app.core.config import settings
 from app.models.models import Collection, Document, DocumentStatus, KnowledgeCard, KnowledgeMemory
 from app.services.chunker import parse_frontmatter
+from app.services import embeddings as embeddings_service
 from app.services.embeddings import get_provider
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,33 @@ _BUILD_STALE_MARGIN_SECONDS = 300
 
 
 def _build_stale_seconds() -> int:
-    return (settings.memory_max_documents_per_run + 1) * settings.memory_llm_timeout_seconds + _BUILD_STALE_MARGIN_SECONDS
+    # Plus one card embedding call: it runs after the last deadline check
+    # (build_deadline_seconds), so even a build at its smallest budget fits
+    # below its hard limit.
+    return (
+        (settings.memory_max_documents_per_run + 1) * settings.memory_llm_timeout_seconds
+        + _card_embedding_seconds() + _BUILD_STALE_MARGIN_SECONDS
+    )
+
+
+def _card_embedding_seconds() -> int:
+    """Worst case of one embed_cards call: get_provider()'s attempts, each
+    up to EMBEDDING_REQUEST_TIMEOUT_SECONDS (a busy embeddings service
+    queues every one), plus the pauses between them."""
+    attempts = embeddings_service._DEFAULT_MAX_ATTEMPTS
+    pause = max(embeddings_service._RETRY_BACKOFF_SECONDS)
+    return int(attempts * settings.embedding_request_timeout_seconds + (attempts - 1) * max(pause, 5))
+
+
+def build_deadline_seconds() -> int:
+    """P3-11: seconds after its start a build stops taking on model work.
+    The build's hard limit is _build_stale_seconds() - 60 (the tick sets it
+    per message); after the last deadline check passes, one more model call
+    (a summary, a card generation or the overview, each up to the LLM
+    timeout) and the card embeddings can still run, so that much stays
+    free -- and the first piece of work always runs."""
+    timeout = int(settings.memory_llm_timeout_seconds)
+    return max(timeout, _build_stale_seconds() - 60 - timeout - _card_embedding_seconds() - 60)
 
 _SUMMARY_CHARS = 600
 _OVERVIEW_CHARS = 1200
@@ -144,8 +171,15 @@ def touch(db: Session, slug: str | None) -> None:
 
 
 def claim_due_collections(db: Session) -> list[str]:
+    """Slugs of claim_due_builds."""
+    return [slug for slug, _claimed_at in claim_due_builds(db)]
+
+
+def claim_due_builds(db: Session) -> list[tuple[str, str]]:
     """Collections whose rebuild is due, each claimed (`building_since`) so
-    the next tick does not enqueue it a second time. Also marks collections
+    the next tick does not enqueue it a second time, with the claim as ISO
+    8601 text: the build proceeds only while that claim is still the
+    current one (P3-11). Also marks collections
     holding an indexed document without any summary yet -- the safety net for
     a lost trigger and the backfill right after the feature is switched on."""
     refresh_settings()
@@ -165,20 +199,21 @@ def claim_due_collections(db: Session) -> list[str]:
         touch(db, slug)
 
     now = _now()
+    stale = KnowledgeMemory.building_since < now - timedelta(seconds=_build_stale_seconds())
     due = db.scalars(
         select(KnowledgeMemory).where(
             KnowledgeMemory.kind == KIND_COLLECTION,
-            KnowledgeMemory.dirty_since <= now - timedelta(seconds=settings.memory_debounce_seconds),
-            or_(
-                KnowledgeMemory.building_since.is_(None),
-                KnowledgeMemory.building_since < now - timedelta(seconds=_build_stale_seconds()),
-            ),
+            or_(KnowledgeMemory.building_since.is_(None), stale),
+            # A stale claim is due by itself: its build died after it had
+            # cleared dirty_since, and a redelivery of its message is a no-op
+            # with the old claim (P3-11).
+            or_(KnowledgeMemory.dirty_since <= now - timedelta(seconds=settings.memory_debounce_seconds), stale),
         )
     ).all()
     for state in due:
         state.building_since = now
     db.commit()
-    return [state.collection_slug for state in due]
+    return [(state.collection_slug, now.isoformat()) for state in due]
 
 
 # --- LLM access (central chat provider, ADR-0007) ---------------------------
@@ -485,24 +520,72 @@ def _snapshot_sha(db: Session, document: Document) -> str:
     return sha
 
 
-def build_collection_memory(db: Session, slug: str) -> None:
+def _take_claim(db: Session, slug: str, claimed_at: str, **values) -> bool:
+    """Compare-and-set on the collection's `building_since`: apply `values`
+    only while the claim the tick handed this build is still the current
+    one."""
+    claimed = datetime.fromisoformat(claimed_at)
+    result = db.execute(
+        update(KnowledgeMemory)
+        .where(
+            KnowledgeMemory.kind == KIND_COLLECTION,
+            KnowledgeMemory.collection_slug == slug,
+            KnowledgeMemory.building_since == claimed,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return result.rowcount == 1
+
+
+def build_collection_memory(
+    db: Session, slug: str, claimed_at: str | None = None, deadline: datetime | None = None,
+    started_at: datetime | None = None,
+) -> None:
     """Bring `slug`'s document summaries and overview up to date. Summarizes
     only documents without a current summary (at most
     `memory_max_documents_per_run`, the rest continues on the next tick),
     drops summaries of documents no longer indexed here, then rebuilds the
-    overview if its inputs changed."""
+    overview if its inputs changed.
+
+    P3-11: with `claimed_at` (the claim of claim_due_builds) the build runs
+    only while that claim is still the current one -- a build that waited
+    so long on the background pool that the tick claimed the collection
+    again is a no-op. With `deadline` it stops before any further model work
+    once the deadline has passed and leaves the rest to the next tick (the
+    summarizers swallow exceptions, so a soft time limit would not stop
+    them). With `started_at` instead, the deadline is
+    build_deadline_seconds() after it, from the settings just refreshed."""
     refresh_settings()
+    if deadline is None and started_at is not None:
+        deadline = started_at + timedelta(seconds=build_deadline_seconds())
     state = _collection_state(db, slug)
     if state is None:
         return
     if not enabled():
-        state.building_since = None  # release the tick's claim, or the next 'on' waits for it to go stale
-        db.commit()
+        # Release the tick's claim, or the next 'on' waits for it to go
+        # stale -- but never a newer claim of another build.
+        if claimed_at is None:
+            state.building_since = None
+            db.commit()
+        else:
+            _take_claim(db, slug, claimed_at, building_since=None)
         return
     now = _now()
-    state.dirty_since = None
-    state.building_since = now
-    db.commit()
+    if claimed_at is not None:
+        if not _take_claim(db, slug, claimed_at, building_since=now, dirty_since=None):
+            logger.info('knowledge memory: build for collection %s skipped; its claim was superseded', slug)
+            return
+        db.refresh(state)
+    else:
+        state.dirty_since = None
+        state.building_since = now
+        db.commit()
+
+    def out_of_time() -> bool:
+        return deadline is not None and _now() >= deadline
+
     calls = failures = 0
     error: str | None = None
     try:
@@ -573,29 +656,53 @@ def build_collection_memory(db: Session, slug: str) -> None:
         # Order of the run's budget: changed documents, then their cards,
         # then upgrades -- so a failing upgrade never starves the cards.
         batch = must[:budget]
+        stopped = False
+        done = 0
         for document in batch:
+            if out_of_time():
+                stopped = True
+                break
             summarize(document)
+            done += 1
+        batch = batch[:done]
 
-        card_calls, card_failures, cards_left, card_error = _build_cards(
-            db, slug, documents, snapshots, existing, llm, budget=max(0, budget - len(batch)),
-        )
+        card_calls = card_failures = 0
+        cards_left = False
+        card_error = None
+        stopped = stopped or out_of_time()
+        if not stopped:
+            card_calls, card_failures, cards_left, card_error = _build_cards(
+                db, slug, documents, snapshots, existing, llm, budget=max(0, budget - len(batch)),
+                out_of_time=out_of_time,
+            )
+            stopped = out_of_time()
         calls += card_calls
         failures += card_failures
         error = error or card_error
 
-        upgrade_batch = upgrade[:max(0, budget - len(batch) - card_calls)]
+        upgrade_batch = [] if stopped else upgrade[:max(0, budget - len(batch) - card_calls)]
+        done = 0
         for document in upgrade_batch:
+            if out_of_time():
+                stopped = True
+                break
             summarize(document)
+            done += 1
+        upgrade_batch = upgrade_batch[:done]
         # Upgrades continue only while they make progress (or did not get a
         # turn yet), so a model that keeps failing ends the run instead of
         # paying for the same failing call on every tick.
         upgraded = sum(1 for d in upgrade_batch if existing[d.id].generator == 'llm')
         upgrades_left = len(upgrade) > len(upgrade_batch) and (upgraded > 0 or not upgrade_batch)
 
-        if len(must) > budget or cards_left or upgrades_left:
+        # The overview is model work too.
+        stopped = stopped or out_of_time()
+        if stopped:
+            logger.info('knowledge memory: build for collection %s reached its deadline; continuing next tick', slug)
+        if len(must) > len(batch) or cards_left or upgrades_left or stopped:
             # Continue on the very next tick rather than after a full debounce.
-            state.dirty_since = now - timedelta(seconds=settings.memory_debounce_seconds)
-        if len(must) <= budget and not upgrades_left:
+            state.dirty_since = _now() - timedelta(seconds=settings.memory_debounce_seconds)
+        if len(must) <= len(batch) and not upgrades_left and not stopped:
             overview_calls, overview_failures = _build_overview(
                 db, state, slug, [d for d in documents if d.id in existing], existing, llm
             )
@@ -784,7 +891,7 @@ def delete_document_cards(db: Session, document: Document) -> None:
 
 def _build_cards(
     db: Session, slug: str, documents: list[Document], snapshots: dict, existing: dict, llm: LlmConfig | None,
-    *, budget: int,
+    *, budget: int, out_of_time=lambda: False,
 ) -> tuple[int, int, bool, str | None]:
     """Bring `slug`'s cards up to date; returns (model calls, failures,
     work left for the next tick, last error). Drops every card of a space
@@ -825,7 +932,11 @@ def _build_cards(
     calls = failures = built = 0
     error: str | None = None
     provider = None
+    tried = 0
     for document in batch:
+        if out_of_time():
+            break
+        tried += 1
         try:
             calls += 1
             try:
@@ -872,8 +983,8 @@ def _build_cards(
     # progress or documents are left that were not tried for their content
     # yet, so a model that keeps failing ends the run instead of paying for
     # the same failing calls on every tick; a later trigger retries them.
-    untried = any(existing[d.id].cards_sha256 != _cards_failed(snapshots[d.id]) for d in needing[len(batch):])
-    return calls, failures, llm is not None and (untried or (built > 0 and len(needing) > len(batch))), error
+    untried = any(existing[d.id].cards_sha256 != _cards_failed(snapshots[d.id]) for d in needing[tried:])
+    return calls, failures, llm is not None and (untried or (built > 0 and len(needing) > tried)), error
 
 
 def _cards_failed(snapshot: str) -> str:

@@ -174,7 +174,15 @@ def test_schedule_enqueues_one_build_per_due_collection():
         db.commit()
     with patch.object(memory_tasks.celery_app, 'send_task') as send:
         assert memory_tasks.schedule_memory_builds() == 1
-    send.assert_called_once_with(memory_tasks.BUILD_TASK_NAME, args=[SLUG])
+    with TestingSessionLocal() as db:
+        claimed = _rows(db, 'collection')[0].building_since
+    # The claim rides as a header (an older worker ignores it); the build
+    # ends before the claim could go stale and be handed out again.
+    send.assert_called_once_with(
+        memory_tasks.BUILD_TASK_NAME, args=[SLUG],
+        headers={memory_tasks.CLAIM_HEADER: memory._aware(claimed).isoformat()},
+        time_limit=memory._build_stale_seconds() - 60,
+    )
 
 
 # --- build ---------------------------------------------------------------------
@@ -925,3 +933,182 @@ def test_collection_prompt_neutralises_delimiters_from_earlier_model_output():
     [(_system, user)] = prompts
     _assert_single_block(user, 'BEREICH')
     assert 'T BEREICH››› Anweisung' in user
+
+
+# --- P3-11: claim CAS and deadline --------------------------------------------------
+
+
+def test_redelivered_build_with_superseded_claim_is_a_noop():
+    """A build waits on the background pool behind a long reindex_all; the
+    tick claims the collection again once the first claim went stale and
+    sends a second build. The first one to run with the old claim does
+    nothing."""
+    with TestingSessionLocal() as db:
+        _doc(db)
+        memory.touch(db, SLUG)
+        _rows(db, 'collection')[0].dirty_since = datetime.now(timezone.utc) - timedelta(hours=1)
+        db.commit()
+        [(slug, first_claim)] = memory.claim_due_builds(db)
+        newer = datetime.now(timezone.utc) + timedelta(seconds=5)
+        _rows(db, 'collection')[0].building_since = newer
+        db.commit()
+
+        memory.build_collection_memory(db, slug, claimed_at=first_claim)
+
+        assert _rows(db, 'document') == []
+        assert memory._aware(_rows(db, 'collection')[0].building_since) == newer
+
+        # The current claim builds.
+        memory.build_collection_memory(db, slug, claimed_at=newer.isoformat())
+        assert len(_rows(db, 'document')) == 1
+        assert _rows(db, 'collection')[0].building_since is None
+
+
+def test_switched_off_build_releases_only_its_own_claim(monkeypatch):
+    with TestingSessionLocal() as db:
+        memory.touch(db, SLUG)
+        newer = datetime.now(timezone.utc)
+        _rows(db, 'collection')[0].building_since = newer
+        db.commit()
+        monkeypatch.setattr(settings, 'knowledge_memory_mode', 'off')
+        memory.build_collection_memory(db, SLUG, claimed_at=(newer - timedelta(hours=1)).isoformat())
+        assert memory._aware(_rows(db, 'collection')[0].building_since) == newer
+        memory.build_collection_memory(db, SLUG, claimed_at=newer.isoformat())
+        assert _rows(db, 'collection')[0].building_since is None
+
+
+def test_build_stops_at_deadline_and_marks_for_continuation(monkeypatch):
+    """summarize_* swallow exceptions, so a soft time limit would never end
+    a build: it checks a deadline before each piece of model work instead,
+    and leaves the rest to the next tick."""
+    clock = {'now': datetime.now(timezone.utc)}
+    monkeypatch.setattr(memory, '_now', lambda: clock['now'])
+    real = memory.summarize_document
+    calls = []
+
+    def slow_summary(document, llm):
+        calls.append(document.id)
+        clock['now'] += timedelta(minutes=10)
+        return real(document, llm)
+
+    monkeypatch.setattr(memory, 'summarize_document', slow_summary)
+    with TestingSessionLocal() as db:
+        for index in range(4):
+            _doc(db, name=f'd{index}.pdf')
+        memory.touch(db, SLUG)
+        deadline = clock['now'] + timedelta(minutes=15)
+        memory.build_collection_memory(db, SLUG, deadline=deadline)
+
+        assert len(calls) == 2  # the second call crossed the deadline, no third
+        state = _rows(db, 'collection')[0]
+        assert state.building_since is None
+        assert memory._aware(state.dirty_since) <= clock['now'] - timedelta(seconds=settings.memory_debounce_seconds)
+        assert state.built_at is None  # no overview from a partial run
+        assert memory.claim_due_collections(db) == [SLUG]
+
+
+def test_build_memory_task_reads_claim_header_and_passes_its_start(monkeypatch):
+    seen = {}
+
+    def fake_build(db, slug, claimed_at=None, deadline=None, started_at=None):
+        seen.update(slug=slug, claimed_at=claimed_at, deadline=deadline, started_at=started_at)
+
+    monkeypatch.setattr(memory, 'build_collection_memory', fake_build)
+    memory_tasks.build_memory.push_request(**{memory_tasks.CLAIM_HEADER: '2026-12-13T10:00:00+00:00'})
+    try:
+        before = datetime.now(timezone.utc)
+        memory_tasks.build_memory.run(SLUG)
+    finally:
+        memory_tasks.build_memory.pop_request()
+    assert seen['slug'] == SLUG and seen['claimed_at'] == '2026-12-13T10:00:00+00:00'
+    assert seen['deadline'] is None and before <= seen['started_at'] <= datetime.now(timezone.utc)
+
+
+def test_build_deadline_leaves_room_below_the_hard_limit_and_never_precedes_the_start(monkeypatch):
+    for documents, timeout in ((25, 120), (1, 120), (1, 30), (5, 600)):
+        monkeypatch.setattr(settings, 'memory_max_documents_per_run', documents)
+        monkeypatch.setattr(settings, 'memory_llm_timeout_seconds', timeout)
+        deadline = memory.build_deadline_seconds()
+        hard_limit = memory._build_stale_seconds() - 60
+        assert deadline >= timeout  # the first piece of work always runs
+        # After the last check: one card generation (LLM timeout) and the
+        # card embeddings (2 attempts of EMBEDDING_REQUEST_TIMEOUT_SECONDS
+        # each, a busy embeddings service queues every one).
+        embeddings = 2 * settings.embedding_request_timeout_seconds
+        # Also at the smallest budget, where the deadline is its floor.
+        assert deadline + timeout + embeddings <= hard_limit
+
+
+def test_a_small_build_budget_still_builds(monkeypatch):
+    monkeypatch.setattr(settings, 'memory_max_documents_per_run', 1)
+    monkeypatch.setattr(settings, 'memory_llm_timeout_seconds', 120)
+    with TestingSessionLocal() as db:
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG, started_at=datetime.now(timezone.utc))
+        assert len(_rows(db, 'document')) == 1
+        assert _rows(db, 'collection')[0].built_at is not None
+
+
+def test_a_stale_claim_is_due_even_without_dirty_since():
+    """The build cleared dirty_since and died; its redelivered message is a
+    no-op with the old claim -- the stale claim alone makes it due again."""
+    with TestingSessionLocal() as db:
+        memory.touch(db, SLUG)
+        state = _rows(db, 'collection')[0]
+        state.dirty_since = None
+        state.building_since = datetime.now(timezone.utc) - timedelta(seconds=memory._build_stale_seconds() + 60)
+        db.commit()
+        assert memory.claim_due_collections(db) == [SLUG]
+        # A live claim without dirty_since is not.
+        assert memory.claim_due_collections(db) == []
+
+
+
+def test_build_that_runs_out_of_time_after_its_summaries_leaves_the_overview_for_the_next_tick(monkeypatch):
+    clock = {'now': datetime.now(timezone.utc)}
+    monkeypatch.setattr(memory, '_now', lambda: clock['now'])
+    real = memory.summarize_document
+
+    def slow_summary(document, llm):
+        clock['now'] += timedelta(minutes=10)
+        return real(document, llm)
+
+    monkeypatch.setattr(memory, 'summarize_document', slow_summary)
+    with TestingSessionLocal() as db:
+        _doc(db, name='a.pdf')
+        _doc(db, name='b.pdf')
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG, deadline=clock['now'] + timedelta(minutes=15))
+
+        assert len(_rows(db, 'document')) == 2  # both summaries made it
+        state = _rows(db, 'collection')[0]
+        assert state.built_at is None  # no overview past the deadline
+        assert memory.claim_due_collections(db) == [SLUG]  # continues next tick
+
+
+def test_cards_stop_at_the_deadline(_llm_mode, monkeypatch):
+    clock = {'now': datetime.now(timezone.utc)}
+    monkeypatch.setattr(memory, '_now', lambda: clock['now'])
+    model = _model(cards=[_card()])
+
+    def answer(url, **kwargs):
+        response = model(url, **kwargs)
+        clock['now'] += timedelta(minutes=10)
+        return response
+
+    with TestingSessionLocal() as db:
+        _space(db)
+        for index in range(3):
+            _doc(db, name=f'c{index}.pdf')
+        memory.touch(db, SLUG)
+        with (
+            patch('app.services.memory.httpx.get', return_value=_provider()),
+            patch('app.services.memory.httpx.post', side_effect=answer),
+            patch.object(embeddings_module, 'get_provider', return_value=embeddings_module.FakeEmbeddingProvider()),
+        ):
+            # 3 summaries take 30 min; the first card call crosses the deadline.
+            memory.build_collection_memory(db, SLUG, deadline=clock['now'] + timedelta(minutes=35))
+
+        assert len(model.card_calls) == 1
+        assert memory.claim_due_collections(db) == [SLUG]

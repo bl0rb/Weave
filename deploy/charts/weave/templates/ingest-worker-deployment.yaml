@@ -1,8 +1,10 @@
 {{/*
 Weave-Ingest, Celery-Worker -- zwei Pools aus demselben Image (ADR-0001):
 
-  ingest-worker     nur die OCR-Queue weave.ingest.ocr (process_job). Ein
-                    Auftrag belegt einen Platz minutenlang; GPU, Modell-
+  ingest-worker     die OCR-Queues weave.ingest.ocr und (P3-20) die
+                    interaktive Spur weave.ingest.ocr.interactive
+                    (process_job; Einzel-Upload, Neuverarbeitung, Vergleich).
+                    Ein Auftrag belegt einen Platz minutenlang; GPU, Modell-
                     Cache und das Skalieren nach Arbeit (KEDA) gehoeren hier hin.
   ingest-worker-io  die Queue weave.ingest.default: Confluence-Import,
                     Webhooks, Freigaben, die Tick-Ketten (samt Reaper).
@@ -25,9 +27,14 @@ Umgebungsvariablen.
 Kein gemeinsames Volume mit dem Backend: der Worker liest das Original aus
 PostgreSQL in ein eigenes Verzeichnis unter /scratch und loescht es nach dem
 Auftrag (app/workers/tasks.py).
+
+Modell-Warmup (P3-23): im OCR-Pool laedt mit modelCache.enabled und
+modelWarmup.enabled ein initContainer model-warmup (dasselbe Image,
+python -m app.workers.model_warmup, dieselbe Umgebung ueber
+weave.ingestWorkerEnv) die Modelle in den Cache, bevor der Worker startet.
 */}}
 {{- $pools := list
-      (dict "key" "ingestWorker"   "component" "ingest-worker"    "queues" "weave.ingest.ocr"     "ocr" true)
+      (dict "key" "ingestWorker"   "component" "ingest-worker"    "queues" "weave.ingest.ocr,weave.ingest.ocr.interactive" "ocr" true)
       (dict "key" "ingestWorkerIo" "component" "ingest-worker-io" "queues" "weave.ingest.default" "ocr" false) }}
 {{- range $pool := $pools }}
 {{- $w := get $.Values $pool.key }}
@@ -179,6 +186,40 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- /* P3-23: the OCR pool loads its models before the worker takes a
+             job, into the model cache the worker reads (only with
+             ingestWorker.modelCache). Not in the IO pool: it loads none. */}}
+      {{- if $pool.ocr }}
+      {{- if and $cache.enabled $w.modelWarmup.enabled }}
+      initContainers:
+        - name: model-warmup
+          image: {{ include "weave.image" (dict "ctx" $ "image" $image) | quote }}
+          imagePullPolicy: {{ include "weave.imagePullPolicy" (dict "ctx" $ "image" $image) }}
+          command: ["python", "-m", "app.workers.model_warmup"]
+          {{- with $w.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            {{- include "weave.ingestWorkerEnv" (dict "ctx" $ "ov" $ov "cache" $cache) | nindent 12 }}
+            - name: MODEL_WARMUP_PROFILES
+              value: {{ join "," ($w.modelWarmup.profiles | default list) | quote }}
+            - name: MODEL_WARMUP_REQUIRED
+              value: {{ ternary "true" "false" (eq (toString $w.modelWarmup.required) "true") | quote }}
+          {{- with $w.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: scratch
+              mountPath: /scratch
+            - name: model-cache
+              mountPath: /home/weave-ingest
+            {{- with include "weave.postgresCaVolumeMount" $ }}
+            {{- . | nindent 12 }}
+            {{- end }}
+      {{- end }}
+      {{- end }}
       containers:
         - name: {{ $component }}
           image: {{ include "weave.image" (dict "ctx" $ "image" $image) | quote }}
@@ -188,39 +229,7 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
           env:
-            # Erst die Geheimnisse, dann die Konfiguration -- REDIS_URL traegt
-            # $(REDIS_PASSWORD), siehe den Kopf von _helpers.tpl.
-            #
-            # Beide Pools bekommen nur die Geheimnisse, die Worker-Code liest
-            # (wie weave-ingest-worker in der Compose-Datei): Datenbank,
-            # Redis, SECRET_KEY (app/core/config.py bricht ohne ihn beim Import
-            # ab), S3 und den HMAC-Schluessel der Veroeffentlichung
-            # (app/workers/publication_tasks.py). Kein Dienst-Token: Worker
-            # rufen keine Dienst-Route auf.
-            {{- include "weave.secretEnv" (dict "ctx" $ "service" "ingest" "only" (list
-                  "INGEST_DB_PASSWORD" "REDIS_PASSWORD" "SECRET_KEY" "S3_SECRET_ACCESS_KEY"
-                  "PORTAL_KNOWLEDGE_WEBHOOK_SECRET")) | nindent 12 }}
-            {{- /* weave.yaml names this INGEST_WORKER_CONCURRENCY (so it
-                 cannot collide with weave-knowledge-worker's own
-                 CELERY_WORKER_CONCURRENCY in docker-compose.weave.yml's
-                 shared variable pool), but worker.Dockerfile's CMD still
-                 reads the container env var literally named
-                 CELERY_WORKER_CONCURRENCY -- renamed back here, same
-                 pattern as the secretEnv rename table above. The IO pool
-                 overrides the value with ingestWorkerIo.concurrency. */}}
-            {{- include "weave.env" (dict "ctx" $ "service" "ingest" "rename" (dict
-                  "INGEST_WORKER_CONCURRENCY" "CELERY_WORKER_CONCURRENCY"
-                ) "overrides" $ov) | nindent 12 }}
-            {{- if $cache.enabled }}
-            # Derselbe Wert, den worker.Dockerfile schon als ENV HOME setzt,
-            # hier wiederholt, damit Mountpunkt und HOME in EINER Datei
-            # nebeneinander stehen: PaddleOCR laedt seine Gewichte zur Laufzeit
-            # nach $HOME/.paddlex bzw. $HOME/.paddleocr. Zeigte HOME woandershin
-            # als der Mount unten, liefe der Download in die schreibbare Schicht
-            # des Containers und jeder Neustart holte mehrere hundert MB neu.
-            - name: HOME
-              value: /home/weave-ingest
-            {{- end }}
+            {{- include "weave.ingestWorkerEnv" (dict "ctx" $ "ov" $ov "cache" $cache) | nindent 12 }}
           {{- with $w.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -265,5 +274,44 @@ spec:
         {{- with include "weave.postgresCaVolume" $ }}
         {{- . | nindent 8 }}
         {{- end }}
+{{- end }}
+{{- end }}
+
+{{- /* The environment of an ingest worker container: the worker itself and
+       (P3-23) its model-warmup init container. dict: ctx, ov (overrides),
+       cache (the pool's modelCache). */}}
+{{- define "weave.ingestWorkerEnv" -}}
+# Erst die Geheimnisse, dann die Konfiguration -- REDIS_URL traegt
+# $(REDIS_PASSWORD), siehe den Kopf von _helpers.tpl.
+#
+# Beide Pools bekommen nur die Geheimnisse, die Worker-Code liest
+# (wie weave-ingest-worker in der Compose-Datei): Datenbank,
+# Redis, SECRET_KEY (app/core/config.py bricht ohne ihn beim Import
+# ab), S3 und den HMAC-Schluessel der Veroeffentlichung
+# (app/workers/publication_tasks.py). Kein Dienst-Token: Worker
+# rufen keine Dienst-Route auf.
+{{- include "weave.secretEnv" (dict "ctx" .ctx "service" "ingest" "only" (list
+      "INGEST_DB_PASSWORD" "REDIS_PASSWORD" "SECRET_KEY" "S3_SECRET_ACCESS_KEY"
+      "PORTAL_KNOWLEDGE_WEBHOOK_SECRET")) | nindent 0 }}
+{{- /* weave.yaml names this INGEST_WORKER_CONCURRENCY (so it
+     cannot collide with weave-knowledge-worker's own
+     CELERY_WORKER_CONCURRENCY in docker-compose.weave.yml's
+     shared variable pool), but worker.Dockerfile's CMD still
+     reads the container env var literally named
+     CELERY_WORKER_CONCURRENCY -- renamed back here, same
+     pattern as the secretEnv rename table above. The IO pool
+     overrides the value with ingestWorkerIo.concurrency. */}}
+{{- include "weave.env" (dict "ctx" .ctx "service" "ingest" "rename" (dict
+      "INGEST_WORKER_CONCURRENCY" "CELERY_WORKER_CONCURRENCY"
+    ) "overrides" .ov) | nindent 0 }}
+{{- if .cache.enabled }}
+# Derselbe Wert, den worker.Dockerfile schon als ENV HOME setzt,
+# hier wiederholt, damit Mountpunkt und HOME in EINER Datei
+# nebeneinander stehen: PaddleOCR laedt seine Gewichte zur Laufzeit
+# nach $HOME/.paddlex bzw. $HOME/.paddleocr. Zeigte HOME woandershin
+# als der Mount unten, liefe der Download in die schreibbare Schicht
+# des Containers und jeder Neustart holte mehrere hundert MB neu.
+- name: HOME
+  value: /home/weave-ingest
 {{- end }}
 {{- end }}

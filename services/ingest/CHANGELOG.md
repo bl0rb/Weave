@@ -11,7 +11,235 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Interactive OCR lane:** a restart (also the portal's reprocess), a retry with a lower profile,
+  the variants of a profile comparison and an upload of up to three files in the portal now go to
+  the queue `weave.ingest.ocr.interactive`; a collection start, a folder restart, portal bulk
+  actions, larger uploads and imports stay on `weave.ingest.ocr`. Uploads opt in with the form field
+  `interactive=true` (`POST /api/v1/upload`, `POST /api/v1/collections/{id}/upload`); without it an
+  integration that loops over many files stays on the bulk lane. Every OCR worker consumes both lanes in turn, so a document someone waits
+  for gets at the latest the second slot that frees up per worker instead of waiting behind
+  hundreds of documents. A worker whose queue list predates the lane (an older `CELERY_QUEUES`)
+  adds it by itself; the reaper, the PENDING sweep and restart-pending send a job back to the lane
+  of its last send (`execution.lane`, else its last attempt). Helm: the OCR pool's `CELERY_QUEUES` and a third KEDA trigger `interactive`
+  (formula `waiting + interactive + running`). **Rollback:** an older worker does not consume the
+  new lane; re-send its jobs with `POST /api/v1/jobs/restart-pending`.
+- **Compose: separate IO worker:** new service `weave-ingest-worker-io` (queue
+  `weave.ingest.default`: ticks, release deliveries, webhooks, imports; concurrency
+  `INGEST_IO_WORKER_CONCURRENCY`, 2; `WORKER_IO_MEMORY_LIMIT`, 1g; stop grace 360 s; no model
+  volume). `weave-ingest-worker` now serves only the OCR lanes, with a stop grace of 120 s. Both use
+  small DB pools (2 connections per child, like the chart), so the split needs fewer connections
+  than the single worker before. **Upgrade:** run `up -d` so the new service starts (about 1 GB more
+  memory); commands that name services explicitly must add `weave-ingest-worker-io`. In
+  `docker-compose.local.yml` both workers sit behind the `ocr` profile.
+- **OCR model download before the first job:** the OCR pod's init container `model-warmup`
+  (`ingestWorker.modelWarmup`, on by default, needs `modelCache.enabled`) downloads the models of the
+  admin default profile (or `modelWarmup.profiles`, the local `paddlevl` model included) and of its
+  lower-profile retry targets into the model cache before the worker takes a job; each job still
+  loads its pipeline. A failure, an unknown profile name included, is logged as ERROR per profile;
+  the pod still starts unless `modelWarmup.required: true` (then PDF/XLS(X) jobs fall back to text
+  without OCR, image jobs fail). Without it the first job of every new pod paid for the download
+  within its time limit. Compose: run
+  `docker compose ... run --rm weave-ingest-worker python -m app.workers.model_warmup` once. The
+  PP-StructureV3 pipeline is now built in one module (`app/services/ppstructure_pipeline.py`) for
+  both.
+- **Embeddings: reserved lane for search queries:** a search's query embedding (`input_type:
+  "query"`, at most 8 texts) no longer queues behind a reindex's passage batches. Up to
+  `EMBEDDINGS_QUERY_MAX_CONCURRENT` (1) such requests encode beside the shared slot and wait at most
+  `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` (1.0) for their own slot, then `503` with `Retry-After:
+  1`, so Weave-Retrieval's retry still fits into its 2.5 s budget. New `weave.yaml` keys
+  `EMBEDDINGS_QUERY_MAX_CONCURRENT`, `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` (8) and
+  `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS`; `0` restores the old single queue. One extra small
+  encode can run in parallel.
+- **Profile comparison: cancel a variant, adopt the first finished result:** a variant that is still
+  queued or running can be cancelled from its column (`POST
+  /api/v1/portal/documents/{id}/benchmark/variants/{variant_id}/cancel`; it ends FAILED with
+  `cancelled: true` and shows as "Abgebrochen"). The comparison shows its sections as soon as the
+  first variant has finished (columns of variants still processing read "Wird noch verarbeitet"),
+  and a finished result can be adopted while others still run -- the confirmation says they are
+  cancelled. A comparison whose variants all failed or were cancelled ends without a "still
+  processing" notice. Roll out backend and frontend together. `contracts/openapi.json` is regenerated (it also
+  picks up the system-status version schemas that were missing from the last export).
+- **A conversion stops once its job is gone:** when the job's heartbeat finds the claim withdrawn
+  (job deleted, a comparison variant cancelled or replaced, taken over by another worker), the
+  conversion stops before its next VL page, PDF chunk or transcript-refinement chunk, or during a VL
+  retry pause, and writes nothing, instead of running to the end for a result nobody keeps. It never
+  stops inside a running VL request or PP-Structure chunk; a PaddleOCR-VL run and formats without a
+  page or chunk loop are checked only before they start. A database error in the heartbeat does not
+  stop it. The worker's writes before the conversion are fenced by the claim, so a cancel right at
+  the claim is never overwritten.
+- **Weave Knowledge: own worker pool for long background tasks:** `reindex_all` (re-embedding
+  everything, hours) and the knowledge memory build (up to an hour of model calls) now run on the
+  queue `weave.knowledge.background` in their own pool, so they never hold the slots that index new
+  releases. Helm: `knowledgeWorkerBackground` (1 replica, concurrency 1, grace 120 s, no autoscaling,
+  not evicted by the cluster autoscaler or Karpenter, so its node is never consolidated; set both
+  `podAnnotations` keys to null to allow it); disabled, the index worker takes both queues. Compose: new
+  service `weave-knowledge-worker-background` -- **start it too** (commands that name services
+  explicitly must add it), or re-embedding runs and memory builds wait in their queue. New
+  `weave.yaml` key `KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (1). The database budget grows by 3
+  connections (199 of 270 with every autoscaler at its maximum). A memory build carries the tick's
+  claim in the header `weave_memory_claimed_at` and does nothing once the collection was claimed
+  again (it waited behind a long reindex); it stops before further model work at a deadline and
+  continues on the next tick, with a hard time limit just below the claim window. A stale claim is
+  due again by itself, so a build killed mid-run is not lost. Knowledge `GET /workers` reports
+  `index_workers` and `background_workers` and answers 503 while no worker consumes the index queue.
+- **Weave Knowledge: lost index messages are re-sent:** a PENDING document that never made progress
+  (both attempt counters 0) and has not changed for an hour is re-sent by the collection-sync tick
+  once the index queue is empty (at most 50 per tick; skipped while Redis cannot report the queue
+  length). The tick's redrive claims wait at most 2 s for a row lock on PostgreSQL
+  (`lock_timeout`), so a long index run no longer holds the tick. `docs/betrieb.md` 7.7 has SQL to
+  find legacy PENDING documents without release metadata before the rollout.
+- **Helm warns about Redis without persistence:** with the default `redis.mode=bundled` and
+  `redis.bundled.persistence.enabled=false`, the install/upgrade notes now say that a Redis restart
+  loses queued tasks and what heals itself when (tick chains after 2 to 4 minutes, waiting documents
+  after about 10 minutes, webhook deliveries after about 3.5 minutes, running jobs via the reaper),
+  and that collection uploads waiting for a manual start stay put. The default stays off.
+- **Stable delivery id on webhooks:** every attempt of one webhook delivery (retries after an error
+  or timeout, a re-send after a lost message) carries the same `X-Weave-Ingest-Delivery-Id` header,
+  the id of its `webhook_deliveries` row. Receivers can use it to process a delivery exactly once. Not
+  signed; the signature and the connection test are unchanged; a manual resend gets a new id.
+- **Tick chains restart themselves:** the five self-re-enqueuing tick chains (publication with its
+  reapers and sweeps, Confluence refresh, session cleanup, document review, change notification)
+  ended for good when Redis lost its data or a worker dropped their countdown message; only a worker
+  restart started them again. Every ingest worker's main process now checks all five locks every
+  120 s in one Redis roundtrip (2 s timeouts, at most 5 s in the main process) and restarts the
+  chains without a live lock, publishing over its own broker connection with the same timeouts.
+  Redundant restarts stand down. Log: `tick watchdog: no live lock, kickstarted`. Weave Knowledge's
+  `collection_sync_tick` has the same watchdog in every knowledge worker (log: `tick watchdog: no
+  live collection-sync lock, kickstarted the chain`); without it the chain came back only after the
+  visibility timeout, now at least 2 h, and Retrieval answered 503 once the permission mirror was
+  15 min old. Its kickstart no longer re-sends itself with a second argument, which older workers
+  could not read.
+- **Missed auto-releases are caught up:** an `auto_release` import releases its documents right
+  after the run (or a late attachment) finishes; a worker lost in between left them waiting for a
+  review nobody planned. The publication tick now releases, at most every 5 minutes across replicas,
+  up to 20 documents of finished `auto_release` runs whose release is 5 to 60 minutes overdue,
+  counted from the run's end (for a late attachment from the end of its processing), not from later
+  edits. What a release would refuse anyway (forced re-imports, skipped or parked documents, grade C,
+  a blocking quality gate, withdrawn or superseded versions) and versions whose predecessor belongs
+  to the same run (portal edits, admin re-ingest versions) are never picked; every check of a manual
+  release still applies; a document the release still refuses is tried once per window, one whose
+  release failed with an unexpected error (database, object store) up to three times. Documents
+  adopted from a profile comparison stay in review. Each catch-up is logged with job and run
+  (`auto-release sweep released job`).
+- **Lost PENDING jobs are re-sent automatically:** a job whose `process_job` message was lost
+  (Redis restarted without persistence, a send that failed after the commit) stayed PENDING until an
+  admin called `restart-pending`. The publication tick now re-sends dispatched PENDING jobs
+  (`execution.status` `queued` or `requeued`) once the OCR queue is empty and the job has waited
+  10 minutes, or after 2 hours in any case; each send restarts the wait. Uploads, collection starts
+  (and collection uploads with a start profile), benchmark variants and import attachments are
+  marked `queued` when they are sent; jobs waiting for a migration (`waiting_for_schema`) are
+  covered too. Collection uploads waiting for a manual start carry no mark and are never started;
+  `/collections/{id}/start` marks only the PENDING jobs it starts. Jobs from before this release
+  are covered only if they were requeued once. A failed send does not stop the sweep. The sweep
+  runs in the tick chain, which the tick watchdog restarts after a broker loss. Reaper, startup
+  recovery, the sweep and `restart-pending` dispatch through one `redispatch_job`.
+- **Publish time on every task message and a warning for late ticks:** every Celery message from
+  Weave Ingest and Weave Knowledge carries the header `weave_enqueued_at` (publish time, ISO 8601
+  UTC), so a worker can tell queue wait from run time. A redelivered message keeps it; a countdown
+  message is stamped when sent; a `task.retry()` is published anew and gets a fresh stamp. A
+  publication tick that starts more than `PUBLICATION_TICK_SECONDS` after it was due logs a
+  warning from the chain's leader (usually a backed-up default queue, sometimes a redelivered
+  tick), since reapers, reconcilers and deliveries then run late by as much.
+- **Attempt history per OCR job:** `processing_info.attempts` records every claim of `process_job`
+  (host, claim prefix, task id, queue, publish time, start, end) and how it ended: `finished`,
+  `fallback`, `failed`, `stopped` (manual-downgrade stop) or `lost` with a cause
+  (`heartbeat_stale`, `reclaimed`, `admin_requeue`). A redelivered message is marked and has no
+  wait time. At most `max(10, 2 × JOB_MAX_RECOVERIES + 2)` entries are kept. Job readers see the
+  worker host names. The terminal `execution` keeps fields the running attempt recorded and adds
+  `recoveries`, the worker losses in a row that count toward `JOB_MAX_RECOVERIES` (not manual
+  requeues). Workers of an older release drop the history while a rollout is in progress, and an
+  older reaper or API requeueing a job shows up as `reclaimed`: update the API and I/O workers
+  before the OCR pool. `POST /jobs/restart-pending` now locks the jobs it resets and judges them
+  under the lock, so it no longer overwrites a job a worker claimed a moment before.
+
 ### Fixed
+- **A webhook problem no longer undoes a job's result:** the webhook deliveries of a job, an import
+  run and a review reminder are staged in the transaction that writes its terminal status. On
+  PostgreSQL a failing statement there (a lock or statement timeout on the owner or connection row)
+  aborted the whole transaction: a converted job ended FAILED, a hard-limit loss stayed RUNNING for
+  the reaper, a reaper pass lost its batch. The staging now runs in a savepoint; the job keeps its
+  status and only that delivery is missing.
+- **Mail attachments under a VL connection:** the attachments of an `.eml` converted with a
+  `vl:<connection>` profile now go to that connection, not to the endpoint from the environment
+  (`OPENAI_API_BASE_URL`), which could be a different, external service. A VL failure on a PDF
+  attachment (also in a nested mail) now fails the mail like a PDF uploaded on its own ("Attachment
+  <name>: …"), instead of dropping the attachment with a `(skipped …)` line; other attachments the
+  endpoint rejects (an image) are still skipped.
+- **Chat: a failed first turn no longer leaves stray conversations:** when Weave-Runtime is
+  unreachable, Weave-API now returns `X-Conversation-Id` on the `502` (and on a passed-through
+  `4xx`), and the chat client continues that conversation in its fallback and on a retry. Before,
+  each attempt started a new conversation holding the same unanswered question.
+- **Profile comparison: a poll no longer undoes a cancel:** a poll response for a request sent
+  before a cancel (or a new start) is dropped, so a cancelled variant does not show as running
+  again with its cancel button back.
+- **Weave Knowledge: the memory build stops in time for its card embeddings:** the deadline now
+  leaves room for one model call plus the card embeddings (two attempts of
+  `EMBEDDING_REQUEST_TIMEOUT_SECONDS`) before the hard time limit, also at a small per-run budget:
+  the claim window now includes one card embedding call (about 63 instead of 57 minutes with the
+  defaults), and model work ends after about 53 minutes. Before, a busy embeddings service could push the last card batch past the
+  hard limit, and the killed build stayed claimed until its claim went stale.
+- **Bot editor: unset follow-up suggestions are labelled as the platform default:** a bot without
+  an explicit `suggestions` value follows `CHAT_SUGGESTIONS_DEFAULT`, which the editor cannot see;
+  it now says so below the switch instead of only showing it as off.
+- **Chat: a closed tab ends the LLM stream:** when the client leaves a streaming turn, Weave-Runtime
+  stops reading the model's answer and closes the provider stream (checked on every streamed line,
+  also while a reasoning model sends no text yet, and before a retry), for knowledge,
+  conversation and single-agent turns and for the agent graph's answer. Before, the completion ran
+  to its end for nobody. A cancelled turn sends no closing `trace`/`sources`/`done` and asks for no
+  follow-up questions.
+- **Reranker: shorter wait for the scoring slot:** a rerank request waits at most
+  `RERANKER_QUEUE_WAIT_SECONDS` (1.5, was a fixed 5 s) for the scoring slot, so Weave-Retrieval's
+  retry still fits into its 3.5 s budget; a request that got the slot only after that wait plus
+  0.5 s since it arrived (e.g. after a slow model start) is not scored (`503`). A retry that gets the
+  slot late within its own wait can still finish after Retrieval gave up. New `weave.yaml` keys `RERANKER_QUEUE_WAIT_SECONDS` and
+  `RERANKER_MAX_CONCURRENT` (1). Under load the `503` comes earlier, and search falls back to the
+  RRF order as before (`rerank_error`).
+- **Weave Knowledge: embedding retries no longer run twice; time limits per task:** the broker
+  `visibility_timeout` was Kombu's default of 1 hour, as long as the longest embedding retry
+  countdown, so Redis handed such a retry out a second time. It is now 7200 s
+  (`CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS`, at least the longest countdown plus an index run).
+  `index_document` stops after `INDEX_TASK_SOFT_TIME_LIMIT_SECONDS` (1800 s, hard limit 60 s later,
+  also while waiting for a lock) and ends FAILED with `indexing exceeded the time limit`; an already
+  indexed document keeps its index and its retry counters are reset. Both are new `weave.yaml` keys
+  (service knowledge). A retry runs once as long as it gets a worker slot within about half an hour
+  of its due time. `post_index` and `delete_vectors` get a hard limit of 600 s, the collection-sync
+  tick a soft limit of its lock TTL minus one interval (the next tick is always sent). A task of a
+  killed worker is now redelivered after up to 2 hours instead of 1.
+- **Tick chains no longer multiply:** Redis hands a message out again once it waited longer than
+  the broker's `visibility_timeout` (30 minutes by default), although a worker still holds it. The
+  hourly `document_review_tick` and the daily `session_cleanup_tick` waited that long on every
+  round; all copies held the chain's token and re-enqueued, so these chains multiplied (in a test
+  with a 3 s timeout, thousands of cleanup runs instead of one every 12 s). No chain now waits longer
+  than half the timeout: longer intervals tick every 15 minutes and carry the time their work is due
+  in the message; the work still runs once per interval. Lock TTLs follow these ticks (45 minutes
+  instead of up to 3 days), so the watchdog also revives these chains within the hour. On top, every
+  tick hands its lock over to a fresh token when it re-enqueues; its successor carries the old one
+  too and completes the hand-over if the tick died before it. A copy that starts after the hand-over
+  stands down; one that overlaps the running tick does the (idempotent) work once more, but only one
+  chain continues. The predecessor token and the due time travel as message headers (`weave_tick_prev`,
+  `weave_tick_due`); the message keeps its single argument, so old and new workers read each other's
+  ticks during a rollout or a rollback (until the old workers are gone they keep their old
+  behaviour). A chain restarted by the watchdog or at worker start does its work at once and counts
+  its interval from there.
+- **Auto-release no longer publishes pages a reviewer skipped or parked:** a document a reviewer
+  skipped or parked before the release reached it (for example while the run was still going) was
+  released anyway. It now stays in review until someone releases it by hand. A later upstream version
+  does not inherit the decision; only an admin re-ingest keeps it.
+- **Hard time limit fails the job at once; a dead worker is named:** when Celery killed a
+  `process_job` child at its hard time limit (default 1800 s), the job stayed RUNNING until the
+  reaper requeued it, ran into the limit again and failed only after its last recovery, more than
+  two hours later (about one hour on the heavy ppocrv6 profiles). The Celery master now fails it
+  right away (`failure_kind: hard_time_limit`,
+  `job.failed` webhook, admin re-ingest nudged). A child that died otherwise (OOM killer, SIGKILL)
+  is recorded as a lost attempt with cause `worker_died` and its signal; requeueing stays with the
+  reaper. Both writes run in the master in a thread it waits for at most 5 s, on a short-lived
+  connection with bounded connect, statement and TCP timeouts, and only while the job still
+  belongs to that attempt; the worker log mirror's connection is bounded the same way. Limits:
+  prefork pool only (`CELERY_WORKER_POOL=solo` has no time limits), and on Kubernetes with cgroup
+  v2 an OOM with a memory limit kills the whole container, so the loss shows as `heartbeat_stale`. The reaper's
+  stop message and the heavy-profile stop name the last loss (e.g. `worker_died (SIGKILL)`), and
+  both now nudge a running admin re-ingest, which waited for its safety tick before.
 - **Chat: a retried question is no longer stored twice:** when a chat turn failed (e.g. `502`) and
   was sent again — the chat's non-streaming fallback after a failed stream request, or the user's
   retry — the conversation held the same question twice in a row and sent it as history on every
@@ -53,9 +281,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   shutdown within the grace period.
 - **Webhook deliveries no longer stay pending for good:** a delivery whose queue message was lost
   (failed enqueue, a worker killed mid-send) is sent again by the publication tick about 3.5 minutes
-  after it was due, at most once per 180 s. After Redis loses its data the tick chain itself only
-  restarts with the next ingest worker start (`SH-01: publication tick chain ended` in the log), so
-  restart the I/O workers then. Workers claim a
+  after it was due, at most once per 180 s. After Redis loses its data the tick watchdog restarts
+  the tick chain itself within about 2 to 4 minutes (see "Tick chains restart themselves"); no worker
+  restart is needed. Workers claim a
   delivery with a 120 s lease, so a duplicate message does nothing while another worker sends it.
   A failed enqueue no longer fails a delivery: after a 5xx it stays pending for the reconciler, and
   `POST /webhooks/send` answers `201` instead of `500`. Rows pending for more than 24 h end as
@@ -80,6 +308,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **OCR time limit is shown, not edited:** the admin "Paddle" settings no longer offer an editable
+  timeout -- it was only recorded with each job and never enforced. `GET /api/v1/paddle/settings`
+  reports the Celery soft limit that actually stops a conversion
+  (`CELERY_TASK_SOFT_TIME_LIMIT_SECONDS`, 1500 s by default) as `timeout_seconds`; `PUT` saves only
+  the default profile and ignores a `timeout_seconds` sent by older clients (deprecated). The
+  setting `PADDLE_TIMEOUT_SECONDS` is gone; a stored value is ignored.
+- **Chat: the follow-up rewrite has its own short budget:** rewriting a follow-up question into a
+  search query now makes one attempt, and the search waits at most 5 s for it (a shorter timeout of
+  the LLM endpoint still applies: central Chat & LLM configuration, or `LLM_TIMEOUT_SECONDS`
+  standalone), instead of the answer's timeout and retries; on failure or at the deadline the raw
+  message is searched as before.
+  Its duration is reported as `timings_ms.rewrite_ms` (part of `retrieval_ms`).
+- **A job lost to a rollout no longer counts as a crash:** on a warm shutdown (rollout, scale-in,
+  drain, eviction) the OCR worker's master stamps `jobs.drained_at` on the jobs it still runs. If
+  such a job does not finish within the grace, the reaper requeues it without raising
+  `recovery_count` and records the attempt as `lost`/`drained`; the next claim clears the stamp.
+  So upgrades no longer push heavy profiles into the "retry with a lower profile" stop or use up
+  `JOB_MAX_RECOVERIES`. More than 2 × `JOB_MAX_RECOVERIES` (at least 2) drained losses in a row (this run
+  only) fail the job. The master marks only jobs whose open attempt is its own; a child that dies
+  alone during the drain (`worker_died`) still counts as a crash. Known limit: an OOM that kills
+  the whole container during the drain (cgroup v2 with a memory limit) counts as drained.
+  **Upgrade:** migration `0078_job_drained_at` adds the column. Migrate the ingest backend before
+  any new worker starts: a new worker on the old schema fails every query on `jobs`, and import
+  runs it touches in that window fail for good.
 - **Helm: `postgresql.maxConnections` defaults to 270 (was 200).** With every autoscaler at its
   maximum the budget check counts 196, but an upgrade also holds connections it does not count: up to
   15 in draining api pods (grace 240 s) and about 18 in the surge pods of the other HTTP services,

@@ -275,10 +275,14 @@ class Job(Base):
     # claim stamps a fresh claim_token, the worker refreshes heartbeat_at
     # while it runs, and only the current token holder may write the result.
     # recovery_count counts consecutive reclaims after a lost worker and is
-    # reset by every terminal result.
+    # reset by every terminal result. drained_at is stamped by a warm
+    # shutdown (rollout, scale-in) on the jobs its worker still runs: losing
+    # such a job is no crash and does not count (0078, P3-04); the next
+    # claim clears it.
     claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     recovery_count: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)
+    drained_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     # JSONB on PostgreSQL since 0002_job_processing_info.
     processing_info: Mapped[dict | None] = mapped_column(JSON().with_variant(JSONB(), 'postgresql'), nullable=True)

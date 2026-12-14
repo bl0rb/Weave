@@ -6,6 +6,7 @@ repo), the one caller this shape is built for.
 
 import asyncio
 import logging
+import time
 
 from fastapi import APIRouter, Depends, HTTPException
 from starlette.concurrency import run_in_threadpool
@@ -35,13 +36,18 @@ _MODEL_WAIT_SECONDS = 1.0
 # Same pattern as weave-embeddings after its 2026-09-22 OOM incident:
 # Starlette's 40-thread pool alone would let a burst score in parallel on
 # one CPU-bound onnxruntime session (each run already uses
-# RERANKER_THREADS cores). One scoring at a time; a request that cannot get
-# the slot within the queue wait gets 503 + Retry-After instead of piling
-# up -- the wait stays short because Weave-Retrieval's rerank budget is only
-# a few seconds and it falls back to the RRF order on failure anyway.
-_MAX_CONCURRENT_RERANKS = 1
-_QUEUE_WAIT_SECONDS = 5.0
+# RERANKER_THREADS cores). RERANKER_MAX_CONCURRENT scorings at a time (one
+# by default); a request that cannot get the slot within
+# RERANKER_QUEUE_WAIT_SECONDS gets 503 + Retry-After instead of piling up
+# -- the wait stays under Weave-Retrieval's rerank budget (3.5 s, one retry),
+# and it falls back to the RRF order on failure anyway.
 _RETRY_AFTER_SECONDS = 5
+
+# A request that holds the slot only after more than queue wait plus this
+# reserve since it arrived (a slow model warm-up before the queue, a
+# congested event loop) frees it again with 503: its caller has spent its
+# budget, and scoring it would only delay the next request.
+_SCORING_RESERVE_SECONDS = 0.5
 
 # Created lazily: an asyncio.Semaphore binds to the event loop that first
 # waits on it, and this module is imported before uvicorn's loop exists.
@@ -52,12 +58,17 @@ _rerank_semaphore: asyncio.Semaphore | None = None
 def _get_rerank_semaphore() -> asyncio.Semaphore:
     global _rerank_semaphore
     if _rerank_semaphore is None:
-        _rerank_semaphore = asyncio.Semaphore(_MAX_CONCURRENT_RERANKS)
+        _rerank_semaphore = asyncio.Semaphore(settings.reranker_max_concurrent)
     return _rerank_semaphore
+
+
+def _busy() -> HTTPException:
+    return HTTPException(status_code=503, detail='reranker busy', headers={'Retry-After': str(_RETRY_AFTER_SECONDS)})
 
 
 @router.post('/rerank', response_model=RerankResponse)
 async def rerank(request: RerankRequest, _: None = Depends(require_service_token)) -> RerankResponse:
+    arrived = time.monotonic()
     # Checked BEFORE touching the model at all -- a cross-encoder scores
     # every document individually (see app/core/config.py's
     # reranker_max_documents docstring), so this is a CPU-latency guardrail,
@@ -87,13 +98,18 @@ async def rerank(request: RerankRequest, _: None = Depends(require_service_token
         raise HTTPException(status_code=503, detail='reranker model is still loading; retry shortly')
 
     semaphore = _get_rerank_semaphore()
+    queue_wait = settings.reranker_queue_wait_seconds
     try:
-        await asyncio.wait_for(semaphore.acquire(), timeout=_QUEUE_WAIT_SECONDS)
+        await asyncio.wait_for(semaphore.acquire(), timeout=queue_wait)
     except TimeoutError as exc:
-        raise HTTPException(
-            status_code=503, detail='reranker busy', headers={'Retry-After': str(_RETRY_AFTER_SECONDS)}
-        ) from exc
+        raise _busy() from exc
     try:
+        if time.monotonic() - arrived > queue_wait + _SCORING_RESERVE_SECONDS:
+            logger.warning(
+                'rerank request waited %.0f ms before getting the slot; not scored',
+                (time.monotonic() - arrived) * 1000,
+            )
+            raise _busy()
         scores = await run_in_threadpool(reranker_model.score, request.query, request.documents)
     finally:
         semaphore.release()

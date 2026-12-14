@@ -31,7 +31,7 @@ Jeder ADR folgt dem Standard-Format:
 ## Übersicht der Entscheidungen
 
 ### 0001: Queue-Topologie
-Zentrale Redis-Instanz; nur Weave-Ingest (Queues `weave.ingest.ocr`/`weave.ingest.default`, DB 0) und Weave-Knowledge (`weave.knowledge.index`, DB 1) nutzen Celery, Broker und Ergebnisse jeweils in derselben DB. Ein gemeinsames Redis-Passwort, keine ACL-Benutzer je Dienst. Verhindert gegenseitiges Task-Konsumieren zwischen Services.
+Zentrale Redis-Instanz; nur Weave-Ingest (Queues `weave.ingest.ocr`/`weave.ingest.ocr.interactive`/`weave.ingest.default`, DB 0) und Weave-Knowledge (`weave.knowledge.index`, DB 1) nutzen Celery, Broker und Ergebnisse jeweils in derselben DB. Ein gemeinsames Redis-Passwort, keine ACL-Benutzer je Dienst. Verhindert gegenseitiges Task-Konsumieren zwischen Services.
 
 ### 0002: Auth-Strategie
 Menschen melden sich über Weave-Ingest (föderiert, ADR-0006) oder direkt per OIDC an; Maschinen nutzen Personal-API-Tokens. Service-zu-Service mit statischen Bearer-Tokens je Aufrufer × Ziel über unverschlüsseltes HTTP im isolierten internen Netz – keine kurzlebigen Tokens, kein mTLS. Das Restrisiko daraus ist dokumentiert; seine Annahme ist eine offene Entscheidung des Betreibers.

@@ -25,7 +25,7 @@ wird, worauf es gebaut ist, und womit man sich bei ihm ausweist.
 
 | Dienst | Verwaltung | Technik | Ausweis am Dienst |
 |---|---|---|---|
-| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil und -Timeout (der Timeout wird derzeit nur am Auftrag vermerkt, nicht durchgesetzt; die Laufzeit eines Auftrags begrenzen die Celery-Zeitlimits, Vorgabe Soft 25 min, hart 30 min), VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
+| Weave-Ingest | **Eigene Oberfläche** — `/admin` für Nutzer, Teams, OIDC-Verbindungen, Worker-Logs, OCR-Profil (das dort angezeigte Zeitlimit ist das wirksame Celery-Soft-Limit, `CELERY_TASK_SOFT_TIME_LIMIT_SECONDS`, Vorgabe 25 min, hart 30 min; in der Oberfläche nicht änderbar), VL-Verbindungen, Chat & LLM (ADR-0007) und die **n8n-Bot-Verwaltung**; `/connections` für Webhooks, Wissensbereichsverwaltung unter `/admin`, technische Werkzeuge ebenfalls dort. Alles Übrige `deploy/.env` | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 0) · PaddleOCR/PP-StructureV3 im eigenen Worker-Image · Next.js 16 + React 19 | Sitzungs-Cookie (undurchsichtig, in der DB nur als sha256) **oder** Personal-Token `pd_…`. Passwörter bcrypt mit Konto-Sperre; beliebig viele OIDC-Verbindungen (Auth-Code + PKCE); Herkunftsprüfung gegen CSRF auf jeder schreibenden Route |
 | Weave-Knowledge | Keine Oberfläche, nur `deploy/.env`. Collections kommen per Registry-Sync aus Ingest, werden hier nie gepflegt | FastAPI · SQLAlchemy + Alembic · Celery (Redis-DB 1) · pgvector | Zwei Eingänge, zwei Verfahren: der Webhook prüft HMAC-SHA256 über den **rohen** Rumpf (er nimmt Schreibzugriffe an — ein Bearer würde nichts darüber sagen, ob der Rumpf unterwegs verändert wurde), die Lese-Endpunkte verlangen `KNOWLEDGE_API_TOKEN` als Bearer. Ohne gesetzten Wert `503`. `/health` bleibt frei |
 | Weave-Retrieval | Keine Oberfläche, nur `deploy/.env` | FastAPI · SQLAlchemy auf einer reinen `SELECT`-Rolle · pgvector + tsvector · RRF · Cross-Encoder über HTTP | Dienst-Token `RETRIEVAL_API_TOKEN` als Bearer, konstante-Zeit-Vergleich, `503` wenn nicht gesetzt |
 | Weave-Runtime | **Zwei Quellen, eine Liste:** YAML-Dateien im Volume `runtime_bots`, bei jedem Aufruf frisch von der Platte gelesen, plus die in Ingest gepflegten n8n-Bots, bei jedem Aufruf frisch über `/api/v1/internal/bots` geholt. Gleiche `id` heißt: der zentrale Eintrag gewinnt. Eine Änderung wirkt auf beiden Wegen ohne Neustart. Eigene Oberfläche hat der Dienst keine; alles Übrige `deploy/.env` | FastAPI · httpx · SSE · PyYAML. Ohne Datenbank | `RUNTIME_API_TOKEN` als Bearer. Stellt seinerseits Delegations-Token aus: HMAC-SHA256, fünf Minuten, mit dem erlaubten Collection-Umfang darin |
@@ -86,16 +86,23 @@ cp .env.example .env    # Werte füllen, siehe Abschnitt 4
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml up -d --build
 ```
 
-Der OCR-Worker bringt PaddleOCR mit und ist mehrere GB groß; er hängt hinter
-einem Profil, damit der Rest in Minuten hochkommt. In Compose ist er zugleich
-der einzige Ingest-Worker: Er bedient beide Queues (`weave.ingest.ocr` und
-`weave.ingest.default`) mit `INGEST_WORKER_CONCURRENCY` (Vorgabe 1) Plätzen.
-Ohne ihn laufen auch Importe, Freigaben an Knowledge und die Tick-Ketten
-nicht, und mit einem Platz wartet all das hinter einer laufenden OCR:
+Das Worker-Image bringt PaddleOCR mit und ist mehrere GB groß; beide
+Ingest-Worker hängen hinter einem Profil, damit der Rest in Minuten hochkommt.
+Seit P3-21 trennt Compose sie wie das Helm-Chart: `weave-ingest-worker`
+bedient die OCR-Spuren (`weave.ingest.ocr` und die interaktive Spur
+`weave.ingest.ocr.interactive`) mit `INGEST_WORKER_CONCURRENCY` (Vorgabe 1)
+Plätzen und hat 120 s Stop-Frist; `weave-ingest-worker-io` bedient
+`weave.ingest.default` (Importe, Freigaben an Knowledge, Webhooks, die
+Tick-Ketten) mit `INGEST_IO_WORKER_CONCURRENCY` (Vorgabe 2) Plätzen,
+`WORKER_IO_MEMORY_LIMIT` (Vorgabe 1g) Speicher und 360 s Stop-Frist, ohne
+Modell-Volume. Eine Freigabe wartet so nicht mehr hinter einer laufenden OCR.
+Beide nutzen je Kindprozess einen kleinen DB-Pool (2 Verbindungen, wie im
+Chart). Nach dem Update `up -d` ausführen, damit der neue Dienst startet;
+er braucht etwa 1 GB zusätzlichen Speicher:
 
 ```bash
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
-  --profile ocr up -d weave-ingest-worker
+  --profile ocr up -d weave-ingest-worker weave-ingest-worker-io
 ```
 
 Beenden mit `down` (Daten bleiben in den Volumes), `down -v` löscht auch die
@@ -851,6 +858,17 @@ unrerankte Reihenfolge zurück statt zu scheitern. Das ist gewollt, heißt aber,
 dass eine kaputte Konfiguration nur an schlechteren Ergebnissen auffällt — im
 Trace steht `rerank_error`.
 
+Unter Last antwortet Weave-Reranker früh mit 503: Eine Anfrage wartet höchstens
+`RERANKER_QUEUE_WAIT_SECONDS` (Vorgabe 1,5 s) auf ihren Platz, bewertet werden
+`RERANKER_MAX_CONCURRENT` (Vorgabe 1) Anfragen zugleich. So bleibt innerhalb von
+Retrievals Rerank-Budget (3,5 s) Zeit für dessen einen Retry. Eine Anfrage, die
+den Platz erst mehr als Wartezeit plus 0,5 s nach ihrem Eingang bekommt (etwa
+nach einem langsamen Modellstart), wird nicht mehr bewertet: Ihr Aufrufer hat
+schon aufgegeben. Ein Retry, der seinen Platz spät innerhalb seiner eigenen
+Wartezeit bekommt, wird dagegen noch bewertet, auch wenn Retrieval kurz darauf
+aufgibt; der Reranker kennt das Restbudget des Aufrufers nicht. Ein Anteil von `rerank_error` über etwa 2 % der
+Agenten-Turns (`max_parallel` 3) spricht für mehr Reranker-Kapazität.
+
 Ein **Modellwechsel bei Embeddings** macht den bestehenden Index unbrauchbar,
 weil die alten Vektoren in einem anderen Raum liegen. Danach gehört ein
 vollständiger Reindex dazu. In der Oberfläche führt *Administration › KI ›
@@ -890,7 +908,22 @@ setzen) ohne Herzschlag als verwaist: die Anzeige erlaubt dann einen neuen
 Start, und die erneut zugestellte Aufgabe übernimmt ihn von vorn. Sofort
 erneut zugestellt wird sie nur, wenn allein ein Kindprozess starb. Endet der
 ganze Worker-Container, geschieht das erst nach dem Redis-`visibility_timeout`
-(Knowledge setzt keinen eigenen, es gilt die Kombu-Vorgabe von 3600 s).
+(Knowledge ab Werk 7200 s, `CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS`;
+mindestens längster Embedding-Retry-Countdown plus Index-Limit, sonst liefe
+ein Retry doppelt).
+
+Zeitlimits in Knowledge (beide Werte in `weave.yaml`, Dienst knowledge):
+`index_document` stoppt nach `INDEX_TASK_SOFT_TIME_LIMIT_SECONDS` (ab Werk
+1800 s, inklusive der Wartezeit auf Lineage- und Zeilensperre; hartes Limit
+60 s später). Das Dokument endet
+dann `failed` mit dem Grund `indexing exceeded the time limit`; ein schon
+indiziertes behält seinen bisherigen Index (seine Wiederholungszähler gehen
+auf 0, sonst stieße die Wiederholungs-Nachsteuerung es endlos neu an). Nach
+einem harten Kill bleibt ein neues Dokument `pending`. Ein Retry läuft genau
+einmal, solange er innerhalb von etwa einer halben Stunde nach seiner
+Fälligkeit einen freien Worker-Platz bekommt. `post_index` und `delete_vectors` haben nur ein
+hartes Limit von 600 s, der `collection_sync_tick` ein weiches von
+Lock-TTL minus einem Intervall (ab Werk 120 s), `reindex_all` keines.
 
 Knowledge-API und Knowledge-Worker dürfen in beliebiger Reihenfolge
 ausgerollt werden (Compose ersetzt erst die API, dann den Worker; Helm beide
@@ -1038,7 +1071,7 @@ Handgriff sonst nötig:
 
 ```bash
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
-  up -d weave-knowledge weave-knowledge-worker weave-retrieval
+  up -d weave-knowledge weave-knowledge-worker weave-knowledge-worker-background weave-retrieval
 ```
 
 Warum das reicht: `entrypoint.sh` führt bei jedem Containerstart automatisch
@@ -1121,7 +1154,7 @@ Danach, in dieser Reihenfolge:
 #    dieser Datei bauen/pushen und WEAVE_KNOWLEDGE_TAG entsprechend setzen.
 cd deploy
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
-  up -d --build weave-knowledge weave-knowledge-worker weave-retrieval
+  up -d --build weave-knowledge weave-knowledge-worker weave-knowledge-worker-background weave-retrieval
 # `up -d` startet die Container neu (neue .env-Werte aus 7.3 UND die neue
 # Migration greifen erst dadurch) -- entrypoint.sh fuehrt `alembic upgrade
 # head` automatisch aus, BEVOR uvicorn wieder Verbindungen annimmt.
@@ -1172,11 +1205,18 @@ ab:
   gleichzeitig kodieren: `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` (Vorgabe `1`)
   serialisiert Anfragen, `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` (Vorgabe `90`)
   begrenzt die Wartezeit auf einen freien Platz, danach `503` mit
-  `Retry-After`. Suchanfragen von Weave-Retrieval konkurrieren um denselben
-  Platz wie die Passagen der Indizierung. Retrieval wartet aber höchstens
-  2,5 s, antwortet dann still nur aus dem Volltext (`trace.embedding_error`)
-  und fragt den Dienst 10 s lang nicht mehr an. Ein Indizierungs-Burst kann
-  die Vektorsuche so zeitweise abschalten. Details:
+  `Retry-After`. Suchanfragen von Weave-Retrieval (`input_type: "query"`,
+  höchstens `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` = 8 Texte) haben eine eigene,
+  reservierte Spur: `EMBEDDINGS_QUERY_MAX_CONCURRENT` (Vorgabe `1`) solcher
+  Anfragen kodieren neben der Indizierung und warten höchstens
+  `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` (Vorgabe `1.0`) auf ihren Platz,
+  danach `503` mit `Retry-After: 1`. Retrieval wartet höchstens 2,5 s und
+  versucht es nach 0,2 s einmal erneut; scheitert auch das, antwortet es still
+  nur aus dem Volltext (`trace.embedding_error`) und fragt den Dienst 10 s
+  lang nicht mehr an. Mit `EMBEDDINGS_QUERY_MAX_CONCURRENT=0` warten
+  Suchanfragen wieder hinter den Passagen, ein Indizierungs-Burst kann die
+  Vektorsuche dann zeitweise abschalten. Die Spur kostet einen zusätzlichen
+  kleinen Encode parallel (Speicher des Pods im Blick behalten). Details:
   `services/embeddings/README.md`.
 - **`weave-knowledge`** begrenzt die Anzahl paralleler Celery-Worker-Prozesse
   über `CELERY_WORKER_CONCURRENCY` (Vorgabe `2`, siehe
@@ -1190,6 +1230,32 @@ ab:
   steuert, wie geduldig ein Dokument einen vorübergehend überlasteten oder
   neustartenden Embeddings-Pod übersteht, bevor es endgültig auf `failed`
   gesetzt wird. Details: `services/knowledge/README.md`.
+
+**Dokument hängt in `pending`.** Geht die Index-Nachricht eines freigegebenen
+Dokuments verloren (Redis ohne Persistenz neu gestartet, ein Versand nach dem
+Commit gescheitert), schickt der `collection_sync_tick` sie neu ab: Ein
+Dokument im Status `pending`, das noch keinen Versuch hinter sich hat
+(`index_attempts` und `embedding_attempts` beide 0) und sich seit 1 Stunde
+nicht verändert hat, wird erneut eingereiht, höchstens 50 je Tick. Der
+Durchlauf läuft nur, wenn die Queue `weave.knowledge.index` leer ist (unter
+Dauerlast also nie) und Redis ihre Länge liefert; sonst wartet er auf den
+nächsten Tick. Jeder Versand setzt die Stunde neu. Ein doppelter Versand ist
+harmlos. Der Tick wartet auf PostgreSQL höchstens 2 s auf eine gesperrte
+Zeile (`lock_timeout`), ein laufender Index-Auftrag hält ihn also nicht auf.
+Vor dem Rollout lohnt ein Blick auf Altbestände ohne Freigabe-Metadaten: Sie
+bleiben Leerläufe und würden stündlich erneut eingereiht.
+
+```sql
+-- Knowledge-Datenbank: hängende und Alt-Dokumente ohne Freigabe-Metadaten
+SELECT status, (frontmatter::jsonb ? '_weave_release_id') AS mit_freigabe, count(*)
+FROM documents
+WHERE status = 'PENDING' AND index_attempts = 0 AND embedding_attempts = 0
+GROUP BY 1, 2;
+```
+
+Zeilen `mit_freigabe = false` sind solche Altbestände; sie lassen sich mit
+`UPDATE documents SET status = 'FAILED', error = 'legacy document without
+release metadata' WHERE …` aus dem Durchlauf nehmen.
 
 ### 7.8 Optionaler Vektorindex: Amazon S3 Vectors
 
@@ -1241,7 +1307,7 @@ Vektortreffer fehlen still, und die Volltextsuche verdeckt das. Deshalb:
 #    Die Werte entweder in weave.yaml eintragen oder beim Rendern exportieren:
 KNOWLEDGE_VECTOR_BACKEND=s3vectors S3VECTORS_BUCKET=<bucket> \
   S3VECTORS_REGION=<region> python scripts/weave_config.py render
-docker compose -f deploy/docker-compose.weave.yml up -d weave-knowledge weave-knowledge-worker
+docker compose -f deploy/docker-compose.weave.yml up -d weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
 
 # 2. Index anlegen bzw. Dimension/Metrik eines bestehenden prüfen, dann
 #    den Bestand schreiben. sync wiederholen, bis er mit Exit-Code 0 endet.
@@ -2042,11 +2108,11 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
 
    ```bash
    COMPOSE_PATH_SEPARATOR=, COMPOSE_FILE="${CF:?}" docker compose -p "${PROJ:?}" --env-file deploy/.env \
-     up -d --force-recreate --no-deps weave-ingest-worker weave-ingest-frontend weave-knowledge \
-     weave-knowledge-worker weave-retrieval weave-embeddings weave-reranker weave-runtime \
-     weave-tools-backend weave-tools-mcp weave-tools-frontend
+     up -d --force-recreate --no-deps weave-ingest-worker weave-ingest-worker-io weave-ingest-frontend weave-knowledge \
+     weave-knowledge-worker weave-knowledge-worker-background weave-retrieval weave-embeddings \
+     weave-reranker weave-runtime weave-tools-backend weave-tools-mcp weave-tools-frontend
    docker ps -a --filter "${PF:?}" --format '{{.Label "com.docker.compose.service"}}' | sort | uniq -c
-   # Erwartet: postgres, redis und genau diese elf Dienste, kein weiterer Container des Projekts
+   # Erwartet: postgres, redis und genau diese dreizehn Dienste, kein weiterer Container des Projekts
    # Postgres und Redis laufen auf ihren bisherigen Volumes: Dokumente und Bots sind wieder da.
    # Helm: rendert ausschliesslich die neuen Werte. Jedes Deployment des Charts
    # setzt seine Replikatzahl selbst, der Upgrade hebt den Stopp aus Schritt 2 auf.
@@ -2753,12 +2819,12 @@ docker compose -f docker-compose.weave.yml exec weave-ingest-backend sh -c \
 # Das Archiv liegt im Volume `backups` und übersteht das Neuerstellen des
 # Containers; zusätzlich eine Kopie sicher ablegen (docker compose cp ...).
 # 2. Ingest stoppen (Backend und Worker): ab hier Ausfallzeit
-docker compose -f docker-compose.weave.yml stop weave-ingest-backend weave-ingest-worker
+docker compose -f docker-compose.weave.yml stop weave-ingest-backend weave-ingest-worker weave-ingest-worker-io
 # 3. Neuen Schlüssel setzen: WEAVE_INGEST_SECRET_KEY=$(openssl rand -hex 32),
 #    dann `python scripts/weave_config.py render` (Abschnitt 11). Helm: den
 #    Wert im Secret des Releases ersetzen.
 # 4. Ingest mit dem neuen Schlüssel starten
-docker compose -f docker-compose.weave.yml up -d weave-ingest-backend weave-ingest-worker
+docker compose -f docker-compose.weave.yml up -d weave-ingest-backend weave-ingest-worker weave-ingest-worker-io
 # 5. Einspielen -- --force, weil das Ziel nicht frisch ist; <admin> ist ein Administrator der Installation
 docker compose -f docker-compose.weave.yml exec weave-ingest-backend sh -c \
   'read -rs WEAVE_BACKUP_PASSPHRASE && export WEAVE_BACKUP_PASSPHRASE && python -m app.cli backup import --file /app/backend/storage/backups/schluesselwechsel.weave-backup --admin-username <admin> --force'
@@ -2820,7 +2886,7 @@ Verbrauchern zusammen neu erstellen:
 
 ```bash
 python scripts/weave_config.py render && python scripts/weave_config.py check
-docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-knowledge weave-knowledge-worker
+docker compose -f docker-compose.weave.yml up -d redis weave-ingest-backend weave-ingest-worker weave-ingest-worker-io weave-knowledge weave-knowledge-worker weave-knowledge-worker-background
 ```
 
 Der Redis-Inhalt (Volume `redisdata`) bleibt erhalten. Bis alle Verbraucher
@@ -2840,8 +2906,9 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 
 | Stellschraube | Wirkung |
 |---|---|
-| `ingestWorker` | OCR-Pool, bedient nur die Queue `weave.ingest.ocr`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
+| `ingestWorker` | OCR-Pool, bedient die Queues `weave.ingest.ocr` und `weave.ingest.ocr.interactive` (P3-20). Mit `modelCache.enabled` lädt der initContainer `model-warmup` (`modelWarmup`, P3-23) vor dem Worker die Modelle des Standardprofils (oder `modelWarmup.profiles`) samt der kleineren Profile für einen erneuten Versuch in den Cache herunter; geladen wird die Pipeline weiter je Auftrag. Ein Fehler (auch ein unbekannter Profilname) steht als ERROR in dessen Log; der Pod startet nur mit `modelWarmup.required: true` nicht. Ohne Warmup bezahlte der erste Auftrag jedes neuen Pods den Download. In Compose einmalig: `docker compose -f docker-compose.weave.yml run --rm weave-ingest-worker python -m app.workers.model_warmup`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
 | `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
+| `knowledgeWorkerBackground` | Eigener Pool für `reindex_all` und `build_memory` auf `weave.knowledge.background` (P3-11), 1 Replik, Concurrency `config.knowledge.KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (Vorgabe 1), `terminationGracePeriodSeconds` 120, Recreate, ohne Autoscaling, mit `safe-to-evict: "false"`. Keine Frist deckt einen stundenlangen Lauf: Ein abgebrochenes `reindex_all` wird nach dem `visibility_timeout` (7200 s) erneut zugestellt und übernimmt seinen Lauf; ein Build läuft mit dem nächsten Claim neu. `enabled: false` lässt `knowledgeWorker` beide Queues abarbeiten (wie vor P3-11). Compose: `weave-knowledge-worker-background`, `stop_grace_period: 120s`; der Dienst muss mitgestartet werden. |
 | `runtime`, `api`, `retrieval`, `chat`: `terminationGracePeriodSeconds`, `preStopSleepSeconds` | Abschalten im Chat-Pfad. Ab Werk runtime 210/10, api 240/10, retrieval 30/5, chat 240/10 (Frist/Pause in Sekunden). Vor SIGTERM hält `preStop` (`sleep`) den Pod erreichbar, bis Endpoints und Ingress ihn ausgetragen haben; danach nimmt uvicorn bzw. Next.js nichts Neues mehr an und lässt laufende Antworten samt Chat-Streams zu Ende laufen. Die Pause zählt in die Frist und muss kleiner sein (sonst bricht das Rendern ab); 0 schaltet sie ab. 210 s decken einen Agenten-Turn (Recherche bis 120 s, Endantwort, Vorschläge 12 s); die api wartet mindestens so lange wie die runtime, von der sie streamt. n8n-Bots mit längerem `timeout_seconds` werden beim Rollout weiter abgebrochen. Prüfen mit dem p99 von `trace.timings_ms.total_ms` der Assistenten-Antworten der letzten 14 Tage (Tabelle `messages` in `weave_api`, `role = 'ASSISTANT'`): p99 plus runtime-Pause muss unter der runtime-Frist liegen (ab Werk p99 unter 200 s), und p99 plus etwa 15 s für den Titel plus api-Pause unter der api-Frist; sonst die Fristen anheben. Mit `strategy: Recreate` bei der runtime (`botsPersistence` ohne `ReadWriteMany`) entfällt deren Pause, und ein Upgrade hält den Chat an, bis laufende Turns enden. Ob Next.js unter `npm run start` offene Streams bei SIGTERM sauber abwartet, ist noch nicht im Cluster geprüft. Compose: `stop_grace_period` runtime 210 s, api 240 s, retrieval 30 s (ohne Pause; das Chat-Frontend gibt es nur im Helm-Pfad). Rollouts und Scale-in dieser Dienste dauern entsprechend länger. |
 | `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
 | `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
@@ -2869,6 +2936,7 @@ Container nachgezogen.
 | `ingestFrontend` | 50m / 128Mi | 256Mi |
 | `knowledge` | 200m / 384Mi | 1Gi |
 | `knowledgeWorker` | 250m / 768Mi | 1536Mi |
+| `knowledgeWorkerBackground` | 250m / 768Mi | 1536Mi |
 | `retrieval` | 250m / 256Mi | — |
 | `runtime` | 250m / 384Mi | 1Gi |
 | `api` | 200m / 384Mi | 1Gi |
@@ -2943,7 +3011,8 @@ Deshalb laufen `ingestWorkerIo` und `knowledgeWorker` ab Werk mit
 Queues für das Drainen (bis zur Frist) plus den Start des neuen Pods samt
 Image-Pull; Ticks, Reaper und Zustellungen ruhen so lange, und
 `helm upgrade --wait` wartet entsprechend (`--timeout` mindestens 10 min).
-Mit allen Autoscalern an zählt die Prüfung 196 von 270 Verbindungen. Mehr
+Mit allen Autoscalern an zählt die Prüfung 199 von 270 Verbindungen (196
+plus 3 für den Hintergrund-Pool von Weave-Knowledge). Mehr
 Repliken erfordern ein höheres `maxConnections` (etwa 5–10 MB RAM je
 Verbindung am Datenbankserver), beim OCR-Pool eine Frist bis 120 s oder
 Recreate über einen Modell-Cache auf ReadWriteOnce, oder einen Pooler. Jede
@@ -2967,7 +3036,15 @@ die Prüfung anschlägt.
 Mehrere Repliken von Backend, Knowledge und API dürfen gleichzeitig starten:
 Alembic nimmt vor dem Migrieren eine Advisory-Sperre, die übrigen warten.
 Mehrere Ingest-Worker sind sicher, weil jeder Auftrag ein Übernahme-Token
-mit Heartbeat trägt. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
+mit Heartbeat trägt. Findet der Heartbeat das Token nicht mehr (Auftrag
+gelöscht, eine Vergleichsvariante abgebrochen, von einem anderen Worker
+übernommen), bricht die Verarbeitung vor der nächsten VL-Seite, dem
+nächsten PDF-Abschnitt, dem nächsten Abschnitt einer Transkript-Aufbereitung
+oder in einer VL-Wiederholungspause ab, ohne etwas zu schreiben. Der Worker
+ist damit einen Heartbeat (bis 30 s) plus die laufende Seite bzw. den
+laufenden Abschnitt später frei. Ein PaddleOCR-VL-Lauf und Formate ohne
+Seiten- oder Abschnittsschleife laufen zu Ende; geprüft wird dort nur vor
+dem Start. Ein Datenbankfehler im Heartbeat bricht nichts ab. Bei einem RollingUpdate darf ein laufender OCR-Auftrag
 im Warm-Shutdown zu Ende laufen (Frist ab Werk 1830 s, über dem
 Celery-Hard-Limit). Rollouts und Scale-in dauern dadurch bis zu 30,5 min
 länger; so lange halten die drainenden Pods auch ihre DB-Verbindungen.
@@ -2989,7 +3066,177 @@ Einstellungen; ein VL-Auftrag (`vl:<id>`) läuft also wieder über
 (`JOB_MAX_RECOVERIES` = 3) beendet ihn als `failed`. Auf den schweren Profilen
 `ppocrv6_medium` und `ppocrv6_small` (auch `_structurev3`) endet er schon nach
 zwei Verlusten als `failed`, mit dem Hinweis, es mit einem kleineren Profil
-erneut zu versuchen.
+erneut zu versuchen. Beide Meldungen nennen die letzte Verlustursache, etwa
+`worker_died (SIGKILL)`.
+
+Erreicht ein Auftrag das harte Celery-Limit (`CELERY_TASK_TIME_LIMIT_SECONDS`,
+1800 s), setzt der Celery-Hauptprozess ihn sofort auf `failed`
+(`failure_kind: hard_time_limit`) und beendet danach den Kindprozess, statt
+den Auftrag dem Reaper zu überlassen; er würde nur wieder am Limit enden.
+Der Kindprozess läuft in diesem Moment noch; dass er nichts mehr schreibt,
+sichert allein das entzogene Claim-Token. Stirbt ein Kindprozess anders
+(OOM-Killer, `kill -9`, Absturz), vermerkt der Worker den Versuch als
+verloren mit `worker_died` und dem Signal; neu eingestellt wird der Auftrag
+wie bisher über den Reaper (oder eine erneut zugestellte Nachricht), und der
+Verlust zählt gegen `JOB_MAX_RECOVERIES`. Beides schreibt der Hauptprozess
+über eine eigene, kurzlebige Verbindung in einem Thread, auf den er höchstens
+5 s wartet; Verbindungsaufbau, Statements und TCP sind dabei ebenso begrenzt
+wie die Logzeilen, die der Log-Spiegel aus dem Hauptprozess in die Datenbank
+schreibt. Geschrieben wird nur, solange der Auftrag noch zu genau diesem
+Versuch gehört.
+
+**Verlorene Nachrichten.** Geht die Celery-Nachricht eines eingereihten
+Auftrags verloren (Redis ohne Persistenz neu gestartet, ein Versand nach
+dem Commit gescheitert), bleibt der Auftrag `PENDING`, ohne dass ihn ein
+Worker sieht. Der PENDING-Sweep im Publikations-Tick schickt ihn neu ab,
+wenn die Queue `weave.ingest.ocr` leer ist und der Auftrag seit 10 Minuten
+wartet, in jedem Fall nach 2 Stunden (auch wenn Redis die Länge nicht
+liefert). Jeder neue Versand startet die Wartezeit neu. Erfasst werden nur
+Aufträge, deren Nachricht verschickt wurde (`execution.status` `queued` oder
+`requeued`) oder die auf eine Migration warten (`waiting_for_schema`);
+Collection-Uploads ohne Start, die auf einen Start von Hand warten, bleiben
+liegen. Ein Collection-Upload mit Startprofil, dessen Versand scheiterte
+(`start_error`), startet so später von selbst. Aufträge aus der Zeit vor
+diesem Release tragen die Markierung nur, wenn sie schon einmal neu
+eingereiht wurden (Reaper, Neustart, Re-Ingest); frisch hochgeladene brauchen
+weiter `restart-pending`. Achtung: `restart-pending` schickt jeden
+`PENDING`-Auftrag ab, auch Collection-Uploads, die auf einen Start von Hand
+warten; sie laufen dann mit dem Standardprofil. Ein doppelter Versand ist
+harmlos: der Claim macht ihn zum No-op. Der Sweep läuft in der Tick-Kette;
+hat ein Redis-Neustart sie mitgenommen, startet der Watchdog sie neu
+(„Selbstheilung der Tick-Ketten“).
+
+**Selbstheilung der Tick-Ketten.** Fünf Ketten reihen sich selbst neu ein:
+`publication_tick` (mit Reaper, PENDING-Sweep, Webhook-Abgleich und
+Auto-Release-Sweep), `confluence_refresh_tick`, `session_cleanup_tick`,
+`document_review_tick` und `change_notification_tick`. Keine Kette wartet
+länger als den halben `visibility_timeout` (ab Werk 15 Minuten) auf ihren
+nächsten Tick: Redis gibt eine Nachricht, die länger wartet, ein weiteres Mal
+aus, obwohl ein Worker sie noch hält. Ketten mit längerem Intervall
+(Prüf-Erinnerungen 1 h, Session-Bereinigung 24 h) ticken deshalb alle
+15 Minuten und tragen in der Nachricht, wann ihre Arbeit fällig ist; die
+Ticks dazwischen reichen nur das Lock weiter. Jede Kette hält in Redis ein
+Lock (`worker:…:tick-lock`, TTL drei Takte, mindestens 60 s: Publikation
+90 s, alle anderen ab Werk 15 bzw. 45 Minuten), das jeder Tick verlängert.
+Beim Neueinreihen übergibt der Tick das Lock atomar an ein neues Token, das
+nur sein Nachfolger trägt; dieser trägt auch das alte (als Nachrichten-Header,
+die Nachricht selbst hat wie bisher ein Argument) und vollendet die
+Übergabe, falls der Tick vorher abbricht. Eine Kopie eines Ticks, die
+trotzdem noch auftaucht (ein Worker ging mit reservierten Ticks verloren,
+ein Tick wartete auf einen freien Platz länger als der Timeout), tritt
+zurück, wenn sie nach der Übergabe startet; läuft sie gleichzeitig mit dem
+Original, erledigt sie die (idempotente) Arbeit ein zweites Mal, aber nur
+eine Kette läuft weiter. Vorher vervielfachten sich die beiden langen Ketten
+mit jeder Runde. Eine vom Watchdog oder beim Worker-Start neu gestartete
+Kette erledigt ihre Arbeit sofort und zählt das Intervall ab dann. Während
+eines Rollouts mit alten und neuen I/O-Workern zugleich (nur bei
+`ingestWorkerIo.strategyType: RollingUpdate`; Vorgabe ist Recreate)
+verstehen beide Versionen die Nachrichten, die alten Worker bringen aber
+ihren alten Fehler mit, bis sie weg sind.
+
+Der Hauptprozess jedes Ingest-Workers prüft alle 120 s alle fünf Locks in
+einem Roundtrip (Timeouts 2 s, höchstens 5 s im Hauptprozess) und schickt
+für jede Kette ohne Lock einen Tick ohne Token ab, wie beim Worker-Start,
+über eine eigene Broker-Verbindung mit denselben Timeouts. Läuft die Kette
+noch, tritt der zusätzliche Tick zurück; von mehreren gewinnt genau einer
+das Lock. Nach einem Redis-Neustart ohne Persistenz oder einem gelöschten
+Lock laufen alle Ketten so binnen etwa 2 bis 4 Minuten wieder, ohne
+Worker-Neustart; das Log meldet `tick watchdog: no live lock, kickstarted`.
+Dieselbe Meldung kommt, wenn ein Publikations-Tick später läuft als sein
+Lock gilt (etwa bei gestauter Default-Queue); der zusätzliche Tick tritt
+dann zurück. Ist eine Kette sonst verloren (ihr letzter Tick ließ sich nicht
+einreihen, Log `SH-01: … chain ended`), startet der Watchdog sie spätestens
+nach Ablauf ihres Locks plus 2 Minuten neu. Weave-Knowledge hat für seine
+Tick-Kette (`collection_sync_tick`, Berechtigungs-Spiegel, Redrives,
+Gedächtnis-Planung) denselben Watchdog: Jeder knowledge-worker prüft alle
+120 s ihr Lock (TTL 180 s) und startet eine verlorene Kette neu, Log `tick
+watchdog: no live collection-sync lock, kickstarted the chain`. Ohne ihn
+käme die Kette erst nach dem Visibility-Timeout (mindestens 2 h) zurück, und
+Weave-Retrieval antwortete nach 15 min veraltetem Spiegel mit 503. Findet ein
+Kickstart das Lock noch belegt, tritt er zurück; der Watchdog übernimmt nach
+Ablauf des Locks (früher schickte der Kickstart sich dafür einmal selbst
+erneut).
+
+**Verpasste automatische Freigaben.** Ein Import mit `auto_release` gibt
+seine Dokumente direkt nach dem Ende des Laufs frei, einen nachlaufenden
+Anhang direkt nach dessen Verarbeitung. Geht der Worker genau dazwischen
+verloren, holt der Publikations-Tick das nach: höchstens alle 5 Minuten
+(über alle Replikas, Redis-Schlüssel
+`worker:portal-publication:auto-release-sweep`) gibt er bis zu 20 Dokumente
+abgeschlossener `auto_release`-Läufe frei, deren Freigabe 5 Minuten bis
+1 Stunde überfällig ist. Die Uhr ist das Ende des Laufs, bei einem
+nachlaufenden Anhang das Ende seiner Verarbeitung
+(`execution.finished_at`); spätere Änderungen am Dokument (Prüfer-Aktionen,
+KI-Analyse) zählen nicht. Ältere bleiben in der Prüfung. Gar nicht erst
+erfasst wird, was eine Freigabe ohnehin ablehnt: erzwungene Re-Importe,
+von einem Prüfer übersprungene oder geparkte Dokumente, Qualitätsstufe C,
+eine sperrende Qualitätsprüfung, zurückgezogene Dokumente und Dokumente
+mit neuerer Version. Ebenso nie erfasst werden Versionen, deren Vorgänger
+zum selben Lauf gehört (Portal-Bearbeitungen, Re-Ingest-Versionen). Für den
+Rest gelten alle Prüfungen der manuellen Freigabe; was trotzdem abgelehnt
+wird, versucht der Sweep in diesem Fenster nur einmal (Redis-Schlüssel
+`worker:portal-publication:auto-release-refused`). Scheitert eine Freigabe
+dagegen an einem unerwarteten Fehler (Datenbank, Objektspeicher), versucht
+er sie in den nächsten Sweeps erneut, höchstens dreimal (Zähler in
+`worker:portal-publication:auto-release-errors`). Ein aus einem
+Profilvergleich übernommenes Ergebnis hatte nie eine automatische Freigabe
+und bleibt in der Prüfung. Das Log meldet jede
+nachgeholte Freigabe mit Auftrag und Lauf (`auto-release sweep released
+job`) und warnt, wenn mehr als 20 auf einmal überfällig sind; der Rest
+folgt mit den nächsten Durchläufen.
+
+**Rollout ist kein Absturz.** Bekommt ein OCR-Worker SIGTERM (Rollout,
+Scale-in, Drain, Eviction), markiert sein Hauptprozess die Aufträge, die er
+noch bearbeitet, mit `jobs.drained_at`. Wird ein solcher Auftrag vor dem
+Ende der Frist nicht fertig, stellt der Reaper ihn neu ein, ohne
+`recovery_count` zu erhöhen; der Versuch steht als `lost`/`drained` in
+`attempts`, und der nächste Claim löscht die Markierung. Ein schweres
+Profil, das zweimal per Upgrade abgebrochen wurde, endet also nicht mit dem
+Hinweis auf ein kleineres Profil. Erst mehr als 2 × `JOB_MAX_RECOVERIES` (mindestens 2)
+(ab Werk 6) solcher Abbrüche in Folge beenden einen Auftrag als `failed`;
+Abbrüche aus früheren Läufen (vor einem Neustart oder einem Ergebnis) zählen
+nicht. Markiert wird nur, was noch zum Versuch dieses Workers gehört. Stirbt
+der Kindprozess während der Frist allein (`worker_died`), zählt das als
+Absturz. Grenzen: Beendet ein OOM den ganzen Container während der Frist
+(cgroup v2 mit Speicherlimit), zählt das als drainend; eine
+Spot-Preemption ohne SIGTERM oder ein Cold Shutdown bleibt ein Verlust. Die
+Spalte kommt mit der Migration `0078_job_drained_at`. Die Reihenfolge ist
+streng: erst das Ingest-Backend migrieren, dann neue Worker starten. Ein
+neuer Worker vor der Migration scheitert an jeder Abfrage auf `jobs`;
+Importläufe, die er in dieser Zeit anfasst, enden dauerhaft als
+fehlgeschlagen, Webhook- und Aktualitätsaufgaben scheitern bis zur
+Migration.
+
+Grenzen: Nur der Prefork-Pool kennt Zeitlimits und Kindprozesse. Mit
+`CELERY_WORKER_POOL=solo` (GPU-Overlay in Compose, GPU-Beispiel im Chart)
+greift weder das weiche noch das harte Limit, und ein hängender Auftrag
+bleibt `running`, bis jemand den Worker neu startet. Auf Kubernetes mit
+cgroup v2 beendet ein OOM bei gesetztem Speicherlimit den ganzen Container,
+Hauptprozess eingeschlossen; dann steht kein `worker_died` in den Versuchen,
+sondern später `heartbeat_stale`, und der Grund steht nur am Pod
+(`lastState.terminated.reason: OOMKilled`). `worker_died (SIGKILL)` für ein
+OOM gibt es in Compose/Docker, unter cgroup v1 oder mit dem Kubelet-Schalter
+`singleProcessOOMKill: true`.
+
+Jeder Versuch steht in `processing_info.attempts` des Jobs (höchstens
+`max(10, 2 × JOB_MAX_RECOVERIES + 2)`, ab Werk zehn; ältere fallen heraus): Pod- bzw. Container-Name (`host`), die ersten
+acht Zeichen des Claim-Tokens, Queue, Veröffentlichung der Nachricht
+(`queued_at`), Start, Ende und `outcome` (`running`, `finished`,
+`fallback`, `failed`, `stopped`, `lost`). Ein verlorener Versuch nennt die
+Ursache: `heartbeat_stale` (Reaper), `reclaimed` (eine erneut zugestellte
+Nachricht hat den Job übernommen), `worker_died` (Kindprozess gestorben,
+mit `signal`), `hard_time_limit` (beendet den Job) oder `admin_requeue`
+(Neustart von Hand, `restart-pending`, Re-Ingest). Eine erneut zugestellte Nachricht
+(`redelivered: true`) hat kein `queued_at`, weil ihre Wartezeit den
+vorigen Versuch enthielte. `execution.recoveries` am Ende eines Jobs zählt
+die Worker-Verluste in Folge, die gegen `JOB_MAX_RECOVERIES` laufen
+(`heartbeat_stale`, `reclaimed`, `worker_died`); ein Neueinreihen von Hand
+zählt nicht,
+das zeigt nur `attempts`. Alle, die den Job sehen dürfen, sehen auch die
+Pod-Namen. Während eines Rollouts kann `reclaimed` auch heißen, dass ein
+Reaper oder eine API des alten Release den Job neu eingereiht hat; das
+Ende des Versuchs ist dann der Zeitpunkt der Übernahme. API und I/O-Worker
+deshalb vor dem OCR-Pool aktualisieren.
 
 **Node-Drains und Spot.** Freiwillige Evictions (`kubectl drain`,
 Knotenupdates, Cluster-Autoscaler, Karpenter) und unfreiwillige (Knotendruck,
@@ -3100,10 +3347,8 @@ Zeile die Anlage) mehr als 180 s zurückliegt, je Zeile höchstens einmal pro
 180 s. Eine verlorene Zustellung geht also etwa 3,5 Minuten nach ihrem
 fälligen Zeitpunkt erneut hinaus, solange die Tick-Kette läuft. Die Kette ist
 selbst eine Nachricht im Broker: Verliert Redis seine Daten (Neustart ohne
-Persistenz), endet sie mit `SH-01: publication tick chain ended` im
-Worker-Log und startet erst mit dem nächsten Start eines Ingest-Workers neu.
-Danach die I/O-Worker neu starten, sonst bleiben verlorene Zustellungen
-liegen und laufen nach 24 h ab. Ein Fehler beim Einreihen gibt bei
+Persistenz), startet der Watchdog sie binnen etwa 2 bis 4 Minuten neu
+(„Selbstheilung der Tick-Ketten“); ein Worker-Neustart ist nicht nötig. Ein Fehler beim Einreihen gibt bei
 `POST /webhooks/send` trotzdem `201`; die Zeile wartet auf den Abgleich.
 Zeilen, die länger als 24 h `pending` sind, enden als `failed` mit
 `expired: queue message lost` und zählen nicht mehr gegen

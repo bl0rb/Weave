@@ -260,8 +260,10 @@ def _record_housekeeping(monkeypatch, *, failing: str | None = None) -> list[str
         return run
 
     monkeypatch.setattr(worker_tasks, 'reap_stale_running_jobs', _step('jobs'))
+    monkeypatch.setattr(worker_tasks, 'requeue_lost_pending_jobs', _step('pending'))
     monkeypatch.setattr(worker_tasks, 'reap_stale_import_runs', _step('runs'))
     monkeypatch.setattr(webhook_tasks, 'reconcile_pending_webhooks', _step('webhooks'))
+    monkeypatch.setattr(publication_tasks, 'sweep_auto_release', _step('auto_release'))
     monkeypatch.setattr(publication_tasks.object_store, 'collect_garbage', _step('gc'))
     monkeypatch.setattr(reingest, 'nudge_active_runs', _step('reingest'))
     return calls
@@ -272,17 +274,18 @@ def test_housekeeping_runs_both_reapers(monkeypatch) -> None:
 
     publication_tasks._housekeeping()
 
-    # The webhook reconciler (P1-05) runs right after the reapers, every tick.
-    assert calls == ['jobs', 'runs', 'webhooks', 'gc', 'reingest']
+    # Fixed order (plan K4): job reaper, PENDING sweep (P3-05), run reaper,
+    # webhook reconciler (P1-05), auto-release sweep (P3-06), then the rest.
+    assert calls == ['jobs', 'pending', 'runs', 'webhooks', 'auto_release', 'gc', 'reingest']
 
 
-@pytest.mark.parametrize('failing', ['jobs', 'runs', 'webhooks', 'gc'])
+@pytest.mark.parametrize('failing', ['jobs', 'pending', 'runs', 'webhooks', 'auto_release', 'gc'])
 def test_one_failing_housekeeping_step_never_skips_the_others(monkeypatch, failing) -> None:
     calls = _record_housekeeping(monkeypatch, failing=failing)
 
     publication_tasks._housekeeping()
 
-    assert calls == ['jobs', 'runs', 'webhooks', 'gc', 'reingest']
+    assert calls == ['jobs', 'pending', 'runs', 'webhooks', 'auto_release', 'gc', 'reingest']
 
 
 # --- transient setup failures ---------------------------------------------------

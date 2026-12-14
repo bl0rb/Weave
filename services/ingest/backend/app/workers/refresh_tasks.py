@@ -5,7 +5,8 @@ source at a time; see `_has_active_run`).
 
 There is deliberately no Celery Beat in this deployment, so the recurring
 tick is a chain of self-re-enqueued tasks: each execution re-sends itself
-via `self.app.send_task(..., countdown=confluence_refresh_tick_seconds)`.
+via `self.app.send_task(..., countdown=...)`, at most every half broker
+visibility timeout (app/workers/tick_lock.py).
 The chain is kicked off by the existing `worker_ready` hook in
 app/workers/tasks.py (`celery_app.send_task('confluence_refresh_tick')`, by
 name only. This module is registered through an explicit import at the bottom
@@ -17,8 +18,9 @@ tasks._try_acquire_recovery_lock -- but held and renewed for the chain's
 entire lifetime rather than released after one startup action, since a
 short-lived lock would let every later, unrelated worker restart start a
 second competing chain even while the first one is perfectly healthy. The
-winning token is threaded through the self-re-enqueue chain (the same way
-import_confluence threads `chunk_seq`) and renewed once per tick
+winning token rides the self-re-enqueue chain (the same way
+import_confluence threads `chunk_seq`), handed over to a fresh token on
+every re-enqueue (app/workers/tick_lock.py), and is renewed once per tick
 (_renew_refresh_lock, mirroring import_tasks._commit_owned's lease-guard: a
 failed renewal means this execution was superseded, or the lock lapsed with
 nobody holding it; _acquire_or_renew then tries a fresh NX acquisition and
@@ -66,6 +68,7 @@ from app.core.config import settings
 from app.database.session import SessionLocal
 from app.models.models import Collection, CollectionRole, ImportRun, ImportRunStatus, ImportSource, ImportSync, User
 from app.services.collection_access import collection_role, role_at_least
+from app.workers import tick_lock
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -79,17 +82,14 @@ TICK_TASK_NAME = 'confluence_refresh_tick'
 _START_FAILURE_MESSAGE_MAX_CHARS = 2000
 
 _REFRESH_LOCK_KEY = 'worker:confluence-refresh:tick-lock'
-# A generous multiple of the tick interval: must comfortably outlive a
-# single tick (including a slow due-sources scan) so a healthy chain's own
-# next renewal always lands well before expiry, while still reclaiming a
-# genuinely dead chain (holder crashed and redelivery also failed) in
-# bounded time rather than never.
-_REFRESH_LOCK_TTL_MULTIPLIER = 3
-_REFRESH_LOCK_TTL_FLOOR_SECONDS = 60
+# Lock TTL: three ticks, at least 60 s (tick_lock.lock_ttl) -- comfortably
+# outlives a single tick (including a slow due-sources scan) so a healthy
+# chain's own next renewal always lands well before expiry, while still
+# reclaiming a genuinely dead chain in bounded time rather than never.
 
 
 def _refresh_lock_ttl_seconds() -> int:
-    return max(settings.confluence_refresh_tick_seconds * _REFRESH_LOCK_TTL_MULTIPLIER, _REFRESH_LOCK_TTL_FLOOR_SECONDS)
+    return tick_lock.lock_ttl(settings.confluence_refresh_tick_seconds)
 
 
 def _try_acquire_refresh_lock() -> str | None:
@@ -103,7 +103,7 @@ def _try_acquire_refresh_lock() -> str | None:
     return token if acquired else None
 
 
-def _renew_refresh_lock(token: str) -> bool:
+def _renew_refresh_lock(token: str, prev_token: str | None = None) -> bool:
     """Per-tick heartbeat for the chain's leadership, mirroring
     import_tasks._commit_owned's lease-guard: only extends the TTL while
     `token` is still the current holder. False means this execution was
@@ -112,17 +112,15 @@ def _renew_refresh_lock(token: str) -> bool:
     and stands down only if a newer chain holds the lock, so at most one
     chain ever survives."""
     client = Redis.from_url(settings.redis_url, decode_responses=True)
-    if client.get(_REFRESH_LOCK_KEY) != token:
-        return False
-    client.expire(_REFRESH_LOCK_KEY, _refresh_lock_ttl_seconds())
-    return True
+    # Also completes the predecessor's hand-over if it never happened.
+    return tick_lock.renew_or_take_over(client, _REFRESH_LOCK_KEY, token, prev_token, _refresh_lock_ttl_seconds())
 
 
-def _acquire_or_renew(lock_token: str | None) -> str | None:
+def _acquire_or_renew(lock_token: str | None, prev_token: str | None = None) -> str | None:
     """Returns the token this execution owns the lock with going forward, or
     None when it must stand down (do the dispatch work only if issued a
     token; never re-enqueue without one)."""
-    if lock_token is not None and _renew_refresh_lock(lock_token):
+    if lock_token is not None and _renew_refresh_lock(lock_token, prev_token):
         return lock_token
     # SH-01: no carried token, or the carried one was lost (TTL expiry,
     # Redis restart/eviction) -- try a fresh acquisition instead of ending
@@ -131,19 +129,28 @@ def _acquire_or_renew(lock_token: str | None) -> str | None:
     return _try_acquire_refresh_lock()
 
 
+def _hand_over(token: str, next_token: str) -> bool:
+    """Moves the chain's lock to the token of the next tick (tick_lock)."""
+    client = Redis.from_url(settings.redis_url, decode_responses=True)
+    return tick_lock.hand_over(client, _REFRESH_LOCK_KEY, token, next_token, _refresh_lock_ttl_seconds())
+
+
 _REENQUEUE_MAX_ATTEMPTS = 3
 _REENQUEUE_RETRY_SECONDS = (1, 2)
 
 
-def _reenqueue_tick(self, token: str | None) -> None:
+def _reenqueue_tick(self, token: str | None, prev_token: str | None = None, due_at: str | None = None, countdown: int | None = None) -> bool:
     """SH-01: this self-re-enqueue is what keeps the refresh-tick chain
     alive -- a transient broker error here must not silently end it. Retry
     a bounded number of times with a short backoff before giving up; log
     at ERROR on final failure so operators can see the chain died."""
     for attempt in range(1, _REENQUEUE_MAX_ATTEMPTS + 1):
         try:
-            self.app.send_task(TICK_TASK_NAME, args=[token], countdown=settings.confluence_refresh_tick_seconds)
-            return
+            self.app.send_task(
+                TICK_TASK_NAME, args=[token], headers=tick_lock.headers(prev_token, due_at),
+                countdown=countdown if countdown is not None else tick_lock.cadence(settings.confluence_refresh_tick_seconds),
+            )
+            return True
         except Exception:
             if attempt >= _REENQUEUE_MAX_ATTEMPTS:
                 logger.error(
@@ -151,7 +158,7 @@ def _reenqueue_tick(self, token: str | None) -> None:
                     attempt,
                     exc_info=True,
                 )
-                return
+                return False
             time.sleep(_REENQUEUE_RETRY_SECONDS[min(attempt - 1, len(_REENQUEUE_RETRY_SECONDS) - 1)])
 
 
@@ -379,34 +386,39 @@ def _dispatch_due_refreshes() -> None:
 
 
 @celery_app.task(name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
-def confluence_refresh_tick(self, lock_token: str | None = None) -> None:
+def confluence_refresh_tick(self, lock_token: str | None = None, prev_token: str | None = None, due_at: str | None = None) -> None:
     """One scan-and-dispatch cycle, then self-re-enqueue -- see the module
     docstring for the singleton design. `lock_token=None` is the sentinel
     the worker_ready kickstart uses (it doesn't hold the lock yet, unlike
-    every self-re-enqueued continuation, which always passes its held
-    token); acks_late+reject_on_worker_lost means a hard worker kill mid-tick
+    every self-re-enqueued continuation, which carries the token the lock
+    was handed over to, app/workers/tick_lock.py); acks_late+reject_on_worker_lost means a hard worker kill mid-tick
     gets redelivered, which -- combined with the lock still being valid --
     is exactly what keeps the chain alive across that crash instead of
     silently dying with it.
     """
+    prev_token, due_at = tick_lock.from_request(self.request, prev_token, due_at)
     try:
-        token = _acquire_or_renew(lock_token)
+        token = _acquire_or_renew(lock_token, prev_token)
     except Exception:
         # A Redis error here (unlike a clean None return) is transient, not
-        # a legitimate loss of leadership -- re-enqueue with the SAME token
+        # a legitimate loss of leadership -- re-enqueue with the SAME tokens
         # this execution was called with (never a freshly acquired one, since
         # acquire/renew itself is what just failed) so the next tick simply
         # retries instead of the whole self-re-enqueuing chain silently
         # dying on one Redis blip.
         logger.exception('confluence refresh: acquire/renew of the leadership lock failed; retrying next tick')
-        _reenqueue_tick(self, lock_token)
+        _reenqueue_tick(self, lock_token, prev_token, due_at)
         return
     if token is None:
         logger.info('confluence refresh: leadership lock unavailable (already held elsewhere, or lease lost); standing down')
         return
+    run, next_due, countdown = tick_lock.schedule(settings.confluence_refresh_tick_seconds, due_at)
     try:
-        _dispatch_due_refreshes()
+        if run:
+            _dispatch_due_refreshes()
     except Exception:
         logger.exception('confluence refresh tick failed')
     finally:
-        _reenqueue_tick(self, token)
+        tick_lock.continue_chain(
+            TICK_TASK_NAME, token, lambda next_token: _reenqueue_tick(self, next_token, token, next_due, countdown), _hand_over,
+        )

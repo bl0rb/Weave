@@ -11,8 +11,8 @@ Infrastructure:
 - **redis**: Redis 7 for Celery broker/result backend and caching. Used only by Weave-Ingest (logical DB 0) and Weave-Knowledge (logical DB 1) — see `docs/adr/0001`. None of Weave-Retrieval, Weave-Runtime, Weave-Tools, or Weave-API use Redis.
 
 Services, in the order they depend on each other (see "Startup order" below):
-- **weave-ingest-backend** / **weave-ingest-worker** / **weave-ingest-frontend**: document ingestion, async extraction, upload UI.
-- **weave-knowledge** / **weave-knowledge-worker**: consumes `document.released` events (a release is an immutable, manually approved snapshot -- see `docs/wissensportal.md`), chunks + embeds documents into its own `weave_knowledge` database (pgvector). `document.processed` is only acknowledged (`awaiting_release`) and indexes nothing.
+- **weave-ingest-backend** / **weave-ingest-worker** (OCR) / **weave-ingest-worker-io** (imports, webhooks, releases, ticks) / **weave-ingest-frontend**: document ingestion, async extraction, upload UI.
+- **weave-knowledge** / **weave-knowledge-worker** / **weave-knowledge-worker-background**: consumes `document.released` events (a release is an immutable, manually approved snapshot -- see `docs/wissensportal.md`), chunks + embeds documents into its own `weave_knowledge` database (pgvector). `document.processed` is only acknowledged (`awaiting_release`) and indexes nothing.
 - **weave-retrieval**: hybrid search (pgvector KNN + tsvector ranking, RRF fusion). Owns no schema — reads Weave-Knowledge's `documents`/`chunks`/`collections` tables directly, read-only. This is the one named exception to "no shared tables" (`docs/adr/0004`), documented in full in `docs/adr/0005`.
 - **weave-runtime**: chat/agent execution — intent routing, LLM calls, retrieval-augmented answers, optional delegation of a turn to an n8n agent flow.
 - **weave-tools-backend**: REST tool surface (`list_collections`, `search`) for delegated-, personal- or (Schritt 5) technical-identity-scoped callers. `weave-tools-mcp` is the same image running the MCP transport (`app/mcp_server.py`, streamable HTTP at `/mcp`) as its own container/process — enabled by default so an external integration or AI agent can reach Weave-Tools over MCP, not only REST. `weave-tools-frontend` is its chat UI, talking only to Weave-API. Technical identities themselves (issue/rotate/revoke, granted collections, audit log) are administered in Weave-Ingest's admin UI, not here — see `contracts/technical-identities.md`.
@@ -58,8 +58,8 @@ Services, in the order they depend on each other (see "Startup order" below):
 
 1. `postgres`, `redis`
 2. `weave-ingest-backend` (needs postgres + redis)
-3. `weave-ingest-worker`, `weave-ingest-frontend`, `weave-knowledge` (each needs weave-ingest-backend; weave-knowledge also needs postgres + redis directly)
-4. `weave-knowledge-worker` (needs weave-knowledge + redis), `weave-retrieval` (needs weave-knowledge **and** postgres directly — it reads `weave_knowledge`'s tables straight from Postgres, not through Weave-Knowledge's API)
+3. `weave-ingest-worker`, `weave-ingest-worker-io`, `weave-ingest-frontend`, `weave-knowledge` (each needs weave-ingest-backend; weave-knowledge also needs postgres + redis directly)
+4. `weave-knowledge-worker` and `weave-knowledge-worker-background` (both need weave-knowledge + redis; the background worker runs re-embedding runs and the knowledge memory build on `weave.knowledge.background`, so they never hold the index slots — start both), `weave-retrieval` (needs weave-knowledge **and** postgres directly — it reads `weave_knowledge`'s tables straight from Postgres, not through Weave-Knowledge's API)
 5. `weave-runtime` (needs weave-retrieval)
 6. `weave-api` (needs postgres + weave-runtime + weave-retrieval)
 7. `weave-tools-backend`, `weave-tools-mcp` (each needs weave-api + weave-retrieval + weave-ingest-backend — the last one for Schritt 5's technical-identity introspection)
@@ -122,7 +122,7 @@ See the compose file's own "SHARED SECRETS" header comment for the full explanat
 | `RUNTIME_API_TOKEN` | `weave-runtime` (verifier, every `/internal` route except `/internal/bot-configs`), `weave-api` (caller) | weave-api's `/v1/bots` proxy fails with 401/503 |
 | `WEAVE_INGEST_RUNTIME_TOKEN` | `weave-runtime` (verifier, `/internal/bot-configs` only), `weave-ingest-backend` (caller), both `INGEST_RUNTIME_TOKEN` | The bot administration lists only Ingest-managed bots |
 | `CHAT_CONFIG_SERVICE_TOKEN` | `weave-ingest-backend` (verifier: chat provider, `/internal/bots`), `weave-runtime` (caller) | Direct chats fail with 503/502 |
-| `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | `weave-ingest-backend` (`KNOWLEDGE_INGEST_API_TOKEN`, verifier), `weave-knowledge`/`weave-knowledge-worker` (`WEAVE_INGEST_API_TOKEN`, caller) | No new releases get indexed |
+| `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | `weave-ingest-backend` (`KNOWLEDGE_INGEST_API_TOKEN`, verifier), `weave-knowledge`/`weave-knowledge-worker`/`weave-knowledge-worker-background` (`WEAVE_INGEST_API_TOKEN`, caller) | No new releases get indexed |
 | `WEAVE_API_INGEST_TOKEN` | `weave-ingest-backend` (`API_INGEST_TOKEN`, verifier: release images, quality signals), `weave-api` (`INGEST_SERVICE_TOKEN`, caller) | Source images in chat are missing; quality signals stay queued |
 | `WEAVE_RETRIEVAL_INGEST_TOKEN` | `weave-ingest-backend` (`RETRIEVAL_INGEST_TOKEN`, verifier: `/internal/retrieval-provider`), `weave-retrieval` (`INGEST_API_TOKEN`, caller) | Retrieval falls back to its environment defaults |
 | `WEAVE_KNOWLEDGE_ADMIN_TOKEN` | `weave-knowledge` (verifier: `/api/v1/internal/...`), `weave-ingest-backend` (caller), both `KNOWLEDGE_ADMIN_TOKEN` | Reindex, statistics and knowledge-memory admin views answer 503 |
@@ -159,10 +159,13 @@ Generate each with `openssl rand -hex 32` — `WEAVE_DELEGATION_SECRET` and `WEA
 - `EMBEDDING_REQUEST_TIMEOUT_SECONDS` (180), `EMBEDDING_MAX_ATTEMPTS` (6) – `weave-knowledge` (+worker) only: client read timeout and retry ceiling for a single call into the embedding provider (incident 2026-09-22 — see `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` below); the timeout must stay above `weave-embeddings`' own `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS`
 - `REINDEX_STALE_SECONDS` (300) – `weave-knowledge` and its worker (both must agree): a re-embedding run of the guided embedding change without a worker heartbeat for this long counts as orphaned and may be started again
 - `CELERY_WORKER_CONCURRENCY` (2) – Celery worker process concurrency for `weave-knowledge-worker` only (siehe [„Indexierung unter Last"](#indexierung-unter-last) unten). Weave-Ingest's own OCR worker knob below is deliberately named `INGEST_WORKER_CONCURRENCY` instead, so the two cannot collide once docker compose resolves `${VAR:-default}` from the one shared variable pool this stack renders into `deploy/.env`
+- `KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (1) – concurrency of `weave-knowledge-worker-background` (re-embedding runs, knowledge memory build). One slot is enough: a memory build that waits behind a long re-embedding run is skipped once its collection was claimed again.
 - `RERANK_PROVIDER` / `RERANK_BASE_URL` / `RERANK_API_KEY` / `RERANK_MODEL`, `SEARCH_TOP_K` (20), `SEARCH_FINAL_K` (5), `RRF_K` (60) – Weave-Retrieval's hybrid-search tuning (`SEARCH_TOP_K`/`SEARCH_FINAL_K` can be overridden centrally in Ingest's admin UI, *Suche und Modelle › Trefferzahl*; empty there = these values); `RERANK_BASE_URL` can point at this stack's own `weave-reranker` service (`http://weave-reranker:8000`) or a hosted Cohere/jina.ai-compatible endpoint
 - `EMBEDDINGS_MODEL` / `EMBEDDINGS_API_TOKEN` / `EMBEDDINGS_BATCH_SIZE` / `EMBEDDINGS_THREADS` / `EMBEDDINGS_MAX_INPUTS` / `EMBEDDINGS_NORMALIZE` – `weave-embeddings` only (the model this container itself loads, default `intfloat/multilingual-e5-small`); `EMBEDDINGS_API_TOKEN` empty by default like `RERANKER_API_TOKEN` below, not `:?required` — see the compose file's comment on that service for why
-- `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` (1), `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` (90) – `weave-embeddings` only: bounds concurrent `encoder.encode()` calls so a burst of Knowledge indexing cannot OOM this container again (incident 2026-09-22); once more requests wait than fit in the timeout, the service answers `503` with `Retry-After: 5`. Search queries that Weave-Retrieval embeds through this service wait in the same queue behind indexing batches: Retrieval gives up after 2.5 s, answers from full-text search alone (`trace.embedding_error`) and skips the provider for 10 s
+- `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` (1), `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` (90) – `weave-embeddings` only: bounds concurrent `encoder.encode()` calls so a burst of Knowledge indexing cannot OOM this container again (incident 2026-09-22); once more requests wait than fit in the timeout, the service answers `503` with `Retry-After: 5`
+- `EMBEDDINGS_QUERY_MAX_CONCURRENT` (1), `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` (8), `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` (1.0) – `weave-embeddings` only: a reserved lane for search queries (`input_type: "query"`, at most 8 texts), so Weave-Retrieval's query embeddings do not queue behind indexing batches; a lane request waits at most 1 s, then `503` with `Retry-After: 1`. `0` turns the lane off: queries then wait in the shared queue, and Retrieval gives up after 2.5 s, answers from full-text search alone (`trace.embedding_error`) and skips the provider for 10 s
 - `RERANKER_MODEL` / `RERANKER_API_TOKEN` / `RERANKER_BATCH_SIZE` / `RERANKER_THREADS` / `RERANKER_MAX_DOCUMENTS` – `weave-reranker` only, default model `onnx-community/gte-multilingual-reranker-base`; `RERANKER_ONNX_FILE` picks the ONNX file in it (default `onnx/model_int8.onnx`)
+- `RERANKER_MAX_CONCURRENT` (1), `RERANKER_QUEUE_WAIT_SECONDS` (1.5) – `weave-reranker` only: scorings at once and the wait for a free slot before `503`; the wait stays under Weave-Retrieval's 3.5 s rerank budget so its one retry still fits. A request that got the slot only more than the wait plus 0.5 s after it arrived (e.g. after a slow model start) is not scored (`503`); a retry that gets the slot late within its own wait is still scored and may finish after Retrieval gave up
 - `RETRIEVAL_TIMEOUT_SECONDS` (10) – HTTP timeout used by both Weave-Runtime's and Weave-Tools' calls into Weave-Retrieval
 - `CHAT_CONFIG_SERVICE_TOKEN` – gemeinsames Secret von Ingest und Runtime für die zentrale **Administration → Chat & LLM**; `CHAT_CONFIG_BASE_URL` (intern standardmäßig Ingest), `CHAT_CONFIG_TIMEOUT_SECONDS` und `CHAT_LLM_PRIVATE_HOST_ALLOWLIST` steuern den Abruf und private Providerziele
 - `LLM_PROVIDER` / `LLM_BASE_URL` / `LLM_API_KEY` / `LLM_DEFAULT_MODEL` / `LLM_TIMEOUT_SECONDS` – Standalone-Fallback der Runtime, wenn keine zentrale Chat-Konfiguration verdrahtet ist; `ROUTER_MODE`, `N8N_ALLOWED_BASE_URLS`, `TOOLS_BASE_URL`, `DELEGATION_TOKEN_TTL_SECONDS` bleiben Runtime-Einstellungen
@@ -171,7 +174,9 @@ Generate each with `openssl rand -hex 32` — `WEAVE_DELEGATION_SECRET` and `WEA
 - `RATE_LIMIT_PER_MINUTE` (30), `HISTORY_MAX_MESSAGES` (20), `MAX_REQUEST_BODY_BYTES` (1048576; larger bodies get 413 — raise it for OpenAI-compatible clients replaying long histories) – Weave-API
 - `API_DOCS_ENABLED` (true) – Weave-Ingest und Weave-API: Swagger UI `/docs`, ReDoc `/redoc` und `/openapi.json`; aus = alle drei antworten `404` (z. B. für öffentliche Produktions-Hosts)
 - `SELF_SERVICE_API_TOKENS_ENABLED` (false) – Weave-API: Selbstverwaltung persönlicher API-Tokens (`/v1/me/tokens`, Knopf „API-Zugang“ im Chat); aus = Knopf ausgeblendet, Endpunkte `403`, bereits ausgestellte Tokens bleiben gültig
-- `WORKER_MEMORY_LIMIT` (3g), `WORKER_CPUS` (2.0), `INGEST_WORKER_CONCURRENCY` (1), `CELERY_PREFETCH_MULTIPLIER` (1), `CELERY_MAX_TASKS_PER_CHILD` (5) – Weave-Ingest OCR worker; rendered into the container as `CELERY_WORKER_CONCURRENCY` (matching `worker.Dockerfile`'s own default fallback), just under a different externally-facing variable name — see the `CELERY_WORKER_CONCURRENCY` entry above. Unlike the Helm chart's two pools, this one worker consumes both queues (`weave.ingest.ocr` and `weave.ingest.default`): with concurrency 1, a running OCR job delays imports, webhooks, releases and the tick chains
+- OCR model warm-up (P3-23): in the Helm chart the OCR pod's init container `model-warmup` (`ingestWorker.modelWarmup`, on by default, needs `modelCache.enabled`) downloads the models of the admin default profile and its lower-profile retry targets into the model cache before the worker starts (each job still loads its pipeline). In Compose, run it once after an image update: `docker compose -f docker-compose.weave.yml run --rm weave-ingest-worker python -m app.workers.model_warmup` (it fills the `paddlex_models` volume).
+- `WORKER_IO_MEMORY_LIMIT` (1g), `INGEST_IO_WORKER_CONCURRENCY` (2) – Compose only: the IO worker `weave-ingest-worker-io` (queue `weave.ingest.default`; `CELERY_MAX_TASKS_PER_CHILD` fixed at 100 there, stop grace 360 s, the OCR worker 120 s). Helm: `ingestWorkerIo.resources` and `ingestWorkerIo.concurrency`
+- `WORKER_MEMORY_LIMIT` (3g), `WORKER_CPUS` (2.0), `INGEST_WORKER_CONCURRENCY` (1), `CELERY_PREFETCH_MULTIPLIER` (1), `CELERY_MAX_TASKS_PER_CHILD` (5) – Weave-Ingest OCR worker; rendered into the container as `CELERY_WORKER_CONCURRENCY` (matching `worker.Dockerfile`'s own default fallback), just under a different externally-facing variable name — see the `CELERY_WORKER_CONCURRENCY` entry above. Like the Helm chart's two pools, this worker (`weave-ingest-worker`) serves only the OCR lanes (`weave.ingest.ocr` and `weave.ingest.ocr.interactive`); imports, webhooks, releases and the tick chains run in `weave-ingest-worker-io` (see the entry above).
 - `PUBLIC_API_URL`, `WEAVE_INGEST_PUBLIC_API_URL`, `CORS_ORIGINS` – Weave-Ingest frontend/OIDC URLs
 - `TRUSTED_PROXY_IPS`, `TRUSTED_PROXY_HOPS` – reverse proxies (IPs/CIDRs) allowed to set `X-Forwarded-For`/`-Proto` for Weave-Ingest. Empty behind an ingress or load balancer means every client shares one login rate-limit bucket; never wider than the proxy range (see `docs/betrieb.md`, "Stille Fallen")
 
@@ -314,14 +319,29 @@ PodDisruptionBudgets (sobald ein Workload mehr als eine Replik haben kann,
 `maxUnavailable: 1`), und
 OCR-Pods tragen ab Werk Annotationen gegen den Knotenabbau durch
 Cluster-Autoscaler und Karpenter (Kosten und Karpenter-Drift:
-`docs/betrieb.md` §13, „Node-Drains und Spot“). Wird ein Auftrag
+`docs/betrieb.md` §13, „Node-Drains und Spot“). Ein Auftrag, der beim
+Warm-Shutdown seines Workers (Rollout, Scale-in, Drain) nicht fertig wird,
+zählt nicht als Absturz: Der Worker markiert ihn (`jobs.drained_at`), und
+der Reaper stellt ihn neu ein, ohne `recovery_count` zu erhöhen; erst nach
+mehr als 2 × `job_max_recoveries` solchen Abbrüchen endet er als FAILED.
+Wird ein Auftrag
 abgebrochen (Recreate, Eviction, Spot), ist er etwa 1,5 bis 2,5 Minuten nach
 dem harten Beenden wieder eingestellt (bei Recreate also ca. 3,5 bis 4,5
 Minuten nach SIGTERM). Er beginnt von
-vorn; beim vierten Verlust in Folge (`job_max_recoveries` = 3) endet er als
-FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
-`_structurev3`) schon nach dem zweiten Verlust mit dem Hinweis auf ein
-kleineres Profil. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
+vorn. Abbrüche nach einem Warm-Shutdown (Recreate, Rollout, Scale-in,
+Drain, Eviction) zählen nur gegen die Drain-Grenze (mehr als
+2 × `job_max_recoveries` in Folge). Abbrüche ohne vorheriges SIGTERM
+(Absturz, OOM des Containers, Spot ohne Vorwarnung, Cold Shutdown) zählen als
+Verlust: beim vierten in Folge (`job_max_recoveries` = 3) endet der Auftrag
+als FAILED, mit den schweren Profilen `ppocrv6_medium`/`ppocrv6_small` (auch
+`_structurev3`) schon nach dem zweiten mit dem Hinweis auf ein kleineres
+Profil. Ein Auftrag am harten Celery-Limit (1800 s) endet sofort als
+FAILED (`hard_time_limit`) statt erneut zu laufen; ein gestorbener
+Kindprozess (SIGKILL, OOM des Kindes allein) steht als `worker_died` mit
+Signal in `processing_info.attempts`. Unter cgroup v2 beendet ein OOM bei
+gesetztem Speicherlimit den ganzen Container; dann steht dort
+`heartbeat_stale`, der Grund nur am Pod (`OOMKilled`). Mit
+`CELERY_WORKER_POOL=solo` gibt es weder Zeitlimits noch diese Einträge. Der Knowledge-Worker hat 300 s für den Warm-Shutdown
 (Helm und Compose). Im Chat-Pfad laufen begonnene Antworten samt Streams
 bei einem Rollout zu Ende: runtime 210 s, api 240 s, retrieval 30 s (Helm
 und Compose), das Chat-Frontend 240 s (nur Helm); im Helm-Pfad hält vorher
@@ -329,8 +349,9 @@ ein `preStop`-`sleep` (5–10 s) den Pod erreichbar, bis er aus den Endpoints
 ausgetragen ist (`docs/betrieb.md` §13). Im Helm-Pfad gibt es zwei Worker-Pools
 (`ingestWorker` für OCR, `ingestWorkerIo` für alles andere; der OCR-Pool
 optional mit KEDA ab 2.14, `autoscaling.ingestWorker.engine: keda`,
-das wartende und laufende Aufträge summiert); in Compose
-konsumiert `weave-ingest-worker` beide Queues. Reserve plus maximale
+das wartende Aufträge beider OCR-Spuren und laufende summiert); in Compose
+gibt es dieselbe Trennung mit `weave-ingest-worker` (OCR-Spuren) und
+`weave-ingest-worker-io` (`weave.ingest.default`). Reserve plus maximale
 Repliken × Verbindungen je Pod müssen in `postgresql.maxConnections`
 passen, sonst bricht `helm template` ab.
 

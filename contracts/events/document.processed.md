@@ -25,10 +25,12 @@ POST https://consumer-endpoint/webhook HTTP/1.1
 Content-Type: application/json
 Accept: application/json
 X-Weave-Ingest-Event: document.processed
+X-Weave-Ingest-Delivery-Id: <uuid>
 X-Weave-Ingest-Signature: sha256=<hmac-hex>
 ```
 
 - **X-Weave-Ingest-Event:** Der Event-Typ als String (`document.processed`)
+- **X-Weave-Ingest-Delivery-Id:** Id der Zustellung (Zeile in `webhook_deliveries`). Alle Versuche derselben Zustellung tragen dieselbe Id, auch eine erneute Sendung nach einer verlorenen Nachricht; ein manueller Resend ist eine neue Zustellung mit neuer Id. Nicht signiert (die Signatur deckt nur den Body ab). Seit Stand 2026-12-13; ältere Ingest-Versionen senden den Header nicht.
 - **X-Weave-Ingest-Signature:** HMAC-SHA256-Signatur über den rohen Request-Body (siehe [Signaturverfahren](#signaturverfahren))
 - **Content-Type/Accept:** Standard JSON
 
@@ -230,13 +232,15 @@ Webhooks werden mit **at-least-once-Semantik** versendet:
 - Transient-Fehler (5xx, Timeout, DNS-Fehler, Connection Reset) werden retryt; permanente Fehler (4xx) nicht
 - Eine Consumer-Endantwort-Idempotenz ist dennoch erforderlich
 - Zeile und Abschluss gehören zusammen (Stand 2026-12-13): Die Zustellungszeile entsteht in derselben Transaktion, die den Job auf `finished` setzt. Ein Job, der als `finished` in der Datenbank steht, hat also seine Zeile, auch wenn der Worker direkt nach dem Commit stirbt oder der Broker die Nachricht ablehnt. Nur solange die Datenbank hinter der Migration des Workers zurückliegt (falsche Rollout-Reihenfolge), wird das Event mit einer Warnung im Worker-Log ausgelassen.
-- Verlorene Nachrichten (Stand 2026-12-12): Eine Zustellung besteht aus einer `pending`-Zeile in `webhook_deliveries` und einer Celery-Nachricht. Geht die Nachricht verloren (z. B. Redis-Neustart ohne Persistenz, ein Fehler beim Einreihen oder ein beim Senden beendeter Worker), sendet der Ingest-Worker die Zeile etwa 3,5 Minuten nach ihrem fälligen Zeitpunkt erneut. Das setzt die laufende Tick-Kette des Ingest-Workers voraus; nach einem Redis-Verlust ohne Persistenz startet sie erst mit dem nächsten Worker-Start (siehe docs/betrieb.md). Eine Zeile, die länger als 24 h `pending` ist, endet als `failed` (`expired: queue message lost`) und zählt dann nicht mehr gegen `WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` (Standard 50). Ist diese Obergrenze erreicht, entsteht für ein neues Event eine Zeile mit Status `failed` und `pending-delivery cap reached`; gesendet wird sie nicht. Eine erneute Sendung kann ein Event doppelt zustellen; daher gilt die Deduplizierung unten.
+- Verlorene Nachrichten (Stand 2026-12-12): Eine Zustellung besteht aus einer `pending`-Zeile in `webhook_deliveries` und einer Celery-Nachricht. Geht die Nachricht verloren (z. B. Redis-Neustart ohne Persistenz, ein Fehler beim Einreihen oder ein beim Senden beendeter Worker), sendet der Ingest-Worker die Zeile etwa 3,5 Minuten nach ihrem fälligen Zeitpunkt erneut. Das setzt die laufende Tick-Kette des Ingest-Workers voraus; nach einem Redis-Verlust ohne Persistenz startet ein Watchdog sie binnen etwa 2 bis 4 Minuten neu (siehe docs/betrieb.md). Eine Zeile, die länger als 24 h `pending` ist, endet als `failed` (`expired: queue message lost`) und zählt dann nicht mehr gegen `WEBHOOK_MAX_PENDING_DELIVERIES_PER_USER` (Standard 50). Ist diese Obergrenze erreicht, entsteht für ein neues Event eine Zeile mit Status `failed` und `pending-delivery cap reached`; gesendet wird sie nicht. Eine erneute Sendung kann ein Event doppelt zustellen; daher gilt die Deduplizierung unten.
 
 ### Konsumenten-Deduplication
 
 Konsumenten sollten den Event als idempotent behandeln und ein System zur Deduplizierung implementieren:
 
-**Deduplizierungs-Schlüssel:** `(job_id, content_sha256)`
+**Wiederholte Zustellung erkennen:** `X-Weave-Ingest-Delivery-Id`. Derselbe Wert heißt dieselbe Zustellung (Retry nach Fehler oder Zeitüberschreitung, erneute Sendung nach verlorener Nachricht); er ist der Schlüssel, um eine Zustellung genau einmal zu verarbeiten. Ein manueller Resend erzeugt eine neue Id.
+
+**Deduplizierungs-Schlüssel für den Inhalt:** `(job_id, content_sha256)`
 
 - `job_id`: Eindeutige Identifikation eines Verarbeitungs-Auftrags
 - `content_sha256`: Hash des Originalinhalts; mehrere `job_id` mit gleichem `content_sha256` (Wiederverarbeitung mit anderem Profil) sind unterschiedliche Events mit unterschiedlichem Output
@@ -270,7 +274,7 @@ Die `$id` im JSON-Schema (`https://weave.local/contracts/events/document.process
 ## Verhältnis zum bestehenden Webhook-Format
 
 Das `document.processed`-Event folgt dem gleichen Envelope-Format wie die bestehenden `job.finished`- und `job.failed`-Events von Weave Ingest (ererbt aus PaddleDoc):
-- Gleiche Header (`X-Weave-Ingest-Event`, `X-Weave-Ingest-Signature`)
+- Gleiche Header (`X-Weave-Ingest-Event`, `X-Weave-Ingest-Delivery-Id`, `X-Weave-Ingest-Signature`)
 - Gleiche HMAC-SHA256-Signaturmethode
 - Gleiche Retry/Backoff-Logik (at-least-once, 5 Versuche, exponentielles Backoff)
 - Gleiche Envelope-Struktur (top-level `event`, `timestamp`)

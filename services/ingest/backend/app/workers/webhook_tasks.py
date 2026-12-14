@@ -45,6 +45,7 @@ needs and this keeps the task's own return path linear (no exception-driven
 control flow).
 """
 
+import functools
 import logging
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -255,7 +256,9 @@ def deliver_webhook(self, delivery_id: str) -> None:
             return
 
         allowed_hosts = frozenset(settings.webhook_private_host_allowlist)
-        http_status, error_message = send_webhook_request(connection.url, payload, secret, allowed_hosts)
+        http_status, error_message = send_webhook_request(
+            connection.url, payload, secret, allowed_hosts, delivery_id=delivery_id,
+        )
 
         attempts = delivery.attempts + 1
         # Keep the name snapshot fresh in case the connection was just renamed.
@@ -410,10 +413,10 @@ def reconcile_pending_webhooks() -> dict[str, int]:
 # app/api/portal_benchmark.py's adopt, app/workers/freshness_tasks.py) on
 # the session that writes the terminal status. Every call site wraps the
 # staging in try/except+logger.exception per the feature contract: a
-# webhook problem must never take down a job/run completion. (On
-# PostgreSQL a SQL error inside the staging aborts the caller's
-# transaction, so the terminal commit fails with it; that only happens with
-# a broken database.)
+# webhook problem must never take down a job/run completion. Each stage_*
+# function runs in a savepoint (_in_savepoint), so on PostgreSQL a SQL error
+# inside the staging rolls back only the staging, not the caller's
+# terminal status.
 #
 # Per-task opt-in, not a fan-out: a job/run only ever gets a delivery if it
 # was itself configured with a webhook_connection_id (see the module
@@ -601,6 +604,36 @@ def _stage_configured(
     return [delivery] if delivery is not None else []
 
 
+def _in_savepoint(stage):
+    """Run a stage_* function in a savepoint of the caller's transaction.
+    The staging runs real SQL (owner and connection checks, FOR KEY SHARE
+    locks, the pending count) in the transaction that also writes the
+    job's or run's terminal status. On PostgreSQL a failing statement --
+    say a lock_timeout on one of those locks -- aborts the whole
+    transaction, and the terminal commit would fail with it. The savepoint
+    rolls back only the staging; the error still reaches the caller's
+    try/except, and the terminal status commits without that delivery.
+
+    A savepoint on the connection, not Session.begin_nested(): that would
+    flush the caller's pending terminal write and the staged rows first,
+    while the outbox wants the INSERT at the caller's commit. Autoflush is
+    off meanwhile, so nothing of the caller's is written inside the
+    savepoint and lost with its rollback."""
+    @functools.wraps(stage)
+    def wrapper(db, *args, **kwargs):
+        with db.no_autoflush:
+            savepoint = db.connection().begin_nested()
+            try:
+                result = stage(db, *args, **kwargs)
+            except BaseException:
+                savepoint.rollback()
+                raise
+            savepoint.commit()
+            return result
+    return wrapper
+
+
+@_in_savepoint
 def stage_job_event(db, job: Job, event: str) -> list[WebhookDelivery]:
     """event is 'job.finished', 'job.failed', or 'document.processed' (the
     latter staged by app/workers/tasks.py right alongside 'job.finished'
@@ -624,6 +657,7 @@ def stage_job_event(db, job: Job, event: str) -> list[WebhookDelivery]:
     return _stage_configured(db, job.owner_id, event, connection_id=connection_id, job_id=job.id, import_run_id=None)
 
 
+@_in_savepoint
 def stage_run_event(db, run) -> list[WebhookDelivery]:
     """event is always 'import_run.finished'. Same per-task opt-in as
     stage_job_event above, but the webhook_connection_id lives in
@@ -657,6 +691,7 @@ def dispatch_run_event(db, run) -> None:
 REVIEW_DUE_EVENT = 'document.review_due'
 
 
+@_in_savepoint
 def stage_review_due_event(db, job: Job, collection: Collection) -> list[WebhookDelivery]:
     """Stage one 'document.review_due' delivery per enabled connection
     subscribed to that event whose owner is active and an owner/member of

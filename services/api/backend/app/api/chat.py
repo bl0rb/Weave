@@ -70,6 +70,16 @@ def _release_db_connection(db: Session) -> None:
     db.commit()
 
 
+def _conversation_header(conversation) -> dict[str, str]:
+    """X-Conversation-Id on a turn that failed at Weave-Runtime. The
+    conversation (new for a first turn) and the caller's question are
+    already stored; with the id, the chat client's non-streaming fallback
+    and a later retry continue this conversation -- append_user_message_once
+    reuses the unanswered question -- instead of starting another
+    conversation with the same question every time."""
+    return {'X-Conversation-Id': str(conversation.id)}
+
+
 def _queue_unanswered_signal(
     db: Session, conversation: Conversation, message: Message, background_tasks: BackgroundTasks
 ) -> None:
@@ -127,9 +137,13 @@ def chat(
             continue_search=body.continue_search,
         )
     except runtime_client.RuntimeUnavailable as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=_conversation_header(conversation),
+        ) from exc
     except runtime_client.RuntimeRejected as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail or str(exc)) from exc
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.detail or str(exc), headers=_conversation_header(conversation),
+        ) from exc
 
     is_first_assistant = len(conversation.messages) == 1
     assistant_message = conversations_service.append_message(
@@ -367,9 +381,13 @@ def chat_stream(
             continue_search=body.continue_search,
         )
     except runtime_client.RuntimeUnavailable as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=_conversation_header(conversation),
+        ) from exc
     except runtime_client.RuntimeRejected as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail or str(exc)) from exc
+        raise HTTPException(
+            status_code=exc.status_code, detail=exc.detail or str(exc), headers=_conversation_header(conversation),
+        ) from exc
 
     response = StreamingResponse(
         _stream_and_persist(db, conversation, events, background_tasks),

@@ -1,4 +1,5 @@
 import base64
+import contextvars
 from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ import math
 import platform
 import re
 import statistics
+import threading
 import time
 import zipfile
 from email.utils import parsedate_to_datetime
@@ -30,6 +32,7 @@ import yaml
 from app.core.config import settings
 from app.database import session as db_session
 from app.models.models import RuntimeSetting, VlConnection
+from app.services import ppstructure_pipeline
 from app.services import safe_fetch as safe_fetch_module
 from app.services.quality_gate import evaluate_document_quality
 from app.services.form_latex import normalize_form_latex
@@ -52,7 +55,37 @@ logger = logging.getLogger(__name__)
 # this every broad except below would catch it -- a PDF over the limit then
 # ended FINISHED with pypdf text instead of FAILED (process_job,
 # app/workers/tasks.py, turns it into a readable failure).
-_NEVER_FALLBACK: tuple[type[BaseException], ...] = (SoftTimeLimitExceeded,)
+class ConversionCancelled(Exception):
+    """P3-13: the job's claim is gone (deleted, cancelled or taken over) --
+    process_job would discard the result anyway, so the conversion stops at
+    the next page or chunk instead of paying for the rest."""
+
+
+_NEVER_FALLBACK: tuple[type[BaseException], ...] = (SoftTimeLimitExceeded, ConversionCancelled)
+
+# P3-13: the cancel event of the running conversion (set by process_job's
+# heartbeat once the claim is gone). A context variable rather than an
+# argument threaded through every helper; a nested conversion (a mail
+# attachment) inherits it.
+_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    'weave_conversion_cancel', default=None,
+)
+
+
+def _raise_if_cancelled() -> None:
+    event = _CANCEL_EVENT.get()
+    if event is not None and event.is_set():
+        raise ConversionCancelled('the job is no longer claimed by this worker')
+
+
+def _retry_wait(seconds: float) -> None:
+    """A retry pause that ends at once when the conversion is cancelled."""
+    event = _CANCEL_EVENT.get()
+    if event is None:
+        _sleep(seconds)
+        return
+    if event.wait(seconds):
+        raise ConversionCancelled('the job is no longer claimed by this worker')
 
 # Row in runtime_settings (app/models/models.py) holding the admin's choices.
 _RUNTIME_SETTINGS_KEY = 'paddle'
@@ -160,9 +193,13 @@ _VL_PROFILE_PREFIX = 'vl:'
 
 
 def _default_runtime_settings() -> dict[str, str | int]:
+    """`timeout_seconds` (P3-22) is not a setting: it reports the Celery soft
+    time limit that actually stops a conversion
+    (CELERY_TASK_SOFT_TIME_LIMIT_SECONDS). A stored value from before is
+    ignored."""
     return {
         'default_profile': settings.paddle_default_profile,
-        'timeout_seconds': settings.paddle_timeout_seconds,
+        'timeout_seconds': int(settings.celery_task_soft_time_limit_seconds),
     }
 
 
@@ -1137,23 +1174,8 @@ def _paddleocr_to_structure(
     profile: dict[str, str],
     capability: dict,
 ) -> tuple[list[dict], dict]:
-    from paddleocr import PPStructureV3  # noqa: PLC0415
-
-    use_table_recognition = profile.get('use_table_recognition', 'false').lower() == 'true'
-
-    pipeline = PPStructureV3(
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-        use_formula_recognition=False,
-        use_table_recognition=use_table_recognition,
-        use_seal_recognition=False,
-        use_chart_recognition=False,
-        text_detection_model_name=profile['text_detection_model_name'],
-        text_recognition_model_name=profile['text_recognition_model_name'],
-        engine='onnxruntime',
-        device='cpu',
-    )
+    # P3-23: one builder for the conversion and the OCR pod's model warm-up.
+    pipeline = ppstructure_pipeline.build(profile)
     page_structures: list[dict] = []
     raw_outputs: list[dict] = []
 
@@ -1189,6 +1211,7 @@ def _paddleocr_to_structure(
         with TemporaryDirectory(prefix='weave_ingest_pdf_chunks_') as tmpdir:
             tmpdir_path = Path(tmpdir)
             for chunk_start in range(0, total_pages, chunk_page_size):
+                _raise_if_cancelled()  # P3-13: never inside a chunk
                 chunk_end = min(chunk_start + chunk_page_size, total_pages)
                 writer = PdfWriter()
                 for page_index in range(chunk_start, chunk_end):
@@ -1405,7 +1428,7 @@ def _call_vision_chat_api(
                     connection_label, 'timed out' if timed_out else 'unreachable', page_num,
                     retries, _VL_MAX_RETRIES, delay,
                 )
-                _sleep(delay)
+                _retry_wait(delay)
                 continue
             reason = 'timed out' if timed_out else 'unreachable'
             logger.warning('VL endpoint "%s" %s for page %s', connection_label, reason, page_num)
@@ -1422,7 +1445,7 @@ def _call_vision_chat_api(
                 'VL endpoint "%s" returned HTTP %s for page %s; retry %s/%s in %.0f s',
                 connection_label, response.status_code, page_num, retries, _VL_MAX_RETRIES, delay,
             )
-            _sleep(delay)
+            _retry_wait(delay)
             continue
         break
 
@@ -1628,6 +1651,7 @@ def _openai_vision_to_structure(
         retry_deadline = _monotonic() + _VL_RETRY_DEADLINE_SHARE * soft_limit
         try:
             for page_index in range(total_pages):
+                _raise_if_cancelled()  # P3-13: never inside a VL request
                 page_num = page_index + 1
                 page_started = _monotonic()
                 image_b64 = _page_to_base64_png(pdf_document, page_index)
@@ -1880,22 +1904,13 @@ def get_paddle_settings(db: Session | None = None) -> dict[str, str | int]:
     runtime = dict(defaults)
     if payload.get('default_profile'):
         runtime['default_profile'] = payload['default_profile']
-    timeout_value = payload.get('timeout_seconds')
-    if timeout_value is not None:
-        try:
-            runtime['timeout_seconds'] = max(1, int(timeout_value))
-        except ValueError:
-            runtime['timeout_seconds'] = defaults['timeout_seconds']
     return runtime
 
 
-def update_paddle_settings(db: Session, *, default_profile: str, timeout_seconds: int) -> None:
+def update_paddle_settings(db: Session, *, default_profile: str) -> None:
     global _runtime_settings_cache
     selected_profile = default_profile.strip() if default_profile.strip() in _PADDLE_PROFILES else _DEFAULT_PROFILE_ID
-    payload = {
-        'default_profile': selected_profile,
-        'timeout_seconds': str(timeout_seconds),
-    }
+    payload = {'default_profile': selected_profile}
     row = db.get(RuntimeSetting, _RUNTIME_SETTINGS_KEY)
     if row is None:
         db.add(RuntimeSetting(key=_RUNTIME_SETTINGS_KEY, value=payload))
@@ -2065,6 +2080,7 @@ def _eml_to_markdown(
     selected_profile_id: str,
     selected_profile: dict[str, str],
     metadata: dict[str, object] | None = None,
+    vl_override: dict[str, str] | None = None,
 ) -> tuple[str, int]:
     """Convert a .eml (RFC-822 email) file to markdown.
 
@@ -2163,10 +2179,14 @@ def _eml_to_markdown(
 
                 try:
                     # Recursively convert the attachment using the same profile
+                    # and, for a 'vl:<connection>' job, the same VL connection:
+                    # without it the pages would go to the endpoint from the
+                    # environment, not to the one chosen for this document.
                     attachment_md, attachment_details = convert_to_markdown_with_details(
                         str(temp_file),
                         profile_id=selected_profile_id,
                         metadata=metadata,
+                        vl_override=vl_override,
                     )
 
                     # Extract just the body (strip frontmatter)
@@ -2192,6 +2212,16 @@ def _eml_to_markdown(
                     temp_file.unlink(missing_ok=True)
             except _NEVER_FALLBACK:
                 raise
+            except VlExtractionError as exc:
+                # Like a PDF uploaded on its own: a VL failure on a PDF
+                # attachment (also one inside a nested mail) fails the mail,
+                # it never silently drops the attachment. Any other
+                # attachment (an image the endpoint rejects) is skipped as
+                # before.
+                if Path(leaf.filename).suffix.lower() not in {'.pdf', '.eml'}:
+                    sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
+                else:
+                    raise VlExtractionError(f'Attachment {leaf.filename}: {exc}', kind=exc.kind) from exc
             except Exception as exc:
                 # If attachment conversion fails, log it as skipped
                 sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
@@ -2390,6 +2420,30 @@ def convert_to_markdown_with_details(
     metadata: dict[str, object] | None = None,
     vl_override: dict[str, str] | None = None,
     transcript_refinement: 'TranscriptRefinement | None' = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, dict]:
+    """P3-13: with `cancel_event`, the conversion raises ConversionCancelled
+    before it starts, between PDF chunks, between VL pages and during VL
+    retry waits once the event is set -- never inside a running VL request,
+    PP-Structure chunk or PaddleOCR-VL run. Without it, a nested call
+    (a mail attachment) keeps the caller's event."""
+    token = _CANCEL_EVENT.set(cancel_event) if cancel_event is not None else None
+    try:
+        _raise_if_cancelled()
+        return _convert_to_markdown_with_details(
+            input_path, profile_id, metadata, vl_override, transcript_refinement,
+        )
+    finally:
+        if token is not None:
+            _CANCEL_EVENT.reset(token)
+
+
+def _convert_to_markdown_with_details(
+    input_path: str,
+    profile_id: str | None,
+    metadata: dict[str, object] | None,
+    vl_override: dict[str, str] | None,
+    transcript_refinement: 'TranscriptRefinement | None',
 ) -> tuple[str, dict]:
     source = Path(input_path).resolve()
     if not source.exists():
@@ -2402,7 +2456,7 @@ def convert_to_markdown_with_details(
     # .eml (email) files are processed directly without PaddleOCR dependency
     if suffix == '.eml':
         try:
-            body, page_count = _eml_to_markdown(source, selected_profile_id, selected_profile, metadata)
+            body, page_count = _eml_to_markdown(source, selected_profile_id, selected_profile, metadata, vl_override)
             frontmatter_metadata = {
                 **(metadata or {}),
                 'profile_id': selected_profile_id,
@@ -2423,7 +2477,7 @@ def convert_to_markdown_with_details(
                 'quality_gate': quality_gate,
                 **capability,
             }
-        except _NEVER_FALLBACK:
+        except (*_NEVER_FALLBACK, VlExtractionError):
             raise
         except Exception as exc:
             raise RuntimeError(f'Failed to convert .eml file: {exc}') from exc
