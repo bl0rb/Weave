@@ -2,7 +2,9 @@ from pathlib import Path
 import logging
 import os
 import re
+import resource
 import shutil
+import sys
 import tempfile
 import threading
 import uuid
@@ -12,7 +14,7 @@ from billiard.einfo import ExceptionWithTraceback
 from billiard.exceptions import WorkerLostError
 from celery import bootsteps
 from celery.exceptions import SoftTimeLimitExceeded
-from celery.signals import celeryd_after_setup, worker_process_init, worker_ready, worker_shutting_down
+from celery.signals import celeryd_after_setup, task_prerun, worker_process_init, worker_ready, worker_shutting_down
 from celery.worker import state as worker_state
 from celery.worker.request import Request
 from redis import Redis
@@ -1335,6 +1337,7 @@ def process_job(
             refinement = transcript_refine.load_refinement(db, transcript_instructions.strip())
             db.commit()
 
+        _count_ocr_job_in_child()
         markdown, details = convert_to_markdown_with_details(
             str(upload_path),
             profile_id=effective_profile_id,
@@ -1361,7 +1364,8 @@ def process_job(
             {
                 **existing,
                 'execution': _terminal_execution(
-                    existing, 'finished', job.recovery_count, started=now, ended=finished_now, **details,
+                    existing, 'finished', job.recovery_count, started=now, ended=finished_now,
+                    **details, worker_memory=_worker_memory(),
                 ),
             },
             outcome='fallback' if details.get('used_fallback') else 'finished',
@@ -1428,6 +1432,7 @@ def process_job(
                         # How far a VL document got (vl_pages_done/_total, vl_failed_page),
                         # set on VlExtractionError and on a soft limit in the VL page loop.
                         **_vl_progress(exc),
+                        worker_memory=_worker_memory(),
                     ),
                 },
                 outcome='failed', ended_at=failed_now, token=token,
@@ -1442,6 +1447,59 @@ def process_job(
         if task_dir is not None:
             shutil.rmtree(task_dir, ignore_errors=True)
         db.close()
+
+
+# P4-02: how many tasks this process has run (every task, the way billiard's
+# max-tasks-per-child counts them) and how many of them converted a document.
+# A prefork child starts with the master's zeros and counts its own; with
+# the solo/threads pool the one process counts everything.
+_TASKS_IN_CHILD = 0
+_OCR_JOBS_IN_CHILD = 0
+_PROC_STATUS = Path('/proc/self/status')
+
+
+@task_prerun.connect(weak=False, dispatch_uid='weave_ingest_count_tasks_in_child')
+def _count_task_in_child(**_kwargs) -> None:
+    global _TASKS_IN_CHILD
+    _TASKS_IN_CHILD += 1
+
+
+def _count_ocr_job_in_child() -> None:
+    global _OCR_JOBS_IN_CHILD
+    _OCR_JOBS_IN_CHILD += 1
+
+
+def _rss_mb() -> float | None:
+    """Current resident set size of this process (VmRSS), None without
+    /proc (macOS dev workers)."""
+    try:
+        for line in _PROC_STATUS.read_text().splitlines():
+            if line.startswith('VmRSS:'):
+                return round(int(line.split()[1]) / 1024, 1)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _rss_peak_mb() -> float | None:
+    """Peak resident set size of this process: ru_maxrss, the value
+    billiard's max-memory-per-child compares (KiB on Linux, bytes on
+    macOS)."""
+    try:
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    except (OSError, ValueError):
+        return None
+    return round(peak / (1024 * 1024 if sys.platform == 'darwin' else 1024), 1)
+
+
+def _worker_memory() -> dict:
+    """execution.worker_memory of an OCR job's terminal write (P4-02)."""
+    return {
+        'rss_mb': _rss_mb(),
+        'rss_peak_mb': _rss_peak_mb(),
+        'tasks_in_child': _TASKS_IN_CHILD,
+        'ocr_jobs_in_child': _OCR_JOBS_IN_CHILD,
+    }
 
 
 # Keys of a running execution that describe its state, not a measurement:

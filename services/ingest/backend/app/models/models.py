@@ -1830,6 +1830,9 @@ class WorkerLogEntry(Base):
     worker_name: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     task_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # The job the task was working on (log_capture._job_id_of), so one
+    # job's lines can be read across every pod it ran on (P4-04).
+    job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     exc_text: Mapped[str | None] = mapped_column(Text, nullable=True)
 

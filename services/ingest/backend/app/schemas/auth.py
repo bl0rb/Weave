@@ -341,6 +341,9 @@ class WorkerLogEntryResponse(BaseModel):
     worker_name: str
     task_id: str | None = None
     task_name: str | None = None
+    # The job the record's task worked on (process_job and friends); None
+    # outside a job and for records written before 0079.
+    job_id: str | None = None
     message: str
     exc_text: str | None = None
 

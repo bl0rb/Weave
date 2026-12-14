@@ -2227,3 +2227,34 @@ def test_0078_job_drained_at_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'drained_at' in {column['name'] for column in inspect(engine).get_columns('jobs')}
     engine.dispose()
+
+
+def test_0079_worker_log_job_id_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "worker_log_job_id.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0078_job_drained_at')
+    with engine.begin() as connection:
+        connection.execute(text(
+            "INSERT INTO worker_log_entries (id, created_at, level, service, logger_name, worker_name, message) "
+            "VALUES ('old', '2026-01-01', 'INFO', 'ingest-worker', 'x', 'w', 'before 0079')"
+        ))
+    command.upgrade(cfg, '0079_worker_log_job_id')
+    insp = inspect(engine)
+    columns = {column['name']: column for column in insp.get_columns('worker_log_entries')}
+    assert columns['job_id']['nullable'] is True
+    assert 'ix_worker_log_entries_job_id' in {index['name'] for index in insp.get_indexes('worker_log_entries')}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT job_id FROM worker_log_entries WHERE id = 'old'")).scalar_one() is None
+    command.downgrade(cfg, '0078_job_drained_at')
+    insp = inspect(engine)
+    assert 'job_id' not in {column['name'] for column in insp.get_columns('worker_log_entries')}
+    assert 'ix_worker_log_entries_job_id' not in {index['name'] for index in insp.get_indexes('worker_log_entries')}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT message FROM worker_log_entries WHERE id = 'old'")).scalar_one() == 'before 0079'
+    command.upgrade(cfg, 'head')
+    assert 'job_id' in {column['name'] for column in inspect(engine).get_columns('worker_log_entries')}
+    engine.dispose()

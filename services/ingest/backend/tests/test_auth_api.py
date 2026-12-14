@@ -1466,6 +1466,37 @@ def test_admin_worker_logs_filters_by_level_floor_and_worker(client: TestClient)
     assert resp.json()['total'] == 1
 
 
+def test_admin_worker_logs_filters_by_job_id(client: TestClient) -> None:
+    # One job's lines from both pods it ran on (a reclaim after a lost
+    # worker), plus another job's and a line outside any job.
+    _create_user(username='joblogsadmin', email='joblogsadmin@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+    _login(client, 'joblogsadmin', 'CorrectHorse1')
+    _wipe_worker_logs()
+    db = _db()
+    try:
+        db.add_all([
+            WorkerLogEntry(level='INFO', logger_name='app.workers.tasks', worker_name='pod-a',
+                           message='converting on a', job_id='job-1', task_name='process_job'),
+            WorkerLogEntry(level='INFO', logger_name='app.workers.tasks', worker_name='pod-b',
+                           message='converting on b', job_id='job-1', task_name='process_job'),
+            WorkerLogEntry(level='INFO', logger_name='app.workers.tasks', worker_name='pod-a',
+                           message='other job', job_id='job-2'),
+            WorkerLogEntry(level='INFO', logger_name='celery.worker', worker_name='pod-a', message='no job'),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    body = client.get('/api/v1/auth/admin/worker-logs', params={'job_id': 'job-1'}).json()
+    assert body['total'] == 2
+    assert {item['worker_name'] for item in body['items']} == {'pod-a', 'pod-b'}
+    assert {item['job_id'] for item in body['items']} == {'job-1'}
+
+    everything = client.get('/api/v1/auth/admin/worker-logs').json()
+    assert everything['total'] == 4
+    assert {item['message']: item['job_id'] for item in everything['items']}['no job'] is None
+
+
 # --- cross-service login handoff ----------------------------------------------
 #
 # The chain the chat UI logs in through: a session HERE (however it was

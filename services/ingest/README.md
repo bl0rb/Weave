@@ -304,7 +304,7 @@ Common endpoints:
 - `GET /api/v1/auth/admin/bots/{id}/export?format=yaml|json`, `POST /api/v1/auth/admin/bots/import` — export a bot (managed or Runtime YAML) as a portable bot document and import one (multipart `file`, `dry_run`, `on_conflict=fail|overwrite`, optional `bot_id`; see `contracts/bot-document.md`). The secret becomes the `${WEAVE_SECRET}` placeholder and grants never travel; the import answers with a report of warnings and errors
 - `GET /api/v1/bots`, `PATCH /api/v1/bots/{id}` — bot owners maintain description, system prompt, knowledge spaces (only ones they may read), source requirement and the users of their bot; the connection and the owners stay with the administrators
 - `GET /api/v1/internal/bots` — enabled bot projection for Weave Runtime (service token; `Cache-Control: no-store`)
-- `GET /api/v1/auth/admin/worker-logs` — worker logs (admin)
+- `GET /api/v1/auth/admin/worker-logs` — worker logs (admin); `?job_id=` shows one job's lines from every worker it ran on (records written before migration 0079, and records outside a task, have no `job_id`)
 - `GET` / `PUT /api/v1/auth/admin/retrieval-provider` — embedding, hybrid-search, and reranker configuration (admin; API keys are write-only)
 - `POST /api/v1/admin/retrieval-provider/reindex`, `GET .../reindex-status` — guided embedding change: re-embed every chunk and knowledge card (`only_stale: true`: only those not on the configured model yet; `409` while a run is in progress), and poll progress counted by Knowledge (chunks and cards on the configured model, run phase, failures)
 - `POST /api/v1/admin/knowledge/rebuild`, `GET .../rebuild-status` — admin index maintenance: rebuild the whole index from stored releases, and poll progress
@@ -451,6 +451,20 @@ Memory-constrained baseline:
 - `CELERY_MAX_TASKS_PER_CHILD=5`
 - `OMP_NUM_THREADS=1`
 - `ONNXRUNTIME_INTRA_OP_NUM_THREADS=1`
+
+Memory and model load per job: a job that finishes, or fails with an error inside the worker child, records `execution.worker_memory`
+(`rss_mb`: the worker child's resident memory at the end, from `/proc`, `null` without it;
+`rss_peak_mb`: the child's peak since it started, `ru_maxrss`, the value Celery's
+`--max-memory-per-child` compares; `tasks_in_child`: tasks this child has run, every task as
+`--max-tasks-per-child` counts them; `ocr_jobs_in_child`: how many of them converted a document).
+The peak covers every job the child ran so far, not only this one: with
+`CELERY_MAX_TASKS_PER_CHILD=5` up to five. A job lost with its child (`worker_died`, an OOM kill, the
+hard time limit) cannot report and has none. A job that finished on the PP-Structure or
+PaddleOCR-VL pipeline also records `execution.pipeline_load` (`pipeline`, `cache_hit`,
+`load_seconds`). PP-Structure is still built for every job (`cache_hit: false`); PaddleOCR-VL keeps
+its pipeline per child. Failed jobs, the pypdf fallback (even after the pipeline was built), e-mails
+with OCR'd attachments, remote VL profiles and Office and text formats record none. Queries:
+`docs/betrieb.md` §13.
 
 Queue wait: every Celery message carries the header `weave_enqueued_at`, the time it was published (ISO 8601, UTC). A redelivered message keeps it; a `task.retry()` is a new publish and gets a new one. A publication tick that starts more than `PUBLICATION_TICK_SECONDS` (30 s) after it was due logs the warning `publication tick started … s late` (only the tick that holds the chain's lock): usually the default queue is backed up or no I/O worker is free, sometimes the tick was redelivered after its worker was lost. The reaper, reconcilers and deliveries run late by as much.
 

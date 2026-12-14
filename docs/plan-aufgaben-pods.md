@@ -503,7 +503,7 @@
 - Inhalt: Alembic 0079_worker_log_job_id (nullable plus Index, Downgrade per batch). Model-Feld anlegen. In log_capture._write wird job_id über get_current_task abgeleitet (process_job args[0], sonst kwargs['job_id']), ohne Signal-Receiver. Der Admin-Endpunkt bekommt den Filter job_id und das Antwortfeld. openapi.json wird regeneriert. Das Frontend-Filterfeld ist ein optionaler Folgeschritt.
 - Tests: test_log_capture.py::test_process_job_logs_carry_job_id (gepatchtes get_current_task). test_migrations.py::test_0079_worker_log_job_id_round_trip. test_auth_api.py::test_admin_worker_logs_filters_by_job_id.
 - Migration: ja: Ingest-Alembic 0079_worker_log_job_id
-- Risiko: Gering. Auf altem Schema schlagen nur Zeilen mit job_id fehl, die schema_guard ohnehin zurückhält.
+- Risiko: Gering. Umsetzung: Die ORM nennt eine Spalte ohne Default auch als NULL in jedem INSERT; log_capture schreibt deshalb per Core-Insert und nennt job_id nur mit Wert, eine Zeile mit job_id wird auf altem Schema einmal ohne wiederholt.
 - Parallel zu: P4-01, P4-02, P4-03
 - Erfolgskriterium: ?job_id=<id> liefert die Logzeilen beider Pods eines Jobs mit Pod-Wechsel. Doku: services/ingest/README.md ~305, contracts/openapi.json, CHANGELOG.
 

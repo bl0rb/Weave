@@ -12,6 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Memory and model load per OCR job:** a job that finishes, or fails with an error inside the
+  worker child, records `execution.worker_memory` (`rss_mb`, `rss_peak_mb` from `ru_maxrss`,
+  `tasks_in_child`, `ocr_jobs_in_child`); a job lost with its child (OOM kill, hard time limit)
+  cannot report it. A job that finished on the PP-Structure or PaddleOCR-VL pipeline also records
+  `execution.pipeline_load` (`pipeline`, `cache_hit`, `load_seconds`). `rss_peak_mb` is the worker
+  child's peak since it started, across all its jobs. `docs/betrieb.md` §13 has the query per
+  profile. These are the measurements behind a later OCR memory limit and recycling values.
+- **Worker logs per job:** every worker log record a job's task writes now carries its `job_id`
+  (`process_job`, `deliver_knowledge_withdrawal`, or any task with a `job_id` keyword);
+  `GET /api/v1/auth/admin/worker-logs?job_id=…` returns one job's lines from every pod it ran on,
+  and each entry has the field `job_id`. Records outside a task (the Celery master, helper
+  threads) have none. **Migration:** `0079_worker_log_job_id` adds the nullable column and an index
+  (worker_log_entries is capped at `WORKER_LOG_RETENTION_MAX_ROWS`, the index builds in moments);
+  rows written before it have no `job_id`. A worker that starts before the backend has migrated
+  keeps writing its log lines, without `job_id`.
 - **Chat trace: `embedding_error`:** a turn whose search answered from the fulltext leg alone
   because the query embedding failed now says so in `trace.retrieval.search.embedding_error`
   (runtime, both the direct and the agent path; in agent mode it is set as soon as one search

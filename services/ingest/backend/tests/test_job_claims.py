@@ -1310,3 +1310,86 @@ def test_a_cancel_between_claim_and_running_commit_is_not_overwritten(monkeypatc
     job = _get('cancel-race')
     assert calls == []
     assert job.status == JobStatus.FAILED and job.processing_info['execution']['status'] == 'cancelled'
+
+
+# --- P4-02: worker memory and task index per OCR job -------------------------
+
+
+def _proc_status(monkeypatch, tmp_path, rss_kb: int = 204800) -> None:
+    status = tmp_path / 'proc-status'
+    status.write_text(f'Name:\tcelery\nVmRSS:\t  {rss_kb} kB\nVmHWM:\t  999999 kB\n')
+    monkeypatch.setattr(tasks, '_PROC_STATUS', status)
+
+
+def _prerun(task) -> None:
+    from celery.signals import task_prerun
+
+    task_prerun.send(sender=task, task_id='prerun-id', task=task, args=(), kwargs={})
+
+
+def test_finished_job_records_worker_memory_and_task_index(monkeypatch, events, tmp_path) -> None:
+    """execution.worker_memory: the child's resident memory (rss_mb from
+    /proc, rss_peak_mb from ru_maxrss), how many tasks this child process
+    has run (task_prerun) and how many of them actually converted a
+    document. A duplicate delivery that only no-ops counts as a task, not as
+    an OCR job."""
+    _proc_status(monkeypatch, tmp_path)
+    _add_job('mem-1', JobStatus.PENDING, profile_id='ppocrv6_tiny')
+    _add_job('mem-live', JobStatus.RUNNING, heartbeat_at=_now(), claim_token='other-worker')
+    _add_job('mem-2', JobStatus.PENDING, profile_id='ppocrv6_tiny')
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: ('# ok', {'page_count': 1}))
+
+    _prerun(tasks.process_job)
+    tasks.process_job('mem-1', 'ppocrv6_tiny')
+    _prerun(tasks.process_job)
+    tasks.process_job('mem-live', 'ppocrv6_tiny')  # someone else's live job: no-op
+    _prerun(tasks.process_job)
+    tasks.process_job('mem-2', 'ppocrv6_tiny')
+
+    first = _get('mem-1').processing_info['execution']['worker_memory']
+    second = _get('mem-2').processing_info['execution']['worker_memory']
+    assert first['rss_mb'] == 200.0
+    assert isinstance(first['rss_peak_mb'], float) and first['rss_peak_mb'] > 0
+    assert first['tasks_in_child'] >= 1 and first['ocr_jobs_in_child'] >= 1
+    assert second['tasks_in_child'] - first['tasks_in_child'] == 2
+    assert second['ocr_jobs_in_child'] - first['ocr_jobs_in_child'] == 1
+    assert 'worker_memory' not in (_get('mem-live').processing_info or {}).get('execution', {})
+
+
+def test_failed_job_records_worker_memory(monkeypatch, events, tmp_path) -> None:
+    _proc_status(monkeypatch, tmp_path, rss_kb=102400)
+    _add_job('mem-failed', JobStatus.PENDING, profile_id='ppocrv6_tiny')
+
+    def convert(*args, **kwargs):
+        raise RuntimeError('pipeline exploded')
+
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', convert)
+
+    tasks.process_job('mem-failed', 'ppocrv6_tiny')
+
+    job = _get('mem-failed')
+    assert job.status == JobStatus.FAILED
+    memory = job.processing_info['execution']['worker_memory']
+    assert memory['rss_mb'] == 100.0
+    assert memory['rss_peak_mb'] > 0
+    assert memory['ocr_jobs_in_child'] >= 1
+
+
+def test_worker_memory_without_proc_reports_no_rss(monkeypatch, tmp_path) -> None:
+    # macOS dev workers and any system without /proc: the peak still comes
+    # from getrusage, the current RSS is unknown rather than guessed.
+    monkeypatch.setattr(tasks, '_PROC_STATUS', tmp_path / 'missing')
+    memory = tasks._worker_memory()
+    assert memory['rss_mb'] is None
+    assert memory['rss_peak_mb'] > 0
+    assert set(memory) == {'rss_mb', 'rss_peak_mb', 'tasks_in_child', 'ocr_jobs_in_child'}
+
+
+@pytest.mark.parametrize(('platform', 'maxrss', 'expected'), [('linux', 2048 * 1024, 2048.0), ('darwin', 3 * 1024 * 1024, 3.0)])
+def test_rss_peak_reads_ru_maxrss_in_its_platform_unit(monkeypatch, platform, maxrss, expected) -> None:
+    # ru_maxrss is KiB on Linux and bytes on macOS.
+    import types
+
+    monkeypatch.setattr(tasks.sys, 'platform', platform)
+    monkeypatch.setattr(tasks.resource, 'getrusage', lambda who: types.SimpleNamespace(ru_maxrss=maxrss))
+    assert tasks._rss_peak_mb() == expected

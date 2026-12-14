@@ -1175,7 +1175,15 @@ def _paddleocr_to_structure(
     capability: dict,
 ) -> tuple[list[dict], dict]:
     # P3-23: one builder for the conversion and the OCR pod's model warm-up.
+    # Built per conversion (a per-process cache is P5-04): every load is a
+    # miss, its time is the job's model load (P4-02).
+    load_started = time.monotonic()
     pipeline = ppstructure_pipeline.build(profile)
+    pipeline_load = {
+        'pipeline': profile.get('pipeline', 'ppstructurev3'),
+        'cache_hit': False,
+        'load_seconds': round(time.monotonic() - load_started, 3),
+    }
     page_structures: list[dict] = []
     raw_outputs: list[dict] = []
 
@@ -1239,6 +1247,7 @@ def _paddleocr_to_structure(
     return page_structures, {
         'raw_outputs': raw_outputs,
         'pdf_chunking': chunking_meta,
+        'pipeline_load': pipeline_load,
     }
 
 
@@ -1804,9 +1813,12 @@ def _paddlevl_to_structure(
     device = 'gpu' if capability.get('selected_device') == 'gpu' else 'cpu'
     pipeline_key = ('v1.6', device)
     cached_pipeline = _PADDLE_VL_PIPELINES.get(pipeline_key)
+    pipeline_load = {'pipeline': 'paddlevl', 'cache_hit': cached_pipeline is not None, 'load_seconds': 0.0}
     if cached_pipeline is None:
+        load_started = time.monotonic()
         cached_pipeline = PaddleOCRVL(pipeline_version='v1.6', device=device)
         _PADDLE_VL_PIPELINES[pipeline_key] = cached_pipeline
+        pipeline_load['load_seconds'] = round(time.monotonic() - load_started, 3)
     pipeline = cast(PaddleOCRVL, cached_pipeline)
 
     # `format_block_content=True` is the one predict() parameter measured to
@@ -1850,6 +1862,7 @@ def _paddlevl_to_structure(
     return page_structures, {
         'raw_outputs': raw_outputs,
         'pdf_chunking': {'enabled': False, 'chunk_page_size': 1},
+        'pipeline_load': pipeline_load,
     }
 
 
@@ -2600,6 +2613,9 @@ def _convert_to_markdown_with_details(
             # Per-page timing of VL documents (openai_vision only), the
             # measurement behind the time budget above.
             **({'vl_timing': extraction_meta['vl_timing']} if extraction_meta.get('vl_timing') else {}),
+            # How long the local pipeline took to load, and whether this
+            # process had it already (PP-Structure, PaddleOCR-VL: P4-02).
+            **({'pipeline_load': extraction_meta['pipeline_load']} if extraction_meta.get('pipeline_load') else {}),
             **capability,
         }
     except _NEVER_FALLBACK:

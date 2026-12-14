@@ -151,3 +151,95 @@ def test_db_handler_passes_the_soft_time_limit_on_to_the_task(monkeypatch):
     monkeypatch.setattr(handler, '_write', broken_write)
     monkeypatch.setattr(handler, 'handleError', lambda record: None)
     handler.emit(record)  # ordinary DB errors stay swallowed
+
+
+
+def _task(name, args=(), kwargs=None):
+    import types
+
+    return types.SimpleNamespace(name=name, request=types.SimpleNamespace(id=f'{name}-id', args=list(args), kwargs=kwargs or {}))
+
+
+def test_process_job_logs_carry_job_id(monkeypatch):
+    """Every record a job's task writes carries its job_id, so the admin can
+    follow one job across pods (a reclaim on another worker): process_job
+    and deliver_knowledge_withdrawal take it as their first argument, any
+    task may pass it as kwargs['job_id']. Other tasks and records outside a
+    task (the Celery master, a helper thread) leave it empty."""
+    monkeypatch.setattr(log_capture_module, '_SessionLocal', TestingSessionLocal)
+    handler = log_capture_module.WorkerLogDBHandler()
+    cases = [
+        (_task('process_job', ['job-positional', 'ppocrv6_tiny']), 'job-positional'),
+        (_task('process_job', kwargs={'job_id': 'job-keyword'}), 'job-keyword'),
+        (_task('deliver_knowledge_withdrawal', ['job-withdrawn']), 'job-withdrawn'),
+        (_task('deliver_webhook', ['delivery-1']), None),
+        (_task('publication_tick', kwargs={'lock_token': 'x'}), None),
+        (None, None),
+    ]
+    for index, (task, _expected) in enumerate(cases):
+        monkeypatch.setattr(log_capture_module, 'get_current_task', lambda task=task: task)
+        handler._write(logging.LogRecord('job.capture.test', logging.INFO, __file__, 1, f'job capture {index}', None, None))
+
+    with TestingSessionLocal() as db:
+        rows = {
+            row.message: row.job_id
+            for row in db.execute(select(WorkerLogEntry).where(WorkerLogEntry.logger_name == 'job.capture.test')).scalars()
+        }
+    assert rows == {f'job capture {index}': expected for index, (_task_, expected) in enumerate(cases)}
+
+
+def test_job_id_that_is_not_a_string_is_not_stored(monkeypatch):
+    monkeypatch.setattr(log_capture_module, '_SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(log_capture_module, 'get_current_task', lambda: _task('process_job', [123]))
+    log_capture_module.WorkerLogDBHandler()._write(
+        logging.LogRecord('job.capture.int', logging.INFO, __file__, 1, 'int id', None, None)
+    )
+    with TestingSessionLocal() as db:
+        row = db.execute(select(WorkerLogEntry).where(WorkerLogEntry.logger_name == 'job.capture.int')).scalar_one()
+    assert row.job_id is None
+
+
+def test_records_are_kept_on_a_table_without_job_id(monkeypatch, tmp_path):
+    """A worker that starts before the backend has applied 0079: a record
+    outside a job is stored as before, one of a job is stored without its
+    job_id instead of being lost."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    engine = create_engine(f'sqlite:///{tmp_path / "pre_0079.db"}', future=True)
+    with engine.begin() as connection:
+        connection.execute(text(
+            'CREATE TABLE worker_log_entries (id VARCHAR(36) PRIMARY KEY, created_at DATETIME NOT NULL, '
+            'level VARCHAR(16) NOT NULL, service VARCHAR(64) NOT NULL, logger_name VARCHAR(255) NOT NULL, '
+            'worker_name VARCHAR(255) NOT NULL, task_id VARCHAR(64), task_name VARCHAR(255), '
+            'message TEXT NOT NULL, exc_text TEXT)'
+        ))
+    monkeypatch.setattr(log_capture_module, '_SessionLocal', sessionmaker(bind=engine, future=True))
+    handler = log_capture_module.WorkerLogDBHandler()
+    for task, message in ((None, 'outside a job'), (_task('process_job', ['job-old-schema']), 'inside a job')):
+        monkeypatch.setattr(log_capture_module, 'get_current_task', lambda task=task: task)
+        handler._write(logging.LogRecord('old.schema', logging.INFO, __file__, 1, message, None, None))
+
+    with engine.connect() as connection:
+        stored = [row[0] for row in connection.execute(text('SELECT message FROM worker_log_entries ORDER BY message'))]
+    engine.dispose()
+    assert stored == ['inside a job', 'outside a job']
+
+
+def test_an_unrelated_database_error_is_not_retried(monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    calls = []
+
+    def failing_insert(row):
+        calls.append(row)
+        raise OperationalError('INSERT ...', {}, Exception('connection refused'))
+
+    handler = log_capture_module.WorkerLogDBHandler()
+    monkeypatch.setattr(handler, '_insert', failing_insert)
+    monkeypatch.setattr(log_capture_module, 'get_current_task', lambda: _task('process_job', ['job-db-down']))
+    import pytest
+
+    with pytest.raises(OperationalError):
+        handler._write(logging.LogRecord('db.down', logging.INFO, __file__, 1, 'x', None, None))
+    assert len(calls) == 1
