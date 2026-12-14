@@ -1,9 +1,13 @@
+import json
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.responses import JSONResponse
+from redis import Redis
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -22,7 +26,7 @@ from app.core.config import settings
 from app.core.db import get_db
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
-from app.workers.celery_app import BACKGROUND_QUEUE_NAME, INDEX_QUEUE, celery_app
+from app.workers.celery_app import BACKGROUND_QUEUE_NAME, ENQUEUED_AT_HEADER, INDEX_QUEUE, celery_app
 
 # Events carry release metadata only (the markdown itself is fetched from
 # Ingest), so 2 MiB leaves ample room; the signed status/diagnostics lookups
@@ -141,20 +145,30 @@ def readiness(db: Session = Depends(get_db)) -> JSONResponse:
 # live worker answers it -- one predating the command with
 # {'error': "KeyError('weave_version')"}, which still proves it alive.
 # `versions` maps every answering worker to its release version, or null.
+# P4-05: `queues` lists both queues with their depth and the age of the
+# oldest waiting message, read alongside the broadcast; reported only when
+# the broadcast did not fail and the broker answered. The read is connect,
+# handshake and one pipelined round trip, each bounded by
+# _QUEUE_READ_TIMEOUT (no retries), so running next to the 1 s broadcast
+# keeps the whole call below Ingest's 2 s probe timeout.
 _WORKERS_CACHE_SECONDS = 5.0
+_QUEUE_READ_TIMEOUT = 0.3
 _workers_lock = threading.Lock()
 _workers_cached: tuple[float, int, dict] | None = None
 
 
 def _ping_workers() -> tuple[int, dict]:
-    try:
-        replies = celery_app.control.broadcast('weave_version', reply=True, timeout=1.0) or []
-    except Exception:
-        logging.getLogger(__name__).warning('workers: broker unavailable', exc_info=True)
-        return 503, {'status': 'unavailable', 'workers': 0, 'versions': {}}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        snapshot = pool.submit(_queue_snapshot)
+        try:
+            replies = celery_app.control.broadcast('weave_version', reply=True, timeout=1.0) or []
+        except Exception:
+            logging.getLogger(__name__).warning('workers: broker unavailable', exc_info=True)
+            return 503, {'status': 'unavailable', 'workers': 0, 'versions': {}}
+        waiting = snapshot.result()
     versions = _worker_versions(replies)
     if not versions:
-        return 503, {'status': 'unavailable', 'workers': 0, 'versions': {}}
+        return 503, _with_queues({'status': 'unavailable', 'workers': 0, 'versions': {}}, waiting)
     # P3-11: a background-pool worker answers too, but only the index pool
     # indexes new releases. A worker that does not report its queues
     # (older release, consumer still starting) counts as an index worker.
@@ -165,7 +179,61 @@ def _ping_workers() -> tuple[int, dict]:
         'status': 'ok' if index_workers else 'unavailable', 'workers': len(versions), 'versions': versions,
         'index_workers': index_workers, 'background_workers': background_workers,
     }
-    return (200 if index_workers else 503), content
+    return (200 if index_workers else 503), _with_queues(content, waiting)
+
+
+def _with_queues(content: dict, queues: list[dict] | None) -> dict:
+    return content if queues is None else {**content, 'queues': queues}
+
+
+_QUEUES = (INDEX_QUEUE, BACKGROUND_QUEUE_NAME)
+
+
+def _queue_snapshot() -> list[dict] | None:
+    """Depth and oldest age of the index and background queue; None if the broker did not answer.
+
+    Kombu's Redis transport keeps a queue as a list under its name, LPUSHes
+    on publish and BRPOPs on delivery: LINDEX -1 is the next message out.
+    A message a lost worker child rejects back (acks_late with
+    reject_on_worker_lost) is LPUSHed again, to the far end, LINDEX 0, with
+    its old P3-01 stamp; a message restored after the visibility timeout
+    goes to the head. The older stamp of both ends is the reported age; an
+    old message somewhere in the middle is only seen once it reaches an end.
+    """
+    try:
+        with Redis.from_url(
+            settings.redis_url, socket_timeout=_QUEUE_READ_TIMEOUT, socket_connect_timeout=_QUEUE_READ_TIMEOUT,
+        ) as client:
+            pipe = client.pipeline(transaction=False)
+            for name in _QUEUES:
+                pipe.llen(name)
+                pipe.lindex(name, -1)
+                pipe.lindex(name, 0)
+            answers = pipe.execute()
+    except Exception:
+        logging.getLogger(__name__).warning('workers: queue depth unavailable', exc_info=True)
+        return None
+    now = datetime.now(timezone.utc)
+    snapshot = []
+    for index, name in enumerate(_QUEUES):
+        depth, head, tail = answers[3 * index:3 * index + 3]
+        ages = [age for age in (_stamp_age(head, now), _stamp_age(tail, now)) if age is not None]
+        snapshot.append({'name': name, 'depth': int(depth), 'oldest_age_seconds': max(ages, default=None)})
+    return snapshot
+
+
+def _stamp_age(raw, now: datetime) -> int | None:
+    """Whole seconds since the message was published; None without a readable stamp."""
+    if raw is None:
+        return None
+    try:
+        message = json.loads(raw)
+        stamp = datetime.fromisoformat(message['headers'][ENQUEUED_AT_HEADER])
+    except (TypeError, ValueError, KeyError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return max(0, int((now - stamp).total_seconds()))
 
 
 def _worker_queues(replies: list[dict]) -> dict[str, list[str] | None]:

@@ -162,6 +162,18 @@ dort nicht (`background_workers`). Die Systemstatus-Seite von Ingest zeigt
 die Zeile `knowledge-worker` damit als gestört, wenn nur noch der
 Hintergrund-Pool läuft.
 
+Dazu meldet `GET /workers` unter `queues` beide Queues mit `depth`
+(wartende Nachrichten, `LLEN` in Redis-DB 1) und `oldest_age_seconds`
+(Alter des älteren Stempels `weave_enqueued_at` an den beiden Enden der
+Queue, denn eine nach Worker-Verlust zurückgelegte Nachricht landet hinten;
+`null` bei leerer Queue oder ohne Stempel). Gelesen wird parallel zum
+Broadcast über einen eigenen Redis-Client mit 0,3 s Timeout und in einem
+einzigen Pipeline-Aufruf, damit der Aufruf unter dem 2-s-Probe von Ingest
+bleibt. Scheitert der Broadcast oder antwortet der Broker nicht
+rechtzeitig, fehlt `queues`. Ohne laufenden Worker (503) steht
+`queues` trotzdem in der Antwort: gerade dann zeigt es, was sich staut.
+Ingest zeigt die Werte im Admin-Systemstatus unter „Warteschlangen“.
+
 ### Optionaler Vektorindex: Amazon S3 Vectors
 
 Standard ist `VECTOR_BACKEND=pgvector` -- dann bleibt alles wie oben, boto3

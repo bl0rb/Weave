@@ -3174,6 +3174,49 @@ wie die Logzeilen, die der Log-Spiegel aus dem Hauptprozess in die Datenbank
 schreibt. Geschrieben wird nur, solange der Auftrag noch zu genau diesem
 Versuch gehört.
 
+**Warteschlangen im Systemstatus.** Unter **Administration → Systemstatus**
+steht im Abschnitt „Warteschlangen“ für jede Broker-Queue, wie viele
+Nachrichten warten und wie lange die älteste schon wartet (P4-05); die
+Ingest-Queues liest das Ingest-Backend selbst aus Redis-DB 0, die
+Knowledge-Queues meldet Weave-Knowledge über `GET /workers` (DB 1). Darunter
+stehen die laufenden Aufträge (`RUNNING`) und wie viele davon seit
+`JOB_STALE_SECONDS` kein Lebenszeichen mehr senden; beide Zahlen fehlen,
+wenn die Datenbank nicht erreichbar ist oder die Zählung scheitert (Warnung
+`running job count failed` im Backend-Log). Dieselben Werte liefert `GET
+/api/v1/auth/admin/system-status` unter `queues` und `jobs`, mit
+`?refresh=true` ohne den 15-s-Cache. Gegenprobe auf der Kommandozeile:
+
+```bash
+QLEN='for q in weave.ingest.ocr.interactive weave.ingest.ocr weave.ingest.default; do
+  printf "%s " "$q"; REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -n 0 LLEN "$q"; done
+for q in weave.knowledge.index weave.knowledge.background; do
+  printf "%s " "$q"; REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli -n 1 LLEN "$q"; done'
+# Helm (gebündeltes Redis):
+kubectl -n <namespace> exec "$(kubectl -n <namespace> get pods -o name \
+  -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=redis | head -n1)" -- sh -c "$QLEN"
+# Compose:
+docker compose -f deploy/docker-compose.weave.yml exec redis sh -c "$QLEN"
+```
+
+Gezählt wird nur, was noch in der Queue liegt. Was ein Worker abgeholt hat,
+auch eine mit `countdown` vorgemerkte Nachricht, die er bis zur Fälligkeit
+hält, fehlt. Das Alter ist das des älteren Stempels an den beiden Enden der
+Queue: vorn die nächste Nachricht, hinten die zuletzt eingereihte. Dorthin
+legt Kombu auch eine Nachricht zurück, deren Worker-Kind verloren ging; nach
+abgelaufenem Visibility-Timeout kommt sie dagegen nach vorn. Beide behalten
+ihren Stempel und bringen die Zeit ihres früheren Versuchs mit. Eine ältere
+Nachricht in der Mitte zählt erst, wenn sie ein Ende erreicht. Ein
+`task.retry()` wird neu veröffentlicht und zählt ab dem Retry, eine
+`countdown`-Nachricht, die noch in der Queue liegt, ab dem Absenden. Ein
+hohes Alter bei kleiner Tiefe ist deshalb meist eine erneut zugestellte
+Nachricht. Ohne Stempel (von einem Release vor P3-01 eingereiht) bleibt das
+Alter leer. Ist Redis nicht lesbar, stehen die Ingest-Queues auf
+„unbekannt“; fehlen die Knowledge-Zeilen ganz, hat Weave-Knowledge auf `GET
+/workers` keine Queues gemeldet (Zeile „Indexierungs-Worker“ oben, oder ein
+Knowledge-Release vor P4-05). Wachsen Tiefe und Alter der OCR-Queues, fehlen
+OCR-Repliken; wächst `weave.ingest.default`, ist der IO-Pool ausgelastet
+(Ticks und Zustellungen verspäten sich dann ebenso).
+
 **Verlorene Nachrichten.** Geht die Celery-Nachricht eines eingereihten
 Auftrags verloren (Redis ohne Persistenz neu gestartet, ein Versand nach
 dem Commit gescheitert), bleibt der Auftrag `PENDING`, ohne dass ihn ein

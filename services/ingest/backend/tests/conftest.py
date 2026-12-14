@@ -79,6 +79,8 @@ class _FakeRedis:
         # delete() below deliberately don't care which call created a key.
         self._counts: dict[str, int | str] = {}
         self._expires_at: dict[str, float] = {}
+        # Broker queues (P4-05): Kombu LPUSHes, so index -1 is the oldest.
+        self._lists: dict[str, list] = {}
 
     def _evict_if_expired(self, key: str) -> None:
         expires_at = self._expires_at.get(key)
@@ -128,10 +130,23 @@ class _FakeRedis:
     def delete(self, *keys: str) -> int:
         deleted = 0
         for key in keys:
-            if self._counts.pop(key, None) is not None:
+            if self._counts.pop(key, None) is not None or self._lists.pop(key, None) is not None:
                 deleted += 1
             self._expires_at.pop(key, None)
         return deleted
+
+    def lpush(self, key: str, *values) -> int:
+        items = self._lists.setdefault(key, [])
+        for value in values:
+            items.insert(0, value)
+        return len(items)
+
+    def llen(self, key: str) -> int:
+        return len(self._lists.get(key, []))
+
+    def lindex(self, key: str, index: int):
+        items = self._lists.get(key, [])
+        return items[index] if -len(items) <= index < len(items) else None
 
     def ping(self) -> bool:
         # AV-03: /api/v1/ready pings the broker via this same fake client.

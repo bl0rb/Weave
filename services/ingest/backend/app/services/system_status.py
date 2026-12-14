@@ -13,8 +13,14 @@ state; ``version_report`` turns that into the admin page's mismatch warning.
 All images of one release share one version, so a component behind the
 others is a half-finished update (e.g. a backend without the worker's
 newest migration).
+
+P4-05: the round also counts what waits in each broker queue and how old the
+oldest waiting message is, plus the RUNNING jobs and how many of them lost
+their worker (admin page only).
 """
 
+import json
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,25 +29,38 @@ from datetime import datetime, timezone
 from typing import Callable, Literal
 
 import httpx
-from sqlalchemy import text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.version import app_version, code_db_head, normalize, parse_release
+from app.models.models import Job, JobStatus
 from app.services.backup import _current_alembic_revision, _revision_ordinal
 from app.services.knowledge_admin import knowledge_admin_headers
 from app.services.security import _rate_limit_redis
-from app.workers.celery_app import celery_app
+from app.workers.celery_app import (
+    DEFAULT_QUEUE,
+    ENQUEUED_AT_HEADER,
+    OCR_INTERACTIVE_QUEUE,
+    OCR_QUEUE,
+    celery_app,
+    parse_utc,
+)
+from app.workers.tasks import lost_running_job_filter
 
 Status = Literal['ok', 'degraded', 'down']
 Area = Literal['portal', 'processing', 'chat']
 VersionState = Literal['ok', 'outdated', 'dev', 'unknown']
 DatabaseState = Literal['ok', 'pending', 'ahead', 'unknown']
 
+logger = logging.getLogger(__name__)
+
 AREAS: tuple[Area, ...] = ('portal', 'processing', 'chat')
 _RANK = {'ok': 0, 'degraded': 1, 'down': 2}
 _CACHE_SECONDS = 15.0
 _HTTP_TIMEOUT = httpx.Timeout(2.0, connect=1.0)
+# Broker queues on the admin page, in display order (ADR-0001).
+INGEST_QUEUES: tuple[str, ...] = (OCR_INTERACTIVE_QUEUE, OCR_QUEUE, DEFAULT_QUEUE)
 
 
 @dataclass(frozen=True)
@@ -123,6 +142,7 @@ def _http_check(
     if reported is not None and isinstance(body, dict):
         reported['version'] = body.get('version')
         reported['versions'] = body.get('versions')
+        reported['queues'] = body.get('queues')
     state = body.get('status') if isinstance(body, dict) else None
     workers = body.get('workers') if isinstance(body, dict) else None
     if state == 'starting':
@@ -170,6 +190,91 @@ def _safe_worker_versions() -> dict[str, str | None]:
         return {}
 
 
+def _queue_snapshot() -> list[dict]:
+    """Depth and oldest age of every Ingest queue, read in one pipelined round trip.
+
+    Kombu's Redis transport keeps a queue as a list under its name (the
+    broker is settings.redis_url, the same Redis as this client), LPUSHes on
+    publish and BRPOPs on delivery: LINDEX -1 is the next message out. A
+    message a lost worker child rejects back (acks_late with
+    reject_on_worker_lost) is LPUSHed again, to the far end, LINDEX 0, with
+    its old P3-01 stamp; one restored after the visibility timeout goes to
+    the head. The older stamp of both ends is the reported age; an old
+    message somewhere in the middle is only seen once it reaches an end.
+    task.retry() publishes anew with a fresh stamp; a countdown message
+    counts from when it was sent. Messages a worker has already fetched are
+    not in the list.
+    """
+    pipe = _rate_limit_redis().pipeline(transaction=False)
+    for name in INGEST_QUEUES:
+        pipe.llen(name)
+        pipe.lindex(name, -1)
+        pipe.lindex(name, 0)
+    answers = pipe.execute()
+    now = datetime.now(timezone.utc)
+    snapshot = []
+    for index, name in enumerate(INGEST_QUEUES):
+        depth, head, tail = answers[3 * index:3 * index + 3]
+        ages = [age for age in (_stamp_age(head, now), _stamp_age(tail, now)) if age is not None]
+        snapshot.append({
+            'service': 'ingest', 'name': name, 'depth': int(depth), 'oldest_age_seconds': max(ages, default=None),
+        })
+    return snapshot
+
+
+def _safe_queue_snapshot() -> list[dict]:
+    try:
+        return _queue_snapshot()
+    except Exception:
+        # Usually the broker is down (the broker row says so); logged, so a
+        # bug here does not hide behind it. The depths stay unknown.
+        logger.warning('system status: queue depths unavailable', exc_info=True)
+        return [{'service': 'ingest', 'name': name, 'depth': None, 'oldest_age_seconds': None} for name in INGEST_QUEUES]
+
+
+def _stamp_age(raw, now: datetime) -> int | None:
+    """Whole seconds since the message was published; None without a readable stamp."""
+    if raw is None:
+        return None
+    try:
+        message = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    headers = message.get('headers') if isinstance(message, dict) else None
+    stamp = parse_utc(headers.get(ENQUEUED_AT_HEADER)) if isinstance(headers, dict) else None
+    return None if stamp is None else max(0, int((now - stamp).total_seconds()))
+
+
+def _knowledge_queues(body: dict | None) -> list[dict]:
+    """The ``queues`` of Knowledge's /workers answer; entries of any other shape are dropped."""
+    entries = (body or {}).get('queues')
+    if not isinstance(entries, list):
+        return []
+    rows = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        name, depth, age = entry.get('name'), entry.get('depth'), entry.get('oldest_age_seconds')
+        if not isinstance(name, str) or not name or not _count(depth) or not (age is None or _count(age)):
+            continue
+        rows.append({'service': 'knowledge', 'name': name, 'depth': depth, 'oldest_age_seconds': age})
+    return rows
+
+
+def _count(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _job_activity(db: Session) -> dict:
+    """RUNNING jobs, and how many of them stopped heartbeating (the reaper's next candidates)."""
+    now = datetime.now(timezone.utc)
+    running, stale = db.execute(
+        select(func.count(Job.id), func.count(Job.id).filter(lost_running_job_filter(now)))
+        .where(Job.status == JobStatus.RUNNING)
+    ).one()
+    return {'running': running, 'stale': stale}
+
+
 def _collect(db: Session) -> dict:
     configured = targets()
     # The database check runs on the request's session, in this thread.
@@ -181,6 +286,13 @@ def _collect(db: Session) -> dict:
         # A failed read (no alembic_version table) aborts the transaction on
         # PostgreSQL; leave the request's session usable.
         db.rollback()
+    job_activity = None
+    if status == 'ok':
+        try:
+            job_activity = _job_activity(db)
+        except Exception:  # the counts are extra; their failure must not take the page down
+            logger.warning('system status: running job count failed', exc_info=True)
+            db.rollback()
     results.append(ComponentStatus('ingest-backend', 'portal', 'ok', 0))
 
     jobs: list[tuple[ComponentStatus, Callable[[], tuple[Status, str | None]]]] = [
@@ -200,8 +312,9 @@ def _collect(db: Session) -> dict:
                 url, path, auth() if auth else None, sink,
             ),
         ))
-    with ThreadPoolExecutor(max_workers=len(jobs) + 1) as pool:
+    with ThreadPoolExecutor(max_workers=len(jobs) + 2) as pool:
         worker_versions = pool.submit(_safe_worker_versions)
+        queues = pool.submit(_safe_queue_snapshot)
         outcomes = list(pool.map(lambda job: _timed(job[1]), jobs))
     for (entry, _), (status, detail, latency) in zip(jobs, outcomes):
         entry.status, entry.detail, entry.latency_ms = status, detail, latency
@@ -213,6 +326,9 @@ def _collect(db: Session) -> dict:
         'checked_at': datetime.now(timezone.utc),
         'areas': [{'key': area, 'status': status} for area, status in areas.items()],
         'components': results,
+        # Admin only (AdminSystemStatusResponse); the public model drops them.
+        'queues': queues.result() + _knowledge_queues(reported.get('knowledge-worker')),
+        'jobs': job_activity,
         # Raw material for version_report; not part of any response model.
         'version_sources': {
             'ingest_workers': worker_versions.result(),

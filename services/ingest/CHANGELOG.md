@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Admin system status: queues:** a new section lists every broker queue (`weave.ingest.ocr.interactive`,
+  `weave.ingest.ocr`, `weave.ingest.default`, and from Weave-Knowledge `weave.knowledge.index` and
+  `weave.knowledge.background`) with the number of waiting messages and how long the oldest one has
+  waited, plus the RUNNING jobs and how many of them lost their worker. `GET
+  /api/v1/auth/admin/system-status` returns them as `queues` and `jobs` (admins only; the status for
+  everyone else is unchanged). Weave-Knowledge's `GET /workers` reports its queues as `queues`, read
+  alongside its worker broadcast with a 0.3 s broker timeout and left out when the broker does not
+  answer. The age is that of the older publish stamp at the queue's two ends: a message redelivered
+  after a lost worker keeps its stamp and includes its earlier attempt, a `task.retry()` counts from
+  the retry, a countdown message from when it was sent.
 - **Memory and model load per OCR job:** a job that finishes, or fails with an error inside the
   worker child, records `execution.worker_memory` (`rss_mb`, `rss_peak_mb` from `ru_maxrss`,
   `tasks_in_child`, `ocr_jobs_in_child`); a job lost with its child (OOM kill, hard time limit)

@@ -31,8 +31,24 @@ export type SystemVersions = {
   database: { revision: string | null; head: string | null; state: SchemaState };
 };
 
-/** ``versions`` is missing when the backend predates version reporting. */
-export type AdminSystemStatus = SystemStatus & { components: ComponentStatus[]; versions?: SystemVersions };
+/**
+ * One broker queue (P4-05). ``depth`` is null when the broker could not be read;
+ * ``oldest_age_seconds``: the older stamp of the queue's two ends; null for an empty queue or without a readable stamp.
+ */
+export type QueueStatus = {
+  service: 'ingest' | 'knowledge'; name: string; depth: number | null; oldest_age_seconds: number | null;
+};
+
+/** RUNNING jobs; ``stale`` of them stopped heartbeating. */
+export type JobActivity = { running: number; stale: number };
+
+/**
+ * ``versions`` is missing when the backend predates version reporting,
+ * ``queues`` and ``jobs`` when it predates P4-05; ``jobs`` is null when the database is down or the count failed.
+ */
+export type AdminSystemStatus = SystemStatus & {
+  components: ComponentStatus[]; versions?: SystemVersions; queues?: QueueStatus[]; jobs?: JobActivity | null;
+};
 
 /** As loaded: plus the version the frontend serves now, the one compared with the rest. */
 export type LoadedAdminSystemStatus = AdminSystemStatus & { frontendVersion: string | null };
