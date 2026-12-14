@@ -891,6 +891,12 @@ services:
       # EMBEDDING_REQUEST_TIMEOUT_SECONDS below, or a caller times out
       # before this service even replies.
       EMBEDDINGS_QUEUE_TIMEOUT_SECONDS: ${EMBEDDINGS_QUEUE_TIMEOUT_SECONDS:-90}
+      # Reserved query lane: small search queries encode beside the shared
+      # slot instead of queueing behind a reindex (0 = off). The lane's own
+      # short wait keeps two attempts inside retrieval's 2.5 s budget.
+      EMBEDDINGS_QUERY_MAX_CONCURRENT: ${EMBEDDINGS_QUERY_MAX_CONCURRENT:-1}
+      EMBEDDINGS_QUERY_LANE_MAX_INPUTS: ${EMBEDDINGS_QUERY_LANE_MAX_INPUTS:-8}
+      EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS: ${EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS:-1.0}
     volumes:
       # Named volume, never baked into the image -- the ~448MiB ONNX
       # download (see that service's README "Erster Start") must survive a
@@ -947,6 +953,11 @@ services:
       RERANKER_BATCH_SIZE: ${RERANKER_BATCH_SIZE:-16}
       RERANKER_THREADS: ${RERANKER_THREADS:-4}
       RERANKER_MAX_DOCUMENTS: ${RERANKER_MAX_DOCUMENTS:-50}
+      # One scoring at a time; a request waits at most 1.5 s for the slot
+      # (then 503), inside weave-retrieval's 3.5 s rerank budget and its
+      # one retry.
+      RERANKER_MAX_CONCURRENT: ${RERANKER_MAX_CONCURRENT:-1}
+      RERANKER_QUEUE_WAIT_SECONDS: ${RERANKER_QUEUE_WAIT_SECONDS:-1.5}
     volumes:
       # Named volume for the ~341MB model weights (see that service's
       # README "Docker") -- without it, every container recreation

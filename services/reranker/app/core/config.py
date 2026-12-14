@@ -7,6 +7,7 @@ HttpReranker-shaped caller happens to send, ...) lives in the request/
 response schemas (app/schemas/rerank.py) instead.
 """
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_RERANKER_MODEL = 'onnx-community/gte-multilingual-reranker-base'
@@ -65,6 +66,17 @@ class Settings(BaseSettings):
     # document count with no way to batch it away like a bi-encoder
     # embedding call can (see README's measured-latency table).
     reranker_max_documents: int = 50
+
+    # --- Concurrency and queue wait (app/api/rerank.py) -------------------
+    # How many requests score at once. One: each scoring already uses
+    # RERANKER_THREADS cores of one CPU-bound onnxruntime session.
+    reranker_max_concurrent: int = Field(1, ge=1)
+    # How long a request waits for a free scoring slot before 503 +
+    # Retry-After. Must leave Weave-Retrieval's retry window: its
+    # HttpReranker has 3.5 s per call and retries a 503 once after 0.2 s if
+    # at least 1.0 s is left -- 1.5 + 0.2 + 1.0 fits. A wait longer than
+    # the caller's budget only scores answers nobody receives.
+    reranker_queue_wait_seconds: float = Field(1.5, gt=0)
 
     def resolved_model_revision(self) -> str | None:
         """Revision passed to hf_hub_download; None means its default, `main`."""

@@ -69,6 +69,29 @@ def _get_encode_semaphore() -> asyncio.Semaphore:
     return _encode_semaphore
 
 
+# The reserved query lane (config.py's embeddings_query_max_concurrent):
+# small search queries encode beside the shared slots above instead of
+# queueing behind passage batches. Lazy for the same reason.
+_query_semaphore: asyncio.Semaphore | None = None
+
+
+def _get_query_semaphore() -> asyncio.Semaphore:
+    global _query_semaphore
+    if _query_semaphore is None:
+        _query_semaphore = asyncio.Semaphore(settings.embeddings_query_max_concurrent)
+    return _query_semaphore
+
+
+def _uses_query_lane(input_type: str | None, count: int) -> bool:
+    """Only an explicit search query with few inputs. A request without
+    input_type counts as "passage" and uses the shared queue."""
+    return (
+        settings.embeddings_query_max_concurrent > 0
+        and input_type == 'query'
+        and count <= settings.embeddings_query_lane_max_inputs
+    )
+
+
 def _load_model_in_background() -> None:
     """Run on a daemon thread started by `lifespan` below. Looks up
     `encoder_module.build_embedder` (a module attribute, not a value bound
@@ -188,14 +211,25 @@ async def create_embeddings(payload: EmbeddingsRequest) -> EmbeddingsResponse:
     # that can't get a slot within embeddings_queue_timeout_seconds gets a
     # 503 with Retry-After instead of piling up behind an already-saturated
     # encoder.
-    semaphore = _get_encode_semaphore()
+    #
+    # A small search query takes the reserved query lane instead (its own
+    # semaphore and a short wait), so a reindex holding the shared slots
+    # does not push searches past Weave-Retrieval's embedding budget.
+    if _uses_query_lane(input_type, len(texts)):
+        semaphore = _get_query_semaphore()
+        wait_seconds = settings.embeddings_query_queue_timeout_seconds
+        retry_after = '1'
+    else:
+        semaphore = _get_encode_semaphore()
+        wait_seconds = settings.embeddings_queue_timeout_seconds
+        retry_after = '5'
     try:
-        await asyncio.wait_for(semaphore.acquire(), timeout=settings.embeddings_queue_timeout_seconds)
+        await asyncio.wait_for(semaphore.acquire(), timeout=wait_seconds)
     except TimeoutError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail='embeddings busy',
-            headers={'Retry-After': '5'},
+            headers={'Retry-After': retry_after},
         ) from exc
     try:
         result = await run_in_threadpool(embedder.encode, texts, input_type=input_type)

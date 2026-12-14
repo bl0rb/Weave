@@ -60,9 +60,11 @@ wire contract's own `finish_reason in {'tool_calls', 'stop'}` split (see
 `_parse_tool_response`'s own docstring for the exact parsing).
 """
 
+import inspect
 import json
 import logging
 import re
+import threading
 import time
 from collections import deque
 from collections.abc import Iterator
@@ -481,7 +483,7 @@ def _parse_tool_response(response: httpx.Response, *, fallback_model: str) -> LL
     )
 
 
-def _iter_sse_deltas(response: httpx.Response, *, url: str) -> Iterator[str]:
+def _iter_sse_deltas(response: httpx.Response, *, url: str, cancel: threading.Event | None = None) -> Iterator[str]:
     """Parse `response` (already confirmed `status_code == 200`, still open
     for streaming reads) as an OpenAI-compatible `/v1/chat/completions` SSE
     stream: each event is one line `'data: <json>'`; blank lines and any
@@ -500,8 +502,14 @@ def _iter_sse_deltas(response: httpx.Response, *, url: str) -> Iterator[str]:
     exception (in practice, an httpx transport error while reading the next
     line) propagates unchanged, for `OpenAICompatibleLLM.chat_stream` itself
     to classify.
+
+    `cancel` (optional) is checked on every raw line, including the ones
+    that carry no content (reasoning deltas, role-only deltas, comments):
+    once set, the generator ends, also while the model is still "thinking".
     """
     for raw_line in response.iter_lines():
+        if cancel is not None and cancel.is_set():
+            return
         line = raw_line.strip()
         if not line or not line.startswith('data:'):
             continue
@@ -521,6 +529,22 @@ def _iter_sse_deltas(response: httpx.Response, *, url: str) -> Iterator[str]:
         content = delta.get('content') if isinstance(delta, dict) else None
         if isinstance(content, str) and content:
             yield content
+
+
+def _pause(seconds: float, cancel: threading.Event | None) -> None:
+    """A retry backoff that a cancel cuts short (the next attempt then
+    sees the Event and stops)."""
+    if cancel is None:
+        time.sleep(seconds)
+    else:
+        cancel.wait(seconds)
+
+
+def _accepts_cancel(stream) -> bool:
+    try:
+        return 'cancel' in inspect.signature(stream).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -562,6 +586,16 @@ class OpenAICompatibleLLM:
         self._default_model = model if model is not None else settings.llm_default_model
         self._timeout = timeout if timeout is not None else settings.llm_timeout_seconds
         self._max_attempts = max(1, max_attempts)
+
+    def with_limits(self, timeout: float, max_attempts: int) -> 'OpenAICompatibleLLM':
+        """A copy for one short side call (the follow-up rewrite): same
+        endpoint, key and model, at most `timeout` seconds per request and
+        at most `max_attempts` attempts. Never loosens this instance's own
+        budget; this instance is left unchanged."""
+        return OpenAICompatibleLLM(
+            base_url=self._base_url, api_key=self._api_key, model=self._default_model,
+            timeout=min(self._timeout, timeout), max_attempts=min(self._max_attempts, max_attempts),
+        )
 
     def chat(
         self,
@@ -697,6 +731,8 @@ class OpenAICompatibleLLM:
         messages: list[dict[str, str]],
         model: str | None = None,
         temperature: float | None = None,
+        *,
+        cancel: threading.Event | None = None,
     ) -> Iterator[str]:
         """`chat()`'s streaming counterpart: the identical request, plus
         `"stream": true`, read incrementally via `_iter_sse_deltas` instead
@@ -714,6 +750,11 @@ class OpenAICompatibleLLM:
         That case raises LLMError(transient=True) immediately instead; see
         app/services/chat.py's `_stream_prepared_turn` for how a caller
         turns this into a single terminal `{"type": "error"}` SSE event.
+
+        `cancel` (optional, the turn's cancel Event): checked before every
+        attempt, during the retry pause and on every SSE line read; once
+        set, the stream ends without an error and the HTTP response is
+        closed (see `iter_chat_stream`).
         """
         url = _chat_completions_url(self._base_url)
         headers = {'Authorization': f'Bearer {self._api_key}', 'Content-Type': 'application/json'}
@@ -723,11 +764,13 @@ class OpenAICompatibleLLM:
             payload['temperature'] = temperature
 
         for attempt in range(1, self._max_attempts + 1):
+            if cancel is not None and cancel.is_set():
+                return
             started = False
             try:
                 with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
                     if response.status_code == 200:
-                        for delta in _iter_sse_deltas(response, url=url):
+                        for delta in _iter_sse_deltas(response, url=url, cancel=cancel):
                             started = True
                             yield delta
                         return
@@ -745,7 +788,7 @@ class OpenAICompatibleLLM:
                             'LLM streaming request to %r returned HTTP %d (attempt %d/%d); retrying',
                             url, response.status_code, attempt, self._max_attempts,
                         )
-                        time.sleep(_backoff_seconds(attempt))
+                        _pause(_backoff_seconds(attempt), cancel)
                         continue
 
                     # Any other 4xx -- not retryable, same reasoning as chat().
@@ -767,7 +810,7 @@ class OpenAICompatibleLLM:
                     'LLM streaming request to %r failed (attempt %d/%d): %s',
                     url, attempt, self._max_attempts, exc,
                 )
-                time.sleep(_backoff_seconds(attempt))
+                _pause(_backoff_seconds(attempt), cancel)
                 continue
 
         # Unreachable -- see the identical backstop at the end of chat().
@@ -804,6 +847,8 @@ def iter_chat_stream(
     messages: list[dict[str, str]],
     model: str | None = None,
     temperature: float | None = None,
+    *,
+    cancel: threading.Event | None = None,
 ) -> Iterator[str]:
     """The seam app/services/chat.py's `handle_chat_stream` actually calls
     for every streaming turn, instead of `provider.chat_stream(...)`
@@ -824,9 +869,32 @@ def iter_chat_stream(
     exercised by either of them in practice; it exists so `LLMProvider` can
     keep growing without forcing a simultaneous update to every provider
     that already implements it.
+
+    `cancel` (optional): the turn's cancel Event, set once the client is
+    gone. Checked before the request and before handing on each delta; once
+    set, this generator ends and closes the provider's own stream right away
+    (for OpenAICompatibleLLM that leaves its `httpx.stream` block, which
+    closes the HTTP response), instead of reading the rest of an answer
+    nobody receives. A provider whose `chat_stream` takes `cancel` gets the
+    Event as well and checks it on every line it reads and before a retry;
+    any other provider can only be stopped between two content deltas.
     """
-    stream = getattr(provider, 'chat_stream', None)
-    if stream is not None:
-        yield from stream(messages, model=model, temperature=temperature)
+    if cancel is not None and cancel.is_set():
         return
-    yield provider.chat(messages, model=model, temperature=temperature).content
+    stream = getattr(provider, 'chat_stream', None)
+    if stream is None:
+        yield provider.chat(messages, model=model, temperature=temperature).content
+        return
+    # A provider that can watch the Event itself (OpenAICompatibleLLM) also
+    # stops while no content arrives yet: reasoning deltas, retry pauses.
+    extra = {'cancel': cancel} if cancel is not None and _accepts_cancel(stream) else {}
+    inner = stream(messages, model=model, temperature=temperature, **extra)
+    try:
+        for delta in inner:
+            if cancel is not None and cancel.is_set():
+                return
+            yield delta
+    finally:
+        close = getattr(inner, 'close', None)
+        if close is not None:
+            close()

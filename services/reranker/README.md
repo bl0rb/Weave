@@ -138,9 +138,21 @@ Ergebnis-Reihenfolge. Deshalb:
   des Ladens. `status` ist `starting` (laedt), `ok` (warm) oder `error`
   (Laden fehlgeschlagen, wird nie warm; Ursache im Log). `GET /ready`
   antwortet 503, bis das Modell warm ist -- das ist die Readiness-Probe.
-- `POST /rerank` bewertet hoechstens eine Anfrage gleichzeitig; wer den
-  Platz nicht binnen 5 s bekommt, erhaelt 503 `reranker busy` mit
-  `Retry-After`.
+- `POST /rerank` bewertet hoechstens `RERANKER_MAX_CONCURRENT` (Vorgabe 1)
+  Anfragen gleichzeitig; wer den Platz nicht binnen
+  `RERANKER_QUEUE_WAIT_SECONDS` (Vorgabe 1,5 s) bekommt, erhaelt 503
+  `reranker busy` mit `Retry-After`. Die Wartezeit liegt bewusst unter
+  Weave-Retrievals Budget (3,5 s je Suche, ein Retry nach 0,2 s mit
+  mindestens 1,0 s Rest), damit dessen Retry noch Platz hat. Hat eine
+  Anfrage den Platz erst mehr als Wartezeit plus 0,5 s nach ihrem Eingang
+  (etwa nach einem langsamen Modellstart), gibt sie ihn sofort wieder frei
+  und antwortet ebenfalls 503: Ihr Aufrufer hat dann schon aufgegeben, eine
+  Bewertung wuerde nur die naechste Anfrage verzoegern (Logzeile `not
+  scored`). Die Pruefung kennt das Restbudget des Aufrufers nicht: Ein
+  Retry von Retrieval (nach 1,5 s Wartezeit bleiben ihm rund 1,8 s), der
+  seinen Platz erst spaet innerhalb seiner eigenen Wartezeit bekommt, wird
+  noch bewertet und kann nach Retrievals Aufgabe fertig werden. Unter Last kommt der 503 damit frueher, Retrieval faellt wie
+  bisher auf die RRF-Reihenfolge zurueck (`rerank_error`).
 - Wer sich auf Reranking als Qualitaetsmerkmal verlaesst, sollte dessen
   Verfuegbarkeit getrennt von der Verfuegbarkeit der Suche selbst
   ueberwachen -- ein Dashboard, das nur "Suche antwortet" misst, wird einen
@@ -160,6 +172,8 @@ Siehe `.env.example` fuer alle Variablen mit Begruendung. Kurzfassung:
 | `RERANKER_THREADS` | `4` | onnxruntime `intra_op_num_threads`. Im Cluster auf den CPU-Request setzen (`config.reranker.RERANKER_THREADS: 2` zur Helm-Vorgabe `reranker.resources.requests.cpu: 2`); `0` heißt ein Thread; mehr Threads als angeforderte CPUs konkurrieren nur |
 | `RERANKER_CACHE_DIR` | `./.cache` | HF-Hub-Cache-Verzeichnis fuer die Modellgewichte |
 | `RERANKER_MAX_DOCUMENTS` | `50` | Harte Obergrenze, siehe Betriebsempfehlung oben |
+| `RERANKER_MAX_CONCURRENT` | `1` | Gleichzeitige Bewertungen (mindestens 1) |
+| `RERANKER_QUEUE_WAIT_SECONDS` | `1.5` | Max. Wartezeit auf einen freien Platz, danach 503; siehe Betriebshinweise oben |
 
 ## Lokal starten
 

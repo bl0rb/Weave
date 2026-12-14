@@ -211,6 +211,7 @@ is likewise left uncaught, for the same "deployment misconfiguration, not a
 request-shaped failure" reasoning.
 """
 
+import contextvars
 import json
 import logging
 import re
@@ -1058,6 +1059,9 @@ class _KnowledgeTurnResult:
     # ADR-0009 §10a: wall-clock of the knowledge-memory orientation call,
     # None when it did not run (memory off, bot filters, empty scope).
     memory_ms: float | None = None
+    # Wall clock of the follow-up rewrite (part of retrieval_ms), None when
+    # it did not run (off for the bot, no history, no provider).
+    rewrite_ms: float | None = None
 
 
 _FOCUS_DOCUMENTS = 5
@@ -1176,7 +1180,12 @@ def _run_knowledge_turn(
             guard_reason=guard_reason,
         )
 
-    rewritten_query = _rewrite_query(bot, message, history or [], llm_provider)
+    rewritten_query: str | None = None
+    rewrite_ms: float | None = None
+    if _rewrite_applies(bot, history or [], llm_provider):
+        rewrite_start = time.perf_counter()
+        rewritten_query = _rewrite_query(bot, message, history or [], llm_provider)
+        rewrite_ms = _elapsed_ms(rewrite_start)
     query = rewritten_query or message
     # exclude_none avoids sending an all-null filters object for a bot
     # whose YAML sets no `retrieval.filters` at all -- `None` and "every
@@ -1238,6 +1247,7 @@ def _run_knowledge_turn(
             guard_reason='clarify',
             clarification=clarification,
             memory_ms=memory_ms,
+            rewrite_ms=rewrite_ms,
         )
     chunks = _apply_min_score(chunks, _effective_min_score(bot))
     retrieval_trace = RetrievalTrace(
@@ -1254,11 +1264,13 @@ def _run_knowledge_turn(
             guard_triggered=True,
             guard_reason='no_context',
             memory_ms=memory_ms,
+            rewrite_ms=rewrite_ms,
         )
 
     if not chunks:
         return _KnowledgeTurnResult(
-            messages=messages, sources=[], retrieval_trace=retrieval_trace, guard_triggered=False, memory_ms=memory_ms
+            messages=messages, sources=[], retrieval_trace=retrieval_trace, guard_triggered=False,
+            memory_ms=memory_ms, rewrite_ms=rewrite_ms,
         )
 
     messages_with_context = [*messages]
@@ -1272,6 +1284,7 @@ def _run_knowledge_turn(
     return _KnowledgeTurnResult(
         messages=messages_with_context, sources=sources, retrieval_trace=retrieval_trace, guard_triggered=False,
         memory_ms=memory_ms,
+        rewrite_ms=rewrite_ms,
     )
 
 
@@ -1466,6 +1479,10 @@ _QUERY_REWRITE_SYSTEM_PROMPT = (
     'eigenständig, gib sie unverändert zurück. Antworte ausschließlich mit der Suchanfrage, ohne Anführungszeichen.'
 )
 _QUERY_REWRITE_MAX_CHARS = 500
+# The rewrite runs before every search of a follow-up question: a slow or
+# failing model must cost at most this, then the raw message is searched.
+_QUERY_REWRITE_TIMEOUT_SECONDS = 5.0
+_QUERY_REWRITE_MAX_ATTEMPTS = 1
 
 
 def _query_rewrite_enabled(bot: BotConfig) -> bool:
@@ -1487,6 +1504,12 @@ def _query_rewrite_messages(message: str, history: list[dict[str, str]]) -> list
     ]
 
 
+def _rewrite_applies(
+    bot: BotConfig, history: list[dict[str, str]], llm_provider: llm_service.LLMProvider | None,
+) -> bool:
+    return _query_rewrite_enabled(bot) and bool(history) and llm_provider is not None
+
+
 def _rewrite_query(
     bot: BotConfig,
     message: str,
@@ -1499,16 +1522,50 @@ def _rewrite_query(
     the LLM call failed, or the result is empty, implausibly long, or
     identical to the message. Never raises -- a rewrite problem must only
     ever cost the rewrite, never the turn (see `RetrievalConfig.
-    query_rewrite`'s own docstring)."""
-    if not _query_rewrite_enabled(bot) or not history or llm_provider is None:
+    query_rewrite`'s own docstring).
+
+    The rewrite has a short budget: the search waits at most
+    `_QUERY_REWRITE_TIMEOUT_SECONDS` for it (wall clock), and a provider
+    offering `with_limits` (OpenAICompatibleLLM) makes one attempt with that
+    timeout instead of the answer's own timeout and retries."""
+    if not _rewrite_applies(bot, history, llm_provider):
         return None
-    try:
-        raw = llm_provider.chat(
-            _query_rewrite_messages(message, history), model=bot.model.model, temperature=0.0
-        ).content
-    except Exception as exc:  # noqa: BLE001 -- any provider failure falls back to the raw message
-        logger.warning('query rewrite failed for bot %s, searching the raw message: %s', bot.id, exc)
+    with_limits = getattr(llm_provider, 'with_limits', None)
+    if with_limits is not None:
+        llm_provider = with_limits(_QUERY_REWRITE_TIMEOUT_SECONDS, _QUERY_REWRITE_MAX_ATTEMPTS)
+    # On a worker thread with a wall-clock deadline: the HTTP timeout alone
+    # applies per connect/read phase, so a slow connect plus a slow first
+    # byte could take twice as long. A call still running at the deadline
+    # finishes in the background and its result is dropped. The turn's
+    # context goes along (answer_eval counts LLM calls through it).
+    outcome: list = []
+    turn_context = contextvars.copy_context()
+    provider = llm_provider
+
+    def _call() -> None:
+        try:
+            outcome.append(('ok', turn_context.run(
+                lambda: provider.chat(
+                    _query_rewrite_messages(message, history), model=bot.model.model, temperature=0.0
+                ).content
+            )))
+        except Exception as exc:  # noqa: BLE001 -- any provider failure falls back to the raw message
+            outcome.append(('error', exc))
+
+    worker = threading.Thread(target=_call, name='weave-query-rewrite', daemon=True)
+    worker.start()
+    worker.join(_QUERY_REWRITE_TIMEOUT_SECONDS)
+    if not outcome:
+        logger.warning(
+            'query rewrite for bot %s gave up after %.1fs, searching the raw message',
+            bot.id, _QUERY_REWRITE_TIMEOUT_SECONDS,
+        )
         return None
+    kind, value = outcome[0]
+    if kind == 'error':
+        logger.warning('query rewrite failed for bot %s, searching the raw message: %s', bot.id, value)
+        return None
+    raw = value
     candidate = ' '.join((raw or '').split()).strip().strip('"\'„“')
     if not candidate or candidate == message.strip() or len(candidate) > _QUERY_REWRITE_MAX_CHARS:
         return None

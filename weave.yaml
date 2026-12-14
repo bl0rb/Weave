@@ -1768,6 +1768,33 @@ services:
           Retry-After: 5 -- must stay below knowledge's
           EMBEDDING_REQUEST_TIMEOUT_SECONDS or a caller times out before
           this service even replies.
+      EMBEDDINGS_QUERY_MAX_CONCURRENT:
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Reserved query lane: this many small search queries
+          (input_type "query", at most EMBEDDINGS_QUERY_LANE_MAX_INPUTS
+          texts) encode beside the shared slots instead of queueing behind
+          a reindex. 0 turns the lane off.
+      EMBEDDINGS_QUERY_LANE_MAX_INPUTS:
+        secret: false
+        value: 8
+        type: int
+        required: false
+        comment: >
+          A query request with more texts than this uses the shared queue.
+      EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS:
+        secret: false
+        value: 1.0
+        type: float
+        required: false
+        comment: >
+          Max wait for a free query-lane slot before 503 (Retry-After: 1);
+          must be > 0.
+          Two waits must fit into retrieval's 2.5 s embedding budget (one
+          retry after 0.2 s).
       WEAVE_EMBEDDINGS_TAG:
         secret: false
         value: latest
@@ -1816,6 +1843,24 @@ services:
           retrieval.SEARCH_TOP_K's comment -- `check` flags the pair
           whenever retrieval.SEARCH_TOP_K exceeds this AND
           retrieval.RERANK_PROVIDER is 'api'.
+      RERANKER_MAX_CONCURRENT:
+        secret: false
+        value: 1
+        type: int
+        required: false
+        comment: >
+          Scorings at once (at least 1). Each already uses RERANKER_THREADS
+          cores of one onnxruntime session.
+      RERANKER_QUEUE_WAIT_SECONDS:
+        secret: false
+        value: 1.5
+        type: float
+        required: false
+        comment: >
+          Max wait for a free scoring slot before 503 (Retry-After: 5).
+          Must leave retrieval's retry window: 3.5 s per call, one retry
+          after 0.2 s with at least 1.0 s left. A request that got the slot
+          only later than this plus 0.5 s after it arrived is not scored.
       WEAVE_RERANKER_TAG:
         secret: false
         value: latest

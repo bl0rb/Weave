@@ -71,6 +71,9 @@ config:
     EMBEDDINGS_MAX_INPUTS: "256"
     EMBEDDINGS_MODEL: "intfloat/multilingual-e5-small"
     EMBEDDINGS_NORMALIZE: "true"
+    EMBEDDINGS_QUERY_LANE_MAX_INPUTS: "8"
+    EMBEDDINGS_QUERY_MAX_CONCURRENT: "1"
+    EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS: "1.0"
     EMBEDDINGS_QUEUE_TIMEOUT_SECONDS: "90"
     EMBEDDINGS_THREADS: "0"
     WEAVE_EMBEDDINGS_TAG: "latest"
@@ -150,9 +153,11 @@ config:
   redis: {}
   reranker:
     RERANKER_BATCH_SIZE: "16"
+    RERANKER_MAX_CONCURRENT: "1"
     RERANKER_MAX_DOCUMENTS: "50"
     RERANKER_MODEL: "onnx-community/gte-multilingual-reranker-base"
     RERANKER_ONNX_FILE: "onnx/model_int8.onnx"
+    RERANKER_QUEUE_WAIT_SECONDS: "1.5"
     RERANKER_THREADS: "4"
     WEAVE_RERANKER_TAG: "latest"
   retrieval:

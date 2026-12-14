@@ -12,6 +12,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Embeddings: reserved lane for search queries:** a search's query embedding (`input_type:
+  "query"`, at most 8 texts) no longer queues behind a reindex's passage batches. Up to
+  `EMBEDDINGS_QUERY_MAX_CONCURRENT` (1) such requests encode beside the shared slot and wait at most
+  `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` (1.0) for their own slot, then `503` with `Retry-After:
+  1`, so Weave-Retrieval's retry still fits into its 2.5 s budget. New `weave.yaml` keys
+  `EMBEDDINGS_QUERY_MAX_CONCURRENT`, `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` (8) and
+  `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS`; `0` restores the old single queue. One extra small
+  encode can run in parallel.
 - **Profile comparison: cancel a variant, adopt the first finished result:** a variant that is still
   queued or running can be cancelled from its column (`POST
   /api/v1/portal/documents/{id}/benchmark/variants/{variant_id}/cancel`; it ends FAILED with
@@ -109,6 +117,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the lock, so it no longer overwrites a job a worker claimed a moment before.
 
 ### Fixed
+- **Chat: a closed tab ends the LLM stream:** when the client leaves a streaming turn, Weave-Runtime
+  stops reading the model's answer and closes the provider stream (checked on every streamed line,
+  also while a reasoning model sends no text yet, and before a retry), for knowledge,
+  conversation and single-agent turns and for the agent graph's answer. Before, the completion ran
+  to its end for nobody. A cancelled turn sends no closing `trace`/`sources`/`done` and asks for no
+  follow-up questions.
+- **Reranker: shorter wait for the scoring slot:** a rerank request waits at most
+  `RERANKER_QUEUE_WAIT_SECONDS` (1.5, was a fixed 5 s) for the scoring slot, so Weave-Retrieval's
+  retry still fits into its 3.5 s budget; a request that got the slot only after that wait plus
+  0.5 s since it arrived (e.g. after a slow model start) is not scored (`503`). A retry that gets the
+  slot late within its own wait can still finish after Retrieval gave up. New `weave.yaml` keys `RERANKER_QUEUE_WAIT_SECONDS` and
+  `RERANKER_MAX_CONCURRENT` (1). Under load the `503` comes earlier, and search falls back to the
+  RRF order as before (`rerank_error`).
 - **Weave Knowledge: embedding retries no longer run twice; time limits per task:** the broker
   `visibility_timeout` was Kombu's default of 1 hour, as long as the longest embedding retry
   countdown, so Redis handed such a retry out a second time. It is now 7200 s
@@ -222,6 +243,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   waits for that job's commit instead of failing it.
 
 ### Changed
+- **Chat: the follow-up rewrite has its own short budget:** rewriting a follow-up question into a
+  search query now makes one attempt, and the search waits at most 5 s for it (a shorter timeout of
+  the LLM endpoint still applies: central Chat & LLM configuration, or `LLM_TIMEOUT_SECONDS`
+  standalone), instead of the answer's timeout and retries; on failure or at the deadline the raw
+  message is searched as before.
+  Its duration is reported as `timings_ms.rewrite_ms` (part of `retrieval_ms`).
 - **A job lost to a rollout no longer counts as a crash:** on a warm shutdown (rollout, scale-in,
   drain, eviction) the OCR worker's master stamps `jobs.drained_at` on the jobs it still runs. If
   such a job does not finish within the grace, the reaper requeues it without raising

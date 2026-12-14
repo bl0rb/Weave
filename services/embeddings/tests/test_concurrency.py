@@ -37,6 +37,12 @@ class _SlowFakeEmbedder:
 
     def __init__(self, delay: float) -> None:
         self.delay = delay
+        # Per input_type override (the query lane tests make a query fast and
+        # a passage batch slow).
+        self.delays: dict[str, float] = {}
+        # Set on entering encode(), per input_type: tests wait for these
+        # instead of guessing with sleeps which request holds a slot.
+        self.started = {'passage': threading.Event(), 'query': threading.Event()}
         self._lock = threading.Lock()
         self._current = 0
         self.peak_concurrency = 0
@@ -45,8 +51,10 @@ class _SlowFakeEmbedder:
         with self._lock:
             self._current += 1
             self.peak_concurrency = max(self.peak_concurrency, self._current)
+        if input_type in self.started:
+            self.started[input_type].set()
         try:
-            time.sleep(self.delay)
+            time.sleep(self.delays.get(input_type, self.delay))
             return EncodeResult(vectors=[[0.0] * self.dimension for _ in texts], token_counts=[1 for _ in texts])
         finally:
             with self._lock:
@@ -63,6 +71,7 @@ def _run_with_slow_embedder(monkeypatch, delay: float) -> tuple[TestClient, _Slo
     real model, then waits for it to go warm."""
     reset_encoder_state()
     monkeypatch.setattr(main_module, '_encode_semaphore', None)  # force a limiter bound to this test's own loop
+    monkeypatch.setattr(main_module, '_query_semaphore', None)
     fake = _SlowFakeEmbedder(delay)
     monkeypatch.setattr(main_module.encoder_module, 'build_embedder', lambda settings: fake)
 
@@ -123,3 +132,128 @@ def test_health_stays_responsive_while_encoder_is_busy(monkeypatch):
         reset_encoder_state()
 
     assert health_resp.status_code == 200
+
+
+# --- reserved query lane (P3-17) ---------------------------------------------
+
+
+def _post_typed(test_client: TestClient, input_type: str | None, count: int = 1):
+    body = {'model': FAKE_MODEL_NAME, 'input': ['q'] * count}
+    if input_type is not None:
+        body['input_type'] = input_type
+    started = time.monotonic()
+    resp = test_client.post('/v1/embeddings', headers=AUTH_HEADERS, json=body)
+    return resp, time.monotonic() - started
+
+
+def _lane_client(monkeypatch, *, passage_delay=0.6, query_delay=0.05, query_timeout=1.0, lane=1):
+    monkeypatch.setattr(settings, 'embeddings_max_concurrent_requests', 1)
+    monkeypatch.setattr(settings, 'embeddings_queue_timeout_seconds', 10)
+    monkeypatch.setattr(settings, 'embeddings_query_max_concurrent', lane)
+    monkeypatch.setattr(settings, 'embeddings_query_lane_max_inputs', 8)
+    monkeypatch.setattr(settings, 'embeddings_query_queue_timeout_seconds', query_timeout)
+    test_client, fake = _run_with_slow_embedder(monkeypatch, delay=passage_delay)
+    fake.delays = {'passage': passage_delay, 'query': query_delay}
+    return test_client, fake
+
+
+def _while_passage_runs(test_client, fake, call):
+    """Start a slow passage batch (holding the one shared slot), then run
+    `call` while it is still encoding."""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        passage = pool.submit(_post_typed, test_client, 'passage', 32)
+        assert fake.started['passage'].wait(5)
+        result = call(pool)
+        passage_resp, _ = passage.result()
+    return passage_resp, result
+
+
+def test_query_lane_is_served_while_a_passage_batch_holds_the_shared_slot(monkeypatch):
+    test_client, fake = _lane_client(monkeypatch)
+    try:
+        passage_resp, (query_resp, query_seconds) = _while_passage_runs(
+            test_client, fake, lambda pool: _post_typed(test_client, 'query', 8),
+        )
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+
+    assert passage_resp.status_code == 200
+    assert query_resp.status_code == 200
+    # Did not wait for the passage batch (0.6 s): the query ran beside it.
+    assert query_seconds < 0.35
+    assert fake.peak_concurrency == 2
+
+
+def test_large_query_batch_and_disabled_lane_use_the_shared_queue(monkeypatch):
+    test_client, fake = _lane_client(monkeypatch)
+    try:
+        _, (large_resp, large_seconds) = _while_passage_runs(
+            test_client, fake, lambda pool: _post_typed(test_client, 'query', 9),
+        )
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+    assert large_resp.status_code == 200
+    assert large_seconds >= 0.35  # queued behind the passage batch
+    assert fake.peak_concurrency == 1
+
+    test_client, fake = _lane_client(monkeypatch, lane=0)
+    try:
+        _, (query_resp, query_seconds) = _while_passage_runs(
+            test_client, fake, lambda pool: _post_typed(test_client, 'query', 1),
+        )
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+    assert query_resp.status_code == 200
+    assert query_seconds >= 0.35
+    assert fake.peak_concurrency == 1
+
+
+def test_query_lane_times_out_with_503_after_its_own_short_wait(monkeypatch):
+    test_client, fake = _lane_client(monkeypatch, query_delay=0.6, query_timeout=0.1)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(_post_typed, test_client, 'query', 1)
+            assert fake.started['query'].wait(5)
+            second_resp, second_seconds = _post_typed(test_client, 'query', 1)
+            first_resp, _ = first.result()
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+
+    assert first_resp.status_code == 200
+    assert second_resp.status_code == 503
+    assert second_resp.headers.get('Retry-After') == '1'
+    # Its own short wait, not the shared queue's 10 s.
+    assert second_seconds < 0.5
+
+
+def test_missing_input_type_uses_shared_lane(monkeypatch):
+    test_client, fake = _lane_client(monkeypatch)
+    try:
+        _, (resp, seconds) = _while_passage_runs(test_client, fake, lambda pool: _post_typed(test_client, None, 1))
+    finally:
+        test_client.__exit__(None, None, None)
+        reset_encoder_state()
+
+    assert resp.status_code == 200
+    assert seconds >= 0.35
+    assert fake.peak_concurrency == 1
+
+
+def test_query_lane_settings_reject_values_that_would_break_it():
+    import pytest
+    from pydantic import ValidationError
+
+    from app.core.config import Settings
+
+    for field, value in (
+        ('embeddings_query_queue_timeout_seconds', 0),
+        ('embeddings_query_lane_max_inputs', 0),
+        ('embeddings_query_max_concurrent', -1),
+    ):
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None, **{field: value})
+    assert Settings(_env_file=None, embeddings_query_max_concurrent=0).embeddings_query_max_concurrent == 0

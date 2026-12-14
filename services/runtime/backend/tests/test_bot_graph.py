@@ -281,3 +281,75 @@ def test_suggest_gives_up_at_its_deadline_or_a_cancelled_turn(monkeypatch):
         assert update['suggestions'] is None and update['timings_ms']['suggest_ms'] < 2_000
     finally:
         release.set()
+
+
+# --- generate: client cancel (P3-16) -----------------------------------------
+
+
+class _ClosingStream:
+    """A provider whose stream records being closed and keeps its own
+    generator alive (so only an explicit close ends it)."""
+
+    def __init__(self, *deltas: str) -> None:
+        self.deltas = deltas
+        self.closed = False
+        self.inner = None
+
+    def chat(self, messages, model=None, temperature=None):
+        raise AssertionError('a streaming turn must not call chat()')
+
+    def chat_stream(self, messages, model=None, temperature=None):
+        def _gen():
+            try:
+                yield from self.deltas
+            finally:
+                self.closed = True
+        self.inner = _gen()
+        return self.inner
+
+
+def _generate_runtime(provider, written, *, cancel_after_first=False):
+    cancel = threading.Event()
+
+    def _write(event):
+        written.append(event)
+        if cancel_after_first:
+            cancel.set()
+
+    class _Runtime:
+        context = bot_graph.TurnContext(
+            bot=_bot(), user=ChatUser(id='u'), requested_collections=None, readable_slugs=None,
+            llm_provider=provider, main_llm_factory=FakeLLM, memory=False, streaming=True, cancel=cancel,
+        )
+        stream_writer = staticmethod(_write)
+
+    return _Runtime()
+
+
+def _generate_state():
+    return {
+        'timings_ms': {}, 'total_start': 0.0, 'branch': 'conversational',
+        'messages': [{'role': 'user', 'content': 'hi'}],
+    }
+
+
+def test_generate_stops_streaming_and_closes_the_llm_stream_when_cancelled():
+    provider = _ClosingStream('Eins ', 'zwei ', 'drei')
+    written = []
+    result = bot_graph._generate(_generate_state(), _generate_runtime(provider, written, cancel_after_first=True))
+
+    assert [event.text for event in written] == ['Eins ']
+    assert provider.closed is True
+    assert result == {'errored': True, 'streamed': True}
+
+
+def test_generate_streams_every_delta_without_cancel():
+    provider = _ClosingStream('Eins ', 'zwei ', 'drei')
+    written = []
+    result = bot_graph._generate(_generate_state(), _generate_runtime(provider, written))
+
+    assert [event.text for event in written] == ['Eins ', 'zwei ', 'drei']
+    assert result['answer'] == 'Eins zwei drei'
+    assert result['streamed'] is True
+    assert 'errored' not in result
+    assert 'llm_ms' in result['timings_ms']

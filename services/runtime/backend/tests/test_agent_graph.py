@@ -414,3 +414,50 @@ def test_worker_started_near_the_graph_deadline_stops_at_the_deadline():
     # research call and no closing summary call after it.
     assert llm.calls == 1
     assert update['results'][0].status == 'partial'
+
+
+# --- answer: client cancel (P3-16) -------------------------------------------
+
+
+def test_answer_stops_streaming_when_cancelled():
+    closed = []
+
+    class _Streaming:
+        inner = None
+
+        def chat(self, messages, model=None, temperature=None):
+            raise AssertionError('a streaming answer must not call chat()')
+
+        def chat_stream(self, messages, model=None, temperature=None):
+            def _gen():
+                try:
+                    yield from ('Teil ', 'zwei ', 'drei')
+                finally:
+                    closed.append(True)
+            self.inner = _gen()
+            return self.inner
+
+    cancel = threading.Event()
+    deltas = []
+
+    def _progress(kind, payload):
+        if kind == 'delta':
+            deltas.append(payload)
+            cancel.set()
+
+    bot = _bot()
+    bot = bot.model_copy(update={'guard': bot.guard.model_copy(update={'require_sources': False})})
+
+    class _Runtime:
+        context = ag.AgentContext(
+            bot=bot, subagents_by_id={}, subagent_llm_providers={}, main_llm_provider=_Streaming(),
+            cancel=cancel, progress_cb=_progress, memory=False,
+        )
+
+    result = ag._answer_node({'results': [], 'history': [], 'question': 'Frage'}, _Runtime())
+
+    assert deltas == ['Teil ']
+    assert closed == [True]
+    # The partial answer is kept; the client is gone, nothing else to send.
+    assert result['final_answer'] == 'Teil '
+    assert result['guard_triggered'] is False

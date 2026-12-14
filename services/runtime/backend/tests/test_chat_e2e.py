@@ -712,6 +712,14 @@ def test_query_rewrite_searches_the_rewritten_query_and_reports_it(monkeypatch):
     assert seen['message'] == 'Und bei Teilzeit?'
     assert [turn['role'] for turn in seen['history']] == ['user', 'assistant']
     assert seen['provider'] is not None
+    # The rewrite's own time, part of retrieval_ms.
+    timings = payload['trace']['timings_ms']
+    assert 0 <= timings['rewrite_ms'] <= timings['retrieval_ms']
+
+    # Without history no rewrite runs, and no rewrite_ms is reported.
+    resp = client.post('/internal/chat', json={**body, 'history': []}, headers=AUTH_HEADERS)
+    assert resp.status_code == 200
+    assert 'rewrite_ms' not in resp.json()['trace']['timings_ms']
 
 
 class _StubProvider:
@@ -759,6 +767,40 @@ def test_rewrite_query_cleans_or_rejects_the_llm_reply(reply, expected):
     assert 'Nutzer: Welche Kündigungsfrist gilt?' in prompt
     assert 'Assistent: Drei Monate.' in prompt
     assert prompt.endswith('Letzte Nutzernachricht:\nUnd bei Teilzeit?')
+
+
+def test_rewrite_query_uses_a_short_single_attempt_budget():
+    from app.services.chat import _rewrite_query
+
+    class _LimitedProvider(_StubProvider):
+        def with_limits(self, timeout, max_attempts):
+            self.limits = (timeout, max_attempts)
+            self.limited = _StubProvider(self.reply)
+            return self.limited
+
+    provider = _LimitedProvider('Eigenständige Frage')
+    assert _rewrite_query(_rewrite_bot(True), 'Frage?', _HISTORY, provider) == 'Eigenständige Frage'
+    assert provider.limits == (5.0, 1)
+    # Only the limited copy is asked; the turn's own provider keeps its budget.
+    assert provider.calls == []
+    assert len(provider.limited.calls) == 1
+
+
+def test_rewrite_query_gives_up_at_its_wall_clock_deadline(monkeypatch):
+    import time as time_module
+
+    from app.services.chat import _rewrite_query
+
+    monkeypatch.setattr('app.services.chat._QUERY_REWRITE_TIMEOUT_SECONDS', 0.1)
+
+    class _SlowProvider(_StubProvider):
+        def chat(self, messages, model=None, temperature=None):
+            time_module.sleep(0.5)
+            return super().chat(messages, model=model, temperature=temperature)
+
+    started = time_module.monotonic()
+    assert _rewrite_query(_rewrite_bot(True), 'Frage?', _HISTORY, _SlowProvider('Eigenständige Frage')) is None
+    assert time_module.monotonic() - started < 0.4
 
 
 def test_rewrite_query_is_skipped_without_history_provider_or_opt_in(monkeypatch):

@@ -851,6 +851,17 @@ unrerankte Reihenfolge zurück statt zu scheitern. Das ist gewollt, heißt aber,
 dass eine kaputte Konfiguration nur an schlechteren Ergebnissen auffällt — im
 Trace steht `rerank_error`.
 
+Unter Last antwortet Weave-Reranker früh mit 503: Eine Anfrage wartet höchstens
+`RERANKER_QUEUE_WAIT_SECONDS` (Vorgabe 1,5 s) auf ihren Platz, bewertet werden
+`RERANKER_MAX_CONCURRENT` (Vorgabe 1) Anfragen zugleich. So bleibt innerhalb von
+Retrievals Rerank-Budget (3,5 s) Zeit für dessen einen Retry. Eine Anfrage, die
+den Platz erst mehr als Wartezeit plus 0,5 s nach ihrem Eingang bekommt (etwa
+nach einem langsamen Modellstart), wird nicht mehr bewertet: Ihr Aufrufer hat
+schon aufgegeben. Ein Retry, der seinen Platz spät innerhalb seiner eigenen
+Wartezeit bekommt, wird dagegen noch bewertet, auch wenn Retrieval kurz darauf
+aufgibt; der Reranker kennt das Restbudget des Aufrufers nicht. Ein Anteil von `rerank_error` über etwa 2 % der
+Agenten-Turns (`max_parallel` 3) spricht für mehr Reranker-Kapazität.
+
 Ein **Modellwechsel bei Embeddings** macht den bestehenden Index unbrauchbar,
 weil die alten Vektoren in einem anderen Raum liegen. Danach gehört ein
 vollständiger Reindex dazu. In der Oberfläche führt *Administration › KI ›
@@ -1187,11 +1198,18 @@ ab:
   gleichzeitig kodieren: `EMBEDDINGS_MAX_CONCURRENT_REQUESTS` (Vorgabe `1`)
   serialisiert Anfragen, `EMBEDDINGS_QUEUE_TIMEOUT_SECONDS` (Vorgabe `90`)
   begrenzt die Wartezeit auf einen freien Platz, danach `503` mit
-  `Retry-After`. Suchanfragen von Weave-Retrieval konkurrieren um denselben
-  Platz wie die Passagen der Indizierung. Retrieval wartet aber höchstens
-  2,5 s, antwortet dann still nur aus dem Volltext (`trace.embedding_error`)
-  und fragt den Dienst 10 s lang nicht mehr an. Ein Indizierungs-Burst kann
-  die Vektorsuche so zeitweise abschalten. Details:
+  `Retry-After`. Suchanfragen von Weave-Retrieval (`input_type: "query"`,
+  höchstens `EMBEDDINGS_QUERY_LANE_MAX_INPUTS` = 8 Texte) haben eine eigene,
+  reservierte Spur: `EMBEDDINGS_QUERY_MAX_CONCURRENT` (Vorgabe `1`) solcher
+  Anfragen kodieren neben der Indizierung und warten höchstens
+  `EMBEDDINGS_QUERY_QUEUE_TIMEOUT_SECONDS` (Vorgabe `1.0`) auf ihren Platz,
+  danach `503` mit `Retry-After: 1`. Retrieval wartet höchstens 2,5 s und
+  versucht es nach 0,2 s einmal erneut; scheitert auch das, antwortet es still
+  nur aus dem Volltext (`trace.embedding_error`) und fragt den Dienst 10 s
+  lang nicht mehr an. Mit `EMBEDDINGS_QUERY_MAX_CONCURRENT=0` warten
+  Suchanfragen wieder hinter den Passagen, ein Indizierungs-Burst kann die
+  Vektorsuche dann zeitweise abschalten. Die Spur kostet einen zusätzlichen
+  kleinen Encode parallel (Speicher des Pods im Blick behalten). Details:
   `services/embeddings/README.md`.
 - **`weave-knowledge`** begrenzt die Anzahl paralleler Celery-Worker-Prozesse
   über `CELERY_WORKER_CONCURRENCY` (Vorgabe `2`, siehe
