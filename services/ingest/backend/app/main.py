@@ -33,6 +33,7 @@ from app.api.system_status import router_admin as system_status_admin_router
 from app.api.knowledge_maintenance import router as knowledge_maintenance_router
 from app.api.reingest import router as reingest_admin_router
 from app.api.admin_statistics import router as admin_statistics_router
+from app.api.gates import router as gates_admin_router
 from app.api.review_tasks import router as review_tasks_router
 from app.api.document_freshness import router as document_freshness_router
 from app.api.sidebar_summary import router as sidebar_summary_router
@@ -287,6 +288,7 @@ app.include_router(knowledge_memory_maintenance_router)
 app.include_router(knowledge_maintenance_router)
 app.include_router(reingest_admin_router)
 app.include_router(admin_statistics_router)
+app.include_router(gates_admin_router)
 app.include_router(technical_identities_admin_router)
 app.include_router(technical_identities_internal_router)
 app.include_router(client_certificates_admin_router)
