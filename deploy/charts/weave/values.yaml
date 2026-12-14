@@ -291,7 +291,7 @@ ingestWorker:
   # nach dem letzten Heartbeat neu ein; er beginnt von vorn. Ein Auftrag,
   # den sein Worker beim Warm-Shutdown (Rollout, Scale-in, Drain, Eviction)
   # als drainend markiert hat (jobs.drained_at), zaehlt dabei nicht als
-  # Verlust; erst nach mehr als 2 x JOB_MAX_RECOVERIES solchen Abbruechen
+  # Verlust; erst nach mehr als 2 x JOB_MAX_RECOVERIES (mindestens 2) solchen Abbruechen
   # in Folge endet er als FAILED. Abbrueche ohne vorheriges SIGTERM (OOM
   # des Containers, Spot ohne Vorwarnung) zaehlen als Verlust: schwere
   # Profile (ppocrv6 medium/small) enden nach zweien als FAILED mit Hinweis
@@ -654,7 +654,14 @@ knowledgeWorkerBackground:
     limits:
       memory: 1536Mi
   # Wie beim OCR-Pool: der Cluster-Autoscaler bzw. Karpenter raeumt einen Pod
-  # mitten in einem stundenlangen Lauf nicht ab. Zum Abschalten auf null setzen.
+  # mitten in einem stundenlangen Lauf nicht ab. Kosten: Der Pool laeuft fest
+  # mit einer Replika und ist meist untaetig; sein Knoten wird deshalb nie
+  # konsolidiert, und Karpenter beendet ihn bei Expiration erst, wenn der Pod
+  # weg ist -- ohne terminationGracePeriod im NodePool (etwa 1 h) nie. Wer
+  # Knoten sparen will und gelegentlich einen abgebrochenen Lauf hinnimmt
+  # (eine abgebrochene Neuberechnung laesst sich nach REINDEX_STALE_SECONDS
+  # erneut starten, ein Gedaechtnis-Build setzt im naechsten Tick fort),
+  # setzt beide Schluessel auf null.
   podAnnotations:
     cluster-autoscaler.kubernetes.io/safe-to-evict: "false"
     karpenter.sh/do-not-disrupt: "true"

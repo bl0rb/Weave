@@ -906,6 +906,33 @@ def test_reaper_stops_a_job_drained_too_often(monkeypatch, events) -> None:
     assert _get('drained-ok').status == JobStatus.PENDING
 
 
+def test_drains_are_capped_at_two_even_without_crash_recoveries(monkeypatch, events) -> None:
+    """JOB_MAX_RECOVERIES=0 means: fail on the first crash. A rollout is no
+    crash (P3-04), so the first drained loss is still requeued uncounted;
+    only more than two drains in a row end the job."""
+    monkeypatch.setattr(settings, 'job_max_recoveries', 0)
+    monkeypatch.setattr(tasks.reingest, 'nudge_for_job', lambda job: None)
+    requeued: list = []
+    monkeypatch.setattr(tasks.process_job, 'delay', lambda *args: requeued.append(args))
+    drained = [{**_running_attempt(task_id=f'task-{i}'), 'outcome': 'lost', 'cause': 'drained', 'ended_at': 'x'}
+               for i in range(2)]
+
+    _add_job('drained-once', JobStatus.RUNNING, heartbeat_at=_stale(), claim_token='aaaaaaaa-lost', drained_at=_now())
+    tasks.reap_stale_running_jobs()
+    assert _get('drained-once').status == JobStatus.PENDING
+
+    _add_job('drained-twice', JobStatus.RUNNING, heartbeat_at=_stale(), claim_token='aaaaaaaa-lost', drained_at=_now())
+    _with_attempts('drained-twice', [drained[0], _running_attempt()])
+    tasks.reap_stale_running_jobs()
+    assert _get('drained-twice').status == JobStatus.PENDING
+
+    _add_job('drained-thrice', JobStatus.RUNNING, heartbeat_at=_stale(), claim_token='aaaaaaaa-lost', drained_at=_now())
+    _with_attempts('drained-thrice', [*drained, _running_attempt()])
+    tasks.reap_stale_running_jobs()
+    assert _get('drained-thrice').status == JobStatus.FAILED
+    assert job_attempts.attempts_kept() >= 2 + 2
+
+
 def _active(*items):
     from types import SimpleNamespace
 

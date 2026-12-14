@@ -69,7 +69,7 @@ def attempts_kept() -> int:
     """Entries kept per job. At least every attempt the drained cap (P3-04,
     more than 2 x job_max_recoveries drained attempts) has to see, plus the
     loss that ends the job and the current attempt."""
-    return max(_MIN_KEPT, 2 * max(0, int(settings.job_max_recoveries)) + 2)
+    return max(_MIN_KEPT, 2 * max(1, int(settings.job_max_recoveries)) + 2)
 
 
 def attempts(info: Any) -> list[dict]:

@@ -35,8 +35,10 @@ import uuid
 import weakref
 from datetime import datetime, timezone
 
+from celery import bootsteps
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import worker_ready
+from redis import Redis
 from sqlalchemy import delete, select, text
 from sqlalchemy.orm import Session
 
@@ -636,6 +638,98 @@ def _kickstart_collection_sync_tick(sender=None, **kwargs) -> None:  # pragma: n
         celery_app.send_task('weave.knowledge.collection_sync_tick', args=[None])
     except Exception:
         logger.exception('Failed to kickstart the collection-sync tick chain')
+
+
+# Watchdog for the collection-sync chain (mirrors Weave-Ingest's P3-07
+# TickWatchdog). worker_ready kickstarts the chain once per worker start; a
+# chain lost later -- its next tick is a countdown message that Celery 5.7
+# drops on a broker connection loss and Redis gives back only after the
+# visibility timeout (at least 2 h, P3-10) -- would leave the permission
+# mirror, the redrives, the lost-PENDING sweep and memory scheduling dead
+# until then. Every check interval, a missing lock means no live chain: a
+# token-less kickstart restarts it. A redundant kickstart is a no-op (the
+# tick stands down while another chain holds the lock), so the check runs
+# in every worker pod.
+_TICK_WATCHDOG_SECONDS = 120
+_TICK_WATCHDOG_TIMEOUT_SECONDS = 5
+_TICK_WATCHDOG_BUSY = threading.Lock()
+_TICK_WATCHDOG_SOCKET_OPTIONS = {'socket_timeout': 2, 'socket_connect_timeout': 2}
+
+
+def kickstart_dead_sync_chain() -> bool:
+    """Send the token-less kickstart when the chain's lock is missing;
+    True when one went out. The lock is read on a client with 2 s socket
+    timeouts and the tick goes out over its own broker connection with the
+    same timeouts (the app's pooled connections have none: a publish on a
+    dead one would wait forever). Never raises."""
+    from app.workers import collection_sync_tasks
+
+    try:
+        client = Redis.from_url(settings.redis_url, **_TICK_WATCHDOG_SOCKET_OPTIONS)
+        alive = client.exists(collection_sync_tasks._SYNC_LOCK_KEY)
+    except Exception:
+        logger.warning('tick watchdog: Redis unreachable, checking again in %s s', _TICK_WATCHDOG_SECONDS, exc_info=True)
+        return False
+    if alive:
+        return False
+    try:
+        with celery_app.connection_for_write(
+            transport_options={**celery_app.conf.broker_transport_options, **_TICK_WATCHDOG_SOCKET_OPTIONS},
+        ) as connection:
+            celery_app.send_task(collection_sync_tasks.TICK_TASK_NAME, args=[None], connection=connection)
+    except Exception:
+        logger.exception('tick watchdog: failed to kickstart the collection-sync chain')
+        return False
+    # Usually a lost chain; a tick running later than its lock's TTL
+    # (backed-up queue) looks the same and stands down.
+    logger.warning('tick watchdog: no live collection-sync lock, kickstarted the chain')
+    return True
+
+
+def _watch_sync_chain() -> None:
+    """Timer callback in the worker's master: the check runs in a daemon
+    thread waited for at most _TICK_WATCHDOG_TIMEOUT_SECONDS (the master's
+    event loop must never hang on Redis or the broker), and is skipped
+    while an earlier check is still stuck."""
+    def check() -> None:
+        # Taken in the thread (as in Weave-Ingest), so a thread that could
+        # not even start never leaves the watchdog locked for good.
+        if not _TICK_WATCHDOG_BUSY.acquire(blocking=False):
+            return
+        try:
+            kickstart_dead_sync_chain()
+        except Exception:
+            logger.exception('tick watchdog failed')
+        finally:
+            _TICK_WATCHDOG_BUSY.release()
+
+    thread = threading.Thread(target=check, name='weave-tick-watchdog', daemon=True)
+    thread.start()
+    thread.join(_TICK_WATCHDOG_TIMEOUT_SECONDS)
+    if thread.is_alive():
+        logger.warning('tick watchdog still running after %s s; the master goes on without it', _TICK_WATCHDOG_TIMEOUT_SECONDS)
+
+
+class TickWatchdog(bootsteps.StartStopStep):
+    """Worker bootstep: every _TICK_WATCHDOG_SECONDS on the worker's timer,
+    restart the collection-sync chain if it has no live lock."""
+
+    requires = {'celery.worker.components:Timer'}
+
+    def __init__(self, worker, **kwargs) -> None:
+        super().__init__(worker, **kwargs)
+        self.tref = None
+
+    def start(self, worker) -> None:
+        self.tref = worker.timer.call_repeatedly(_TICK_WATCHDOG_SECONDS, _watch_sync_chain, priority=10)
+
+    def stop(self, worker) -> None:
+        if self.tref is not None:
+            self.tref.cancel()
+            self.tref = None
+
+
+celery_app.steps['worker'].add(TickWatchdog)
 
 
 # Registers weave.knowledge.collection_sync_tick with the Celery app the

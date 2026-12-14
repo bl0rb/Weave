@@ -127,30 +127,6 @@ def _reenqueue_next_tick(token: str | None) -> None:
                 pass
 
 
-# Slack on top of one lock TTL before the kickstart's single retry, so a
-# dead chain's lock has surely expired by the time the retry runs.
-_KICKSTART_RETRY_SLACK_SECONDS = 5
-
-
-def _retry_kickstart_once() -> None:
-    """A token-less kickstart (worker_ready, app/workers/tasks.py) that
-    finds the lock held cannot tell a live chain from a dead one whose lock
-    simply has not expired yet -- e.g. right after a hard worker kill, when
-    the dead chain's queued tick may only be redelivered by the broker much
-    later. Re-send the kickstart ONCE, after the lock TTL: a live chain
-    renews within one TTL, so if the lock is still held then, the retry
-    stands down for good; if it expired, the retry takes over the chain.
-    Never loops -- the retry carries `kickstart_retried=True`. Without this
-    the permission mirror could go stale for every user (Weave-Retrieval's
-    MIRROR_MAX_AGE) until the broker redelivers the dead chain's tick."""
-    try:
-        celery_app.send_task(
-            TICK_TASK_NAME, args=[None, True], countdown=_sync_lock_ttl_seconds() + _KICKSTART_RETRY_SLACK_SECONDS
-        )
-    except Exception:
-        logger.exception('collection sync: failed to schedule the kickstart retry; standing down')
-
-
 _REDRIVE_MAX_PER_TICK = 50
 _REDRIVE_CANDIDATE_LIMIT = 200
 # P3-12: a PENDING document that never made progress (both attempt counters
@@ -450,9 +426,11 @@ def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried:
     valid -- keeps the chain alive across that crash instead of silently
     dying with it.
 
-    A token-less kickstart that finds the lock held re-sends itself once
-    (`kickstart_retried=True`, see _retry_kickstart_once); the default keeps
-    old `args=[None]` / `args=[token]` messages valid.
+    A token-less kickstart that finds the lock held stands down: a live
+    chain holds it, or a dead one whose lock expires within its TTL, after
+    which the tick watchdog (app/workers/tasks.py's TickWatchdog) restarts
+    the chain. `kickstart_retried` is no longer sent; it stays so a queued
+    `args=[None, True]` from an older worker is still accepted.
     """
     try:
         token = _acquire_or_renew(lock_token)
@@ -467,10 +445,6 @@ def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried:
         _reenqueue_next_tick(lock_token)
         return
     if token is None:
-        if lock_token is None and not kickstart_retried:
-            logger.info('collection sync: kickstart found the leadership lock held; re-checking once after its TTL')
-            _retry_kickstart_once()
-            return
         logger.info('collection sync: leadership lock unavailable (already held elsewhere, or lease lost); standing down')
         return
     # One outer finally (P3-10): the soft time limit may fire anywhere, also

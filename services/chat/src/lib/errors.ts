@@ -32,6 +32,10 @@ export interface MappedError {
   message: string;
   /** Raw upstream detail, if any — for a developer/trace view only. */
   detail: string | null;
+  /** A chat turn that failed at Weave-Runtime: the conversation Weave-API
+   * already stored it in (new for a first turn). The fallback and a retry
+   * continue it instead of starting another one. */
+  conversationId?: string;
 }
 
 const MESSAGES: Record<ErrorKind, string> = {

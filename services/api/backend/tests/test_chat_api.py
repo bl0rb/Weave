@@ -371,6 +371,42 @@ def test_chat_returns_502_when_runtime_is_unavailable_but_keeps_the_user_message
     assert messages[0].trace is None  # no {"error": ...} assistant turn was ever fabricated
 
 
+@pytest.mark.parametrize('path', ['/v1/chat', '/v1/chat/stream'])
+def test_a_failed_first_turn_names_its_new_conversation(db_session, monkeypatch, path):
+    """The first turn of a new chat creates the conversation and stores the
+    question before Weave-Runtime is called. When that call fails, the
+    error still carries X-Conversation-Id, so the chat client's fallback
+    and a later retry continue this conversation (the unanswered question
+    is reused) instead of starting another one each time."""
+    from app.services.runtime_client import RuntimeRejected, RuntimeUnavailable
+
+    user, raw_token = make_user_with_token(db_session, username=f'chat-first-fail-{path.count("/")}')
+    db_session.commit()
+    target = 'app.services.runtime_client.chat_stream' if path.endswith('stream') else 'app.services.runtime_client.chat'
+
+    def unavailable(**kwargs):
+        raise RuntimeUnavailable('Weave-Runtime unreachable')
+
+    monkeypatch.setattr(target, unavailable)
+    response = client.post(path, json={'bot_id': 'faq-bot', 'message': 'Hallo?'}, headers=auth_headers(raw_token))
+    assert response.status_code == 502
+    conversation = _only_conversation_of(db_session, user)
+    assert response.headers['X-Conversation-Id'] == str(conversation.id)
+
+    def rejected(**kwargs):
+        raise RuntimeRejected('bot not allowed', status_code=403, detail='bot not allowed')
+
+    monkeypatch.setattr(target, rejected)
+    response = client.post(
+        path, json={'bot_id': 'faq-bot', 'message': 'Hallo?', 'conversation_id': str(conversation.id)},
+        headers=auth_headers(raw_token),
+    )
+    assert response.status_code == 403
+    assert response.headers['X-Conversation-Id'] == str(conversation.id)
+    # Still one conversation with one question.
+    assert _messages(db_session, conversation.id) == [(MessageRole.USER, 'Hallo?')]
+
+
 def _messages(db_session, conversation_id) -> list[tuple[MessageRole, str]]:
     db_session.expire_all()
     rows = db_session.query(Message).filter(Message.conversation_id == conversation_id).order_by(Message.id).all()

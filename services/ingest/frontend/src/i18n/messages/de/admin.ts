@@ -615,6 +615,7 @@ export const admin = {
   'bots.field.blockedTopicReply.placeholder': 'Zu diesem Thema kann ich keine Auskunft geben.',
   'bots.toggle.queryRewrite': 'Folgefragen vor der Suche aus dem Verlauf präzisieren (ein zusätzlicher LLM-Aufruf)',
   'bots.toggle.suggestions': 'Nach belegten Antworten Folgefragen vorschlagen, die die gefundenen Quellen beantworten (ein zusätzlicher LLM-Aufruf)',
+  'bots.toggle.suggestionsDefault': 'Nicht festgelegt: Es gilt der Plattform-Standard (CHAT_SUGGESTIONS_DEFAULT, ab Werk aus). Ein Klick legt den Wert für diesen Bot fest.',
   'bots.toggle.memory': 'Wissensgedächtnis nutzen (Überblicksfragen, Vorauswahl passender Dokumente) – wirkt nur, wenn es zentral eingeschaltet ist',
   'bots.field.routerMode.label': 'Fragen einordnen',
   'bots.field.routerMode.hint': 'Wie erkannt wird, ob eine Frage Wissen braucht, ein Überblick ist oder Smalltalk.',

@@ -1031,7 +1031,12 @@ def test_build_deadline_leaves_room_below_the_hard_limit_and_never_precedes_the_
         deadline = memory.build_deadline_seconds()
         hard_limit = memory._build_stale_seconds() - 60
         assert deadline >= timeout  # the first piece of work always runs
-        assert deadline + 2 * timeout <= hard_limit or deadline == timeout
+        # After the last check: one card generation (LLM timeout) and the
+        # card embeddings (2 attempts of EMBEDDING_REQUEST_TIMEOUT_SECONDS
+        # each, a busy embeddings service queues every one).
+        embeddings = 2 * settings.embedding_request_timeout_seconds
+        # Also at the smallest budget, where the deadline is its floor.
+        assert deadline + timeout + embeddings <= hard_limit
 
 
 def test_a_small_build_budget_still_builds(monkeypatch):

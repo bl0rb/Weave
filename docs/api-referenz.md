@@ -357,7 +357,7 @@ print(data["answer"])
 
 #### `POST /v1/chat/stream`
 
-Derselbe Turn wie oben, aber als `text/event-stream` statt einer einzelnen JSON-Antwort. Response-Header `X-Conversation-Id` trägt die (ggf. neu angelegte) Konversations-ID.
+Derselbe Turn wie oben, aber als `text/event-stream` statt einer einzelnen JSON-Antwort. Response-Header `X-Conversation-Id` trägt die (ggf. neu angelegte) Konversations-ID, auch bei einem Fehler von Weave-Runtime (`502` oder ein durchgereichtes `4xx`): Die Konversation und die Frage sind dann schon gespeichert, ein erneuter Versuch mit dieser ID verwendet die unbeantwortete Frage wieder. Dasselbe gilt für `POST /v1/chat`.
 
 **curl**
 

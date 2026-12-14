@@ -37,7 +37,13 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
   } catch (cause) {
     if (cause instanceof GatewayError) {
       const status = cause.kind === 'unauthorized' ? 401 : cause.status && cause.status < 500 ? cause.status : 502;
-      return NextResponse.json(errorForHttpStatus(cause.status ?? status, cause.detail, 'chat'), { status, headers: NO_STORE_HEADERS });
+      // A turn that failed at Weave-Runtime is already stored in a
+      // conversation: the client continues it on its next try.
+      const error = errorForHttpStatus(cause.status ?? status, cause.detail, 'chat');
+      return NextResponse.json(
+        cause.conversationId ? { ...error, conversationId: cause.conversationId } : error,
+        { status, headers: NO_STORE_HEADERS },
+      );
     }
     return NextResponse.json(errorForNetworkFailure(cause), { status: 502, headers: NO_STORE_HEADERS });
   }

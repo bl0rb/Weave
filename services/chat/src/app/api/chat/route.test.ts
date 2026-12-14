@@ -65,6 +65,17 @@ describe('POST /api/chat', () => {
     expect((await res.json()).kind).toBe(kind);
   });
 
+  it('passes the conversation id of a turn that failed at Weave-Runtime on to the client', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: 'nope' }), {
+      status: 502, headers: { 'x-conversation-id': 'conv-9' },
+    })));
+
+    const res = await POST(chatRequest());
+
+    expect(res.status).toBe(502);
+    expect((await res.json()).conversationId).toBe('conv-9');
+  });
+
   it('maps a network failure to 502', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => { throw new TypeError('fetch failed: ECONNREFUSED'); }));
 

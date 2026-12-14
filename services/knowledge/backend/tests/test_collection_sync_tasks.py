@@ -128,8 +128,8 @@ def test_tick_syncs_and_reenqueues_with_the_held_token(sent, monkeypatch):
 
 
 def test_tick_stands_down_without_reenqueuing_when_lock_unavailable(sent, monkeypatch):
-    """The kickstart's single retry (kickstart_retried=True) that still finds
-    the lock held stands down for good -- a live chain renewed it."""
+    """A queued retry from an older worker (kickstart_retried=True) that
+    finds the lock held stands down -- a live chain renewed it."""
     monkeypatch.setattr(collection_sync_tasks, '_acquire_or_renew', lambda lock_token: None)
 
     collection_sync_tick(None, True)
@@ -147,31 +147,7 @@ def _capture_sends(monkeypatch) -> list[dict]:
     return calls
 
 
-def test_kickstart_finding_the_lock_held_retries_exactly_once_after_the_ttl(monkeypatch):
-    """After a hard worker kill the dead chain's lock outlives the restart;
-    the token-less kickstart must not just stand down (the mirror would go
-    stale until the broker redelivers the dead chain's tick), but re-check
-    once after the lock TTL."""
-    monkeypatch.setattr(collection_sync_tasks, '_try_acquire_sync_lock', lambda: None)
-    calls = _capture_sends(monkeypatch)
-
-    collection_sync_tick(None)
-
-    assert calls == [
-        {
-            'name': collection_sync_tasks.TICK_TASK_NAME,
-            'args': [None, True],
-            'countdown': collection_sync_tasks._sync_lock_ttl_seconds() + 5,
-        }
-    ]
-
-    # The retry itself, lock still held: no further send, ever.
-    calls.clear()
-    collection_sync_tick(None, True)
-    assert calls == []
-
-
-def test_kickstart_retry_takes_over_the_chain_once_the_lock_expired(monkeypatch):
+def test_a_queued_retry_from_an_older_worker_takes_over_a_free_chain(monkeypatch):
     monkeypatch.setattr(collection_sync_tasks, 'SessionLocal', TestingSessionLocal)
     monkeypatch.setattr(collection_sync_tasks, '_try_acquire_sync_lock', lambda: 'fresh-token')
     monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
@@ -188,13 +164,6 @@ def test_kickstart_retry_takes_over_the_chain_once_the_lock_expired(monkeypatch)
             'countdown': settings.collection_sync_tick_seconds,
         }
     ]
-
-
-def test_kickstart_retry_send_failure_does_not_raise(monkeypatch):
-    monkeypatch.setattr(collection_sync_tasks, '_try_acquire_sync_lock', lambda: None)
-    monkeypatch.setattr(celery_app, 'send_task', lambda *a, **kw: (_ for _ in ()).throw(Exception('down')))
-
-    collection_sync_tick(None)
 
 
 def test_tick_still_reenqueues_next_tick_when_lock_acquire_raises(sent, monkeypatch):

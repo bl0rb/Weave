@@ -47,13 +47,18 @@ def _forced_reimport(job: Job | None) -> bool:
     return bool(import_info.get('forced_reimport'))
 
 
-def auto_release_import_jobs(db, run_id: str, job_ids: list[str] | None = None) -> int:
+def auto_release_import_jobs(
+    db, run_id: str, job_ids: list[str] | None = None, errors: set[str] | None = None,
+) -> int:
     """Release the finished documents of an import run whose configuration
     asks for it (options.auto_release), as if the run's owner had approved
     each one in the portal. Every portal check still applies: a document the
     owner may not release, one with quality grade C (needs an explicit
     confirmation) or one the quality gate blocks stays in review. Returns
-    the number of documents released; never raises.
+    the number of documents released; never raises. `errors` (optional)
+    collects the jobs that failed with an unexpected error (a database
+    blip, an object-store timeout), as opposed to a portal refusal: the
+    sweep tries those again.
     """
     # Lazy: the API modules import the workers.
     from app.api.portal import _DECIDED_REVIEW_STATES, _collection_for_job, _review_decision, release_portal_document
@@ -103,6 +108,8 @@ def auto_release_import_jobs(db, run_id: str, job_ids: list[str] | None = None) 
         except Exception:
             db.rollback()
             logger.exception('auto-release failed for job %s of import run %s', job_id, run_id)
+            if errors is not None:
+                errors.add(job_id)
     return released
 
 
@@ -111,6 +118,10 @@ _AUTO_RELEASE_SWEEP_KEY = 'worker:portal-publication:auto-release-sweep'
 # no collection, invalid frontmatter, ...): never tried again inside the
 # window, so they cannot hold the head of the queue.
 _AUTO_RELEASE_REFUSED_KEY = 'worker:portal-publication:auto-release-refused'
+# Candidates whose release failed with an unexpected error, per job: tried
+# again by the next sweeps, and refused like the above after this many.
+_AUTO_RELEASE_ERRORS_KEY = 'worker:portal-publication:auto-release-errors'
+_AUTO_RELEASE_MAX_ERRORS = 3
 _AUTO_RELEASE_SWEEP_SECONDS = 300
 _AUTO_RELEASE_SWEEP_LIMIT = 20
 # Measured from when the inline release should have run: the end of the
@@ -211,6 +222,7 @@ def sweep_auto_release() -> int:
         return 0
     released: list[str] = []
     refused: list[str] = []
+    failed: list[str] = []
     skip = frozenset(client.smembers(_AUTO_RELEASE_REFUSED_KEY) or ())
     with SessionLocal() as db:
         rows = _auto_release_candidates(db, _now(), skip)
@@ -224,17 +236,28 @@ def sweep_auto_release() -> int:
         for run_id, job_id in rows:
             by_run.setdefault(run_id, []).append(job_id)
         for run_id, job_ids in by_run.items():
-            auto_release_import_jobs(db, run_id, job_ids)
+            errors: set[str] = set()
+            auto_release_import_jobs(db, run_id, job_ids, errors)
             done = set(db.scalars(select(DocumentRelease.job_id).where(DocumentRelease.job_id.in_(job_ids))).all())
             for job_id in job_ids:
                 if job_id in done:
                     released.append(job_id)
                     logger.warning('auto-release sweep released job %s of import run %s (inline release was missed)', job_id, run_id)
+                elif job_id in errors:
+                    failed.append(job_id)
                 else:
                     refused.append(job_id)
+    window = int((_AUTO_RELEASE_MAX_AGE + timedelta(seconds=_AUTO_RELEASE_SWEEP_SECONDS)).total_seconds())
+    for job_id in failed:
+        # A transient error is no refusal: the next sweeps try again, a few
+        # times, before the document is refused like any other.
+        if client.hincrby(_AUTO_RELEASE_ERRORS_KEY, job_id, 1) >= _AUTO_RELEASE_MAX_ERRORS:
+            refused.append(job_id)
+    if failed:
+        client.expire(_AUTO_RELEASE_ERRORS_KEY, window)
     if refused:
         client.sadd(_AUTO_RELEASE_REFUSED_KEY, *refused)
-        client.expire(_AUTO_RELEASE_REFUSED_KEY, int((_AUTO_RELEASE_MAX_AGE + timedelta(seconds=_AUTO_RELEASE_SWEEP_SECONDS)).total_seconds()))
+        client.expire(_AUTO_RELEASE_REFUSED_KEY, window)
     return len(released)
 
 

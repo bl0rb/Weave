@@ -310,6 +310,8 @@ export function ChatApp() {
           router.replace('/login');
           return;
         }
+        // The turn is stored in this conversation: a retry continues it.
+        if (result.error.conversationId) setConversationId(result.error.conversationId);
         updateMessage(assistantId, (m) => ({ ...m, streaming: false, error: result.error }));
         return;
       }
@@ -357,8 +359,16 @@ export function ChatApp() {
           router.replace('/login');
           return;
         }
+        // Weave-API stored the turn (in a new conversation for a first
+        // turn) before Weave-Runtime failed: the fallback and a retry
+        // continue that conversation, so its unanswered question is reused
+        // instead of a new conversation being started each time.
+        const failedConversationId = error.conversationId ?? null;
+        if (failedConversationId) setConversationId(failedConversationId);
         if (error.kind === 'gateway_unreachable') {
-          await runFallback(turnId, assistantId, body);
+          await runFallback(
+            turnId, assistantId, failedConversationId ? { ...body, conversation_id: failedConversationId } : body,
+          );
           return;
         }
         if (error.kind === 'conversation_not_found') {

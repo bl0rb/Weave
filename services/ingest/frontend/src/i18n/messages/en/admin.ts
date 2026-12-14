@@ -616,6 +616,7 @@ export const admin: Record<keyof typeof de, string> = {
   'bots.field.blockedTopicReply.placeholder': 'I cannot provide information on this topic.',
   'bots.toggle.queryRewrite': 'Refine follow-up questions from the history before searching (one extra LLM call)',
   'bots.toggle.suggestions': 'Suggest follow-up questions after sourced answers that the retrieved sources answer (one extra LLM call)',
+  'bots.toggle.suggestionsDefault': 'Not set: the platform default applies (CHAT_SUGGESTIONS_DEFAULT, off unless configured). A click sets the value for this bot.',
   'bots.toggle.memory': 'Use the knowledge memory (overview questions, picking the matching documents first) – only while it is switched on centrally',
   'bots.field.routerMode.label': 'Classify questions',
   'bots.field.routerMode.hint': 'How the bot tells whether a question needs knowledge, is an overview or small talk.',

@@ -50,6 +50,11 @@ export function DocumentBenchmark({ id }: { id: string }) {
   const [cancelling, setCancelling] = useState<ReadonlySet<string>>(new Set());
   const localeRef = useRef(locale);
   useEffect(() => { localeRef.current = locale; }, [locale]);
+  // Bumped when the result of a change the user made (start, cancel) is
+  // shown: a poll response for a request sent before that is older than
+  // what is on screen and is dropped, so it cannot undo a cancel or show a
+  // cancelled variant as running again.
+  const runVersion = useRef(0);
 
   const load = useCallback(() => Promise.all([
     apiJson<DocumentPreview>(`/api/v1/portal/documents/${encodeURIComponent(id)}`),
@@ -62,7 +67,9 @@ export function DocumentBenchmark({ id }: { id: string }) {
   useEffect(() => {
     if (!running) return;
     const timer = window.setInterval(() => {
-      loadBenchmark(id).then(setRun).catch(err => setError(portalError(err, localeRef.current)));
+      const version = runVersion.current;
+      loadBenchmark(id).then(next => { if (runVersion.current === version) setRun(next); })
+        .catch(err => setError(portalError(err, localeRef.current)));
     }, BENCHMARK_POLL_MS);
     return () => window.clearInterval(timer);
   }, [id, running]);
@@ -71,7 +78,9 @@ export function DocumentBenchmark({ id }: { id: string }) {
     if (!preview || starting) return;
     setStarting(true); setError('');
     try {
-      setRun(await startBenchmark(id, profileIds, preview.markdown_sha256));
+      const started = await startBenchmark(id, profileIds, preview.markdown_sha256);
+      runVersion.current += 1;
+      setRun(started);
       setFormOpen(false);
     } catch (err) {
       setError(err instanceof ApiError && err.status === 409 ? t('portal.benchmark.startConflict') : portalError(err, locale));
@@ -82,7 +91,9 @@ export function DocumentBenchmark({ id }: { id: string }) {
     if (cancelling.has(variant.job_id)) return;
     setCancelling(current => new Set(current).add(variant.job_id));
     try {
-      setRun(await cancelBenchmarkVariant(id, variant.job_id));
+      const updated = await cancelBenchmarkVariant(id, variant.job_id);
+      runVersion.current += 1;
+      setRun(updated);
       setError('');
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {

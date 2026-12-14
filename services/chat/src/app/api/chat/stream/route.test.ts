@@ -87,6 +87,22 @@ describe('POST /api/chat/stream', () => {
     expect(res.headers.get('set-cookie')).toBeNull();
   });
 
+  it('passes the conversation id of a turn that failed at Weave-Runtime on to the client', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ detail: 'Weave-Runtime unreachable' }), {
+        status: 502, headers: { 'x-conversation-id': 'conv-9' },
+      }))
+    );
+
+    const res = await POST(streamRequest({ bot_id: 'legal-support', message: 'Hallo?' }));
+
+    expect(res.status).toBe(502);
+    const body = await res.json();
+    expect(body.kind).toBe('gateway_unreachable');
+    expect(body.conversationId).toBe('conv-9');
+  });
+
   it('turns a pre-stream rejection (e.g. unknown conversation_id, 404) into a plain JSON error, never a stream', async () => {
     vi.stubGlobal(
       'fetch',

@@ -210,6 +210,46 @@ it('cancels a running variant from its own button', async () => {
   expect(screen.queryByRole('button', { name: /^Verarbeitung von/ })).toBeNull();
 });
 
+it('never lets an older poll response undo a cancel', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  try {
+    const running: BenchmarkRun = {
+      ...completed, status: 'running',
+      variants: [completed.variants[0], { ...completed.variants[1], status: 'RUNNING', quality_grade: null }, completed.variants[2]],
+    };
+    const cancelled: BenchmarkRun = {
+      ...completed, variants: [completed.variants[0], { ...completed.variants[1], status: 'FAILED', cancelled: true, error_message: 'Cancelled', quality_grade: null }, completed.variants[2]],
+    };
+    let releasePoll: (run: BenchmarkRun) => void = () => {};
+    let polls = 0;
+    api.mockImplementation(async (path: string) => {
+      if (path === '/api/v1/portal/documents/doc') return preview;
+      if (path === '/api/v1/paddle/capabilities') return capabilities;
+      if (path === '/api/v1/portal/documents/doc/benchmark/variants/v2/cancel') return cancelled;
+      if (path === '/api/v1/portal/documents/doc/benchmark') {
+        polls += 1;
+        // The first load answers at once; the poll stays in flight.
+        return polls === 1 ? running : new Promise<BenchmarkRun>(resolve => { releasePoll = resolve; });
+      }
+      throw new Error(`unexpected ${path}`);
+    });
+    render(<DocumentBenchmark id="doc" />);
+    const cancel = await screen.findByRole('button', { name: /^Verarbeitung von/ });
+    vi.advanceTimersByTime(BENCHMARK_POLL_MS);
+    await waitFor(() => expect(polls).toBe(2));
+
+    fireEvent.click(cancel);
+    await screen.findByText('Abgebrochen');
+    // The poll read the run before the cancel and answers only now.
+    releasePoll(running);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(screen.getByText('Abgebrochen')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /^Verarbeitung von/ })).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('adopts a finished variant while others still run, with a warning', async () => {
   const running: BenchmarkRun = {
     ...completed, status: 'running',

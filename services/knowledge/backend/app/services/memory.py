@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session, defer
 from app.core.config import settings
 from app.models.models import Collection, Document, DocumentStatus, KnowledgeCard, KnowledgeMemory
 from app.services.chunker import parse_frontmatter
+from app.services import embeddings as embeddings_service
 from app.services.embeddings import get_provider
 
 logger = logging.getLogger(__name__)
@@ -52,17 +53,33 @@ _BUILD_STALE_MARGIN_SECONDS = 300
 
 
 def _build_stale_seconds() -> int:
-    return (settings.memory_max_documents_per_run + 1) * settings.memory_llm_timeout_seconds + _BUILD_STALE_MARGIN_SECONDS
+    # Plus one card embedding call: it runs after the last deadline check
+    # (build_deadline_seconds), so even a build at its smallest budget fits
+    # below its hard limit.
+    return (
+        (settings.memory_max_documents_per_run + 1) * settings.memory_llm_timeout_seconds
+        + _card_embedding_seconds() + _BUILD_STALE_MARGIN_SECONDS
+    )
+
+
+def _card_embedding_seconds() -> int:
+    """Worst case of one embed_cards call: get_provider()'s attempts, each
+    up to EMBEDDING_REQUEST_TIMEOUT_SECONDS (a busy embeddings service
+    queues every one), plus the pauses between them."""
+    attempts = embeddings_service._DEFAULT_MAX_ATTEMPTS
+    pause = max(embeddings_service._RETRY_BACKOFF_SECONDS)
+    return int(attempts * settings.embedding_request_timeout_seconds + (attempts - 1) * max(pause, 5))
 
 
 def build_deadline_seconds() -> int:
     """P3-11: seconds after its start a build stops taking on model work.
     The build's hard limit is _build_stale_seconds() - 60 (the tick sets it
-    per message); after the last deadline check passes, one more summary
-    and the card embeddings can still run (each up to the LLM timeout), so
-    that much stays free -- and the first piece of work always runs."""
+    per message); after the last deadline check passes, one more model call
+    (a summary, a card generation or the overview, each up to the LLM
+    timeout) and the card embeddings can still run, so that much stays
+    free -- and the first piece of work always runs."""
     timeout = int(settings.memory_llm_timeout_seconds)
-    return max(timeout, _build_stale_seconds() - 60 - 2 * timeout - 60)
+    return max(timeout, _build_stale_seconds() - 60 - timeout - _card_embedding_seconds() - 60)
 
 _SUMMARY_CHARS = 600
 _OVERVIEW_CHARS = 1200

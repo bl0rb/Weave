@@ -2099,6 +2099,7 @@ def _eml_to_markdown(
     selected_profile_id: str,
     selected_profile: dict[str, str],
     metadata: dict[str, object] | None = None,
+    vl_override: dict[str, str] | None = None,
 ) -> tuple[str, int]:
     """Convert a .eml (RFC-822 email) file to markdown.
 
@@ -2197,10 +2198,14 @@ def _eml_to_markdown(
 
                 try:
                     # Recursively convert the attachment using the same profile
+                    # and, for a 'vl:<connection>' job, the same VL connection:
+                    # without it the pages would go to the endpoint from the
+                    # environment, not to the one chosen for this document.
                     attachment_md, attachment_details = convert_to_markdown_with_details(
                         str(temp_file),
                         profile_id=selected_profile_id,
                         metadata=metadata,
+                        vl_override=vl_override,
                     )
 
                     # Extract just the body (strip frontmatter)
@@ -2226,6 +2231,16 @@ def _eml_to_markdown(
                     temp_file.unlink(missing_ok=True)
             except _NEVER_FALLBACK:
                 raise
+            except VlExtractionError as exc:
+                # Like a PDF uploaded on its own: a VL failure on a PDF
+                # attachment (also one inside a nested mail) fails the mail,
+                # it never silently drops the attachment. Any other
+                # attachment (an image the endpoint rejects) is skipped as
+                # before.
+                if Path(leaf.filename).suffix.lower() not in {'.pdf', '.eml'}:
+                    sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
+                else:
+                    raise VlExtractionError(f'Attachment {leaf.filename}: {exc}', kind=exc.kind) from exc
             except Exception as exc:
                 # If attachment conversion fails, log it as skipped
                 sections.append(f'(skipped: {leaf.filename} — conversion error: {str(exc)[:50]})')
@@ -2460,7 +2475,7 @@ def _convert_to_markdown_with_details(
     # .eml (email) files are processed directly without PaddleOCR dependency
     if suffix == '.eml':
         try:
-            body, page_count = _eml_to_markdown(source, selected_profile_id, selected_profile, metadata)
+            body, page_count = _eml_to_markdown(source, selected_profile_id, selected_profile, metadata, vl_override)
             frontmatter_metadata = {
                 **(metadata or {}),
                 'profile_id': selected_profile_id,
@@ -2481,7 +2496,7 @@ def _convert_to_markdown_with_details(
                 'quality_gate': quality_gate,
                 **capability,
             }
-        except _NEVER_FALLBACK:
+        except (*_NEVER_FALLBACK, VlExtractionError):
             raise
         except Exception as exc:
             raise RuntimeError(f'Failed to convert .eml file: {exc}') from exc

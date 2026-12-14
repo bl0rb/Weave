@@ -2801,3 +2801,90 @@ def test_transcript_refinement_stops_between_chunks_when_cancelled(monkeypatch):
     finally:
         paddle_service._CANCEL_EVENT.reset(token)
     assert calls == [1]
+
+
+# --- .eml attachments under a VL connection (review after v0.7.39) -----------
+
+
+def _eml_with_pdf_attachment(tmp_path):
+    from email.mime.application import MIMEApplication
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart()
+    msg['Subject'] = 'Vertrag'
+    msg['From'] = 'sender@example.com'
+    msg['To'] = 'recipient@example.com'
+    msg.attach(MIMEText('Anbei der Vertrag.', 'plain'))
+    pdf = MIMEApplication(b'%PDF-1.4 fake', _subtype='pdf')
+    pdf.add_header('Content-Disposition', 'attachment', filename='vertrag.pdf')
+    msg.attach(pdf)
+    eml = tmp_path / 'mail.eml'
+    eml.write_bytes(msg.as_bytes())
+    return eml
+
+
+def test_eml_attachments_use_the_jobs_vl_connection(tmp_path, monkeypatch):
+    """A 'vl:<connection>' job sends its mail attachments to the chosen
+    connection, never to the endpoint from the environment."""
+    eml = _eml_with_pdf_attachment(tmp_path)
+    original = paddle_service.convert_to_markdown_with_details
+    seen = []
+
+    def _convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            seen.append(vl_override)
+            return '# Vertrag\n\nText', {'page_count': 2}
+        return original(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', _convert)
+    override = {'base_url': 'https://internal-vllm.example', 'token': 't', 'model': 'm'}
+    markdown, _ = original(str(eml), profile_id='ppocrv6_tiny', vl_override=override)
+
+    assert seen == [override]
+    assert 'Vertrag' in markdown
+
+
+def test_eml_pdf_attachment_vl_failure_fails_the_mail(tmp_path, monkeypatch):
+    """Like a PDF uploaded on its own (P1-03): a VL failure on a PDF
+    attachment fails the job instead of dropping the attachment."""
+    eml = _eml_with_pdf_attachment(tmp_path)
+    original = paddle_service.convert_to_markdown_with_details
+
+    def _convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.pdf'):
+            raise paddle_service.VlExtractionError('VL endpoint returned HTTP 503', kind='vl_time_budget')
+        return original(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', _convert)
+    with pytest.raises(paddle_service.VlExtractionError, match='Attachment vertrag.pdf: VL endpoint') as raised:
+        original(str(eml), profile_id='ppocrv6_tiny')
+    assert raised.value.kind == 'vl_time_budget'
+
+
+def test_eml_image_attachment_vl_failure_is_skipped_as_before(tmp_path, monkeypatch):
+    """Only a PDF (or a nested mail) fails the mail: an image attachment the
+    VL endpoint rejects (a tiny logo) stays a skipped line."""
+    from email.mime.image import MIMEImage
+    from email.mime.multipart import MIMEMultipart
+    from email.mime.text import MIMEText
+
+    msg = MIMEMultipart()
+    msg['Subject'] = 'Logo'
+    msg.attach(MIMEText('Text der Mail.', 'plain'))
+    logo = MIMEImage(b'\x89PNG\r\n\x1a\n' + b'0' * 32, _subtype='png')
+    logo.add_header('Content-Disposition', 'attachment', filename='logo.png')
+    msg.attach(logo)
+    eml = tmp_path / 'logo.eml'
+    eml.write_bytes(msg.as_bytes())
+    original = paddle_service.convert_to_markdown_with_details
+
+    def _convert(input_path, profile_id=None, metadata=None, vl_override=None, **kwargs):
+        if str(input_path).endswith('.png'):
+            raise paddle_service.VlExtractionError('VL endpoint returned HTTP 400')
+        return original(input_path, profile_id, metadata, vl_override, **kwargs)
+
+    monkeypatch.setattr(paddle_service, 'convert_to_markdown_with_details', _convert)
+    markdown, _ = original(str(eml), profile_id='ppocrv6_tiny')
+    assert '(skipped: logo.png — conversion error: VL endpoint returned HTTP 400)' in markdown
+    assert 'Text der Mail.' in markdown

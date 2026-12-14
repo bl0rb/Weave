@@ -3139,9 +3139,16 @@ Dieselbe Meldung kommt, wenn ein Publikations-Tick später läuft als sein
 Lock gilt (etwa bei gestauter Default-Queue); der zusätzliche Tick tritt
 dann zurück. Ist eine Kette sonst verloren (ihr letzter Tick ließ sich nicht
 einreihen, Log `SH-01: … chain ended`), startet der Watchdog sie spätestens
-nach Ablauf ihres Locks plus 2 Minuten neu. Weave-Knowledge hat keinen
-Watchdog: Nach einem Redis-Neustart ohne Persistenz den knowledge-worker neu
-starten, damit seine Tick-Kette (`collection_sync_tick`) wieder läuft.
+nach Ablauf ihres Locks plus 2 Minuten neu. Weave-Knowledge hat für seine
+Tick-Kette (`collection_sync_tick`, Berechtigungs-Spiegel, Redrives,
+Gedächtnis-Planung) denselben Watchdog: Jeder knowledge-worker prüft alle
+120 s ihr Lock (TTL 180 s) und startet eine verlorene Kette neu, Log `tick
+watchdog: no live collection-sync lock, kickstarted the chain`. Ohne ihn
+käme die Kette erst nach dem Visibility-Timeout (mindestens 2 h) zurück, und
+Weave-Retrieval antwortete nach 15 min veraltetem Spiegel mit 503. Findet ein
+Kickstart das Lock noch belegt, tritt er zurück; der Watchdog übernimmt nach
+Ablauf des Locks (früher schickte der Kickstart sich dafür einmal selbst
+erneut).
 
 **Verpasste automatische Freigaben.** Ein Import mit `auto_release` gibt
 seine Dokumente direkt nach dem Ende des Laufs frei, einen nachlaufenden
@@ -3161,7 +3168,10 @@ mit neuerer Version. Ebenso nie erfasst werden Versionen, deren Vorgänger
 zum selben Lauf gehört (Portal-Bearbeitungen, Re-Ingest-Versionen). Für den
 Rest gelten alle Prüfungen der manuellen Freigabe; was trotzdem abgelehnt
 wird, versucht der Sweep in diesem Fenster nur einmal (Redis-Schlüssel
-`worker:portal-publication:auto-release-refused`). Ein aus einem
+`worker:portal-publication:auto-release-refused`). Scheitert eine Freigabe
+dagegen an einem unerwarteten Fehler (Datenbank, Objektspeicher), versucht
+er sie in den nächsten Sweeps erneut, höchstens dreimal (Zähler in
+`worker:portal-publication:auto-release-errors`). Ein aus einem
 Profilvergleich übernommenes Ergebnis hatte nie eine automatische Freigabe
 und bleibt in der Prüfung. Das Log meldet jede
 nachgeholte Freigabe mit Auftrag und Lauf (`auto-release sweep released
@@ -3175,7 +3185,7 @@ Ende der Frist nicht fertig, stellt der Reaper ihn neu ein, ohne
 `recovery_count` zu erhöhen; der Versuch steht als `lost`/`drained` in
 `attempts`, und der nächste Claim löscht die Markierung. Ein schweres
 Profil, das zweimal per Upgrade abgebrochen wurde, endet also nicht mit dem
-Hinweis auf ein kleineres Profil. Erst mehr als 2 × `JOB_MAX_RECOVERIES`
+Hinweis auf ein kleineres Profil. Erst mehr als 2 × `JOB_MAX_RECOVERIES` (mindestens 2)
 (ab Werk 6) solcher Abbrüche in Folge beenden einen Auftrag als `failed`;
 Abbrüche aus früheren Läufen (vor einem Neustart oder einem Ergebnis) zählen
 nicht. Markiert wird nur, was noch zum Versuch dieses Workers gehört. Stirbt

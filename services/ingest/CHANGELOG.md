@@ -41,7 +41,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   everything, hours) and the knowledge memory build (up to an hour of model calls) now run on the
   queue `weave.knowledge.background` in their own pool, so they never hold the slots that index new
   releases. Helm: `knowledgeWorkerBackground` (1 replica, concurrency 1, grace 120 s, no autoscaling,
-  not evicted by the cluster autoscaler); disabled, the index worker takes both queues. Compose: new
+  not evicted by the cluster autoscaler or Karpenter, so its node is never consolidated; set both
+  `podAnnotations` keys to null to allow it); disabled, the index worker takes both queues. Compose: new
   service `weave-knowledge-worker-background` -- **start it too** (commands that name services
   explicitly must add it), or re-embedding runs and memory builds wait in their queue. New
   `weave.yaml` key `KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (1). The database budget grows by 3
@@ -72,8 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   restart started them again. Every ingest worker's main process now checks all five locks every
   120 s in one Redis roundtrip (2 s timeouts, at most 5 s in the main process) and restarts the
   chains without a live lock, publishing over its own broker connection with the same timeouts.
-  Redundant restarts stand down. Log: `tick watchdog: no live lock, kickstarted`. Weave Knowledge has
-  no watchdog yet.
+  Redundant restarts stand down. Log: `tick watchdog: no live lock, kickstarted`. Weave Knowledge's
+  `collection_sync_tick` has the same watchdog in every knowledge worker (log: `tick watchdog: no
+  live collection-sync lock, kickstarted the chain`); without it the chain came back only after the
+  visibility timeout, now at least 2 h, and Retrieval answered 503 once the permission mirror was
+  15 min old. Its kickstart no longer re-sends itself with a second argument, which older workers
+  could not read.
 - **Missed auto-releases are caught up:** an `auto_release` import releases its documents right
   after the run (or a late attachment) finishes; a worker lost in between left them waiting for a
   review nobody planned. The publication tick now releases, at most every 5 minutes across replicas,
@@ -82,7 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edits. What a release would refuse anyway (forced re-imports, skipped or parked documents, grade C,
   a blocking quality gate, withdrawn or superseded versions) and versions whose predecessor belongs
   to the same run (portal edits, admin re-ingest versions) are never picked; every check of a manual
-  release still applies; a document the release still refuses is tried once per window. Documents
+  release still applies; a document the release still refuses is tried once per window, one whose
+  release failed with an unexpected error (database, object store) up to three times. Documents
   adopted from a profile comparison stay in review. Each catch-up is logged with job and run
   (`auto-release sweep released job`).
 - **Lost PENDING jobs are re-sent automatically:** a job whose `process_job` message was lost
@@ -117,6 +123,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   under the lock, so it no longer overwrites a job a worker claimed a moment before.
 
 ### Fixed
+- **A webhook problem no longer undoes a job's result:** the webhook deliveries of a job, an import
+  run and a review reminder are staged in the transaction that writes its terminal status. On
+  PostgreSQL a failing statement there (a lock or statement timeout on the owner or connection row)
+  aborted the whole transaction: a converted job ended FAILED, a hard-limit loss stayed RUNNING for
+  the reaper, a reaper pass lost its batch. The staging now runs in a savepoint; the job keeps its
+  status and only that delivery is missing.
+- **Mail attachments under a VL connection:** the attachments of an `.eml` converted with a
+  `vl:<connection>` profile now go to that connection, not to the endpoint from the environment
+  (`OPENAI_API_BASE_URL`), which could be a different, external service. A VL failure on a PDF
+  attachment (also in a nested mail) now fails the mail like a PDF uploaded on its own ("Attachment
+  <name>: …"), instead of dropping the attachment with a `(skipped …)` line; other attachments the
+  endpoint rejects (an image) are still skipped.
+- **Chat: a failed first turn no longer leaves stray conversations:** when Weave-Runtime is
+  unreachable, Weave-API now returns `X-Conversation-Id` on the `502` (and on a passed-through
+  `4xx`), and the chat client continues that conversation in its fallback and on a retry. Before,
+  each attempt started a new conversation holding the same unanswered question.
+- **Profile comparison: a poll no longer undoes a cancel:** a poll response for a request sent
+  before a cancel (or a new start) is dropped, so a cancelled variant does not show as running
+  again with its cancel button back.
+- **Weave Knowledge: the memory build stops in time for its card embeddings:** the deadline now
+  leaves room for one model call plus the card embeddings (two attempts of
+  `EMBEDDING_REQUEST_TIMEOUT_SECONDS`) before the hard time limit, also at a small per-run budget:
+  the claim window now includes one card embedding call (about 63 instead of 57 minutes with the
+  defaults), and model work ends after about 53 minutes. Before, a busy embeddings service could push the last card batch past the
+  hard limit, and the killed build stayed claimed until its claim went stale.
+- **Bot editor: unset follow-up suggestions are labelled as the platform default:** a bot without
+  an explicit `suggestions` value follows `CHAT_SUGGESTIONS_DEFAULT`, which the editor cannot see;
+  it now says so below the switch instead of only showing it as off.
 - **Chat: a closed tab ends the LLM stream:** when the client leaves a streaming turn, Weave-Runtime
   stops reading the model's answer and closes the provider stream (checked on every streamed line,
   also while a reasoning model sends no text yet, and before a retry), for knowledge,
@@ -254,7 +288,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   such a job does not finish within the grace, the reaper requeues it without raising
   `recovery_count` and records the attempt as `lost`/`drained`; the next claim clears the stamp.
   So upgrades no longer push heavy profiles into the "retry with a lower profile" stop or use up
-  `JOB_MAX_RECOVERIES`. More than 2 × `JOB_MAX_RECOVERIES` drained losses in a row (this run
+  `JOB_MAX_RECOVERIES`. More than 2 × `JOB_MAX_RECOVERIES` (at least 2) drained losses in a row (this run
   only) fail the job. The master marks only jobs whose open attempt is its own; a child that dies
   alone during the drain (`worker_died`) still counts as a crash. Known limit: an OOM that kills
   the whole container during the drain (cgroup v2 with a memory limit) counts as drained.

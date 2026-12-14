@@ -82,7 +82,12 @@ export async function POST(request: NextRequest): Promise<Response> {
       // Non-JSON body — no detail to carry forward.
     }
     const status = upstream.status === 401 ? 401 : upstream.status < 500 ? upstream.status : 502;
-    return NextResponse.json(errorForHttpStatus(upstream.status, detail, 'chat'), { status });
+    // A turn that failed at Weave-Runtime is already stored in a
+    // conversation (new for a first turn): the client's fallback and its
+    // next try continue it instead of starting another one.
+    const error = errorForHttpStatus(upstream.status, detail, 'chat');
+    const failedConversationId = upstream.headers.get('x-conversation-id');
+    return NextResponse.json(failedConversationId ? { ...error, conversationId: failedConversationId } : error, { status });
   }
 
   // Case 2: relay the stream byte-for-byte. Only a small, explicit allow-

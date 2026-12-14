@@ -696,6 +696,8 @@
 
 ### P5-16 X-Conversation-Id auf Fehlerantworten
 
+*Stand 2026-12-14: vorgezogen und umgesetzt (Review nach v0.7.39).*
+
 - Änderungen: C7.6 · Aufwand S
 - Inhalt: HTTPException mit Header in api chat.py:124-132 und 366-373. Die Next-Route reicht ihn weiter, chat-app.tsx nutzt ihn im Fallback.
 - Tests: test_chat_api.py::test_chat_502_names_the_conversation_it_created. route.test.ts. chat-app.test.tsx.

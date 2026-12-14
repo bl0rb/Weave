@@ -614,6 +614,8 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
         </div>}
         {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.query_rewrite !== false} onChange={value => set('query_rewrite', value)} label={t('admin.bots.toggle.queryRewrite')} />}
         {draft.kind === 'llm' && <Toggle checked={draft.config_extras?.suggestions === true} onChange={value => set('config_extras', { ...draft.config_extras, suggestions: value })} label={t('admin.bots.toggle.suggestions')} />}
+        {/* Unset follows Weave-Runtime's CHAT_SUGGESTIONS_DEFAULT, which this app cannot see: say so instead of showing it as off. */}
+        {draft.kind === 'llm' && typeof draft.config_extras?.suggestions !== 'boolean' && <p className="text-sm text-[var(--muted)]">{t('admin.bots.toggle.suggestionsDefault')}</p>}
         {draft.kind === 'llm' && <Field label={t('admin.bots.field.answerMaxWords.label')} hint={t('admin.bots.field.answerMaxWords.hint')} error={answerWordsError}><input className={inputClass} type="number" min={ANSWER_MAX_WORDS_MIN} max={ANSWER_MAX_WORDS_MAX} step={1} value={typeof answerMaxWords === 'number' ? answerMaxWords : ''} placeholder={t('admin.bots.field.answerMaxWords.placeholder')} onChange={event => set('config_extras', withAnswerMaxWords(draft.config_extras, event.target.value))} /></Field>}
         {draft.kind === 'llm' && draft.retrieval_enabled && <Toggle checked={draft.memory !== false} onChange={value => set('memory', value)} label={t('admin.bots.toggle.memory')} />}
         <Toggle checked={draft.require_sources} onChange={value => set('require_sources', value)} label={t('admin.bots.toggle.requireSources')} />

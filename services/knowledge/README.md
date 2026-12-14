@@ -117,7 +117,9 @@ und eine SQL-Vorprüfung in `docs/betrieb.md` (7.7).
 
 `index_document`, `post_index`, `delete_vectors` und die sich selbst neu
 einreihende `collection_sync_tick`-Kette (kein Celery Beat, gestartet per
-`worker_ready`) laufen auf der Queue `weave.knowledge.index` und teilen sich
+`worker_ready`; ein Watchdog im Hauptprozess jedes Workers prüft alle 120 s ihr
+Lock und startet eine verlorene Kette neu, Log `tick watchdog: no live
+collection-sync lock, kickstarted the chain`) laufen auf der Queue `weave.knowledge.index` und teilen sich
 deren Slots. `reindex_all` (Stunden) und `build_memory` (bis etwa eine Stunde
 Modellaufrufe) laufen auf `weave.knowledge.background` in einem eigenen Pool
 (Compose `weave-knowledge-worker-background`, Helm
@@ -129,7 +131,12 @@ liegen. Ein Build trägt den Claim des Ticks im Header
 `weave_memory_claimed_at`: Wartet er hinter einem langen `reindex_all`, bis
 der Tick die Sammlung neu beansprucht, tut er nichts; er hält vor jeder
 weiteren Modellarbeit an einer Deadline an, setzt beim nächsten Tick fort und
-hat ein hartes Limit knapp unter dem Claim-Fenster.
+hat ein hartes Limit knapp unter dem Claim-Fenster. Zwischen Deadline und
+hartem Limit bleibt Platz für einen Modellaufruf und das Einbetten der Karten
+(zwei Versuche à `EMBEDDING_REQUEST_TIMEOUT_SECONDS`), auch bei kleinem
+Budget pro Lauf: Das Claim-Fenster rechnet diesen Embedding-Aufruf mit ein
+(mit den Vorgaben rund 63 Minuten), die Modellarbeit endet nach rund 53
+Minuten.
 `app/workers/celery_app.py` setzt `acks_late`, Prefetch 1 und ein
 `visibility_timeout` von 7200 s (`CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS`,
 mindestens längster Embedding-Retry-Countdown von 3600 s plus Index-Limit

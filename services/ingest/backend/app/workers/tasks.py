@@ -929,9 +929,11 @@ def _record_worker_loss(
 
 def _max_drains() -> int:
     """Drained losses in attempts after which the reaper stops a job (P3-04):
-    more than 2 x job_max_recoveries. attempts_kept() keeps at least that
-    many entries."""
-    return 2 * max(0, int(settings.job_max_recoveries))
+    more than 2 x job_max_recoveries, at least 2. A drain is no crash, so
+    JOB_MAX_RECOVERIES=0 (fail on the first crash) must not fail a job on
+    its first rollout either. attempts_kept() keeps at least that many
+    entries."""
+    return 2 * max(1, int(settings.job_max_recoveries))
 
 
 def _mark_draining_jobs(deliveries: list[tuple[str, str | None]]) -> None:

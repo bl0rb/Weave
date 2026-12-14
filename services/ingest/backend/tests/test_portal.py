@@ -1693,6 +1693,7 @@ def sweep_redis(monkeypatch):
         def __init__(self) -> None:
             super().__init__()
             self.sets: dict[str, set] = {}
+            self.hashes: dict[str, dict] = {}
 
         def sadd(self, key, *values):
             self.sets.setdefault(key, set()).update(values)
@@ -1700,6 +1701,11 @@ def sweep_redis(monkeypatch):
 
         def smembers(self, key):
             return set(self.sets.get(key, set()))
+
+        def hincrby(self, key, field, amount=1):
+            values = self.hashes.setdefault(key, {})
+            values[field] = values.get(field, 0) + amount
+            return values[field]
 
     fake = _SweepRedis()
     monkeypatch.setattr(publication_tasks.Redis, 'from_url', lambda *a, **kw: fake)
@@ -1909,9 +1915,9 @@ def test_auto_release_sweep_tries_a_refused_document_only_once(sweep_redis, monk
     tried: list[list[str]] = []
     real = publication_tasks.auto_release_import_jobs
 
-    def spy(db, run_id, job_ids=None):
+    def spy(db, run_id, job_ids=None, errors=None):
         tried.append(list(job_ids or []))
-        return real(db, run_id, job_ids)
+        return real(db, run_id, job_ids, errors)
 
     monkeypatch.setattr(publication_tasks, 'auto_release_import_jobs', spy)
 
@@ -1919,6 +1925,62 @@ def test_auto_release_sweep_tries_a_refused_document_only_once(sweep_redis, monk
     sweep_redis._counts.clear()
     assert publication_tasks.sweep_auto_release() == 0
     assert [ids for ids in tried if orphan.id in ids] == [[orphan.id]]
+
+
+def test_auto_release_sweep_retries_a_document_after_a_transient_error(sweep_redis, monkeypatch):
+    """A database blip or an object-store timeout is no refusal: the next
+    sweep tries the document again and releases it."""
+    import app.api.portal as portal_api
+
+    user = _auto_user('portal-sweep-blip')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    blipped = _job(user.id, collection, import_run_id=run.id)
+    real = portal_api.release_portal_document
+    calls: list[str] = []
+
+    def flaky(job_id, *args, **kwargs):
+        calls.append(job_id)
+        if len(calls) == 1:
+            raise RuntimeError('could not connect to the object store')
+        return real(job_id, *args, **kwargs)
+
+    monkeypatch.setattr(portal_api, 'release_portal_document', flaky)
+
+    assert publication_tasks.sweep_auto_release() == 0
+    assert blipped.id not in sweep_redis.smembers(publication_tasks._AUTO_RELEASE_REFUSED_KEY)
+    sweep_redis._counts.clear()
+    assert publication_tasks.sweep_auto_release() == 1
+    assert blipped.id in _released_ids()
+
+
+def test_auto_release_sweep_gives_up_on_a_document_that_keeps_failing(sweep_redis, monkeypatch):
+    """Still bounded: after three failed tries the document is refused like
+    any other, so it cannot hold the head of the queue for the whole hour."""
+    import app.api.portal as portal_api
+
+    user = _auto_user('portal-sweep-broken')
+    collection = _collection(user.id)
+    run = _auto_run(user.id)
+    broken = _job(user.id, collection, import_run_id=run.id)
+    calls: list[str] = []
+
+    def failing(job_id, *args, **kwargs):
+        calls.append(job_id)
+        raise RuntimeError('still broken')
+
+    monkeypatch.setattr(portal_api, 'release_portal_document', failing)
+    for _ in range(5):
+        publication_tasks.sweep_auto_release()
+        sweep_redis._counts.clear()
+
+    assert calls == [broken.id] * 3
+    assert broken.id in sweep_redis.smembers(publication_tasks._AUTO_RELEASE_REFUSED_KEY)
+    # The shared test database outlives this test's Redis: take the
+    # document out of later sweeps.
+    with _db() as db:
+        db.get(Job, broken.id).status = JobStatus.FAILED
+        db.commit()
 
 
 def test_auto_release_sweep_ignores_documents_adopted_from_a_profile_comparison(sweep_redis):
