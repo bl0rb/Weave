@@ -19,6 +19,7 @@ import {
   GitCompare,
   HelpCircle,
   Activity,
+  Gauge,
   Inbox,
   ListChecks,
   Server,
@@ -68,6 +69,7 @@ function adminNav(t: T, botAdminOnly: boolean): NavItem[] {
     { href: '/admin/ki', label: t('portal.nav.admin.knowledge'), icon: FolderOpen },
     { href: '/admin/verarbeitung', label: t('portal.nav.admin.processing'), icon: Inbox },
     { href: '/admin/betrieb', label: t('portal.nav.admin.operations'), icon: Server },
+    { href: '/admin/benchmark', label: t('portal.nav.admin.benchmark'), icon: Gauge },
     { href: '/admin/status', label: t('portal.nav.admin.systemStatus'), icon: Activity },
   ];
 }

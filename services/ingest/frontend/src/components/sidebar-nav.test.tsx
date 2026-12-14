@@ -180,3 +180,25 @@ it('hides the Änderungen badge when the count cannot be loaded', async () => {
   await waitFor(() => expect(vi.mocked(apiJson).mock.calls.some(call => call[0] === SUMMARY)).toBe(true));
   expect(link.textContent).toBe('Änderungen');
 });
+
+it('lists the Benchmark area for administrators, not for bot administrators', async () => {
+  window.matchMedia = window.matchMedia || (() => ({ matches: false }) as MediaQueryList);
+  route.pathname = '/admin';
+  auth.user.role = 'admin';
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  expect((await screen.findByRole('link', { name: 'Benchmark' })).getAttribute('href')).toBe('/admin/benchmark');
+  expect(navHrefs()).toEqual(['/admin', '/admin/konten', '/admin/ki', '/admin/verarbeitung', '/admin/betrieb',
+    '/admin/benchmark', '/admin/status']);
+  cleanup();
+
+  route.pathname = '/admin/benchmark';
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  expect((await screen.findByRole('link', { name: 'Benchmark' })).getAttribute('aria-current')).toBe('page');
+  cleanup();
+
+  route.pathname = '/admin/ki';
+  (auth.user as { role: string }).role = 'bot_admin';
+  render(<SidebarNav open={false} onOpenChange={() => {}} />);
+  await screen.findByRole('link', { name: 'Bots & KI' });
+  expect(screen.queryByRole('link', { name: 'Benchmark' })).toBeNull();
+});
