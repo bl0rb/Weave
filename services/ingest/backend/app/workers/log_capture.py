@@ -35,12 +35,14 @@ import random
 import socket
 import threading
 import traceback
+import uuid
 from datetime import datetime, timezone
 
 from celery._state import get_current_task
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import after_setup_logger
-from sqlalchemy import create_engine, delete, select
+from sqlalchemy import create_engine, delete, insert, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
@@ -79,6 +81,29 @@ _WORKER_NAME = socket.gethostname()
 
 _reentrant = threading.local()
 
+# Tasks whose first positional argument is the job they work on. Any task
+# may also pass it as the keyword argument job_id.
+_JOB_ID_FIRST_ARG_TASKS = frozenset({'process_job', 'deliver_knowledge_withdrawal'})
+_JOB_ID_MAX_CHARS = 64
+
+
+def _job_id_of(task) -> str | None:
+    """The job the current task is working on: kwargs['job_id'], else the
+    first argument of a task in _JOB_ID_FIRST_ARG_TASKS. None outside a
+    task (the Celery master, a helper thread: Celery's current task is
+    per thread) and for anything that is not a plausible job id."""
+    if task is None:
+        return None
+    request = getattr(task, 'request', None)
+    kwargs = getattr(request, 'kwargs', None) or {}
+    value = kwargs.get('job_id') if isinstance(kwargs, dict) else None
+    if value is None and getattr(task, 'name', None) in _JOB_ID_FIRST_ARG_TASKS:
+        args = getattr(request, 'args', None) or ()
+        value = args[0] if len(args) else None
+    if isinstance(value, str) and 0 < len(value) <= _JOB_ID_MAX_CHARS:
+        return value
+    return None
+
 
 class WorkerLogDBHandler(logging.Handler):
     """Persists records at self.level+ to worker_log_entries.
@@ -116,25 +141,47 @@ class WorkerLogDBHandler(logging.Handler):
         if record.exc_info:
             exc_text = ''.join(traceback.format_exception(*record.exc_info))[:_EXC_TEXT_MAX_CHARS]
 
-        db = _SessionLocal()
-        try:
-            db.add(WorkerLogEntry(
-                created_at=datetime.now(timezone.utc),
-                level=record.levelname,
-                service=settings.service_name,
-                logger_name=record.name,
-                worker_name=_WORKER_NAME,
-                task_id=task_id,
-                task_name=task_name,
-                message=record.getMessage()[:_MESSAGE_MAX_CHARS],
-                exc_text=exc_text,
-            ))
-            db.commit()
-        finally:
-            db.close()
+        row = {
+            'id': str(uuid.uuid4()),
+            'created_at': datetime.now(timezone.utc),
+            'level': record.levelname,
+            'service': settings.service_name,
+            'logger_name': record.name,
+            'worker_name': _WORKER_NAME,
+            'task_id': task_id,
+            'task_name': task_name,
+            'message': record.getMessage()[:_MESSAGE_MAX_CHARS],
+            'exc_text': exc_text,
+        }
+        job_id = _job_id_of(task)
+        # A Core insert names only the columns it is given (the ORM would
+        # name job_id as NULL on every row): a record without a job never
+        # touches the column, so a worker that starts before the backend has
+        # applied 0079 keeps its log capture. A record with a job retries
+        # once without it in that window and loses only its job_id. Only an
+        # error that names the column is retried: an unreachable database
+        # must not cost a log line twice.
+        if job_id is None:
+            self._insert(row)
+        else:
+            try:
+                self._insert({**row, 'job_id': job_id})
+            except DBAPIError as exc:
+                if 'job_id' not in str(exc.orig):
+                    raise
+                self._insert(row)
 
         if random.random() < _PRUNE_PROBABILITY:
             self._prune(cap=settings.worker_log_retention_max_rows)
+
+    @staticmethod
+    def _insert(row: dict) -> None:
+        db = _SessionLocal()
+        try:
+            db.execute(insert(WorkerLogEntry).values(**row))
+            db.commit()
+        finally:
+            db.close()
 
     @staticmethod
     def _prune(cap: int) -> None:

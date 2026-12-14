@@ -1,5 +1,6 @@
 import io
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -2888,3 +2889,69 @@ def test_eml_image_attachment_vl_failure_is_skipped_as_before(tmp_path, monkeypa
     markdown, _ = original(str(eml), profile_id='ppocrv6_tiny')
     assert '(skipped: logo.png — conversion error: VL endpoint returned HTTP 400)' in markdown
     assert 'Text der Mail.' in markdown
+
+
+# --- P4-02: pipeline load time per conversion --------------------------------
+
+
+class _FakeResult:
+    def __init__(self):
+        self.json = {'res': {'page_index': 0, 'parsing_res_list': [{
+            'block_label': 'text', 'block_content': 'Loaded text', 'block_bbox': [0, 0, 10, 10],
+            'block_id': 1, 'block_order': 1,
+        }]}}
+        self.markdown = {'markdown': ''}
+
+
+class _FakePipeline:
+    def predict(self, path, **kwargs):
+        return [_FakeResult()]
+
+
+def test_convert_reports_pipeline_load_meta(monkeypatch, tmp_path):
+    """PP-Structure is built per conversion (no per-process cache yet,
+    P5-04): every load is a miss with its build time. PaddleOCR-VL keeps its
+    pipeline per process: the second conversion is a hit. Both reach the
+    job's details as pipeline_load."""
+    source = tmp_path / 'scan.png'
+    source.write_bytes(b'png')
+
+    def slow_build(profile):
+        time.sleep(0.05)
+        return _FakePipeline()
+
+    monkeypatch.setattr(paddle_service.ppstructure_pipeline, 'build', slow_build)
+    _pages, meta = paddle_service._paddleocr_to_structure(source, 'ppocrv6_tiny', {'pipeline': 'ppstructurev3'}, {})
+    load = meta['pipeline_load']
+    assert (load['pipeline'], load['cache_hit']) == ('ppstructurev3', False)
+    assert load['load_seconds'] >= 0.05
+
+    fake = types.ModuleType('paddleocr')
+    built = []
+
+    class PaddleOCRVL:
+        def __init__(self, **kwargs):
+            built.append(kwargs)
+            time.sleep(0.05)
+
+        def predict(self, path, **kwargs):
+            return [_FakeResult()]
+
+    fake.PaddleOCRVL = PaddleOCRVL
+    monkeypatch.setitem(sys.modules, 'paddleocr', fake)
+    monkeypatch.setattr(paddle_service, '_PADDLE_VL_PIPELINES', {})
+    _pages, cold = paddle_service._paddlevl_to_structure(source, {'selected_device': 'cpu'})
+    _pages, warm = paddle_service._paddlevl_to_structure(source, {'selected_device': 'cpu'})
+    assert len(built) == 1
+    assert (cold['pipeline_load']['pipeline'], cold['pipeline_load']['cache_hit']) == ('paddlevl', False)
+    assert cold['pipeline_load']['load_seconds'] >= 0.05
+    assert warm['pipeline_load'] == {'pipeline': 'paddlevl', 'cache_hit': True, 'load_seconds': 0.0}
+
+    # convert_to_markdown_with_details hands it on to the job's execution.
+    monkeypatch.setattr(paddle_service, 'get_paddle_settings', lambda: {'default_profile': 'ppocrv6_tiny', 'timeout_seconds': 30})
+    monkeypatch.setattr(paddle_service, '_paddleocr_available', lambda: True)
+    monkeypatch.setattr(paddle_service, '_check_image_budget', lambda source: None)
+    _markdown, details = paddle_service.convert_to_markdown_with_details(str(source), profile_id='ppocrv6_tiny')
+    assert details['engine'] == 'paddleocr'
+    assert details['pipeline_load']['pipeline'] == 'ppstructurev3'
+    assert details['pipeline_load']['cache_hit'] is False

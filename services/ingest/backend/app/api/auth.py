@@ -2178,6 +2178,7 @@ def _worker_log_response(entry: WorkerLogEntry) -> WorkerLogEntryResponse:
         worker_name=entry.worker_name,
         task_id=entry.task_id,
         task_name=entry.task_name,
+        job_id=entry.job_id,
         message=entry.message,
         exc_text=entry.exc_text,
     )
@@ -2189,6 +2190,7 @@ def admin_list_worker_logs(
     level: WorkerLogLevel | None = None,
     worker: str | None = None,
     service: str | None = None,
+    job_id: str | None = None,
     q: str | None = None,
     since: datetime | None = None,
     until: datetime | None = None,
@@ -2203,6 +2205,8 @@ def admin_list_worker_logs(
         conditions.append(WorkerLogEntry.worker_name == worker)
     if service:
         conditions.append(WorkerLogEntry.service == service)
+    if job_id:
+        conditions.append(WorkerLogEntry.job_id == job_id)
     if q:
         conditions.append(WorkerLogEntry.message.ilike(f'%{q}%'))
     if since is not None:

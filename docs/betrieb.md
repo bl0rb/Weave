@@ -2980,6 +2980,62 @@ Container nachgezogen.
 | `postgresql.bundled`, `postgresql.cnpg` | 500m / 1Gi (konservativ; produktiv ≥ 4 vCPU / 8 GiB einplanen) | — |
 | `dbBootstrap` (Job) | 50m / 64Mi | 256Mi |
 
+**Speicher und Modellladen je OCR-Auftrag.** Jeder Auftrag, der fertig
+wird oder im Worker-Kindprozess mit einem Fehler endet, trägt
+`execution.worker_memory`: `rss_mb` (Speicher
+des Worker-Kindprozesses am Ende, aus `/proc`), `rss_peak_mb` (Spitze des
+Kindprozesses seit seinem Start, `ru_maxrss`, derselbe Wert, den Celerys
+`--max-memory-per-child` vergleicht), `tasks_in_child` (alle Tasks des
+Kindprozesses, gezählt wie bei `--max-tasks-per-child`) und
+`ocr_jobs_in_child` (davon Konvertierungen). Die Spitze umfasst alle
+bisherigen Aufträge des Kindprozesses; die eines einzelnen Auftrags zeigen
+nur Zeilen mit `ocr_jobs_in_child = 1`. Ein Auftrag, dessen Kindprozess
+getötet wurde (`worker_died`, OOM, hartes Zeitlimit), kann nichts mehr
+melden: Gerade die schwersten Aufträge fehlen deshalb in der Stichprobe.
+Ihre Zahl je Profil zeigt `attempts[].cause` (Abschnitt „Rollout ist kein
+Absturz“) und gehört neben jede Speicherauswertung. Fertige Aufträge auf
+PP-Structure oder PaddleOCR-VL tragen zusätzlich `execution.pipeline_load`
+(`pipeline`, `cache_hit`, `load_seconds`); PP-Structure wird bisher für
+jeden Auftrag neu gebaut. Spitze, Ladezeit und Dauer je Profil, Aufträge
+der letzten 7 Tage:
+
+```sql
+-- Ingest-Datenbank
+SELECT processing_info->'settings'->>'profile_id' AS profil,
+       count(*) AS auftraege,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (processing_info->'execution'->'worker_memory'->>'rss_peak_mb')::numeric) AS rss_peak_p95_mb,
+       percentile_cont(0.99) WITHIN GROUP (ORDER BY (processing_info->'execution'->'worker_memory'->>'rss_peak_mb')::numeric) AS rss_peak_p99_mb,
+       percentile_cont(0.95) WITHIN GROUP (ORDER BY (processing_info->'execution'->'worker_memory'->>'rss_peak_mb')::numeric)
+         FILTER (WHERE (processing_info->'execution'->'worker_memory'->>'ocr_jobs_in_child')::int = 1) AS rss_peak_p95_erster_auftrag_mb,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (processing_info->'execution'->'pipeline_load'->>'load_seconds')::numeric)
+         FILTER (WHERE processing_info->'execution'->'pipeline_load'->>'cache_hit' = 'false') AS laden_p50_s,
+       percentile_cont(0.5) WITHIN GROUP (ORDER BY (processing_info->'execution'->>'duration_seconds')::numeric)
+         FILTER (WHERE status = 'FINISHED') AS dauer_p50_s
+FROM jobs
+WHERE status IN ('FINISHED', 'FAILED')
+  AND (processing_info->'execution'->>'finished_at')::timestamptz > now() - interval '7 days'
+  AND processing_info->'execution' ? 'worker_memory'
+GROUP BY 1 ORDER BY 1;
+```
+
+Die Ladezeit stammt nur aus fertigen Aufträgen; ihr Anteil an der Dauer ist
+`laden_p50_s / dauer_p50_s`.
+
+Ob der Speicher mit den Aufträgen eines Kindprozesses wächst, zeigt
+`rss_mb` gemittelt je `ocr_jobs_in_child` (jedes Kind beginnt bei 1). Dafür
+nur einen reinen OCR-Pool messen: Ein Worker, der auch
+`weave.ingest.default` bedient (Compose von `services/ingest` und die
+Entwicklungsumgebung), zählt in `tasks_in_child` die Ticks mit und
+recycelt seine Kinder nach wenigen Minuten. Die Werte bestimmen später das
+OCR-Speicherlimit und die Recycling-Grenzen; bis dahin gelten die
+Startwerte oben.
+
+**Migration `0079_worker_log_job_id`.** Die Spalte `job_id` der
+Worker-Logs. Startet ein neuer Worker, bevor das Ingest-Backend migriert
+hat, schreibt er seine Logzeilen weiter, nur ohne `job_id` (eine Zeile aus
+einem Auftrag versucht es dazu einmal erneut). Zeilen von vor der Migration
+haben keine `job_id`; der Filter `?job_id=` findet sie nicht.
+
 Summe der Requests mit den Vorgaben (je eine Replik, gebündelter Postgres
 und Redis, ohne den kurzlebigen `db-bootstrap`): **3,45 CPU und 7,25 GiB**;
 mit `embeddings` und `reranker` 6,45 CPU und 9,75 GiB. Jede weitere Replik
