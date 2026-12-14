@@ -12,6 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Scale test and measurement collection:** `scripts/scale_test.py` (Python standard library
+  only) loads a staging installation and checks the result: `ingest-burst` uploads N documents into
+  a throwaway collection, queues them and records per job the wait to the first claim, the duration
+  and lost attempts, then deletes the collection; `chat-load` sends chat turns to `/v1/chat/stream`
+  and records TTFT, total time and `embedding_error`/`rerank_error`; `report` checks the runs against
+  the thresholds (wait p95, aborted jobs, TTFT against a baseline, embedding errors, connection
+  peak, time to scale back) and exits 1 on a miss. Tokens come only from the environment and are
+  redacted from every message and result file. `docs/betrieb.md` §13.1 collects a query or command
+  with its threshold for every measurement the later capacity and topology changes depend on, §13.2
+  the test procedure.
 - **Admin system status: queues:** a new section lists every broker queue (`weave.ingest.ocr.interactive`,
   `weave.ingest.ocr`, `weave.ingest.default`, and from Weave-Knowledge `weave.knowledge.index` and
   `weave.knowledge.background`) with the number of waiting messages and how long the oldest one has

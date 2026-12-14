@@ -8,6 +8,10 @@
 #     up -d weave-tools-frontend-2
 #
 # Drop the last -f once you are done testing; nothing else depends on this file.
+#
+# This overlay only adds a second UI. Chat load for a scale test comes from
+# scripts/scale_test.py chat-load, which talks to Weave-API's /v1/chat/stream
+# directly and measures TTFT per turn (docs/betrieb.md section 13.2).
 services:
   weave-tools-frontend-2:
     security_opt:
