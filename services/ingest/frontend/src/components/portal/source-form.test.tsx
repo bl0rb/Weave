@@ -47,7 +47,7 @@ it('replaces the upload form with next steps and keeps the selected area for mor
   expect(screen.getByRole('link', { name: 'Verarbeitung ansehen' }).getAttribute('href')).toBe('/documents?stand=processing');
   const uploadCall = api.mock.calls.find(([path]) => path === '/api/v1/collections/area/upload');
   expect((uploadCall?.[1]?.body as FormData).get('profile_id')).toBe('ppocrv6_tiny_structurev3');
-  // P3-20: a few files are waited for -- the interactive OCR lane.
+  // A few files are waited for -- the interactive OCR lane.
   expect((uploadCall?.[1]?.body as FormData).get('interactive')).toBe('true');
   expect(api.mock.calls.some(([path]) => path.endsWith('/restart'))).toBe(false);
   expect(api.mock.calls.some(([path]) => path.includes('/mail/'))).toBe(false);
@@ -537,7 +537,7 @@ it('starts the API setup right away when API is chosen without an API connection
   expect(screen.getByText(/noch keine API-Verbindung/)).toBeTruthy();
 });
 
-it('sends a larger batch on the bulk lane (P3-20)', async () => {
+it('sends a larger batch on the bulk lane', async () => {
   // Earlier tests leave their chosen source kind in sessionStorage.
   sessionStorage.clear();
   const { container } = render(<SourceForm initialCollection="area" />);

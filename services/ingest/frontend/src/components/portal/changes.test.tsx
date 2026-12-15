@@ -219,7 +219,7 @@ it('sends trimmed keywords and label, and shows a failed create', async () => {
     return defaultRoute(url, init);
   };
   fireEvent.click(within(form).getByRole('button', { name: 'Folgen' }));
-  expect(await screen.findByText('Too many subscriptions')).toBeTruthy();
+  expect(await screen.findByText('Zu viele Abonnements')).toBeTruthy();
   const post = calls('/api/v1/portal/subscriptions').find(([, init]) => init?.method === 'POST')!;
   expect(JSON.parse(post[1]!.body as string)).toEqual({ query: 'Tagegeld Ausland', label: 'Reisen ins Ausland' });
   // The input is kept for a retry.

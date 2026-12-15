@@ -20,6 +20,7 @@ import {
   SectionCard,
   Toggle,
 } from '@/components/admin/admin-shared';
+import { backendText } from '@/i18n/backend';
 
 /**
  * TypeScript mirrors of the backend VL-connection admin schemas
@@ -280,7 +281,7 @@ function VlTestResult({ result }: { result: VlConnectionTestResponse }) {
         )}
         {result.ok ? t('admin.vlConnections.testSuccess') : t('admin.vlConnections.testFailed')}
       </div>
-      {result.detail && <p className="mt-1 text-xs">{result.detail}</p>}
+      {result.detail && <p className="mt-1 text-xs">{backendText(result.detail)}</p>}
       {result.ok && result.latency_ms != null && (
         <p className="mt-1 text-xs">{result.latency_ms} ms</p>
       )}

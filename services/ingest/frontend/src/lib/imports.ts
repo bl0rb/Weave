@@ -5,6 +5,7 @@
 
 import { DEFAULT_LOCALE, type Locale } from '@/i18n/config';
 import { translate } from '@/i18n/messages';
+import { backendText } from '@/i18n/backend';
 
 /** Confluence: cloud_basic | pat_bearer. Website / intranet: none | http_basic | bearer
  * (form logins, SSO/OAuth and Kerberos/NTLM are not supported by the backend).
@@ -311,7 +312,7 @@ export function friendlySyncError(error: string, locale: Locale = DEFAULT_LOCALE
             : /http 429|rate limit/.test(text) ? 'portal.importSync.error.rateLimited'
               : /collection no longer|no longer controllable|collection assignment/.test(text) ? 'portal.importSync.error.space'
                 : null;
-  return key ? `${translate(locale, key)} (${error})` : error;
+  return key ? `${translate(locale, key)} (${backendText(error, locale)})` : backendText(error, locale);
 }
 
 /**

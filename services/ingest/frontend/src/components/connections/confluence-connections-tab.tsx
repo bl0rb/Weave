@@ -30,6 +30,7 @@ import { testFailureDetail } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 import { ConfluenceSetupDialog } from './confluence-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 export function ConfluenceConnectionsTab() {
   const { t } = useI18n();
@@ -289,7 +290,7 @@ export function ConfluenceConnectionsTab() {
                       </div>
                       <div className="flex gap-2">
                         <dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.createdLabel')}</dt>
-                        <dd>{new Date(source.created_at).toLocaleDateString()}</dd>
+                        <dd>{new Date(source.created_at).toLocaleDateString(INTL_LOCALE[activeLocale()])}</dd>
                       </div>
                     </dl>
                   </div>

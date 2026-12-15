@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { apiJson } from '@/lib/api';
@@ -121,4 +121,35 @@ it('says when a complete rebuild has to wait for a running build', async () => {
   fireEvent.click(screen.getByLabelText(/Komplett neu aufbauen/));
   fireEvent.click(screen.getByRole('button', { name: 'Neu aufbauen' }));
   expect(await screen.findByText(/Für „Personal“ läuft gerade ein Aufbau/)).toBeTruthy();
+});
+
+it('shows the knowledge cards per knowledge space', async () => {
+  const space = status.collections[0];
+  const withCards = {
+    ...status, collections_total: 2, cards: 12, collections_cards_enabled: 1, cards_documents: 4, cards_documents_built: 2, cards_documents_failed: 1,
+    collections: [
+      { ...space, cards: 12, cards_enabled: true, cards_documents: 4, cards_documents_built: 2, cards_documents_failed: 1, cards_built_at: '2026-10-18T10:00:00Z' },
+      { ...space, collection: 'vertrieb', name: 'Vertrieb', cards: 0, cards_enabled: false, cards_documents: 0, cards_documents_built: 0, cards_documents_failed: 0, cards_built_at: null },
+    ],
+  };
+  json.mockImplementation(async (path: string) => {
+    if (path === '/api/v1/auth/admin/knowledge-memory') return config;
+    if (path === '/api/v1/auth/admin/chat-provider/endpoints') return { items: [] };
+    if (path === '/api/v1/admin/knowledge-memory/status') return withCards;
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<KnowledgeMemoryTab />);
+  const table = within(await screen.findByRole('table', { name: 'Wissenskarten' }));
+  expect(screen.getByText('50 %')).toBeTruthy();
+  expect(screen.getByText('2 von 4 Dokumenten verarbeitet')).toBeTruthy();
+  expect(screen.getByText('Dokumente; 1 weitere warten')).toBeTruthy();
+  const cells = (name: string) => within(table.getByText(name).closest('tr') as HTMLElement).getAllByRole('cell').slice(1, 5).map(cell => cell.textContent);
+  expect(cells('Personal')).toEqual(['an', '12', '2 / 4', '1']);
+  expect(cells('Vertrieb')).toEqual(['aus', '0', '–', '–']);
+});
+
+it('leaves the card section out when Weave-Knowledge does not report it yet', async () => {
+  render(<KnowledgeMemoryTab />);
+  await screen.findByText('75 %');
+  expect(screen.queryByRole('table', { name: 'Wissenskarten' })).toBeNull();
 });

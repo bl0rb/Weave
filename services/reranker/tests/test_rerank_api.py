@@ -374,7 +374,7 @@ def test_expired_request_is_not_scored(monkeypatch, caplog):
     assert scored == ['q2']
 
 
-# --- per-request timing (P4-03) ----------------------------------------------
+# --- per-request timing ----------------------------------------------
 
 
 def _server_timing(response) -> dict[str, float]:

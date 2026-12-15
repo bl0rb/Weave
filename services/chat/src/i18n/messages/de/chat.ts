@@ -101,6 +101,7 @@ export const chat = {
   // Shared by source-cards.tsx and sources-panel.tsx (same Source fields,
   // laid out differently — see source-cards.tsx's own docstring).
   'sources.imagesLabel': 'Bilder aus den Quellen',
+  'sources.uncited': 'Durchsucht, nicht zitiert',
   'sources.uncitedHint': 'Die Antwort zitiert keine dieser Quellen, sie wurden nur durchsucht.',
   // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
   'image.external': 'Externes Bild: {host}',
@@ -278,4 +279,19 @@ export const chat = {
   'noAccess.text': 'Dein Konto hat noch keine Freigabe für einen Wissensbereich. Bitte wende dich an eine Administratorin oder einen Administrator, damit du für einen Wissensbereich freigeschaltet wirst.',
   'noAccess.logout': 'Abmelden',
   'noAccess.retry': 'Erneut prüfen',
+  // One sentence per lib/errors.ts ErrorKind
+  'error.invalid_token': 'Das Token wurde nicht akzeptiert. Bitte prüfe es und versuche es erneut.',
+  'error.auth_expired': 'Deine Anmeldung ist abgelaufen oder ungültig. Bitte melde dich erneut an.',
+  'error.no_access': 'Dein Konto hat keine Freigabe für einen Wissensbereich.',
+  'error.gateway_unreachable': 'Weave-API ist gerade nicht erreichbar. Bitte versuche es in Kürze erneut.',
+  'error.rate_limited': 'Zu viele Anfragen kurz hintereinander. Bitte warte einen Moment und versuche es erneut.',
+  'error.conversation_not_found': 'Diese Konversation wurde nicht gefunden. Bitte sende deine Nachricht erneut.',
+  'error.conversation_bot_mismatch': 'Diese Konversation gehört zu einem anderen Bot. Bitte wähle den ursprünglichen Bot oder starte eine neue Konversation.',
+  'error.validation_error': 'Die Anfrage war ungültig und wurde nicht gesendet.',
+  'error.rejected': 'Die Anfrage wurde vom Gateway abgelehnt.',
+  'error.stream_interrupted': 'Die Verbindung wurde während der Antwort unterbrochen. Bitte versuche es erneut.',
+  'error.stream_error': 'Bei der Erzeugung der Antwort ist ein Fehler aufgetreten. Bitte versuche es erneut.',
+  'error.unknown': 'Es ist ein unerwarteter Fehler aufgetreten.',
+  'login.tokenMissing': 'Bitte gib ein Token ein.',
+  'messageBubble.spacesWithoutLlm': 'Nicht durchsucht, weil kein LLM-Zugang freigegeben ist: {names}',
 } as const;

@@ -662,11 +662,28 @@ def summarize(model: str, results: list[QueryResult]) -> ModelSummary:
     )
 
 
+def _judge_may_see(response: ChatResponse, hits: list[RetrievedChunk]) -> bool:
+    """The judge runs on a central endpoint: it only gets answers and passages
+    from spaces approved for the global LLM (ADR 0011)."""
+    from app.services import chat as chat_service  # noqa: PLC0415 -- same lookups (and test patches) as handle_chat
+
+    slugs = {*(hit.collection for hit in hits), *(source.collection for source in response.sources)}
+    slugs.update(response.trace.content_spaces or [])
+    slugs -= {None, chat_service.NO_COLLECTION_SENTINEL}
+    try:
+        return not slugs or len(chat_service.space_llm_shared(sorted(slugs))) == len(slugs)
+    except ChatConfigUnavailable as exc:
+        logger.warning('LLM judge skipped, LLM access of the knowledge spaces unknown: %s', exc)
+        return False
+
+
 def _score(item: GoldenItem, result: QueryResult, response: ChatResponse, hits: list[RetrievedChunk],
            judge: LLMJudge | None) -> None:
     answer = response.answer
     abstained = is_abstention(response)
     metrics = result.metrics
+    if judge is not None and not _judge_may_see(response, hits):
+        judge = None
     metrics.update(retrieval_metrics(item, hits, response.sources))
     metrics.update(correctness_metrics(item, answer))
     spec = item.answer

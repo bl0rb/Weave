@@ -39,7 +39,7 @@ any LLMProvider-shaped object as streaming-capable, even one that only ever
 implements the required `chat()` method, by falling back to that provider's
 whole answer as a single delta.
 
-Tool calling (rollout plan "Tool-Calls und ein Subagent", app/services/
+Tool calling (app/services/
 agents.py's `run_subagent`): both providers also implement `chat_with_tools(
 messages, tools, model, temperature) -> LLMToolResult`, the one additional
 method a bot needs for `bot.agent.enabled` (app/schemas/bot.py) -- a plain
@@ -68,12 +68,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
 
 from app.core.config import settings
+from app.core.public_transport import PublicOnlyTransport
 
 logger = logging.getLogger(__name__)
 
@@ -553,6 +555,58 @@ def _chat_completions_url(base_url: str) -> str:
     return f'{normalized}/chat/completions' if normalized.endswith('/v1') else f'{normalized}/v1/chat/completions'
 
 
+# httpx limits each single read only: an endpoint that trickles or never ends
+# its answer would hold a turn's thread, or fill the memory.
+_OWNER_STREAM_SECONDS = 600.0
+_OWNER_MAX_BYTES = 8 * 1024 * 1024
+# A stream carries one JSON object per token, reasoning included.
+_OWNER_STREAM_MAX_BYTES = 64 * 1024 * 1024
+
+
+class _BoundedStream(httpx.SyncByteStream):
+    """Raises `LLMError` itself, not an httpx error: asking again would only
+    run into the same limit, on the owner's bill."""
+
+    def __init__(self, inner: httpx.SyncByteStream, deadline: float, max_bytes: int) -> None:
+        self._inner = inner
+        self._deadline = deadline
+        self._max_bytes = max_bytes
+
+    def __iter__(self) -> Iterator[bytes]:
+        size = 0
+        for chunk in self._inner:
+            size += len(chunk)
+            if size > self._max_bytes:
+                raise LLMError('the answer of the LLM is too large', transient=False)
+            if time.monotonic() > self._deadline:
+                raise LLMError('the answer of the LLM took too long', transient=False)
+            yield chunk
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _OwnerEndpointTransport(PublicOnlyTransport):
+    """For an address a knowledge space's owner entered: public only, and the
+    answer has an end (`seconds`) and a size limit."""
+
+    def __init__(self, seconds: float, max_bytes: int) -> None:
+        super().__init__()
+        self._seconds = seconds
+        self._max_bytes = max_bytes
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        deadline = time.monotonic() + self._seconds
+        # Uncompressed, or the size limit would not bound what is unpacked.
+        request.headers['Accept-Encoding'] = 'identity'
+        response = super().handle_request(request)
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            response.close()
+            raise LLMError('the LLM answered compressed, which was not asked for', transient=False)
+        response.stream = _BoundedStream(response.stream, deadline, self._max_bytes)
+        return response
+
+
 class OpenAICompatibleLLM:
     """LLMProvider for any OpenAI-compatible `/v1/chat/completions`
     endpoint.
@@ -579,7 +633,11 @@ class OpenAICompatibleLLM:
         model: str | None = None,
         timeout: float | None = None,
         max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
+        public_only: bool = False,
     ) -> None:
+        # The address was entered by a knowledge space's owner, not an admin:
+        # see app/core/public_transport.py.
+        self._public_only = public_only
         resolved_base_url = base_url if base_url is not None else settings.llm_base_url
         self._base_url = resolved_base_url.rstrip('/')
         self._api_key = api_key if api_key is not None else settings.llm_api_key
@@ -595,7 +653,26 @@ class OpenAICompatibleLLM:
         return OpenAICompatibleLLM(
             base_url=self._base_url, api_key=self._api_key, model=self._default_model,
             timeout=min(self._timeout, timeout), max_attempts=min(self._max_attempts, max_attempts),
+            public_only=self._public_only,
         )
+
+    def _post(self, url: str, headers: dict[str, str], payload: dict) -> httpx.Response:
+        if not self._public_only:
+            return httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+        transport = _OwnerEndpointTransport(self._timeout, _OWNER_MAX_BYTES)
+        with httpx.Client(transport=transport, timeout=self._timeout) as client:
+            return client.post(url, headers=headers, json=payload)
+
+    @contextmanager
+    def _stream(self, url: str, headers: dict[str, str], payload: dict) -> Iterator[httpx.Response]:
+        if not self._public_only:
+            with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
+                yield response
+            return
+        transport = _OwnerEndpointTransport(max(self._timeout, _OWNER_STREAM_SECONDS), _OWNER_STREAM_MAX_BYTES)
+        with httpx.Client(transport=transport, timeout=self._timeout) as client:
+            with client.stream('POST', url, headers=headers, json=payload) as response:
+                yield response
 
     def chat(
         self,
@@ -612,7 +689,7 @@ class OpenAICompatibleLLM:
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+                response = self._post(url, headers, payload)
             except httpx.HTTPError as exc:
                 if attempt >= self._max_attempts:
                     raise LLMError(
@@ -687,7 +764,7 @@ class OpenAICompatibleLLM:
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+                response = self._post(url, headers, payload)
             except httpx.HTTPError as exc:
                 if attempt >= self._max_attempts:
                     raise LLMError(
@@ -768,7 +845,7 @@ class OpenAICompatibleLLM:
                 return
             started = False
             try:
-                with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
+                with self._stream(url, headers, payload) as response:
                     if response.status_code == 200:
                         for delta in _iter_sse_deltas(response, url=url, cancel=cancel):
                             started = True

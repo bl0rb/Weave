@@ -990,7 +990,7 @@ def test_successful_index_marks_the_collection_memory_for_a_rebuild(monkeypatch)
         db.close()
 
 
-# --- P3-10: soft time limit -------------------------------------------------------
+# --- Soft time limit -------------------------------------------------------
 
 
 def test_soft_time_limit_marks_first_index_failed_with_reason():

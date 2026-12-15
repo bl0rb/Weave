@@ -20,9 +20,11 @@ describe('testFailureDetail', () => {
     expect(en('portal.connections.privateTarget.blockedUser')).toMatch(/^This address is on an internal network/);
   });
 
-  it('keeps the backend detail for every other result', () => {
+  it('keeps the backend detail, in the UI language, for every other result', () => {
     const website = { kind: 'website' as const };
     expect(testFailureDetail({ ok: false, detail: 'HTTP 503', server_kind: null }, { isAdmin: false, source: website }, de)).toBe('HTTP 503');
+    expect(testFailureDetail({ ok: false, detail: 'could not reach https://x: request to https://x timed out', server_kind: null }, { isAdmin: false, source: website }, de))
+      .toBe('https://x konnte nicht erreicht werden: Zeitüberschreitung bei der Anfrage an https://x');
     expect(testFailureDetail({ ok: false, detail: null, server_kind: null, code: null }, { isAdmin: false, source: website }, de)).toBeNull();
     expect(testFailureMessage({ ok: false, detail: 'HTTP 503', server_kind: null }, { isAdmin: false, source: website }, de)).toBe('Verbindung fehlgeschlagen: HTTP 503');
     expect(testFailureMessage({ ok: false, detail: null, server_kind: null }, { isAdmin: false, source: website }, de)).toBe('Verbindung fehlgeschlagen');

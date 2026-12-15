@@ -25,11 +25,12 @@ import {
 } from '@/components/admin/admin-shared';
 import { useI18n } from '@/i18n/provider';
 import { useAuth } from '@/lib/auth-context';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 const TOKENS_PATH = '/api/v1/auth/tokens';
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString() : '—';
+  return value ? new Date(value).toLocaleString(INTL_LOCALE[activeLocale()]) : '—';
 }
 
 /** Personal preferences stored on the account (PATCH /api/v1/auth/me). */

@@ -15,6 +15,7 @@ import {
   webhookDeliveryStatusChip,
 } from '@/lib/webhooks';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 
 export type WebhookSendDialogJob = { id: string; label: string };
 
@@ -123,7 +124,7 @@ export function WebhookSendDialog({ job, onClose, onSent }: WebhookSendDialogPro
             {delivery.http_status !== null && (
               <p className="mt-1 text-xs text-slate-500">{t('portal.webhookSend.httpStatus', { status: delivery.http_status })}</p>
             )}
-            {delivery.error_message && <p className="mt-2 text-xs text-red-600">{delivery.error_message}</p>}
+            {delivery.error_message && <p className="mt-2 text-xs text-red-600">{backendText(delivery.error_message)}</p>}
           </div>
         ) : (
           <Field label={t('portal.webhookSend.connectionLabel')}>

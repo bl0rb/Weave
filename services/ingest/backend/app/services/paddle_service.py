@@ -56,14 +56,14 @@ logger = logging.getLogger(__name__)
 # ended FINISHED with pypdf text instead of FAILED (process_job,
 # app/workers/tasks.py, turns it into a readable failure).
 class ConversionCancelled(Exception):
-    """P3-13: the job's claim is gone (deleted, cancelled or taken over) --
+    """The job's claim is gone (deleted, cancelled or taken over) --
     process_job would discard the result anyway, so the conversion stops at
     the next page or chunk instead of paying for the rest."""
 
 
 _NEVER_FALLBACK: tuple[type[BaseException], ...] = (SoftTimeLimitExceeded, ConversionCancelled)
 
-# P3-13: the cancel event of the running conversion (set by process_job's
+# The cancel event of the running conversion (set by process_job's
 # heartbeat once the claim is gone). A context variable rather than an
 # argument threaded through every helper; a nested conversion (a mail
 # attachment) inherits it.
@@ -193,7 +193,7 @@ _VL_PROFILE_PREFIX = 'vl:'
 
 
 def _default_runtime_settings() -> dict[str, str | int]:
-    """`timeout_seconds` (P3-22) is not a setting: it reports the Celery soft
+    """`timeout_seconds` is not a setting: it reports the Celery soft
     time limit that actually stops a conversion
     (CELERY_TASK_SOFT_TIME_LIMIT_SECONDS). A stored value from before is
     ignored."""
@@ -1174,9 +1174,9 @@ def _paddleocr_to_structure(
     profile: dict[str, str],
     capability: dict,
 ) -> tuple[list[dict], dict]:
-    # P3-23: one builder for the conversion and the OCR pod's model warm-up.
-    # Built per conversion (a per-process cache is P5-04): every load is a
-    # miss, its time is the job's model load (P4-02).
+    # One builder for the conversion and the OCR pod's model warm-up.
+    # Built per conversion (no per-process cache): every load is a
+    # miss, its time is the job's model load.
     load_started = time.monotonic()
     pipeline = ppstructure_pipeline.build(profile)
     pipeline_load = {
@@ -1219,7 +1219,7 @@ def _paddleocr_to_structure(
         with TemporaryDirectory(prefix='weave_ingest_pdf_chunks_') as tmpdir:
             tmpdir_path = Path(tmpdir)
             for chunk_start in range(0, total_pages, chunk_page_size):
-                _raise_if_cancelled()  # P3-13: never inside a chunk
+                _raise_if_cancelled()  # Never inside a chunk
                 chunk_end = min(chunk_start + chunk_page_size, total_pages)
                 writer = PdfWriter()
                 for page_index in range(chunk_start, chunk_end):
@@ -1660,7 +1660,7 @@ def _openai_vision_to_structure(
         retry_deadline = _monotonic() + _VL_RETRY_DEADLINE_SHARE * soft_limit
         try:
             for page_index in range(total_pages):
-                _raise_if_cancelled()  # P3-13: never inside a VL request
+                _raise_if_cancelled()  # Never inside a VL request
                 page_num = page_index + 1
                 page_started = _monotonic()
                 image_b64 = _page_to_base64_png(pdf_document, page_index)
@@ -2435,7 +2435,7 @@ def convert_to_markdown_with_details(
     transcript_refinement: 'TranscriptRefinement | None' = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[str, dict]:
-    """P3-13: with `cancel_event`, the conversion raises ConversionCancelled
+    """With `cancel_event`, the conversion raises ConversionCancelled
     before it starts, between PDF chunks, between VL pages and during VL
     retry waits once the event is set -- never inside a running VL request,
     PP-Structure chunk or PaddleOCR-VL run. Without it, a nested call
@@ -2614,7 +2614,7 @@ def _convert_to_markdown_with_details(
             # measurement behind the time budget above.
             **({'vl_timing': extraction_meta['vl_timing']} if extraction_meta.get('vl_timing') else {}),
             # How long the local pipeline took to load, and whether this
-            # process had it already (PP-Structure, PaddleOCR-VL: P4-02).
+            # process had it already (PP-Structure, PaddleOCR-VL).
             **({'pipeline_load': extraction_meta['pipeline_load']} if extraction_meta.get('pipeline_load') else {}),
             **capability,
         }

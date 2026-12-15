@@ -26,7 +26,7 @@ MAX_JOBS_PER_RUN_BOUNDS = (1, 500)
 # At most one dispatch per 30-s publication tick: 2880 a day.
 DAILY_JOB_QUOTA_BOUNDS = (1, 2880)
 # Off until an admin switches it on: a run loads the production OCR workers.
-# 120 jobs are 6 profiles x 20 documents, the sample of P5-03.
+# 120 jobs are 6 profiles x 20 documents (20 jobs per profile).
 DEFAULT_SETTINGS: dict[str, Any] = {'enabled': False, 'max_jobs_per_run': 120, 'daily_job_quota': 240}
 
 # Static CPU presets only, in the order of paddle_service.get_paddle_capabilities.

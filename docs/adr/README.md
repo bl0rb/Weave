@@ -16,6 +16,7 @@ Dieses Verzeichnis enthält die Architektur-Entscheidungen der Weave-Plattform. 
 | [0008](0008-besitz-freigaben-metadaten.md) | Besitz, Freigaben und Metadaten für Wissensbereiche und Bots | angenommen | 2026-09-26 |
 | [0009](0009-wissensgedaechtnis.md) | Wissensgedächtnis: Zusammenfassungen pro Dokument und Wissensbereich | angenommen | 2026-10-18 |
 | [0010](0010-s3-vectors-index.md) | Amazon S3 Vectors als optionaler Vektorindex neben pgvector | angenommen | 2026-11-17 |
+| [0011](0011-llm-zugang-je-wissensbereich.md) | LLM-Zugang je Wissensbereich | angenommen | 2026-12-15 |
 
 ## Format
 
@@ -59,3 +60,6 @@ Weave-Knowledge verdichtet nach jeder Änderung an einem Wissensbereich (entprel
 
 ### 0010: Amazon S3 Vectors als optionaler Vektorindex
 Optional und standardmäßig aus (`VECTOR_BACKEND=pgvector`). Mit `s3vectors` spiegelt Weave-Knowledge als einziger Schreiber die Chunk-Embeddings best effort in einen S3-Vectors-Index; Weave-Retrieval holt dort Kandidaten und prüft jeden Treffer mit derselben `apply_filters()`-Abfrage in Postgres nach. Postgres bleibt maßgeblich, bei S3-Fehlern fällt die Suche auf pgvector zurück. Umstellung in fester Reihenfolge: erst Knowledge, `s3vectors init`/`sync`, dann Retrieval.
+
+### 0011: LLM-Zugang je Wissensbereich
+Nicht mehr der Bot allein entscheidet, welches LLM Inhalte sieht: Jeder Wissensbereich nutzt seinen eigenen, vom Besitzer hinterlegten Zugang oder – nach widerrufbarer Genehmigung durch einen Admin – den globalen. Ohne beides sieht kein LLM seine Inhalte; nach dem Update ist kein Bereich genehmigt. Trifft eine Frage Bereiche mit verschiedenen Zugängen, schreibt jedes LLM einen eigenen Abschnitt nur aus seinen Bereichen.

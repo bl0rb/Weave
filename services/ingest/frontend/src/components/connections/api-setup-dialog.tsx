@@ -22,6 +22,7 @@ import type { ApiConnectionConfig, ApiHttpMethod, ApiPreset, ImportAuthType, Imp
 import { releasePrivateTarget, testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
 import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 
 const AUTH_LABEL: Partial<Record<ImportAuthType, { title: MessageKey; hint: MessageKey }>> = {
   none: { title: 'portal.connections.website.authNoneTitle', hint: 'portal.connections.api.authNoneHint' },
@@ -271,7 +272,7 @@ export function ApiSetupDialog({ onClose, onCreated, initialBaseUrl = '', initia
     <Modal title={t(source ? 'portal.connections.api.editTitle' : 'portal.connections.api.modalTitle')} onClose={busy ? () => {} : created ? () => void onCreated(created) : onClose}>
       <form onSubmit={submit} className="space-y-4">
         <fieldset disabled={created !== null} className="min-w-0 space-y-4 border-0 p-0">
-          <Field label={t('portal.connections.api.presetLabel')} hint={preset?.description ?? t('portal.connections.api.presetCustomHint')}>
+          <Field label={t('portal.connections.api.presetLabel')} hint={preset?.description ? backendText(preset.description) : t('portal.connections.api.presetCustomHint')}>
             <select value={presetId} onChange={(e) => selectPreset(e.target.value)} className={inputClass}>
               {choosablePresets.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
               <option value={GENERIC_PRESET_ID}>{t('portal.connections.api.presetCustom')}</option>

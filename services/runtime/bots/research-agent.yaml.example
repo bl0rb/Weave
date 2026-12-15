@@ -1,6 +1,4 @@
-# Beispiel-Bot fuer den Agentenmodus (rollout plan "Schritt 2 -- Tool-Calls
-# und ein Subagent" / "Schritt 3 -- LangGraph mit mehreren Subagenten",
-# backend/app/schemas/bot.py's AgentConfig/SubagentConfig) -- ein LLM-Bot,
+# Beispiel-Bot fuer den Agentenmodus (backend/app/schemas/bot.py's AgentConfig/SubagentConfig) -- ein LLM-Bot,
 # der Wissenssuche ueber EIN oder mehrere Subagenten ("Recherche-Profile")
 # statt ueber die direkte retrieval.enabled-Pipeline durchfuehrt, mit einer
 # bounded search_knowledge-Tool-Call-Schleife pro Subagent
@@ -8,7 +6,7 @@
 # Subagenten unten (it-support/hr-support) -- damit laeuft dieser Bot bereits
 # ueber die LangGraph-Orchestrator-Worker-Pipeline
 # (backend/app/services/agent_graph.py, README's "Agentenmodus (LangGraph)"),
-# nicht mehr ueber Schritt 2's Single-Subagent-Pfad.
+# nicht mehr ueber den Single-Subagent-Pfad.
 #
 # ABSICHTLICH mit der Endung ".yaml.example", NICHT ".yaml" -- siehe
 # n8n-agent.yaml.example's eigenen Kommentar fuer die Begruendung (list_bots()
@@ -62,7 +60,7 @@ guard:
 agent:
   enabled: true
   # Turn-weites Budget zusaetzlich zu jedem Subagenten eigenen Limits unten
-  # (rollout plan step 4's "Start values") -- mit MEHR als einem konfigurierten
+  # (the agent mode's "Start values") -- mit MEHR als einem konfigurierten
   # Subagenten (wie hier: it-support UND hr-support) wertet die LangGraph-
   # Orchestrator-Worker-Pipeline (backend/app/services/agent_graph.py) alle
   # vier Felder tatsaechlich aus: max_parallel begrenzt gleichzeitig laufende

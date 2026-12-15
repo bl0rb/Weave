@@ -20,13 +20,13 @@ export function sourcesUncited(sources: Source[] | null | undefined): boolean {
   return !!sources && sources.length > 0 && sources.every((source) => source.uncited === true);
 }
 
-/** The sources as cards: an uncited answer's once per document (several
- * passages of one document would read as duplicates, and none of them is
- * cited), cited ones unchanged — each keeps the `[N]` the text uses. */
+/** The sources as cards: uncited ones once per document (several passages of
+ * one document would read as duplicates, and none of them is cited), cited
+ * ones unchanged — each keeps the `[N]` the text uses. */
 export function displaySources(sources: Source[]): Source[] {
-  if (!sourcesUncited(sources)) return sources;
   const seen = new Set<string>();
   return sources.filter((source) => {
+    if (!source.uncited) return true;
     const key = `${source.document_id}\u0000${source.document_version ?? ''}`;
     if (seen.has(key)) return false;
     seen.add(key);
@@ -35,10 +35,21 @@ export function displaySources(sources: Source[]): Source[] {
 }
 
 /** Proxied image URLs of the sources that back the answer — none of an
- * uncited answer's: they would illustrate something the answer never used. */
+ * uncited one's: they would illustrate something the answer never used. */
 export function evidenceImages(sources: Source[] | null | undefined): string[] {
-  if (!sources || sourcesUncited(sources)) return [];
-  return proxiedImageUrls(sources.flatMap((source) => source.images ?? []));
+  return proxiedImageUrls((sources ?? []).filter((source) => !source.uncited).flatMap((source) => source.images ?? []));
+}
+
+/** Marks a searched but uncited source among cited ones; when the answer
+ * cites none at all, one hint above the list says so instead. */
+export function UncitedBadge({ source }: { source: Source }) {
+  const { t } = useI18n();
+  if (!source.uncited) return null;
+  return (
+    <span className="inline-flex items-center rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--muted)]">
+      {t('chat.sources.uncited')}
+    </span>
+  );
 }
 
 /** The "Bilder aus den Quellen" strip. An image the proxy cannot deliver
@@ -219,7 +230,7 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
         className="mb-1.5 flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-[var(--muted)] hover:text-[var(--ink)]"
       >
         <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-        {uncited ? t('chat.sourceCards.toggleUncited', { count: cards.length }) : t('chat.sourceCards.toggle', { count: cards.length })}
+        {uncited ? t('chat.sourceCards.toggleUncited', { count: cards.length }) : t('chat.sourceCards.toggle', { count: cards.filter((source) => !source.uncited).length })}
         <ChevronDown className={`h-3.5 w-3.5 transition-transform ${expanded ? 'rotate-180' : ''}`} aria-hidden="true" />
       </button>
       {expanded && uncited ? <p className="mb-1.5 text-xs text-[var(--muted)]">{t('chat.sources.uncitedHint')}</p> : null}
@@ -230,8 +241,8 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
             <li
               key={`${source.document_id}-${source.chunk_id}`}
               className="source-card rounded-[var(--radius-card)] border border-[var(--line)] bg-[var(--surface-2)] p-4 text-xs"
-              style={mixed ? spaceStyle(spaceColor(spaces, source)) : undefined}
-              data-mixed={mixed}
+              style={mixed && !source.uncited ? spaceStyle(spaceColor(spaces, source)) : undefined}
+              data-mixed={mixed && !source.uncited}
               data-active={isHighlighted(highlight, messageId, source.ref)}
               tabIndex={messageId && typeof source.ref === 'number' ? 0 : undefined}
               {...highlightHandlers(highlight, messageId, source.ref)}
@@ -241,6 +252,7 @@ export function SourceCards({ sources, messageId }: { sources: Source[]; /** Ena
                   {typeof source.ref === 'number' ? <span className="source-ref">{source.ref}</span> : null}
                   {source.original_filename ?? t('chat.sources.documentFallback', { id: source.document_id })}
                   <MemoryBadge source={source} />
+                  {uncited ? null : <UncitedBadge source={source} />}
                 </span>
                 {source.memory_kind ? (
                   source.document_version != null ? <span className="text-[var(--muted)]">{formatVersion(source, t)}</span> : null

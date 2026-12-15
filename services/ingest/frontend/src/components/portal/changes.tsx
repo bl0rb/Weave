@@ -12,6 +12,7 @@ import {
 import { portalError, type KnowledgeSpace } from '@/lib/portal';
 import { useI18n } from '@/i18n/provider';
 import { EmptyState, Notice, PortalPage } from './shared';
+import { backendText } from '@/i18n/backend';
 
 /** Search windows offered for 'Was hat sich geändert?' (days; the backend allows 1..365). */
 const SEARCH_DAYS = [7, 30, 90, 365];
@@ -49,7 +50,7 @@ function SummaryLines({ summary }: { summary: ChangeSummary }) {
   const stats = summary.stats;
   return <>
     {stats && <small>{t('portal.changes.stats', { added: stats.added_lines, removed: stats.removed_lines })}</small>}
-    {summary.lines.length > 0 && <ul className="portal-change-lines">{summary.lines.map((line, index) => <li key={index}>{line}</li>)}</ul>}
+    {summary.lines.length > 0 && <ul className="portal-change-lines">{summary.lines.map((line, index) => <li key={index}>{backendText(line)}</li>)}</ul>}
   </>;
 }
 

@@ -48,7 +48,7 @@ def test_mark_draining_jobs_handler_is_connected_to_worker_shutting_down():
     assert worker_tasks._mark_draining_jobs_on_warm_shutdown in receivers
 
 
-# --- P3-07: tick-chain watchdog -------------------------------------------------
+# --- Tick-chain watchdog -------------------------------------------------
 
 
 class _WatchdogPipeline:
@@ -168,7 +168,7 @@ def test_watchdog_survives_redis_errors(monkeypatch):
 
 
 def test_watchdog_check_never_blocks_the_master(monkeypatch):
-    """The timer callback runs on the master's event loop (K13): a check
+    """The timer callback runs on the master's event loop: a check
     stuck on Redis or the broker is abandoned after the bound, and the next
     callback does not pile a second check on top of it."""
     import threading
@@ -208,7 +208,7 @@ def test_watchdog_covers_every_tick_chain():
     assert {name for name, _ in worker_tasks._tick_chains()} == set(_all_chain_locks())
 
 
-# --- P3-20: interactive OCR lane --------------------------------------------
+# --- Interactive OCR lane --------------------------------------------
 
 
 class _Queues:

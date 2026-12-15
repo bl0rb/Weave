@@ -300,11 +300,11 @@ def ai_check_review_task(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> ReviewTaskOut:
-    """Ask the central chat provider whether the stored excerpt pairs of a
+    """Ask the LLM of the task's knowledge space whether the stored excerpt pairs of a
     `contradiction` task really contradict each other about the same
     subject; stored in `details.ai_check` (kept until the set of pairs
     changes, `pairs_digest`). 422 for other kinds or a task without pairs,
-    503 when no provider is configured, 502 when it fails, 409 when the
+    503 when the space has no LLM access, 502 when it fails, 409 when the
     pairs changed during the check (reload the task and retry)."""
     payload = payload or ReviewTaskAiCheckRequest()
     task = _load_task(db, task_id, user)
@@ -317,6 +317,7 @@ def ai_check_review_task(
     if not pairs:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='No excerpt pairs to check')
     digest = quality_tasks.contradiction_pairs_digest(pairs)
+    collection_id = task.collection_id
     titles = (
         task.job.original_filename if task.job is not None else 'A',
         task.related_job.original_filename if task.related_job is not None else 'B',
@@ -326,7 +327,9 @@ def ai_check_review_task(
     # transaction open across it (the write below re-reads the task).
     db.rollback()
     try:
-        result = contradiction_check.check_contradiction(db, pairs=pairs, titles=titles, locale=payload.locale)
+        result = contradiction_check.check_contradiction(
+            db, collection_id=collection_id, pairs=pairs, titles=titles, locale=payload.locale,
+        )
     except contradiction_check.CheckNotConfigured:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='AI check not configured')
     except contradiction_check.CheckFailed:

@@ -1,15 +1,20 @@
 import { resolveApiBaseUrl } from '@/lib/api-base';
+import { backendText } from '@/i18n/backend';
 
-/** Error thrown by {@link apiJson} for non-ok responses. */
+/** Error thrown by {@link apiJson} for non-ok responses; `detail` is already in the UI language. */
 export class ApiError extends Error {
   status: number;
   detail: string;
+  /** The backend's own text, for telling errors apart -- never for display. */
+  raw: string;
 
   constructor(status: number, detail: string) {
-    super(detail);
+    const text = backendText(detail);
+    super(text);
     this.name = 'ApiError';
     this.status = status;
-    this.detail = detail;
+    this.detail = text;
+    this.raw = detail;
   }
 }
 
@@ -110,7 +115,8 @@ function formatValidationDetail(detail: unknown): string | null {
       const field = Array.isArray(loc)
         ? loc.filter((part): part is string => typeof part === 'string' && part !== 'body').join('.')
         : '';
-      return field ? `${field}: ${msg}` : msg;
+      const text = backendText(msg.replace(/^Value error, /, ''));
+      return field ? `${field}: ${text}` : text;
     })
     .filter((message): message is string => Boolean(message));
   return messages.length > 0 ? messages.join('; ') : null;

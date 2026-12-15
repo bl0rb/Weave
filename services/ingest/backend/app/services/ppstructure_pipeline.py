@@ -1,4 +1,4 @@
-"""Building a PaddleOCR PP-StructureV3 pipeline for an OCR profile (P3-23).
+"""Building a PaddleOCR PP-StructureV3 pipeline for an OCR profile.
 
 The one place that knows how a profile becomes a pipeline, shared by the
 conversion (app/services/paddle_service.py) and the model warm-up of the

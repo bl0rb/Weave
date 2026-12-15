@@ -8,6 +8,7 @@ import { apiJson } from '@/lib/api';
 import { useVisiblePolling } from '@/lib/data-cache';
 import { ConfirmDialog, ErrorNotice, Field, LoadingState, SectionCard, errorMessage, inputClass } from './admin-shared';
 import { useI18n } from '@/i18n/provider';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 type Config = {
   embedding_provider: string; embedding_base_url: string; embedding_model: string; embedding_dimension: number;
@@ -176,7 +177,7 @@ function StepBadge({ index, state }: { index: number; state: 'done' | 'active' |
 function Progress({ label, current, total }: { label: string; current: number; total: number }) {
   const percent = total > 0 ? Math.round((current / total) * 100) : 100;
   return <div>
-    <div className="flex justify-between text-sm text-slate-700"><span>{label}</span><span>{current.toLocaleString()} / {total.toLocaleString()}</span></div>
+    <div className="flex justify-between text-sm text-slate-700"><span>{label}</span><span>{current.toLocaleString(INTL_LOCALE[activeLocale()])} / {total.toLocaleString(INTL_LOCALE[activeLocale()])}</span></div>
     <div role="progressbar" aria-label={label} aria-valuemin={0} aria-valuemax={total} aria-valuenow={current} className="mt-1 h-2 overflow-hidden rounded-full bg-slate-100"><div className="h-full bg-emerald-600" style={{ width: `${percent}%` }} /></div>
   </div>;
 }

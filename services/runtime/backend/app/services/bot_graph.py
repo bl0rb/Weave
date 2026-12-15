@@ -108,6 +108,24 @@ class TurnContext:
     # Slug -> name of the spaces this turn may search (rights scope narrowed
     # by the request's filter); empty when unknown (Retrieval outage, n8n).
     space_names: dict[str, str] = field(default_factory=dict)
+    # Names of spaces in scope no LLM may see (ADR 0011); they are named when
+    # the turn finds nothing.
+    spaces_without_llm: tuple[str, ...] = ()
+    # One section of an answer with several LLMs (app/services/space_turns.py):
+    # a guard reply is left to the caller, no clarifying question is asked,
+    # and its sources are numbered from `source_offset` + 1 on.
+    section: bool = False
+    source_offset: int = 0
+    suggest: bool = True
+    # The spaces among `readable_slugs` this turn's LLM may see; None = all.
+    llm_spaces: frozenset[str] | None = None
+    # The spaces the answer may retell from the prompt and the history, and
+    # what an earlier search for the same question covered (space_turns.py).
+    content_spaces: tuple[str, ...] = ()
+    searched: tuple[str, ...] = ()
+    # The bot's agent mode does not apply to a space with its own LLM: what
+    # only an agent could answer is searched for instead.
+    agent_dropped: bool = False
     # `perf_counter()` of the first answer `delta` written to the client
     # (`_write_delta`), on whichever path wrote it -- a mutable holder
     # because the n8n and multi-agent nodes write deltas long before they
@@ -230,9 +248,23 @@ def _choose_branch(
 
 
 def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
-    ctx = runtime.context
-    bot = ctx.bot
     router_start = time.perf_counter()
+    decision, router_mode, branch = choose_route(runtime.context, state['message'], state.get('decision'))
+    return {
+        'decision': decision,
+        'router_mode': router_mode,
+        'branch': branch,
+        'timings_ms': _timing(state, 'router_ms', router_start),
+    }
+
+
+def choose_route(
+    ctx: TurnContext, message: str, decision: router_service.RouterDecision | None = None,
+) -> tuple[router_service.RouterDecision, str, str]:
+    """`(decision, router mode, branch)` for `message`. A `decision` already
+    made for the same question (an earlier section of the same answer) is
+    reused instead of asking the router again."""
+    bot = ctx.bot
     # `llm_call` stays None without a real provider (an n8n bot) even in
     # 'llm' router mode -- router.route() then falls back to RULES with
     # `router_fallback=True`, exactly the behaviour an n8n bot needs.
@@ -242,14 +274,15 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         if router_mode == 'llm' and ctx.llm_provider is not None
         else None
     )
-    decision = router_service.route(state['message'], bot, router_mode, llm_call, memory=ctx.memory)
+    if decision is None:
+        decision = router_service.route(message, bot, router_mode, llm_call, memory=ctx.memory)
     branch = _choose_branch(bot, decision, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
     if (
         branch in ('knowledge', 'conversational')
         and bot.retrieval.enabled
         and bot.retrieval.memory
-        and router_service.asks_about_space_contents(state['message'])
-        and chat_service.named_spaces(state['message'], ctx.space_names)
+        and router_service.asks_about_space_contents(message)
+        and chat_service.named_spaces(message, ctx.space_names)
     ):
         # "Gibt es Dokumente zur Tierversicherung?": a chunk search cannot
         # tell which documents a space holds and ends in the guard, and the
@@ -259,6 +292,8 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         # back to the knowledge turn when it gets nothing.
         decision = replace(decision, intent='overview', needs_retrieval=True)
         branch = 'overview'
+    if ctx.agent_dropped and branch == 'unsupported' and bot.retrieval.enabled:
+        decision, branch = replace(decision, intent='knowledge', needs_retrieval=True), 'knowledge'
     if ctx.continue_search and branch in _CONTINUE_SEARCH_FORCED_BRANCHES:
         # "Weitersuchen" exists to search: an open question the router would
         # answer without retrieval is routed like a knowledge question --
@@ -268,12 +303,7 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         forced_branch = _choose_branch(bot, forced, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
         if forced_branch not in _CONTINUE_SEARCH_FORCED_BRANCHES:
             decision, branch = forced, forced_branch
-    return {
-        'decision': decision,
-        'router_mode': router_mode,
-        'branch': branch,
-        'timings_ms': _timing(state, 'router_ms', router_start),
-    }
+    return decision, router_mode, branch
 
 
 def _after_route(state: TurnState) -> str:
@@ -298,7 +328,9 @@ def _n8n_scope(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     # Runs BEFORE `trace` on purpose: `resolve_collection_scope` can raise
     # RetrievalUnavailable, which must still surface as a pre-stream 503.
     ctx = runtime.context
-    return {'n8n_scope': chat_service.resolve_collection_scope(ctx.bot, ctx.user, ctx.requested_collections)}
+    return {'n8n_scope': chat_service.resolve_collection_scope(
+        ctx.bot, ctx.user, ctx.requested_collections, readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
+    )}
 
 
 def _unsupported(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
@@ -342,8 +374,9 @@ def _knowledge_step(state: TurnState, ctx: TurnContext, messages: list[dict[str,
     retrieval_start = time.perf_counter()
     result = chat_service._run_knowledge_turn(
         bot, ctx.user, state['message'], messages, ctx.requested_collections,
-        history=messages[1:], llm_provider=ctx.llm_provider, readable=ctx.readable_slugs, memory=memory,
-        clarify=not ctx.continue_search,
+        history=messages[1:], llm_provider=ctx.llm_provider, readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
+        memory=memory,
+        clarify=not ctx.continue_search and not ctx.section, source_offset=ctx.source_offset,
     )
     timings = _timing(state, 'retrieval_ms', retrieval_start)
     if result.memory_ms is not None:
@@ -397,7 +430,7 @@ def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         memory_start = time.perf_counter()
         overview = chat_service._run_overview_turn(
             bot, ctx.user, state['message'], messages, ctx.requested_collections, ctx.readable_slugs,
-            listing_only=not ctx.memory,
+            llm_spaces=ctx.llm_spaces, listing_only=not ctx.memory, source_offset=ctx.source_offset,
         )
         timings = _timing(state, 'memory_ms', memory_start)
     if overview is not None:
@@ -448,6 +481,7 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     if state['branch'] == 'multi_agent':
         available = chat_service._available_agents_for_graph(
             bot, ctx.user, ctx.requested_collections, allowed_teams, user_readable=ctx.readable_slugs,
+            llm_spaces=ctx.llm_spaces,
         )
         available_ids = {agent['agent_id'] for agent in available}
         resolved = {
@@ -472,9 +506,11 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             'allowed_teams': allowed_teams,
         }
 
-    subagent, endpoint_llm = chat_service._subagent_endpoint_llm(chat_service._select_subagent(bot, ctx.user), bot)
+    subagent, endpoint_llm = chat_service._subagent_endpoint_llm(
+        chat_service._select_subagent(bot, ctx.user, ctx.readable_slugs, ctx.llm_spaces), bot,
+    )
     agent_scope = chat_service._resolve_agent_scope(
-        bot, subagent, ctx.user, ctx.requested_collections, user_readable=ctx.readable_slugs,
+        bot, subagent, ctx.user, ctx.requested_collections, user_readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
     )
     subagent_model = subagent.model
     subagent_llm_provider = endpoint_llm or (
@@ -493,14 +529,20 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 # --- trace --------------------------------------------------------------------
 
 
-def _build_trace(state: TurnState, *, model: str | None) -> ChatTrace:
+def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> ChatTrace:
     decision = state['decision']
+    retrieval = state.get('retrieval_trace')
+    content_spaces = [*ctx.content_spaces, *(retrieval.collections if retrieval else state.get('n8n_scope') or [])]
+    if retrieval is not None and ctx.searched:
+        retrieval = retrieval.model_copy(update={
+            'collections': list(dict.fromkeys([*retrieval.collections, *ctx.searched])),
+        })
     return ChatTrace(
         intent=decision.intent,
         confidence=decision.confidence,
         needs_retrieval=decision.needs_retrieval,
         needs_tool=decision.needs_tool,
-        retrieval=state.get('retrieval_trace'),
+        retrieval=retrieval,
         clarification=state.get('clarification'),
         suggestions=state.get('suggestions'),
         model=model,
@@ -509,6 +551,8 @@ def _build_trace(state: TurnState, *, model: str | None) -> ChatTrace:
         guard=state.get('guard'),
         n8n=state.get('n8n_trace'),
         agent=state.get('agent_trace'),
+        spaces_without_llm=list(ctx.spaces_without_llm),
+        content_spaces=list(dict.fromkeys(content_spaces)),
     )
 
 
@@ -523,7 +567,7 @@ def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             if state.get('final_answer') is None and state['branch'] in _DIRECT_BRANCHES
             else None
         )
-        opening = _build_trace(state, model=model)
+        opening = _build_trace(state, runtime.context, model=model)
         if opening.retrieval is not None and opening.retrieval.hits:
             # The hit list goes out once, with the closing trace (`_finish`).
             opening = opening.model_copy(update={'retrieval': opening.retrieval.model_copy(update={'hits': []})})
@@ -624,7 +668,8 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
     kept_sources, dropped_count = chat_service._filter_n8n_sources_by_scope(sources, scope, bot_id=bot.id)
     if require_sources and not kept_sources:
-        for delta in llm_service.iter_text_deltas(bot.guard.no_context_reply):
+        reply = chat_service.guard_reply(bot.guard.no_context_reply, 'no_context', ctx.spaces_without_llm)
+        for delta in llm_service.iter_text_deltas(reply):
             _write_delta(runtime, delta)
         return {
             'sources': [], 'streamed': True, 'guard': GuardTrace(triggered=True, reason='no_context'),
@@ -641,7 +686,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
 
 def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
-    """Rollout plan "Schritt 2": ONE subagent's bounded `search_knowledge`
+    """ONE subagent's bounded `search_knowledge`
     loop, then the guard on its hits, then the main bot's final answer from
     the structured facts (`generate`, via `messages`). Kept as its own node
     rather than a one-entry fan-out through the multi-subagent graph: its
@@ -692,7 +737,7 @@ def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
 
 def _agent_multi(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
-    """Rollout plan "Schritt 3": the LangGraph orchestrator-worker flow
+    """The LangGraph orchestrator-worker flow
     (app/services/agent_graph.py) as a nested graph. Its `answer` node
     streams the final answer itself (via `progress_cb`), so `streamed=True`
     unless the guard fired -- then `final_answer` is the fixed reply for
@@ -732,13 +777,13 @@ def _agent_multi(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
-def _cited(state: TurnState, answer: str) -> dict:
+def _cited(state: TurnState, answer: str, offset: int = 0) -> dict:
     """A knowledge/overview turn numbered its sources for the LLM (chat.py's
     `_context_block`/`_memory_sources`): report only the ones the answer
     cites. Agent turns number facts, not sources, and keep theirs as is."""
     if state['branch'] not in ('knowledge', 'overview') or not state.get('sources'):
         return {}
-    return {'sources': chat_service.cited_sources(answer, state['sources'])}
+    return {'sources': chat_service.cited_sources(answer, state['sources'], offset)}
 
 
 def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
@@ -749,6 +794,13 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         return {}
 
     final_answer = state.get('final_answer')
+    guard = state.get('guard')
+    if final_answer is not None and guard is not None and guard.triggered:
+        if ctx.section:
+            # Nothing found for this section: app/services/space_turns.py
+            # leaves it out, or answers once for all of them.
+            return {'streamed': True}
+        final_answer = chat_service.guard_reply(final_answer, guard.reason, ctx.spaces_without_llm)
     if final_answer is not None:
         if ctx.streaming:
             if state.get('n8n_single_delta'):
@@ -759,8 +811,10 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
                 deltas = llm_service.iter_text_deltas(final_answer)
             for delta in deltas:
                 _write_delta(runtime, delta)
-        return {'streamed': True}
+        return {'streamed': True, 'final_answer': final_answer}
 
+    if ctx.streaming and ctx.cancel.is_set():
+        return {'errored': True, 'streamed': True}
     messages = state['messages']
     assert ctx.llm_provider is not None  # never an n8n bot on this path
     llm_start = time.perf_counter()
@@ -799,12 +853,12 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             'answer_model': bot.model.model,
             # Kept for `suggest`; the client already has it as deltas.
             'answer': answer,
-            **_cited(state, answer),
+            **_cited(state, answer, ctx.source_offset),
         }
 
     llm_result = ctx.llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
     return {
-        **_cited(state, llm_result.content),
+        **_cited(state, llm_result.content, ctx.source_offset),
         'timings_ms': _timing(state, 'llm_ms', llm_start),
         'answer': llm_result.content,
         'answer_model': llm_result.model,
@@ -826,6 +880,7 @@ def _suggest(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     passages = chat_service.suggestion_passages(messages)
     if (
         not passages
+        or not ctx.suggest
         or state.get('errored')
         or ctx.cancel.is_set()
         or state['branch'] not in _SUGGESTION_BRANCHES
@@ -898,7 +953,9 @@ def _finish(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         # llm_ms/total_ms are not known yet. This closing one carries the
         # complete trace, the same `ChatTrace` the blocking route returns;
         # a consumer keeps the last `trace` it saw.
-        final_trace = _build_trace({**state, 'timings_ms': timings}, model=state.get('answer_model'))
+        final_trace = _build_trace(
+            {**state, 'timings_ms': timings}, runtime.context, model=state.get('answer_model'),
+        )
         runtime.stream_writer(ChatStreamTraceEvent(trace=final_trace))
         runtime.stream_writer(ChatStreamSourcesEvent(sources=sources))
         runtime.stream_writer(ChatStreamDoneEvent())

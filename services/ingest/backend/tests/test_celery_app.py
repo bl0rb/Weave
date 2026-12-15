@@ -85,7 +85,7 @@ def test_ocr_runs_on_its_own_queue_everything_else_on_the_default_queue() -> Non
 
 
 def test_interactive_jobs_go_to_their_own_ocr_lane(monkeypatch) -> None:
-    """P3-20: a single upload, a restart or a comparison variant does not
+    """A single upload, a restart or a comparison variant does not
     wait behind a bulk collection start: enqueue_process_job sends it to
     the interactive lane, which every OCR worker also consumes."""
     from app.workers import celery_app as celery_app_module
@@ -106,7 +106,7 @@ def test_interactive_jobs_go_to_their_own_ocr_lane(monkeypatch) -> None:
 
 
 def test_publish_stamps_enqueued_at_once() -> None:
-    # P3-01: every message carries the moment it was first published, so a
+    # Every message carries the moment it was first published, so a
     # worker can tell queue wait from run time. The receiver hangs on
     # before_task_publish (connected at import, also in the API process),
     # and setdefault keeps an existing stamp.
@@ -148,7 +148,7 @@ def test_enqueued_at_reads_header() -> None:
 
 
 def test_publish_path_stamps_new_and_retried_messages() -> None:
-    # P3-01 through Celery's real publish path (in-memory broker): a new
+    # The publish stamp through Celery's real publish path (in-memory broker): a new
     # message is stamped; a caller's stamp is kept; a retry (Celery's
     # retries header > 0, which carries the old request's headers along)
     # gets a fresh one.
@@ -177,7 +177,7 @@ def test_publish_path_stamps_new_and_retried_messages() -> None:
 
 
 def test_process_job_uses_the_job_request_class() -> None:
-    # P3-03: the hard-limit and worker-death hooks live on process_job's
+    # The hard-limit and worker-death hooks live on process_job's
     # Request class and rely on Celery 5.7 internals (Request.on_timeout /
     # on_failure signatures, _already_cancelled / _already_revoked,
     # worker.state.should_terminate). celery is pinned; an upgrade must
@@ -200,7 +200,7 @@ def test_process_job_uses_the_job_request_class() -> None:
 
 
 def test_tick_watchdog_is_registered_as_worker_bootstep() -> None:
-    """P3-07: every worker's master checks the tick chains every 120 s on its
+    """Every worker's master checks the tick chains every 120 s on its
     timer and restarts the ones without a live lock."""
     from app.workers import tasks
 

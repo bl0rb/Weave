@@ -53,16 +53,24 @@ export interface AnswerSourcesSplit {
   sources: string;
 }
 
+// Ends a source list: an answer written in sections (`### <knowledge space>`)
+// goes on after the list of one of them.
+const SECTION_HEADING = /^#{1,3}\s+\S/;
+// So does what Weave-Runtime adds below it (see server-texts.ts, both languages).
+const RUNTIME_NOTICE =
+  /^(?:Nicht berücksichtigt, weil eine Antwort höchstens|Not included because an answer has at most|Für diesen Bereich konnte keine Antwort|No answer could be generated for this space|Für den Bereich .+ liegen keine Ergebnisse vor|There are no results for .+; the research was incomplete)/;
+
 /**
  * Splits a source list the model appended to its answer ("Quellen" heading
- * plus everything after it) off the answer body, so the chat can show it
- * collapsed. Only the last such heading outside code fences counts, and only
- * when there is answer text before it and list text after it.
+ * plus everything up to the next section) off the answer body, so the chat can
+ * show it collapsed. Only the last such heading outside code fences counts,
+ * and only when there is answer text before it and list text after it.
  */
 export function splitAnswerSources(content: string): AnswerSourcesSplit {
   const lines = content.split('\n');
   let fenced = false;
   let headingIndex = -1;
+  let endIndex = lines.length;
   let label: string | null = null;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
@@ -71,14 +79,18 @@ export function splitAnswerSources(content: string): AnswerSourcesSplit {
     const match = SOURCES_HEADING.exec(line.trim());
     if (match) {
       headingIndex = index;
+      endIndex = lines.length;
       label = match[1];
+    } else if (headingIndex >= 0 && endIndex === lines.length && (SECTION_HEADING.test(line) || RUNTIME_NOTICE.test(line))) {
+      endIndex = index;
     }
   }
   if (headingIndex < 0 || label === null) return { body: content, sourcesLabel: null, sources: '' };
   const body = lines.slice(0, headingIndex).join('\n').trimEnd();
-  const sources = lines.slice(headingIndex + 1).join('\n').trim();
+  const sources = lines.slice(headingIndex + 1, endIndex).join('\n').trim();
   if (!body || !sources) return { body: content, sourcesLabel: null, sources: '' };
-  return { body, sourcesLabel: label, sources };
+  const rest = lines.slice(endIndex).join('\n').trimEnd();
+  return { body: rest ? `${body}\n\n${rest}` : body, sourcesLabel: label, sources };
 }
 
 /** "• Punkt" (and ◦ ▪ ‣ ·) at the start of a line becomes "- Punkt", outside code fences. */

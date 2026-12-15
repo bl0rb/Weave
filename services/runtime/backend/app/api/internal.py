@@ -49,25 +49,23 @@ class ConversationTitleResponse(BaseModel):
 
 
 # The title names what the USER asked about -- never what the answer said.
-# The answer is only short context (a failed "no data found" answer used to
-# turn into a title about the missing data).
+# The answer is not sent at all: this call uses the central LLM, which may
+# not be allowed to see the knowledge space the answer came from (ADR 0011).
 _TITLE_SYSTEM_PROMPT = (
     'Du benennst Gespräche. Nenne das THEMA der Nutzerfrage als kurzen Titel mit höchstens sechs Wörtern, '
     'in der Sprache der Frage. Kein Markdown, keine Anführungszeichen, kein Präfix (kein "Titel:", kein Name) '
     'und keine Aussage darüber, ob Informationen gefunden wurden oder fehlen. '
-    'Die Antwort dient nur als Kontext; beschreibe sie nicht. Antworte ausschließlich mit dem Titel.'
+    'Antworte ausschließlich mit dem Titel.'
 )
-_TITLE_ANSWER_CONTEXT_CHARS = 300
 _TITLE_MAX_CHARS = 80
 _TITLE_PREFIX = re.compile(r'^(?:titel|title|thema|topic|claude|assistent|assistant|antwort|answer)\s*:\s*', re.IGNORECASE)
 _TITLE_QUOTES = ' "\'`„“”‚‘’«»'
 
 
-def _title_messages(question: str, answer: str) -> list[dict[str, str]]:
-    context = ' '.join(answer.split())[:_TITLE_ANSWER_CONTEXT_CHARS]
+def _title_messages(question: str) -> list[dict[str, str]]:
     return [
         {'role': 'system', 'content': _TITLE_SYSTEM_PROMPT},
-        {'role': 'user', 'content': f'Frage: {question}\nAntwort (nur Kontext): {context}'},
+        {'role': 'user', 'content': f'Frage: {question}'},
     ]
 
 
@@ -192,7 +190,7 @@ def conversation_title(request: ConversationTitleRequest) -> ConversationTitleRe
             model=config.model,
             timeout=min(config.timeout_seconds, 8.0),
             max_attempts=1,
-        ).chat(_title_messages(request.question, request.answer), temperature=0.2)
+        ).chat(_title_messages(request.question), temperature=0.2)
     except (ChatConfigUnavailable, LLMError, ValueError) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Titel konnte nicht erzeugt werden') from exc
     title = _clean_title(result.content)

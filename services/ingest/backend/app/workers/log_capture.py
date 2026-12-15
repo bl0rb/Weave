@@ -65,7 +65,7 @@ _engine = create_engine(
     hide_parameters=True,
     # emit() writes synchronously in the logging thread, the Celery master's
     # event loop included: a hung database must cost a log line seconds, not
-    # minutes (K13). Short pool wait, bounded connect/statement/TCP.
+    # minutes. Short pool wait, bounded connect/statement/TCP.
     pool_timeout=2,
     connect_args=bounded_connect_args(settings.database_url, 4000),
 )

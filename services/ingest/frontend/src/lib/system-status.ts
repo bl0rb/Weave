@@ -32,7 +32,7 @@ export type SystemVersions = {
 };
 
 /**
- * One broker queue (P4-05). ``depth`` is null when the broker could not be read;
+ * One broker queue. ``depth`` is null when the broker could not be read;
  * ``oldest_age_seconds``: the older stamp of the queue's two ends; null for an empty queue or without a readable stamp.
  */
 export type QueueStatus = {
@@ -44,7 +44,7 @@ export type JobActivity = { running: number; stale: number };
 
 /**
  * ``versions`` is missing when the backend predates version reporting,
- * ``queues`` and ``jobs`` when it predates P4-05; ``jobs`` is null when the database is down or the count failed.
+ * ``queues`` and ``jobs`` when it predates the queue report; ``jobs`` is null when the database is down or the count failed.
  */
 export type AdminSystemStatus = SystemStatus & {
   components: ComponentStatus[]; versions?: SystemVersions; queues?: QueueStatus[]; jobs?: JobActivity | null;

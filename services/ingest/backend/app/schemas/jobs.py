@@ -326,13 +326,13 @@ class PaddleStatusResponse(BaseModel):
 class PaddleSettingsResponse(BaseModel):
     default_profile: str
     # The Celery soft time limit that stops a conversion
-    # (CELERY_TASK_SOFT_TIME_LIMIT_SECONDS); read-only since P3-22.
+    # (CELERY_TASK_SOFT_TIME_LIMIT_SECONDS); read-only.
     timeout_seconds: int
 
 
 class PaddleSettingsUpdate(BaseModel):
     default_profile: str = Field(min_length=1)
-    # Accepted for older clients and ignored (P3-22): the time limit is the
+    # Accepted for older clients and ignored: the time limit is the
     # Celery soft limit, set in weave.yaml.
     timeout_seconds: int | None = Field(default=None, ge=1, deprecated=True)
 

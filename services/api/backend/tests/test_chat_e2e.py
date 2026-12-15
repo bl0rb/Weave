@@ -233,7 +233,7 @@ def test_chat_forwards_conversation_history_in_the_real_shape(db_session, runtim
     sent = _request_json(runtime.requests[0])
     assert sent['history'] == [
         {'role': 'user', 'content': 'Erste Frage'},
-        {'role': 'assistant', 'content': 'Erste Antwort'},
+        {'role': 'assistant', 'content': 'Erste Antwort', 'collections': []},
     ]
     assert sent['message'] == 'Zweite Frage'
 

@@ -79,7 +79,7 @@ class _FakeRedis:
         # delete() below deliberately don't care which call created a key.
         self._counts: dict[str, int | str] = {}
         self._expires_at: dict[str, float] = {}
-        # Broker queues (P4-05): Kombu LPUSHes, so index -1 is the oldest.
+        # Broker queues: Kombu LPUSHes, so index -1 is the oldest.
         self._lists: dict[str, list] = {}
 
     def _evict_if_expired(self, key: str) -> None:
@@ -383,7 +383,7 @@ def postgres_url(monkeypatch):
         admin.dispose()
 
 
-# P3-20: an interactive job (single upload, restart, reprocess, comparison
+# An interactive job (single upload, restart, reprocess, comparison
 # variant) goes out with process_job.apply_async(queue=<interactive lane>).
 # Tests stub process_job.delay; this sends those calls there as well, so a
 # stub sees every job, and records the lane: process_job_lanes lists
@@ -405,3 +405,12 @@ def process_job_lanes(monkeypatch):
 
     monkeypatch.setattr(worker_tasks.process_job, 'apply_async', apply_async)
     return lanes
+
+
+def approve_global_llm(collection_id: str) -> None:
+    """A space may use the global LLM only once an admin approved it (ADR 0011)."""
+    from app.models.models import CollectionLlmAccess
+
+    with TestingSessionLocal() as db:
+        db.merge(CollectionLlmAccess(collection_id=collection_id, global_status='approved'))
+        db.commit()

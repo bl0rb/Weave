@@ -283,7 +283,7 @@ def test_suggest_gives_up_at_its_deadline_or_a_cancelled_turn(monkeypatch):
         release.set()
 
 
-# --- generate: client cancel (P3-16) -----------------------------------------
+# --- generate: client cancel -----------------------------------------
 
 
 class _ClosingStream:

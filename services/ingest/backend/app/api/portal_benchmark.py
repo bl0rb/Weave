@@ -179,7 +179,7 @@ def _response(db, job: Job, run: BenchmarkRun) -> PortalBenchmarkResponse:
     except PublicationValidationError:
         current = None
     sections = None
-    # P3-15: from the first finished variant on; a variant still processing
+    # From the first finished variant on; a variant still processing
     # counts as without a result until it finishes.
     # Also once every variant is terminal without a result (all failed or
     # cancelled): an empty list, no 'still processing'.
@@ -327,7 +327,7 @@ def start_portal_benchmark(
             upload_mime_type=job.upload_mime_type,
             upload_size_bytes=job.upload_size_bytes,
             status=JobStatus.PENDING,
-            # Sent right after the commit below; the PENDING sweep re-sends a lost one (P3-05).
+            # Sent right after the commit below; the PENDING sweep re-sends a lost one.
             processing_info=job_attempts.with_lane(job_attempts.mark_queued({'settings': variant_settings}), True),
             owner_id=job.owner_id,
             content_sha256=job.content_sha256,
@@ -343,7 +343,7 @@ def start_portal_benchmark(
     db.commit()
 
     for variant, profile_id in variants:
-        # P3-20: someone waits for the comparison: the interactive lane.
+        # Someone waits for the comparison: the interactive lane.
         enqueue_process_job(
             variant.id, effective_pipeline_profile_id(profile_id), mode, email, department, interactive=True,
         )
@@ -462,7 +462,7 @@ def adopt_portal_benchmark(
         **copy.deepcopy(variant_execution),
         'detail': f'Adopted from profile comparison {run.id} with profile {profile_id} (previous: {current_profile}).',
         # Adoption is a reviewer's action without an inline auto-release:
-        # the auto-release sweep (P3-06) must not read the variant's
+        # the auto-release sweep must not read the variant's
         # finished_at as a missed one.
         'adopted_from_comparison': run.id,
     }

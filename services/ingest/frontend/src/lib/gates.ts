@@ -22,10 +22,7 @@ export type GateResult = {
 export type Gate = {
   id: string;
   group: string;
-  plan: string[];
   kind: GateKind;
-  /** Paragraph of docs/betrieb.md section 13.1 with the query or command. */
-  section: string;
   measurable: boolean;
   result: GateResult | null;
 };
@@ -49,7 +46,7 @@ export function percentile(values: number[], q: number): number | null {
   return sorted[Math.max(1, Math.ceil(q * sorted.length)) - 1];
 }
 
-// P5-08 (section 13.1 "Wartezeit IO- und knowledge-Queue"): one hour of samples
+// Queue wait (docs/betrieb.md section 13.1 "Wartezeit IO- und knowledge-Queue"): one hour of samples
 // every 30 s of the oldest message's age, p95 per queue against 60 s.
 export const SAMPLED_QUEUES = ['weave.ingest.default', 'weave.knowledge.index'] as const;
 export type SampledQueue = (typeof SAMPLED_QUEUES)[number];
@@ -65,7 +62,7 @@ type QueueSample = { name?: unknown; depth?: unknown; oldest_age_seconds?: unkno
 /**
  * One system-status answer per sampled queue: its age, null when it cannot be
  * read (broker down: depth null; a waiting head message without a stamp), and
- * undefined when the answer does not list it at all (a release before P4-05,
+ * undefined when the answer does not list it at all (an older release,
  * Knowledge not reporting). An empty queue has no oldest message: 0 s.
  */
 export function queueAges(status: { queues?: QueueSample[] }): Partial<Record<SampledQueue, number | null>> {

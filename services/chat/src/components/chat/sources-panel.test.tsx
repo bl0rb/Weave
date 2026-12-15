@@ -72,6 +72,14 @@ describe('SourcesPanel', () => {
     expect(container.querySelector('img')).toBeNull();
   });
 
+  it('marks the uncited sources among cited ones', () => {
+    const { container } = render(
+      <SourcesPanel sources={[makeSource({ ref: 1 }), makeSource({ document_id: 'tier', chunk_id: 2, collection: 'tier', uncited: true })]} />
+    );
+    expect([...container.querySelectorAll('.source-card')].map((card) => card.textContent?.includes('Durchsucht, nicht zitiert'))).toEqual([false, true]);
+    expect(screen.queryByText('Die Antwort zitiert keine dieser Quellen, sie wurden nur durchsucht.')).toBeNull();
+  });
+
   it('keeps two cited passages of one document apart, each with its number', () => {
     render(
       <SourcesPanel

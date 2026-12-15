@@ -6,13 +6,22 @@ import pytest
 from app.models.models import ChatProviderConfig, Job
 from app.services import safe_fetch as safe_fetch_module
 from app.services import security
-from tests.test_portal import _collection, _db, _job, create_test_user, login_as
+from tests.conftest import approve_global_llm
+from tests.test_portal import _collection as _plain_collection
+from tests.test_portal import _db, _job, create_test_user, login_as
 
 
 @pytest.fixture(autouse=True)
 def _reset_rate_limiter():
     security.rate_limiter.reset()
     yield
+
+
+def _collection(owner_id: str):
+    """A space approved for the global LLM, which these tests configure."""
+    space = _plain_collection(owner_id)
+    approve_global_llm(space.id)
+    return space
 
 
 def _user():
@@ -191,3 +200,13 @@ def test_password_protected_403():
         db.commit()
     response = login_as(user.username).post(f'/api/v1/portal/documents/{job.id}/analysis', json={})
     assert response.status_code == 403
+
+
+def test_a_space_without_llm_access_is_never_sent_to_the_global_llm(monkeypatch):
+    _provider()
+    user = _user()
+    job = _job(user.id, _plain_collection(user.id))
+    calls = _mock_fetch(monkeypatch, _answer(_GOOD))
+    response = login_as(user.username).post(f'/api/v1/portal/documents/{job.id}/analysis', json={})
+    assert (response.status_code, response.json()['detail']) == (409, 'analysis_not_configured')
+    assert calls == []

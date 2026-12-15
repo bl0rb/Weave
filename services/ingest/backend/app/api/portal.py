@@ -1013,12 +1013,14 @@ def analyze_portal_document(
     execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
     quality = execution.get('quality_gate') if isinstance(execution.get('quality_gate'), dict) else {}
     enforce_rate_limit(request, bucket=f'portal-analysis:{user.id}', per_minute=_ANALYSIS_LLM_CALLS_PER_MINUTE)
+    collection_id = collection.id
     # The LLM call can take up to the provider timeout: don't hold the read
     # transaction open across it (the write below re-reads the row).
     db.rollback()
     try:
         result = document_analysis.analyze_document(
-            db, quality=quality, findings=_quality_findings(quality), markdown=markdown, locale=payload.locale
+            db, collection_id=collection_id, quality=quality, findings=_quality_findings(quality), markdown=markdown,
+            locale=payload.locale,
         )
     except document_analysis.AnalysisNotConfigured:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='analysis_not_configured')

@@ -11,7 +11,7 @@ celery_app = Celery('weave_knowledge_worker', broker=settings.redis_url, backend
 
 
 def broker_visibility_timeout() -> int:
-    """P3-10: Redis hands an unacked message out again after this long,
+    """Redis hands an unacked message out again after this long,
     although the worker that reserved it still holds it (kombu's restore of
     unacked messages). The longest countdown is the embedding retry backoff
     (app/workers/tasks.py, up to 3600 s), and the index run it triggers may
@@ -33,7 +33,7 @@ def broker_visibility_timeout() -> int:
 # into without needing its own route entry.
 _QUEUE_NAME = 'weave.knowledge.index'
 INDEX_QUEUE = _QUEUE_NAME
-# P3-11: reindex_all (hours) and build_memory (up to an hour of model calls)
+# reindex_all (hours) and build_memory (up to an hour of model calls)
 # run on their own queue and worker pool, so they never hold the slots that
 # index new releases. Exact names are matched before the glob below.
 BACKGROUND_QUEUE_NAME = 'weave.knowledge.background'
@@ -64,7 +64,7 @@ celery_app.conf.update(
 )
 
 
-# P3-01: same publish stamp as Weave-Ingest -- the message header
+# Same publish stamp as Weave-Ingest -- the message header
 # weave_enqueued_at (ISO 8601, UTC); a worker reads it as
 # self.request.weave_enqueued_at. A redelivered message keeps it; a
 # task.retry() (index_document waiting for a stale lock) is published anew
@@ -92,7 +92,7 @@ def _stamp_enqueued_at(sender=None, headers=None, **kwargs) -> None:
 # unknown version, not as a dead worker.
 @inspect_command(name='weave_version')
 def weave_version(state) -> dict:
-    # P3-11: and the queues this worker consumes, so GET /workers can tell
+    # And the queues this worker consumes, so GET /workers can tell
     # the index pool from the background pool.
     return {'version': _weave_version(), 'queues': _consumed_queues(state)}
 

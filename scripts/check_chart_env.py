@@ -78,7 +78,7 @@ CONTAINERS: dict[str, tuple[str, ...]] = {
     "ingest-backend": ("ingest",),
     "ingest-worker": ("ingest",),
     "ingest-worker-io": ("ingest",),
-    # P3-23: initContainer des OCR-Pools, dieselbe Umgebung wie der Worker.
+    # initContainer des OCR-Pools, dieselbe Umgebung wie der Worker.
     "model-warmup": ("ingest",),
     "ingest-frontend": ("ingest", "chat"),
     "knowledge": ("knowledge",),
@@ -401,7 +401,7 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
     "tools-backend": {
         "WEAVE_API_BASE_URL": Deviation("chart", "Compose fest verdrahtet, weave.yaml fuehrt sie nicht."),
         "RETRIEVAL_BASE_URL": Deviation("chart", "wie WEAVE_API_BASE_URL"),
-        "INGEST_BASE_URL": Deviation("chart", "wie WEAVE_API_BASE_URL (Introspektion technischer Identitaeten, Schritt 5)"),
+        "INGEST_BASE_URL": Deviation("chart", "wie WEAVE_API_BASE_URL (Introspektion technischer Identitaeten)"),
         "MCP_CLIENT_CERT_PROXY_SECRET": Deviation(
             "dropped",
             "Liest nur der MCP-Prozess (app/mcp_client_cert.py), und nur in "
@@ -457,12 +457,12 @@ DEVIATIONS: dict[str, dict[str, Deviation]] = {
 }
 # Der I/O-Pool ist derselbe Worker mit anderer Queue -- dieselben Gruende,
 # nur ohne Modell-Cache (kein HOME).
-# P3-11: same image, environment and chart wiring as knowledge-worker.
+# Same image, environment and chart wiring as knowledge-worker.
 DEVIATIONS["knowledge-worker-background"] = dict(DEVIATIONS["knowledge-worker"])
 DEVIATIONS["ingest-worker-io"] = {
     k: v for k, v in DEVIATIONS["ingest-worker"].items() if k != "HOME"
 }
-# P3-23: der Warmup-initContainer bekommt die Umgebung des OCR-Workers plus
+# Der Warmup-initContainer bekommt die Umgebung des OCR-Workers plus
 # seine zwei Schalter aus ingestWorker.modelWarmup (keine weave.yaml-Werte).
 DEVIATIONS["model-warmup"] = {
     **DEVIATIONS["ingest-worker"],

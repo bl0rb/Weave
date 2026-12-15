@@ -29,6 +29,7 @@ import {
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
 import { BulkActionBar, EmptyState, InfoTip, Notice, Pagination, PortalPage, SourceLabel, useBulkSelection } from './shared';
+import { backendText } from '@/i18n/backend';
 
 /** Bounds the list to the most recent N documents matching the server-side filters (view, space, search, grade, source); only "Stand" is filtered client-side, because it depends on the live indexing status. */
 const DOCUMENTS_FETCH_LIMIT = 200;
@@ -239,7 +240,7 @@ export function PortalDocuments({ initial = {} }: { initial?: DocumentsInitialFi
     if (!rowDeleting) return;
     // A released document is withdrawn from the knowledge index first (the dialog says so).
     const result = await bulkPortalAction([rowDeleting.id], 'delete', false, Boolean(rowDeleting.release));
-    if (result.errors.length) throw new Error(result.errors[0].reason);
+    if (result.errors.length) throw new Error(backendText(result.errors[0].reason));
     setRowDeleting(null);
     setNotice(t('portal.spaces.bulkDoneNotice', { count: result.done }));
     bulk.deselect(rowDeleting.id);
@@ -250,7 +251,7 @@ export function PortalDocuments({ initial = {} }: { initial?: DocumentsInitialFi
     setRetryingId(document.id); setNotice(''); setError('');
     try {
       const result = await bulkPortalAction([document.id], 'retry');
-      if (result.errors.length) setError(result.errors[0].reason);
+      if (result.errors.length) setError(backendText(result.errors[0].reason));
       else { setNotice(t('portal.documents.retryQueued', { filename: document.original_filename })); bulk.deselect(document.id); load(); }
     } catch (err) { setError(portalError(err, locale)); } finally { setRetryingId(null); }
   }

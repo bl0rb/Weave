@@ -1,4 +1,4 @@
-"""P3-06: the auto-release sweep's candidate query on real PostgreSQL.
+"""The auto-release sweep's candidate query on real PostgreSQL.
 
 It reads JSON as text (a JSON true is 'true' on PostgreSQL, '1' on SQLite)
 and compares execution.finished_at as ISO 8601 text; the SQLite suite in

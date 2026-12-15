@@ -48,7 +48,7 @@ logger = logging.getLogger(__name__)
 
 @celeryd_after_setup.connect
 def _add_interactive_lane(sender=None, instance=None, **kwargs) -> None:
-    """P3-20: a worker that consumes the OCR queue also consumes the
+    """A worker that consumes the OCR queue also consumes the
     interactive OCR lane, even when its queue list (CELERY_QUEUES of an
     older Compose file or chart) does not name it yet. A worker without
     the OCR queue (the IO pool) is left alone."""
@@ -138,7 +138,7 @@ def _owns_claim(db, job_id: str, token: str) -> bool:
 
 def _still_owned(db, job: Job, job_id: str, token: str) -> bool:
     """Fence for the writes before the conversion: lock the row, confirm
-    the claim, and reread the row so a concurrent cancel (P3-14) or
+    the claim, and reread the row so a concurrent cancel or
     reclaim is never overwritten from this session's older copy."""
     if not _owns_claim(db, job_id, token):
         db.rollback()
@@ -154,7 +154,7 @@ class _Heartbeat:
     Runs in a daemon thread with its own short-lived session, so the task's
     session stays outside any transaction during the conversion. Stops by
     itself once the claim is gone (the job was reclaimed elsewhere, deleted
-    or cancelled) and then sets `lost` (P3-13): the conversion stops at its
+    or cancelled) and then sets `lost`: the conversion stops at its
     next page or chunk. A database error is not a lost claim.
     """
 
@@ -337,7 +337,7 @@ def reap_stale_running_jobs() -> int:
             now = datetime.now(timezone.utc)
             job.claim_token = None
 
-            # P3-04: a job its worker marked in a warm shutdown (rollout,
+            # A job its worker marked in a warm shutdown (rollout,
             # scale-in) was not lost to a crash: requeued without counting a
             # recovery. Only far too many drains in a row stop it (OOM
             # during a drain also counts as drained: the known limit).
@@ -508,7 +508,7 @@ def enqueue_process_job(
     job_id: str, profile_id: str | None, mode: str | None, email: str | None, department: str | None,
     *, interactive: bool = False,
 ) -> None:
-    """Sends process_job. `interactive` (P3-20): someone is waiting for this
+    """Sends process_job. `interactive`: someone is waiting for this
     one job -- it goes to the interactive OCR lane instead of the bulk lane,
     so it never waits behind a collection start."""
     args = (job_id, profile_id, mode, email, department)
@@ -522,16 +522,16 @@ def enqueue_process_job(
 
 def redispatch_job(job: Job) -> None:
     """Sends process_job for a job that is PENDING again, with the arguments
-    its settings hold (K2(d), P3-05): reaper, startup recovery, the PENDING
+    its settings hold: reaper, startup recovery, the PENDING
     sweep and restart-pending all go through here. A duplicate send is
-    harmless: the claim turns it into a no-op. P3-20: the job goes back to
+    harmless: the claim turns it into a no-op. The job goes back to
     the lane of its last send (job_attempts.lane_is_interactive)."""
     enqueue_process_job(
         *_dispatch_args(job), interactive=job_attempts.lane_is_interactive(job.processing_info, OCR_INTERACTIVE_QUEUE),
     )
 
 
-# P3-05: a PENDING job whose message was sent ('queued'/'requeued') but that
+# A PENDING job whose message was sent ('queued'/'requeued') but that
 # nobody claimed: its message was lost (Redis restarted without persistence,
 # a failed send after the commit). Re-sent once the OCR queue is empty and
 # the job has waited _PENDING_LOST_AFTER, or after _PENDING_LOST_HARD in any
@@ -541,7 +541,7 @@ _PENDING_LOST_HARD = timedelta(seconds=7200)
 
 
 def _ocr_queue_length() -> int | None:
-    """Messages waiting on both OCR lanes (P3-20); None if Redis does not
+    """Messages waiting on both OCR lanes; None if Redis does not
     answer within 2 s."""
     try:
         client = Redis.from_url(settings.redis_url, socket_timeout=2, socket_connect_timeout=2)
@@ -757,7 +757,7 @@ def _wait_for_schema(task, job_id: str) -> None:
 
 
 def _run_bounded(fn, timeout: float = 5, what: str = 'Worker-loss bookkeeping') -> bool:
-    """Runs fn for code in the Celery master (K13: pool timeout handler,
+    """Runs fn for code in the Celery master (pool timeout handler,
     failure callbacks, the tick watchdog). The master's event loop must
     never hang on a stuck database or broker, so fn runs in a daemon thread
     that is waited for at most `timeout` seconds; an unfinished thread is
@@ -778,7 +778,7 @@ def _run_bounded(fn, timeout: float = 5, what: str = 'Worker-loss bookkeeping') 
     return True
 
 
-# P3-07: the five self-re-enqueuing tick chains, each with the Redis lock
+# The five self-re-enqueuing tick chains, each with the Redis lock
 # its live chain renews every tick (TTL three ticks, at least 60 s: tick_lock.lock_ttl).
 # worker_ready kickstarts them once per worker start; a chain lost later
 # (Redis restarted without persistence, its message dropped on a broker
@@ -939,7 +939,7 @@ def _record_worker_loss(
             extra={'signal': signal} if signal else None,
         )
         # The child is gone, not drained: a drain mark from a warm shutdown
-        # must not turn this loss into an uncounted one (P3-04).
+        # must not turn this loss into an uncounted one.
         job.drained_at = None
         if fail:
             recoveries = job.recovery_count
@@ -962,8 +962,8 @@ def _record_worker_loss(
 
 
 def _max_drains() -> int:
-    """Drained losses in attempts after which the reaper stops a job (P3-04):
-    more than 2 x job_max_recoveries, at least 2. A drain is no crash, so
+    """Drained losses in attempts after which the reaper stops a job (
+    more than 2 x job_max_recoveries, at least 2). A drain is no crash, so
     JOB_MAX_RECOVERIES=0 (fail on the first crash) must not fail a job on
     its first rollout either. attempts_kept() keeps at least that many
     entries."""
@@ -975,7 +975,7 @@ def _mark_draining_jobs(deliveries: list[tuple[str, str | None]]) -> None:
     deliveries whose open attempt is still this host's: a job another worker
     reclaimed meanwhile is left alone. Only this column is written: the
     master runs beside living children and must never write their
-    processing_info (K2(c), lost update); it is only read here."""
+    processing_info (lost update); it is only read here."""
     if not deliveries:
         return
     host = log_capture._WORKER_NAME
@@ -1005,7 +1005,7 @@ def _mark_draining_jobs(deliveries: list[tuple[str, str | None]]) -> None:
 
 @worker_shutting_down.connect
 def _mark_draining_jobs_on_warm_shutdown(sender=None, sig=None, how=None, exitcode=None, **kwargs) -> None:
-    """P3-04: a warm shutdown lets running tasks finish within the grace; a
+    """A warm shutdown lets running tasks finish within the grace; a
     process_job that does not finish is lost to the rollout, not to a crash.
     Mark those jobs so the reaper does not count them. A cold shutdown is a
     hard stop and stays a loss. Reads celery.worker.state at call time."""
@@ -1085,7 +1085,7 @@ def process_job(
         # claim_token fences any older attempt out of the result write.
         new_token = str(uuid.uuid4())
         # The drain mark of the attempt this claim may take over, read under
-        # the row lock and cleared by the claim itself (P3-04).
+        # the row lock and cleared by the claim itself.
         was_drained = db.scalar(
             select(Job.drained_at.is_not(None)).where(Job.id == job_id).with_for_update()
         )
@@ -1103,8 +1103,8 @@ def process_job(
                 heartbeat_at=now,
                 claim_token=new_token,
                 drained_at=None,
-                # A reclaim counts as a recovery unless the job was drained
-                # (P3-04); the CASE sees drained_at before this UPDATE.
+                # A reclaim counts as a recovery unless the job was drained;
+                # the CASE sees drained_at before this UPDATE.
                 recovery_count=case(
                     (and_(Job.status == JobStatus.RUNNING, Job.drained_at.is_(None)), Job.recovery_count + 1),
                     else_=Job.recovery_count,
@@ -1123,7 +1123,7 @@ def process_job(
         if job is None or not _still_owned(db, job, job_id, token):
             return
         # Own commit: the exception path rolls back, and the attempt must
-        # survive a failure before the next commit (P3-02).
+        # survive a failure before the next commit.
         job.processing_info = job_attempts.open_attempt(
             job.processing_info,
             token=token,
@@ -1273,7 +1273,7 @@ def process_job(
                 {'source_uploaded_at': existing_info['source_uploaded_at']}
                 if isinstance(existing_info.get('source_uploaded_at'), str) else {}
             ),
-            # The attempt history outlives every rebuild (P3-02).
+            # The attempt history outlives every rebuild.
             'attempts': job_attempts.attempts(existing_info),
         }
         db.commit()
@@ -1326,15 +1326,15 @@ def process_job(
         db.commit()
 
         # Clean-up instructions for a .vtt transcript (POST /collections/
-        # {id}/upload's transcript_instructions): resolve the central chat
-        # provider here, where there is a session, and hand paddle_service
-        # the ready-to-use configuration. A missing/disabled provider fails
+        # {id}/upload's transcript_instructions): resolve the LLM of
+        # the knowledge space here, where there is a session, and hand paddle_service
+        # the ready-to-use configuration. Without LLM access it fails
         # the job with load_refinement's message rather than silently
         # skipping what the uploader asked for.
         transcript_instructions = existing_settings.get('transcript_instructions')
         refinement = None
         if isinstance(transcript_instructions, str) and transcript_instructions.strip() and upload_path.suffix.lower() == '.vtt':
-            refinement = transcript_refine.load_refinement(db, transcript_instructions.strip())
+            refinement = transcript_refine.load_refinement(db, transcript_instructions.strip(), job)
             db.commit()
 
         _count_ocr_job_in_child()
@@ -1344,7 +1344,7 @@ def process_job(
             vl_override=vl_override,
             metadata=metadata,
             transcript_refinement=refinement,
-            # P3-13: stops between pages/chunks once the claim is gone.
+            # Stops between pages/chunks once the claim is gone.
             cancel_event=heartbeat.lost if heartbeat is not None else None,
         )
         details = _normalize_execution_page_count(details, upload_path)
@@ -1394,7 +1394,7 @@ def process_job(
         # failure before the claim, or after a takeover, leaves it alone.
         job = db.get(Job, job_id) if token is not None and _owns_claim(db, job_id, token) else None
         if job is None and isinstance(exc, ConversionCancelled):
-            # P3-13: deleted, cancelled or taken over while converting -- the
+            # Deleted, cancelled or taken over while converting -- the
             # heartbeat stopped the run; nothing to write.
             logger.info('Job %s: conversion cancelled, the job is no longer claimed by this worker', job_id)
         if job is not None:
@@ -1449,7 +1449,7 @@ def process_job(
         db.close()
 
 
-# P4-02: how many tasks this process has run (every task, the way billiard's
+# How many tasks this process has run (every task, the way billiard's
 # max-tasks-per-child counts them) and how many of them converted a document.
 # A prefork child starts with the master's zeros and counts its own; with
 # the solo/threads pool the one process counts everything.
@@ -1493,7 +1493,7 @@ def _rss_peak_mb() -> float | None:
 
 
 def _worker_memory() -> dict:
-    """execution.worker_memory of an OCR job's terminal write (P4-02)."""
+    """execution.worker_memory of an OCR job's terminal write."""
     return {
         'rss_mb': _rss_mb(),
         'rss_peak_mb': _rss_peak_mb(),
@@ -1518,7 +1518,7 @@ def _terminal_execution(
 ) -> dict:
     """execution of a job's terminal write (success, failure, downgrade
     stop). Keeps what the running attempt recorded in execution while it ran
-    (progress, timing, memory: K3), adds the terminal fields and, as
+    (progress, timing, memory), adds the terminal fields and, as
     recoveries, how many lost attempts preceded this one -- recovery_count
     is reset to 0 by the same write."""
     current = info.get('execution') if isinstance(info, dict) else None

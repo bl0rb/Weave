@@ -274,8 +274,8 @@ def test_housekeeping_runs_both_reapers(monkeypatch) -> None:
 
     publication_tasks._housekeeping()
 
-    # Fixed order (plan K4): job reaper, PENDING sweep (P3-05), run reaper,
-    # webhook reconciler (P1-05), auto-release sweep (P3-06), then the rest.
+    # Fixed order: job reaper, PENDING sweep, run reaper,
+    # webhook reconciler, auto-release sweep, then the rest.
     assert calls == ['jobs', 'pending', 'runs', 'webhooks', 'auto_release', 'gc', 'reingest']
 
 

@@ -2651,7 +2651,7 @@ def test_openai_vision_records_timing_for_a_single_image(monkeypatch, tmp_path):
     assert meta['vl_timing'] == {'pages': 1, 'seconds_total': 7.0, 'seconds_max': 7.0}
 
 
-# --- P3-13: cooperative cancel when the job's claim is gone ------------------------
+# --- Cooperative cancel when the job's claim is gone ------------------------
 
 
 def test_openai_vision_stops_between_pages_when_cancelled(monkeypatch, tmp_path):
@@ -2847,7 +2847,7 @@ def test_eml_attachments_use_the_jobs_vl_connection(tmp_path, monkeypatch):
 
 
 def test_eml_pdf_attachment_vl_failure_fails_the_mail(tmp_path, monkeypatch):
-    """Like a PDF uploaded on its own (P1-03): a VL failure on a PDF
+    """Like a PDF uploaded on its own: a VL failure on a PDF
     attachment fails the job instead of dropping the attachment."""
     eml = _eml_with_pdf_attachment(tmp_path)
     original = paddle_service.convert_to_markdown_with_details
@@ -2891,7 +2891,7 @@ def test_eml_image_attachment_vl_failure_is_skipped_as_before(tmp_path, monkeypa
     assert 'Text der Mail.' in markdown
 
 
-# --- P4-02: pipeline load time per conversion --------------------------------
+# --- Pipeline load time per conversion --------------------------------
 
 
 class _FakeResult:
@@ -2909,8 +2909,8 @@ class _FakePipeline:
 
 
 def test_convert_reports_pipeline_load_meta(monkeypatch, tmp_path):
-    """PP-Structure is built per conversion (no per-process cache yet,
-    P5-04): every load is a miss with its build time. PaddleOCR-VL keeps its
+    """PP-Structure is built per conversion (no per-process
+    cache): every load is a miss with its build time. PaddleOCR-VL keeps its
     pipeline per process: the second conversion is a hit. Both reach the
     job's details as pipeline_load."""
     source = tmp_path / 'scan.png'

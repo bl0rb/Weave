@@ -1,12 +1,12 @@
-"""Instruction-driven clean-up of a meeting transcript through the central
-chat provider (the `transcript_instructions` upload option for `.vtt`).
+"""Instruction-driven clean-up of a meeting transcript through the LLM of
+its knowledge space (the `transcript_instructions` upload option for `.vtt`).
 
 The deterministic converter (app/services/vtt_transcript.py) only removes
 what is safely recognisable as boilerplate. What else should go -- a
 recurring "wie gesagt", the small talk of the first five minutes, a
 speaker who should be renamed, "Du" rewritten as "Sie" -- differs per
 team and per meeting, so the uploader states it in free text and the
-admin-configured `default` ChatProviderConfig row applies it.
+LLM of the space (app/services/llm_access.py) applies it.
 
 Guard rails: the request is scoped to editing (system prompt forbids
 additions, summaries and answering the instructions as if they were
@@ -28,9 +28,9 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import ChatProviderConfig
+from app.models.models import Job
+from app.services import llm_access
 from app.services import safe_fetch as safe_fetch_module
-from app.services import security
 from app.services.chat_provider import chat_completions_url
 
 logger = logging.getLogger(__name__)
@@ -59,6 +59,7 @@ class TranscriptRefinement:
     timeout_seconds: float
     temperature: float | None
     provider_name: str
+    max_redirects: int = safe_fetch_module.DEFAULT_MAX_REDIRECTS
 
 
 def normalize_instructions(raw: str) -> str:
@@ -69,24 +70,24 @@ def normalize_instructions(raw: str) -> str:
     return value
 
 
-def load_refinement(db: Session, instructions: str) -> TranscriptRefinement:
-    """Resolve the `default` chat provider for a job that carries
+def load_refinement(db: Session, instructions: str, job: Job) -> TranscriptRefinement:
+    """Resolve the LLM of the job's knowledge space for a job that carries
     instructions. Raises RuntimeError with a user-facing message (it lands
     in job.error_message) when no usable provider is configured."""
-    row = db.get(ChatProviderConfig, 'default')
-    if row is None or not row.enabled or not row.base_url or not row.model:
+    target = llm_access.target_for_job(db, job)
+    if target is None:
         raise RuntimeError(
-            'Aufbereitungs-Anweisungen benötigen einen aktivierten zentralen Chat-Provider (Administration › KI-Endpunkte)'
+            'Aufbereitungs-Anweisungen benötigen einen LLM-Zugang für den Wissensbereich (eigener Zugang oder Genehmigung des globalen)'
         )
-    api_key = security.decrypt_chat_provider_api_key(row.api_key_encrypted) if row.api_key_encrypted else ''
     return TranscriptRefinement(
         instructions=instructions,
-        base_url=row.base_url,
-        model=row.model,
-        api_key=api_key,
-        timeout_seconds=float(row.timeout_seconds or 60.0),
-        temperature=row.temperature,
-        provider_name=row.name or 'default',
+        base_url=target.base_url,
+        model=target.model,
+        api_key=target.api_key,
+        timeout_seconds=target.timeout_seconds,
+        temperature=target.temperature,
+        provider_name=target.name,
+        max_redirects=target.max_redirects,
     )
 
 
@@ -137,6 +138,7 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
             body=json.dumps(payload).encode(),
             timeout=refinement.timeout_seconds,
             max_bytes=_MAX_RESPONSE_BYTES,
+            max_redirects=refinement.max_redirects,
             allowed_private_hosts=frozenset(settings.chat_llm_private_host_allowlist),
         )
     except safe_fetch_module.SafeFetchError as exc:
@@ -144,7 +146,7 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
         # keep it out of job.error_message, log-only via the chained exc.
         logger.warning('chat provider "%s" unreachable while refining transcript', label)
         raise RuntimeError(f'Chat-Provider "{label}" nicht erreichbar') from exc
-    if response.status_code >= 400:
+    if response.status_code >= 300:
         raise RuntimeError(f'Chat-Provider "{label}" antwortet mit HTTP {response.status_code}')
     try:
         content = json.loads(response.body)['choices'][0]['message']['content']
@@ -161,7 +163,7 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
 def refine_transcript(markdown: str, refinement: TranscriptRefinement) -> str:
     """Apply the instructions to the rendered transcript body, chunk by
     chunk. Raises RuntimeError when nothing at all comes back."""
-    # P3-13: a job whose claim is gone stops before its next paid call.
+    # A job whose claim is gone stops before its next paid call.
     from app.services.paddle_service import _raise_if_cancelled  # noqa: PLC0415 - paddle_service imports this module
 
     chunks = split_into_chunks(markdown)

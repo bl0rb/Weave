@@ -1,4 +1,4 @@
-"""P3-23: OCR models are downloaded and loaded once, by the OCR pod's
+"""OCR models are downloaded and loaded once, by the OCR pod's
 init container, before the worker takes its first job -- not by the first
 job (whose load time counted against its time limit and drove a CPU
 autoscaler to its maximum)."""
@@ -35,7 +35,7 @@ def _key(profile_id: str) -> tuple:
 
 def test_warmup_builds_the_configured_ppstructure_profiles(built):
     """Each configured profile and the lower profiles a job may fall back to
-    (P1-02's downgrade), each pipeline once."""
+    (the downgrade), each pipeline once."""
     failed = model_warmup.warm(['ppocrv6_small_structurev3', 'ppocrv6_tiny_structurev3'])
 
     assert failed == []
@@ -70,7 +70,7 @@ def test_warmup_fails_loudly_when_models_are_unavailable(monkeypatch, caplog):
     assert len(errors) == 1 and 'ppocrv6_tiny' in errors[0].getMessage()
 
     # Exit code follows `required`: by default a pod without egress still
-    # starts (jobs then fall back, P1-02), with required=true it does not.
+    # starts (jobs then fall back), with required=true it does not.
     monkeypatch.setenv('MODEL_WARMUP_PROFILES', 'ppocrv6_tiny')
     monkeypatch.setenv('MODEL_WARMUP_REQUIRED', 'false')
     assert model_warmup.main() == 0

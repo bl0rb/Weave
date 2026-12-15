@@ -933,7 +933,7 @@ def _start_document(db, run: ReingestRun, item: ReingestItem) -> Job | None:
         marker['previous_error'] = job.error_message
         execution = info.get('execution') if isinstance(info.get('execution'), dict) else {}
         # Running jobs are skipped above; should one have started since,
-        # its attempt is fenced out by the claim_token reset below (P3-02).
+        # its attempt is fenced out by the claim_token reset below.
         target.processing_info = job_attempts.close_attempt(
             {**info, 'execution': {**execution, 'status': 'requeued', 'detail': 'Re-Ingest (Administration)', 'lane': 'bulk'}},
             outcome=job_attempts.LOST, cause=job_attempts.CAUSE_ADMIN_REQUEUE, ended_at=_now(),

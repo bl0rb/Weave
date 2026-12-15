@@ -715,9 +715,7 @@ function NewImportPageInner() {
                             }`}
                           >
                             {testResult.ok ? <CheckCircle2 className="h-4 w-4" /> : <XCircle className="h-4 w-4" />}
-                            {(testResult.ok
-                              ? testResult.detail
-                              : testFailureDetail(testResult, { isAdmin: user?.role === 'admin', source: selectedSource }, t)) ?? (testResult.ok ? t('portal.importWizard.connected') : t('portal.importWizard.connectionFailed'))}
+                            {testFailureDetail(testResult, { isAdmin: user?.role === 'admin', source: selectedSource }, t) ?? (testResult.ok ? t('portal.importWizard.connected') : t('portal.importWizard.connectionFailed'))}
                           </span>
                         )}
                       </div>

@@ -56,10 +56,9 @@ def test_lists_the_catalog_in_order_with_cached_results(_clean):
     assert datetime.fromisoformat(result.pop('measured_at').replace('Z', '+00:00')) == datetime.fromisoformat(
         stored.pop('measured_at'))
     assert result == stored
-    assert gates['bulk_vs_bulk']['plan'] == ['P5-13'] and gates['bulk_vs_bulk']['measurable'] is True
+    assert gates['bulk_vs_bulk']['measurable'] is True
     assert gates['embedding_errors'] == {
-        'id': 'embedding_errors', 'group': 'chat', 'plan': ['P5-09', 'P5-18'], 'kind': 'command',
-        'section': '`embedding_error` und `rerank_error`', 'measurable': False, 'result': None,
+        'id': 'embedding_errors', 'group': 'chat', 'kind': 'command', 'measurable': False, 'result': None,
     }
     assert gates['queue_age']['kind'] == 'sampler' and gates['queue_age']['measurable'] is False
     assert body['statement_timeout_ms'] == gate_measurements.statement_timeout_ms()
@@ -78,7 +77,7 @@ def test_unknown_and_unmeasurable_gates(_clean):
     assert client.post(f'{URL}/nope/measure', headers=BROWSER_HEADERS).status_code == 404
     response = client.post(f'{URL}/embedding_errors/measure', headers=BROWSER_HEADERS)
     assert response.status_code == 409
-    assert 'betrieb.md' in response.json()['detail']
+    assert response.json()['detail'] == 'Weave-Ingest cannot measure this value'
 
 
 def test_measure_needs_the_origin_of_the_portal(_clean):

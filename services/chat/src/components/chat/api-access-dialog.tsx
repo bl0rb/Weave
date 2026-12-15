@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
-import { Copy, KeyRound, Trash2, X } from 'lucide-react';
+import { ChevronDown, Copy, KeyRound, Trash2, X } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { useI18n } from '@/i18n/provider';
 
@@ -110,14 +110,17 @@ export function ApiAccessDialog({ onClose }: { onClose: () => void }) {
             </div>
           </div>}
           <form onSubmit={create} className="flex flex-wrap items-end gap-2">
-            <label className="flex min-w-48 flex-1 flex-col gap-1 font-medium">{t('chat.apiAccess.label')}
-              <input className="h-9 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 font-normal outline-none focus-visible:border-[var(--accent)] focus-visible:ring-[3px] focus-visible:ring-[var(--accent-soft)]" value={label} maxLength={100}
+            <label className="flex min-w-48 flex-1 flex-col gap-1.5 font-medium">{t('chat.apiAccess.label')}
+              <input className="h-10 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-3 font-normal outline-none focus-visible:border-[var(--accent)] focus-visible:ring-[3px] focus-visible:ring-[var(--accent-soft)]" value={label} maxLength={100}
                 onChange={event => setLabel(event.target.value)} placeholder={t('chat.apiAccess.labelPlaceholder')} />
             </label>
-            <label className="flex flex-col gap-1 font-medium">{t('chat.apiAccess.expiry')}
-              <select className="h-9 rounded-lg border border-[var(--line)] bg-[var(--surface)] px-2 font-normal outline-none focus-visible:border-[var(--accent)] focus-visible:ring-[3px] focus-visible:ring-[var(--accent-soft)]" value={expiry} onChange={event => setExpiry(event.target.value as (typeof EXPIRY_DAYS)[number])}>
+            <label className="flex flex-col gap-1.5 font-medium">{t('chat.apiAccess.expiry')}
+              <span className="relative">
+              <select className="h-10 w-full appearance-none rounded-lg border border-[var(--line)] bg-[var(--surface)] pl-3 pr-9 font-normal outline-none focus-visible:border-[var(--accent)] focus-visible:ring-[3px] focus-visible:ring-[var(--accent-soft)]" value={expiry} onChange={event => setExpiry(event.target.value as (typeof EXPIRY_DAYS)[number])}>
                 {EXPIRY_DAYS.map(value => <option key={value} value={value}>{t(`chat.apiAccess.expiry.${value}`)}</option>)}
               </select>
+              <ChevronDown className="pointer-events-none absolute right-3 top-3 h-4 w-4 text-[var(--muted)]" aria-hidden="true" />
+              </span>
             </label>
             <Button type="submit" disabled={!label.trim() || busy}>{t('chat.apiAccess.create')}</Button>
           </form>

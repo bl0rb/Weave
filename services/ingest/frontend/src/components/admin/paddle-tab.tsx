@@ -67,7 +67,7 @@ export function PaddleTab() {
       const payload = await apiJson<PaddleSettings>(SETTINGS_PATH, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        // The time limit is read-only (P3-22): only the profile is saved.
+        // The time limit is read-only: only the profile is saved.
         body: JSON.stringify({ default_profile: settings.default_profile }),
       });
       const nextSettings: PaddleSettings = {

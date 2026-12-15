@@ -36,7 +36,7 @@ it('lists every component per area with status, latency and address', async () =
   expect(screen.getByRole('rowheader', { name: /Retrieval \(Suche\)/ }).textContent).toContain('http://weave-retrieval:8000');
   expect(screen.getByText('Ausgefallen')).toBeTruthy();
   expect(screen.getByText('1001 ms')).toBeTruthy();
-  expect(screen.getByText('timeout')).toBeTruthy();
+  expect(screen.getByText('Zeitüberschreitung')).toBeTruthy();
   // A component this UI does not know yet still shows up under its key.
   expect(screen.getByRole('rowheader', { name: 'future-service' })).toBeTruthy();
   expect(api).toHaveBeenCalledWith('/api/v1/auth/admin/system-status', expect.anything());

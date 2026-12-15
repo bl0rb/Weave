@@ -203,7 +203,7 @@ def test_chat_completions_stream_emits_openai_chunks_with_role_and_done(db_sessi
 
 
 def test_chat_completions_stream_silently_drops_status_events(db_session, runtime):
-    """Rollout plan "Schritt 4": `_stream_openai_chunks`'s if/elif chain has
+    """`_stream_openai_chunks`'s if/elif chain has
     no branch for `status` (deliberately, per its own docstring -- OpenAI's
     Chat-Completions stream shape has no chunk for a transient progress
     line) -- it must fall through with no `yield` at all, never surface as
@@ -478,7 +478,7 @@ def test_chat_stream_sends_no_title_event_when_title_generation_fails(db_session
 
 
 def test_chat_stream_forwards_an_unrecognized_status_event_verbatim(db_session, runtime):
-    """Rollout plan "Schritt 4 -- Administration und Streaming": a `status`
+    """A `status`
     progress event is new to this gateway, but `_stream_and_persist`'s own
     if/elif chain only special-cases the event types it needs for
     persistence -- every other type, including `status`, falls straight

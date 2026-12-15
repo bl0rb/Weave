@@ -53,7 +53,7 @@ it('keeps the backend detail for any other test failure', async () => {
   testResponses = [{ ok: false, detail: 'https://intranet.example returned HTTP 503 (server error)', server_kind: null, code: null }];
   render(<WebsiteSetupDialog onClose={() => {}} onCreated={() => {}} />);
   submit();
-  await screen.findByText('Verbindung fehlgeschlagen: https://intranet.example returned HTTP 503 (server error)');
+  await screen.findByText('Verbindung fehlgeschlagen: https://intranet.example hat HTTP 503 zurückgegeben (Serverfehler)');
 });
 
 it('lets an admin release the internal target of the new connection and test it again', async () => {

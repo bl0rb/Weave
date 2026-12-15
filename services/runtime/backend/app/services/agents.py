@@ -1,5 +1,4 @@
-"""Single-subagent knowledge-research loop (rollout plan "Schritt 2 --
-Tool-Calls und ein Subagent", step D): `run_subagent` drives ONE
+"""Single-subagent knowledge-research loop (step D): `run_subagent` drives ONE
 subagent's bounded `search_knowledge`-tool-calling loop and returns a
 structured `SubagentResult` -- app/services/chat.py's agent-mode turn is
 the one caller, and (per this rollout round's own scope) only ever runs
@@ -16,7 +15,7 @@ with nothing but `app.services.llm.FakeLLM`'s own scripted
 real LLM in the loop at all.
 
 Argument validation (`_validate_search_knowledge_args`) is the one place
-this module enforces the rollout plan's "the model never receives or sets
+this module enforces the agent mode's "the model never receives or sets
 user identity or permissions as a tool argument" rule: `search_knowledge`'s
 own JSON schema (`search_knowledge_tool_schema`) already has no such field
 at all, and this validator additionally REJECTS a call that names one
@@ -24,7 +23,7 @@ anyway (defense in depth -- a real provider is not guaranteed to enforce
 `additionalProperties: false` itself). A validation failure never raises
 out of `run_subagent`: it becomes a `role: 'tool'` error result the
 subagent's own LLM sees, giving it a bounded chance to correct itself,
-exactly like the rollout plan's "invalid arguments produce a tool result
+exactly like the agent mode's "invalid arguments produce a tool result
 error the model sees (bounded retries), never an exception to the user".
 """
 
@@ -60,8 +59,7 @@ _KNOWN_MEMORY_ARG_KEYS = frozenset({'query', 'collection'})
 
 
 def search_knowledge_tool_schema() -> dict:
-    """The one `tools` entry offered to a subagent's own LLM in this
-    rollout round (rollout plan: "initially only knowledge search") -- an
+    """The one `tools` entry offered to a subagent's own LLM ("initially only knowledge search") -- an
     OpenAI-compatible function-tool schema, passed verbatim to
     `LLMProvider.chat_with_tools` (app/services/llm.py). No identity/
     permission-shaped property exists here at all; see this module's own
@@ -229,13 +227,12 @@ class SearchRecord:
 
 @dataclass(frozen=True)
 class SubagentResult:
-    """`run_subagent`'s own return shape (rollout plan step D). `status`:
+    """`run_subagent`'s own return shape. `status`:
     `'complete'` (the subagent produced its own structured final answer
     within budget), `'partial'` (budget/timeout/attempt-cap exhausted, or
     the LLM itself failed mid-loop, but SOME facts or hits were still
     gathered), `'failed'` (nothing usable came back at all -- treated by
-    the caller as incomplete research, never as "no information", per the
-    rollout plan's own failure semantics)."""
+    the caller as incomplete research, never as "no information")."""
 
     agent_id: str
     status: str
@@ -463,7 +460,7 @@ def run_subagent(
     run: whether an empty scope is even worth running a subagent over is
     the CALLER's own decision.
 
-    `cancel` (rollout plan "Schritt 3 -- LangGraph mit mehreren Subagenten"):
+    `cancel`:
     an optional, caller-owned `threading.Event` this loop checks alongside
     its own `deadline` at the very same point (top of the loop, between
     iterations, never mid-call) -- set by app/services/agent_graph.py's
@@ -474,7 +471,7 @@ def run_subagent(
     Treated exactly like `deadline` exhaustion: the loop stops taking any
     further action and returns whatever facts/hits were already gathered
     (`_finish_on_budget_exhaustion`) rather than raising. `None` (the
-    default) preserves this function's original, pre-`Schritt 3` behavior
+    default) preserves this function's original behavior
     byte-for-byte for every caller that never passes one.
 
     `allowed_teams` is the CALLER's own already-resolved team-rights axis
@@ -518,8 +515,8 @@ def run_subagent(
     def _stopped() -> bool:
         return time.monotonic() >= deadline or (cancel is not None and cancel.is_set())
 
-    # Merge bot-level and subagent-level metadata filters -- the rollout
-    # plan's "team limits and extra search filters keep applying" applies
+    # Merge bot-level and subagent-level metadata filters --
+    # "team limits and extra search filters keep applying" applies
     # to a bot-level pin (e.g. `bot.retrieval.filters.department`) exactly
     # as much as to a subagent's own `filters`, so neither is dropped here.
     # Subagent fields win on overlap (they only ever narrow further, never

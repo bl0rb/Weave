@@ -10,8 +10,7 @@ import { useI18n } from '@/i18n/provider';
 type Bereich = 'gates';
 
 /**
- * Measurement gates of docs/plan-aufgaben-pods.md (each Phase 5 change waits
- * for its gate) with the values of this installation; see docs/betrieb.md 13.1.
+ * Measurements of this installation with their thresholds; see docs/betrieb.md 13.1.
  */
 export default function AdminBenchmarkPage() {
   return (

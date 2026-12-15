@@ -13,6 +13,7 @@ import {
   loadGates, measureGate, percentile, queueAges,
   type Gate, type GateList, type GateResult, type GateStatus, type SampledQueue,
 } from '@/lib/gates';
+import { backendText } from '@/i18n/backend';
 
 type Translate = (key: MessageKey, vars?: MessageVars) => string;
 type Tone = 'emerald' | 'amber' | 'red' | 'slate';
@@ -76,7 +77,7 @@ export function GatesTab() {
       const result = await measureGate(id);
       if (TRANSIENT.includes(result.status)) {
         const reason = label(t, 'gates.status', result.status);
-        setNotices((current) => ({ ...current, [id]: result.detail ? `${reason}: ${result.detail}` : reason }));
+        setNotices((current) => ({ ...current, [id]: result.detail ? `${reason}: ${backendText(result.detail)}` : reason }));
       } else {
         store(result);
         setNotices((current) => {
@@ -152,8 +153,8 @@ export function GatesTab() {
               <table className="w-full min-w-[760px] table-fixed text-left text-sm">
                 <thead className="text-xs uppercase tracking-wide text-[var(--muted)]">
                   <tr className="border-b border-[var(--line)]">
-                    <th scope="col" className="w-[30%] px-5 py-2.5 font-semibold">{t('admin.gates.col.gate')}</th>
-                    <th scope="col" className="w-[16%] px-5 py-2.5 font-semibold">{t('admin.gates.col.status')}</th>
+                    <th scope="col" className="w-[28%] px-5 py-2.5 font-semibold">{t('admin.gates.col.gate')}</th>
+                    <th scope="col" className="w-[20%] px-5 py-2.5 font-semibold">{t('admin.gates.col.status')}</th>
                     <th scope="col" className="px-5 py-2.5 font-semibold">{t('admin.gates.col.values')}</th>
                     <th scope="col" className="w-[14%] px-5 py-2.5 font-semibold">{t('admin.gates.col.action')}</th>
                   </tr>
@@ -177,15 +178,12 @@ function GateRow({ gate, t, num, busy, measuring, notice, onMeasure }: {
   gate: Gate; t: Translate; num: FormatNumber; busy: boolean; measuring: boolean; notice?: string; onMeasure: () => void;
 }) {
   const { formatDate } = useI18n();
-  const section = gate.section.replaceAll('`', '');
   const name = label(t, 'gates.gate', gate.id);
   const result = gate.result;
   return (
     <tr className="align-top">
       <th scope="row" className="px-5 py-3 font-medium text-[var(--ink)]">
         {name}
-        {gate.plan.length > 0 && <span className="ml-2 font-mono text-xs font-normal text-[var(--muted)]">{gate.plan.join(', ')}</span>}
-        <span className="block text-xs font-normal text-[var(--muted)]">{t('admin.gates.section', { section })}</span>
         {(gate.kind === 'partial' || gate.kind === 'staging') && (
           <span className="block text-xs font-normal text-[var(--muted)]">{t(`admin.gates.kind.${gate.kind}`)}</span>
         )}
@@ -206,7 +204,7 @@ function GateRow({ gate, t, num, busy, measuring, notice, onMeasure }: {
       <td className="px-5 py-3 text-[var(--ink-2)]">
         {gate.kind === 'sampler' ? <QueueAgeSampler t={t} /> : result && (
           <>
-            {result.detail && <p className="text-xs text-[var(--muted)]">{result.detail}</p>}
+            {result.detail && <p className="text-xs text-[var(--muted)]">{backendText(result.detail)}</p>}
             <ul className="space-y-0.5">
               {Object.entries(result.values).map(([key, value]) => (
                 <li key={key}>{label(t, 'gates.value', key)}: {formatValue(value, t, num)}</li>
@@ -240,7 +238,7 @@ function ResultRows({ rows, t, num }: { rows: Record<string, unknown>[][]; t: Tr
           <div key={index} className="mt-2 overflow-x-auto">
             <table className="text-xs">
               <thead>
-                <tr>{columns.map((column) => <th key={column} scope="col" className="pr-3 text-left font-mono font-normal text-[var(--muted)]">{column}</th>)}</tr>
+                <tr>{columns.map((column) => <th key={column} scope="col" className="pr-3 text-left font-normal text-[var(--muted)]">{label(t, 'gates.value', column)}</th>)}</tr>
               </thead>
               <tbody>
                 {part.slice(0, DETAIL_ROWS).map((row, rowIndex) => (
@@ -260,7 +258,7 @@ type SamplerRun = {
   startedAt: number;
   lastAt: number | null;
   samples: Partial<Record<SampledQueue, number[]>>;
-  /** Queues an answer did not list at all (a release before P4-05). */
+  /** Queues an answer did not list at all (an older release). */
   missing: SampledQueue[];
   polls: number;
   failures: number;
@@ -270,7 +268,7 @@ type SamplerRun = {
 };
 
 /**
- * P5-08: samples the admin system status (P4-05) every 30 s for one hour of
+ * Samples the admin system status every 30 s for one hour of
  * wall-clock time and shows p95 of the oldest message's age per queue. Runs
  * only while the page is open and visible; the result is not stored.
  */

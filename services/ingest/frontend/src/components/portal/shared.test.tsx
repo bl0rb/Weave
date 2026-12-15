@@ -4,7 +4,7 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, expect, it } from 'vitest';
 import type { PortalDocument, PortalSource } from '@/lib/portal';
-import { SourceLabel, SourceOrigin } from './shared';
+import { originLabel, SourceLabel, SourceOrigin } from './shared';
 
 afterEach(cleanup);
 
@@ -27,4 +27,21 @@ it('keeps the folder path when the URL is refused', () => {
   const { container } = render(<SourceOrigin document={doc(source('javascript:alert(1)', 'Ordner/Unterordner'))} />);
   expect(container.querySelector('a')).toBeNull();
   expect(container.textContent).toBe(' · Handbuch: Ordner/Unterordner');
+});
+
+it('translates the fixed origin labels but never a page title or mail subject', () => {
+  document.documentElement.lang = 'en';
+  try {
+    const label = (kind: PortalSource['kind'], text: string) => originLabel({ kind, label: text, path: null, url: null });
+    expect(label('confluence', 'Confluence-Seite')).toBe('Confluence page');
+    expect(label('upload', 'Hochgeladen')).toBe('Uploaded');
+    expect(label('mail', 'E-Mail-Anhang')).not.toBe('E-Mail-Anhang');
+    expect(label('mail', 'E-Mail von anna@example.com')).toBe('Email from anna@example.com');
+    expect(label('unknown', 'Unbekannte Herkunft')).not.toBe('Unbekannte Herkunft');
+    for (const title of ['Anmeldung', 'Anhang 3', 'Datensatz 12', 'Hochgeladen']) expect(label('confluence', title)).toBe(title);
+    expect(label('mail', 'E-Mail von Anna (anna@example.com)')).toBe('E-Mail von Anna (anna@example.com)');
+    const page: PortalSource = { kind: 'confluence', label: 'Anmeldung', path: null, url: 'https://wiki.example/pages/42' };
+    render(<><SourceLabel source={page} /><SourceOrigin document={doc(page)} /></>);
+    expect(screen.getAllByRole('link', { name: 'Anmeldung' })).toHaveLength(2);
+  } finally { document.documentElement.lang = ''; }
 });

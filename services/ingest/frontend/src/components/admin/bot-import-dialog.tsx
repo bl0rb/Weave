@@ -9,6 +9,7 @@ import { ApiError, apiFetch } from '@/lib/api';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
 import { Badge, ErrorNotice, Field, Modal, Toggle, errorMessage, inputClass } from './admin-shared';
+import { backendText } from '@/i18n/backend';
 
 /** `BotImportReport` (services/ingest/backend/app/schemas/managed_bots.py). */
 export type BotImportReport = {
@@ -105,8 +106,8 @@ export function BotImportDialog({ onClose, onImported }: { onClose: () => void; 
         {report.kind && <Badge tone="slate">{report.kind}</Badge>}
       </div>
       {report.conflict && <p className="text-xs text-slate-600">{t(`admin.bots.import.conflict.${report.conflict}`)}</p>}
-      {report.errors.length > 0 && <ul role="alert" className="list-disc space-y-1 pl-5 text-sm text-red-700">{report.errors.map((item, index) => <li key={index}>{item}</li>)}</ul>}
-      {report.warnings.length > 0 && <ul className="space-y-1 text-sm text-amber-800">{report.warnings.map((item, index) => <li key={index}><span className="font-semibold">{warningLabel(item.code)}:</span> {item.detail}</li>)}</ul>}
+      {report.errors.length > 0 && <ul role="alert" className="list-disc space-y-1 pl-5 text-sm text-red-700">{report.errors.map((item, index) => <li key={index}>{backendText(item)}</li>)}</ul>}
+      {report.warnings.length > 0 && <ul className="space-y-1 text-sm text-amber-800">{report.warnings.map((item, index) => <li key={index}><span className="font-semibold">{warningLabel(item.code)}:</span> {backendText(item.detail)}</li>)}</ul>}
       {report.errors.length === 0 && report.warnings.length === 0 && <p className="text-sm text-slate-600">{t('admin.bots.import.clean')}</p>}
     </section>}
     {!report && <p className="mt-4 flex items-center gap-2 text-xs text-slate-500"><Upload size={14} />{t('admin.bots.import.hint')}</p>}

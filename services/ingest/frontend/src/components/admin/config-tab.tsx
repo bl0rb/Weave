@@ -18,6 +18,9 @@ import {
   inputClass,
   saveResponseAsFile,
 } from './admin-shared';
+import { backendText } from '@/i18n/backend';
+import { activeLocale } from '@/i18n/config';
+import { translate } from '@/i18n/messages';
 
 const BASE_PATH = '/api/v1/admin/config';
 
@@ -77,7 +80,7 @@ function formatValue(value: unknown): string {
 
 async function downloadExport(format: 'env' | 'json') {
   const response = await apiFetch(`${BASE_PATH}/export?format=${format}`);
-  if (!response.ok) throw new ApiError(response.status, `Export failed (${response.status})`);
+  if (!response.ok) throw new ApiError(response.status, translate(activeLocale(), 'admin.shared.requestFailed', { status: response.status }));
   await saveResponseAsFile(response, `weave-ingest.${format}`);
 }
 
@@ -204,7 +207,7 @@ function StepList({ result }: { result: CheckResult }) {
             <XCircle size={14} className="mt-0.5 flex-shrink-0 text-red-600" />
           )}
           <span className="font-medium text-slate-700">{t(`admin.config.step.${step.id}` as MessageKey)}</span>
-          <span className={`min-w-0 break-all ${step.ok ? 'text-slate-500' : 'text-red-700'}`}>{step.detail}</span>
+          <span className={`min-w-0 break-all ${step.ok ? 'text-slate-500' : 'text-red-700'}`}>{backendText(step.detail)}</span>
           <span className="ml-auto flex-shrink-0 text-slate-400">{step.ms} ms</span>
         </li>
       ))}

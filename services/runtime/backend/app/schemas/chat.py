@@ -24,6 +24,10 @@ MAX_HISTORY_MESSAGES = 100
 class ChatMessage(BaseModel):
     role: Literal['user', 'assistant']
     content: str = Field(max_length=MAX_MESSAGE_CHARS)
+    # Assistant turns: the knowledge spaces this answer is based on
+    # ('__none__' for documents without one, [] for none at all), so it is
+    # only shown to an LLM that may see them (ADR 0011). None = unknown.
+    collections: list[str] | None = None
 
 
 class ChatUser(BaseModel):
@@ -484,7 +488,7 @@ class SubagentTrace(BaseModel):
 
 
 class AgentTrace(BaseModel):
-    """Diagnostics for an agent-mode bot's turn (rollout plan's
+    """Diagnostics for an agent-mode bot's turn (the agent mode's
     `trace.agent`, app/services/chat.py's `bot_graph._agent_single`) --
     present on `ChatTrace.agent` ONLY for a turn that actually ran the
     agent-mode research loop (never for a non-agent-mode bot, and never for
@@ -504,21 +508,28 @@ class AgentTrace(BaseModel):
     mode: str = 'single'
     subagents: list[SubagentTrace] = Field(default_factory=list)
     budget: int = 0
-    # The three fields below are `'graph'`-mode-only (rollout plan "Schritt 3
-    # -- LangGraph mit mehreren Subagenten", app/services/agent_graph.py) --
+    # The three fields below are `'graph'`-mode-only (app/services/agent_graph.py) --
     # `None`/`0` for every `mode='single'` turn, exactly like `n8n_trace`
     # stays `None` for a non-n8n bot. `plan` is the main agent's own
     # resolved `research_area(agent_id, question)` calls for this turn (one
     # dict per subquestion, `{'agent_id': ..., 'subquestion': ...}`) --
-    # internal reasoning/prompts themselves are never exposed (rollout
-    # plan's own failure-semantics promise), only which agent got which
-    # subquestion. `followups` is how many follow-up research ROUNDS
+    # internal reasoning/prompts themselves are never exposed,
+    # only which agent got which subquestion. `followups` is how many follow-up research ROUNDS
     # actually ran (bounded by `AgentLimits.max_followups`); `budget_used`
     # is how much of `budget` (`AgentLimits.budget_searches`) this turn
     # actually spent, summed across every subagent and every round.
     plan: list[dict] | None = None
     followups: int = 0
     budget_used: int = 0
+
+
+class SectionTrace(BaseModel):
+    """One part of an answer written by its own LLM (ADR 0011)."""
+
+    title: str
+    collections: list[str] = Field(default_factory=list)
+    model: str | None = None
+    failed: bool = False
 
 
 class ChatTrace(BaseModel):
@@ -551,6 +562,17 @@ class ChatTrace(BaseModel):
     # bots, guard outcomes, failed turns, or when the extra call produced
     # nothing usable.
     suggestions: Suggestions | None = None
+    # Set when the question touched spaces with different LLM access: the
+    # answer then has one section per access, in this order.
+    sections: list[SectionTrace] | None = None
+    # Names of spaces in scope that were not searched because no LLM may see
+    # them yet (no own access, the global one not approved).
+    spaces_without_llm: list[str] = Field(default_factory=list)
+    # The knowledge spaces ('__none__' = documents without one) whose content
+    # the answering LLM had before it: in the prompt, the search results or
+    # earlier answers. More than the cited sources show; `ChatMessage.
+    # collections` is built from it. None: an older Weave-Runtime.
+    content_spaces: list[str] | None = None
 
 
 class ChatResponse(BaseModel):
@@ -646,8 +668,7 @@ class ChatStreamErrorEvent(BaseModel):
 
 
 class ChatStreamStatusEvent(BaseModel):
-    """A short, human-readable progress line for an agent-mode turn
-    (rollout plan "Schritt 4 -- Administration und Streaming") -- sent
+    """A short, human-readable progress line for an agent-mode turn -- sent
     zero to many times between `trace` and the terminal event (`done`/
     `error`), never for a non-agent-mode turn. `message` is a fixed,
     pre-rendered German string built from config on the Runtime side

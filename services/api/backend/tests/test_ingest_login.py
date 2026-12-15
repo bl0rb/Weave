@@ -472,6 +472,13 @@ def test_https_public_base_url_prefixes_every_cookie(configured, monkeypatch):
 
     # The reader uses the same name: the prefixed cookie authenticates.
     assert browser.get('/v1/me').status_code == 200
+    # Weave Desktop cannot know which name applies and sends both; the
+    # unprefixed one alone is not a session here.
+    token = resp.cookies['__Host-weave_api_session']
+    native = TestClient(app, base_url='https://testserver')
+    both = f'__Host-weave_api_session={token}; weave_api_session={token}'
+    assert native.get('/v1/me', headers={'Cookie': both}).status_code == 200
+    assert native.get('/v1/me', headers={'Cookie': f'weave_api_session={token}'}).status_code == 401
     logout = browser.post('/v1/auth/logout')
     [deleted] = _set_cookies(logout, '__Host-weave_api_session')
     assert '; secure' in deleted.lower() and '; path=/' in deleted.lower()

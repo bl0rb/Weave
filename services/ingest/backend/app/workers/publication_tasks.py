@@ -205,7 +205,7 @@ def _auto_release_candidates(db, now: datetime, skip: frozenset[str] = frozenset
 
 
 def sweep_auto_release() -> int:
-    """P3-06: safety net for auto_release_import_jobs. Its inline calls run
+    """Safety net for auto_release_import_jobs. Its inline calls run
     once, after the commit that finished an import run or a document that
     finished after its run; a worker lost in between left the documents
     waiting for a review nobody planned.
@@ -518,7 +518,7 @@ def reconcile_due_releases() -> int:
 
 
 def _tick_lateness(request, now: datetime) -> float | None:
-    """P3-01: seconds a tick started after it was due -- its eta for the
+    """Seconds a tick started after it was due -- its eta for the
     chain's countdown ticks, its publish stamp for a kickstarted one. None
     if neither is known; never negative (clock skew between hosts)."""
     due = parse_utc(getattr(request, 'eta', None)) or enqueued_at(request)
@@ -563,13 +563,13 @@ def publication_tick(self, lock_token: str | None = None, prev_token: str | None
 
 
 def _housekeeping() -> None:
-    """Piggybacks on this tick's single-leader chain, in this order (plan
-    K4): requeue jobs whose worker died (about job_stale_seconds after their
+    """Piggybacks on this tick's single-leader chain, in this order:
+    requeue jobs whose worker died (about job_stale_seconds after their
     last heartbeat plus up to one tick, rather than at the next worker
-    restart), re-send dispatched PENDING jobs whose message was lost
-    (P3-05), re-send stale import runs, re-send webhook deliveries whose
+    restart), re-send dispatched PENDING jobs whose message was lost,
+    re-send stale import runs, re-send webhook deliveries whose
     message was lost, release documents of auto_release runs whose inline
-    release was missed (P3-06), delete stored objects nothing references
+    release was missed, delete stored objects nothing references
     any more and advance admin re-ingest runs. A failure here must never end the tick
     chain."""
     # Imported lazily: app.workers.tasks imports this module at load time.

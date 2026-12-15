@@ -280,7 +280,7 @@ def test_bulk_retry_requeues_failed_documents_with_their_profile(monkeypatch, pr
             assert job.processing_info['settings']['profile_id'] == 'ppocrv6_tiny'
     finally:
         db.close()
-    # P3-20: a bulk action stays on the bulk lane.
+    # A bulk action stays on the bulk lane.
     assert process_job_lanes == []
 
 

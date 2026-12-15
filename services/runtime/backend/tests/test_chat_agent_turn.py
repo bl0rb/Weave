@@ -1,5 +1,4 @@
-"""End-to-end tests for an agent-mode bot's turn (rollout plan "Schritt 2 --
-Tool-Calls und ein Subagent", app/services/chat.py's `_run_agent_turn_blocking`/
+"""End-to-end tests for an agent-mode bot's turn (app/services/chat.py's `_run_agent_turn_blocking`/
 `_stream_deferred_agent`) -- both POST /internal/chat (blocking) and
 POST /internal/chat/stream, real HTTP round trips through the FastAPI app,
 Weave-Retrieval's own HTTP calls mocked at `httpx.get`/`httpx.post` (mirrors
@@ -417,7 +416,7 @@ def test_agent_turn_bare_facts_array_keeps_its_source_refs(tmp_path, monkeypatch
 
 
 def test_agent_turn_stream_emits_status_events_between_trace_and_first_delta(tmp_path, monkeypatch):
-    # Rollout plan "Schritt 4 -- Administration und Streaming": a short,
+    # A short,
     # transient progress line (e.g. 'IT Support wird durchsucht') must
     # appear before the subagent's research finishes, and it must never
     # leak a prompt, a query, or private reasoning -- only the fixed,

@@ -26,7 +26,7 @@ unauthenticated input to trust):
    who it belongs to, then asking Weave-Retrieval which collections that
    person's team may read. Two outbound HTTP calls, every time.
 
-3. A Technical-Identity-Token (Schritt 5: a standalone integration's or an
+3. A Technical-Identity-Token (a standalone integration's or an
    external MCP agent's own long-lived credential, prefixed `wti_...`,
    administered by Weave-Ingest -- never minted here): resolved by asking
    Weave-Ingest's own introspection endpoint which collections that

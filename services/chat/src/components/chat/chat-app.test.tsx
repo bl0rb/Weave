@@ -162,7 +162,7 @@ describe('ChatApp turn lifecycle', () => {
   });
 
   it('shows the latest status message as a progress line, then clears it once real content arrives', async () => {
-    // Rollout plan "Schritt 4 -- Administration und Streaming": a
+    // A
     // transient progress line replaces the ordinary placeholder while an
     // agent-mode turn's research runs, and disappears once the first
     // `delta` of the actual answer arrives.

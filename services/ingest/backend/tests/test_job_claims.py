@@ -340,7 +340,7 @@ def test_vl_time_budget_stop_is_its_own_failure_kind_with_timing(monkeypatch, ev
     assert execution['vl_timing'] == progress['vl_timing']
 
 
-# --- P3-02: processing_info.attempts -------------------------------------
+# --- processing_info.attempts -------------------------------------
 
 from app.services import job_attempts  # noqa: E402
 from app.workers import log_capture  # noqa: E402
@@ -349,7 +349,7 @@ from app.workers import log_capture  # noqa: E402
 def _deliver(job_id: str, *args, task_id: str | None = None, enqueued_at: str | None = None,
              routing_key: str | None = 'weave.ingest.ocr') -> None:
     """Runs process_job the way a worker does: the message headers are
-    attributes of self.request (P3-01), delivery_info names the queue."""
+    attributes of self.request, delivery_info names the queue."""
     request = {'id': task_id, 'delivery_info': {'routing_key': routing_key}}
     if enqueued_at is not None:
         request['weave_enqueued_at'] = enqueued_at
@@ -518,7 +518,7 @@ def test_failed_and_stopped_attempts_are_closed(monkeypatch, events) -> None:
 
 
 def test_terminal_paths_keep_fields_written_during_the_run(monkeypatch, events) -> None:
-    # K3: a field the running attempt wrote into execution (progress, memory,
+    # A field the running attempt wrote into execution (progress, memory,
     # timing) survives the success and the failure write.
     for job_id, result in (('attempt-keep-ok', ('# ok', {'page_count': 1})), ('attempt-keep-fail', None)):
         _add_job(job_id, JobStatus.PENDING)
@@ -558,7 +558,7 @@ def test_attempts_are_capped(monkeypatch, events) -> None:
 
 
 def test_attempts_capacity_covers_drained_cap(monkeypatch) -> None:
-    # P3-04 fails a job after more than 2 x job_max_recoveries drained
+    # The reaper fails a job after more than 2 x job_max_recoveries drained
     # attempts and counts them in attempts: the cap must keep them all, plus
     # the loss that ends the job and the current attempt.
     for recoveries in (0, 3, 4, 10):
@@ -625,7 +625,7 @@ def test_close_attempt_only_closes_the_named_claim() -> None:
     assert [a['outcome'] for a in info['attempts']] == ['running', 'running']
 
 
-# --- P3-03: hard time limit and worker death ------------------------------
+# --- Hard time limit and worker death ------------------------------
 
 from celery.exceptions import WorkerLostError  # noqa: E402
 from billiard.einfo import ExceptionInfo  # noqa: E402
@@ -834,7 +834,7 @@ def test_worker_loss_needs_the_current_claim_of_the_attempt(monkeypatch, events,
     assert job.processing_info['attempts'][0]['outcome'] == 'running'
 
 
-# --- P3-04: rollout losses vs. crashes (drained_at) ----------------------
+# --- Rollout losses vs. crashes (drained_at) ----------------------
 
 
 def test_reaper_requeues_a_drained_job_without_counting_a_recovery(monkeypatch, events) -> None:
@@ -908,7 +908,7 @@ def test_reaper_stops_a_job_drained_too_often(monkeypatch, events) -> None:
 
 def test_drains_are_capped_at_two_even_without_crash_recoveries(monkeypatch, events) -> None:
     """JOB_MAX_RECOVERIES=0 means: fail on the first crash. A rollout is no
-    crash (P3-04), so the first drained loss is still requeued uncounted;
+    crash, so the first drained loss is still requeued uncounted;
     only more than two drains in a row end the job."""
     monkeypatch.setattr(settings, 'job_max_recoveries', 0)
     monkeypatch.setattr(tasks.reingest, 'nudge_for_job', lambda job: None)
@@ -1023,11 +1023,11 @@ def test_heartbeat_stale_loss_still_counts_when_not_drained(monkeypatch, events)
     assert _get('not-drained').recovery_count == 2
 
 
-# --- P3-05: lost PENDING messages and redispatch_job ----------------------
+# --- Lost PENDING messages and redispatch_job ----------------------
 
 
 class _FakeQueueRedis:
-    """Both OCR lanes (P3-20): `length` waits in the bulk list,
+    """Both OCR lanes: `length` waits in the bulk list,
     `interactive` in the interactive one."""
 
     def __init__(self, length=0, broken=False, interactive=0):
@@ -1120,7 +1120,7 @@ def test_pending_sweep_skips_recent_jobs_and_duplicate_send_is_harmless(sweep, m
 
 
 def test_redispatch_keeps_interactive_lane(monkeypatch, process_job_lanes) -> None:
-    """P3-20: a job whose last attempt came from the interactive lane goes
+    """A job whose last attempt came from the interactive lane goes
     back there when the reaper, the PENDING sweep or restart-pending re-send
     it; any other job goes to the bulk lane."""
     sent: list[tuple] = []
@@ -1176,7 +1176,7 @@ def test_redispatch_translates_vl_profile(monkeypatch) -> None:
 
 
 def test_pending_sweep_resends_jobs_waiting_for_a_lost_schema_retry(sweep) -> None:
-    # K14: a schema-guard retry refreshes updated_at; one older than the
+    # A schema-guard retry refreshes updated_at; one older than the
     # window lost its message.
     sent, _ = sweep
     _pending('sweep-schema-lost', age_seconds=700, execution={'status': 'waiting_for_schema'})
@@ -1204,7 +1204,7 @@ def test_pending_sweep_keeps_going_when_a_send_fails(sweep, monkeypatch) -> None
     assert [entry[0] for entry in sent] == ['sweep-fail-b', 'sweep-fail-a']
 
 
-# --- P3-13: cooperative cancel when the claim is gone -----------------------------
+# --- Cooperative cancel when the claim is gone -----------------------------
 
 
 def test_heartbeat_signals_lost_claim_when_job_is_deleted_or_taken_over() -> None:
@@ -1275,7 +1275,7 @@ def test_cancelled_conversion_of_a_deleted_job_writes_nothing(monkeypatch, event
 
 
 def test_queued_message_of_a_cancelled_variant_is_a_no_op(monkeypatch, events) -> None:
-    """P3-14: a cancelled benchmark variant is FAILED; its message still in
+    """A cancelled benchmark variant is FAILED; its message still in
     the queue claims nothing and converts nothing."""
     _add_job('cancelled-variant', JobStatus.FAILED, error_message='Cancelled')
     calls: list[str] = []
@@ -1288,7 +1288,7 @@ def test_queued_message_of_a_cancelled_variant_is_a_no_op(monkeypatch, events) -
 
 
 def test_a_cancel_between_claim_and_running_commit_is_not_overwritten(monkeypatch, events) -> None:
-    """P3-14 cancels a variant the moment a worker claims it: the worker's
+    """The portal cancels a variant the moment a worker claims it: the worker's
     pre-conversion writes are fenced by the claim and leave the cancel."""
     _add_job('cancel-race', JobStatus.PENDING)
     calls: list[str] = []
@@ -1312,7 +1312,7 @@ def test_a_cancel_between_claim_and_running_commit_is_not_overwritten(monkeypatc
     assert job.status == JobStatus.FAILED and job.processing_info['execution']['status'] == 'cancelled'
 
 
-# --- P4-02: worker memory and task index per OCR job -------------------------
+# --- Worker memory and task index per OCR job -------------------------
 
 
 def _proc_status(monkeypatch, tmp_path, rss_kb: int = 204800) -> None:

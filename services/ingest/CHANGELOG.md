@@ -11,7 +11,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.40] - 2026-12-15
+
+### Fixed
+- **German and English no longer mix in the portal and the chat:** stored titles (review tasks),
+  version summaries, import and job messages, error details and request validation are shown in the
+  language chosen in the UI, also for entries stored earlier. The API's own texts are unchanged; the
+  pairs are in `src/i18n/messages/backend.ts` and, for the chat, `src/lib/server-texts.ts`.
+- **Form fields line up:** selects have their own arrow with room to the border, hints and choices
+  in a form no longer get double spacing, checkboxes sit centred on their text, and field hints and
+  errors use one size and distance everywhere. The small line above a title is no longer bold and
+  widely spaced.
+- **An LLM endpoint address with an invalid port or host** is refused with 422 instead of 500, for the
+  global endpoints too.
+
+### Changed
+- **The benchmark page names no internal planning any more:** `GET /api/v1/admin/gates` no longer
+  returns `plan` and `section`, and the column names of the query rows are translated.
+
 ### Added
+- **LLM access per knowledge space (ADR 0011, breaking on upgrade):** the bot alone no longer decides
+  which LLM sees a space. Owners enter an own endpoint (address, model, key) on the space's page or
+  request the global one; admins approve, deny and revoke under Administration → Bots & KI →
+  LLM-Zugänge, for one or many spaces. Without either, no LLM sees the space: the chat does not
+  search it and says so, knowledge memory builds extractively, AI analysis, AI check and transcript
+  clean-up report that access is missing. **After the upgrade no existing space is approved**
+  (`docs/betrieb.md` §3.5). A question touching spaces with different LLMs is answered in one section
+  per LLM, each from its own spaces and its own part of the history. Own addresses need https and a
+  public target, checked on every connection, and are never left by a redirect; internal ones need
+  `CHAT_LLM_PRIVATE_HOST_ALLOWLIST`. An own access that cannot be used (key unreadable, address no
+  longer allowed) counts as no access and names the reason in `own.problem`. A profile comparison uses
+  the access of the document's space. Knowledge memory catches up by itself once a space has access.
+  Migration `0080_collection_llm_access`; new routes `/api/v1/collections/{id}/llm-access`,
+  `/api/v1/auth/admin/llm-access`, `/api/v1/internal/llm-access`.
+- **Knowledge spaces of a technical identity can be changed:** Administration → Betrieb →
+  Technische Identitäten has a "Wissensbereiche" action on every identity that is not revoked. Until
+  now the selection existed only in the create dialog, although the API already accepted changes.
+- **Knowledge card metrics:** Administration → KI → Wissensgedächtnis shows the knowledge cards next
+  to the memory metrics, in total and per knowledge space: switched on or off, number of cards,
+  processed and failed documents, last build. Weave-Knowledge reports them in
+  `GET /api/v1/internal/memory/status`; with an older Weave-Knowledge the section stays hidden.
 - **Benchmark test run, contract and settings:** `GET`/`PUT /api/v1/admin/benchmark/test-runs/settings`
   switch test runs on or off (off by default) and bound them: at most 120 jobs per run (1–500) and
   a daily quota of 240 jobs over a rolling 24 h (1–2880, at least one full run). Stored in
@@ -24,19 +63,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   429 only for the rate limit; cancelling a stopped run answers 200) and answer 501 until the test
   run itself ships; switching test runs on has no effect yet. The start route gets a body limit of
   five uploads. The frontend types and calls are in `src/lib/benchmark-test-runs.ts`.
-- **Admin area "Benchmark", tab "Gates":** Administration → Benchmark lists every measurement gate
-  by group with its verdict (no action, change due, guideline exceeded, not enough data, values
-  only, staging only), its values, the plan tasks behind it and when it was last measured;
+- **Admin area "Benchmark", tab "Messungen":** Administration → Benchmark lists every measurement gate
+  by group with its verdict (no action, adjustment recommended, guideline exceeded, not enough data, values
+  only, staging only), its values, and when it was last measured;
   "Messen" measures one gate, "Alle messen" all measurable ones one after the other (stopping at the
-  rate limit). Gates Weave-Ingest cannot reach name their paragraph in `docs/betrieb.md` §13.1. The
-  IO and knowledge queue wait (P5-08) is sampled by the page from the system status every 30 s for
+  rate limit). The
+  IO and knowledge queue wait is sampled by the page from the system status every 30 s for
   one hour while the tab is visible, with p95 per queue against 60 s; failed requests and gaps
   (a throttled background tab) are reported. A measurement that finds another one running keeps the
   last result on screen and ends "Alle messen".
 - **Measurement gates from the admin API:** `GET /api/v1/admin/gates` lists every measurement gate
-  of `docs/plan-aufgaben-pods.md` (the condition a Phase 5 change waits for) with its kind (measured
-  here, partly measured, staging-only, sampled, or command only), names the paragraph of
-  `docs/betrieb.md` §13.1 that holds its query or command, and returns the last result; `POST /api/v1/admin/gates/{id}/measure`
+  with its kind (measured
+  here, partly measured, staging-only, sampled, or command only) and returns the last result; `POST /api/v1/admin/gates/{id}/measure`
   runs one gate now (admins only, 20 per minute). The measurement runs the documented SQL word for
   word on a read-only session, ends at `GATE_MEASURE_STATEMENT_TIMEOUT_MS` (10 s) and runs one at a
   time across all backend pods (each query ends at the timeout); the verdict is `ok`, `triggered`,

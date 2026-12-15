@@ -74,6 +74,139 @@
         "title": "AdminReviewTaskStatistics",
         "type": "object"
       },
+      "AdminSpaceLlmAccess": {
+        "properties": {
+          "collection_id": {
+            "title": "Collection Id",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "decision_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Note"
+          },
+          "effective": {
+            "enum": [
+              "own",
+              "global",
+              "none"
+            ],
+            "title": "Effective",
+            "type": "string"
+          },
+          "global_status": {
+            "enum": [
+              "none",
+              "requested",
+              "approved",
+              "denied",
+              "revoked"
+            ],
+            "title": "Global Status",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "own": {
+            "$ref": "#/components/schemas/OwnLlmAccess"
+          },
+          "request_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Note"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "slug": {
+            "title": "Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "collection_id",
+          "effective",
+          "own",
+          "global_status",
+          "slug",
+          "name"
+        ],
+        "title": "AdminSpaceLlmAccess",
+        "type": "object"
+      },
+      "AdminSpaceLlmAccessList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AdminSpaceLlmAccess"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "AdminSpaceLlmAccessList",
+        "type": "object"
+      },
       "AdminStatisticsResponse": {
         "properties": {
           "collections": {
@@ -6000,13 +6133,6 @@
             "title": "Measurable",
             "type": "boolean"
           },
-          "plan": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Plan",
-            "type": "array"
-          },
           "result": {
             "anyOf": [
               {
@@ -6016,18 +6142,12 @@
                 "type": "null"
               }
             ]
-          },
-          "section": {
-            "title": "Section",
-            "type": "string"
           }
         },
         "required": [
           "id",
           "group",
-          "plan",
           "kind",
-          "section",
           "measurable",
           "result"
         ],
@@ -6091,6 +6211,61 @@
           "duration_ms"
         ],
         "title": "GateResultResponse",
+        "type": "object"
+      },
+      "GlobalAccessDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "approved": {
+            "title": "Approved",
+            "type": "boolean"
+          },
+          "collection_ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 2000,
+            "minItems": 1,
+            "title": "Collection Ids",
+            "type": "array"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "required": [
+          "collection_ids",
+          "approved"
+        ],
+        "title": "GlobalAccessDecision",
+        "type": "object"
+      },
+      "GlobalAccessRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          }
+        },
+        "title": "GlobalAccessRequest",
         "type": "object"
       },
       "GlossaryEntryCreateRequest": {
@@ -7725,6 +7900,93 @@
           "question"
         ],
         "title": "IntakeConfig",
+        "type": "object"
+      },
+      "InternalLlmAccess": {
+        "description": "What Runtime and Knowledge act on; endpoint fields only for mode 'own'.",
+        "properties": {
+          "allow_private": {
+            "default": false,
+            "title": "Allow Private",
+            "type": "boolean"
+          },
+          "api_key": {
+            "default": "",
+            "title": "Api Key",
+            "type": "string"
+          },
+          "base_url": {
+            "default": "",
+            "title": "Base Url",
+            "type": "string"
+          },
+          "collection": {
+            "title": "Collection",
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "own",
+              "global",
+              "none"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "model": {
+            "default": "",
+            "title": "Model",
+            "type": "string"
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature"
+          },
+          "timeout_seconds": {
+            "default": 60.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "collection",
+          "mode"
+        ],
+        "title": "InternalLlmAccess",
+        "type": "object"
+      },
+      "InternalLlmAccessList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/InternalLlmAccess"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "knowledge_memory_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Knowledge Memory Mode"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "InternalLlmAccessList",
         "type": "object"
       },
       "IntrospectionRequest": {
@@ -11203,6 +11465,129 @@
         "title": "OwnJoinRequestResponse",
         "type": "object"
       },
+      "OwnLlmAccess": {
+        "description": "The space's own endpoint; the key itself is never returned.",
+        "properties": {
+          "base_url": {
+            "title": "Base Url",
+            "type": "string"
+          },
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "has_api_key": {
+            "title": "Has Api Key",
+            "type": "boolean"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem"
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature"
+          },
+          "timeout_seconds": {
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "configured",
+          "enabled",
+          "base_url",
+          "model",
+          "has_api_key",
+          "timeout_seconds",
+          "temperature"
+        ],
+        "title": "OwnLlmAccess",
+        "type": "object"
+      },
+      "OwnLlmAccessUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "base_url": {
+            "default": "",
+            "maxLength": 1024,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "clear_api_key": {
+            "default": false,
+            "title": "Clear Api Key",
+            "type": "boolean"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "model": {
+            "default": "",
+            "maxLength": 255,
+            "title": "Model",
+            "type": "string"
+          },
+          "temperature": {
+            "anyOf": [
+              {
+                "maximum": 2.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Temperature"
+          },
+          "timeout_seconds": {
+            "default": 60.0,
+            "maximum": 600.0,
+            "minimum": 5.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "title": "OwnLlmAccessUpdate",
+        "type": "object"
+      },
       "OwnedItem": {
         "properties": {
           "id": {
@@ -14089,7 +14474,7 @@
         "type": "object"
       },
       "QueueStatusResponse": {
-        "description": "One broker queue (P4-05). ``depth`` is None when the broker could not be read.\n``oldest_age_seconds`` is the older publish stamp of the queue's two ends (a message\nrequeued after a lost worker goes to the far end); None for an empty queue or when\nneither end has a readable stamp.",
+        "description": "One broker queue. ``depth`` is None when the broker could not be read.\n``oldest_age_seconds`` is the older publish stamp of the queue's two ends (a message\nrequeued after a lost worker goes to the far end); None for an empty queue or when\nneither end has a readable stamp.",
         "properties": {
           "depth": {
             "anyOf": [
@@ -16237,6 +16622,113 @@
           "items"
         ],
         "title": "SourceCatalogListResponse",
+        "type": "object"
+      },
+      "SpaceLlmAccess": {
+        "properties": {
+          "collection_id": {
+            "title": "Collection Id",
+            "type": "string"
+          },
+          "decided_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided At"
+          },
+          "decided_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decided By"
+          },
+          "decision_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Decision Note"
+          },
+          "effective": {
+            "enum": [
+              "own",
+              "global",
+              "none"
+            ],
+            "title": "Effective",
+            "type": "string"
+          },
+          "global_status": {
+            "enum": [
+              "none",
+              "requested",
+              "approved",
+              "denied",
+              "revoked"
+            ],
+            "title": "Global Status",
+            "type": "string"
+          },
+          "own": {
+            "$ref": "#/components/schemas/OwnLlmAccess"
+          },
+          "request_note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Note"
+          },
+          "requested_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested At"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          }
+        },
+        "required": [
+          "collection_id",
+          "effective",
+          "own",
+          "global_status"
+        ],
+        "title": "SpaceLlmAccess",
         "type": "object"
       },
       "StorageBackendStatistics": {
@@ -20476,6 +20968,69 @@
         "summary": "Update Knowledge Memory"
       }
     },
+    "/api/v1/auth/admin/llm-access": {
+      "get": {
+        "operationId": "list_space_llm_access_api_v1_auth_admin_llm_access_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSpaceLlmAccessList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Space Llm Access",
+        "tags": [
+          "llm-access-admin"
+        ]
+      }
+    },
+    "/api/v1/auth/admin/llm-access/decision": {
+      "post": {
+        "description": "Approve the global LLM for these spaces, or deny an open request /\nrevoke an approval. Effective from the next question on.",
+        "operationId": "decide_global_llm_access_api_v1_auth_admin_llm_access_decision_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlobalAccessDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminSpaceLlmAccessList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Decide Global Llm Access",
+        "tags": [
+          "llm-access-admin"
+        ]
+      }
+    },
     "/api/v1/auth/admin/providers": {
       "get": {
         "operationId": "admin_list_providers_api_v1_auth_admin_providers_get",
@@ -23519,6 +24074,273 @@
         ]
       }
     },
+    "/api/v1/collections/{collection_id}/llm-access": {
+      "delete": {
+        "description": "Removes the own endpoint with its key; an approval stays as it is.",
+        "operationId": "remove_own_llm_access_api_v1_collections__collection_id__llm_access_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceLlmAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Own Llm Access",
+        "tags": [
+          "llm-access"
+        ]
+      },
+      "get": {
+        "operationId": "get_space_llm_access_api_v1_collections__collection_id__llm_access_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceLlmAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Space Llm Access",
+        "tags": [
+          "llm-access"
+        ]
+      },
+      "put": {
+        "operationId": "set_own_llm_access_api_v1_collections__collection_id__llm_access_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/OwnLlmAccessUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceLlmAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Own Llm Access",
+        "tags": [
+          "llm-access"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/llm-access/global-request": {
+      "delete": {
+        "operationId": "withdraw_global_llm_request_api_v1_collections__collection_id__llm_access_global_request_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceLlmAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Withdraw Global Llm Request",
+        "tags": [
+          "llm-access"
+        ]
+      },
+      "post": {
+        "operationId": "request_global_llm_access_api_v1_collections__collection_id__llm_access_global_request_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GlobalAccessRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SpaceLlmAccess"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Request Global Llm Access",
+        "tags": [
+          "llm-access"
+        ]
+      }
+    },
+    "/api/v1/collections/{collection_id}/llm-access/test": {
+      "post": {
+        "operationId": "test_own_llm_access_api_v1_collections__collection_id__llm_access_test_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatProviderTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Own Llm Access",
+        "tags": [
+          "llm-access"
+        ]
+      }
+    },
     "/api/v1/collections/{collection_id}/start": {
       "post": {
         "operationId": "start_collection_processing_api_v1_collections__collection_id__start_post",
@@ -25040,6 +25862,54 @@
           }
         },
         "summary": "Internal Knowledge Memory"
+      }
+    },
+    "/api/v1/internal/llm-access": {
+      "get": {
+        "description": "One item per asked slug, in order; an unknown space has no access.",
+        "operationId": "internal_llm_access_api_v1_internal_llm_access_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "collections",
+            "required": false,
+            "schema": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 2000,
+              "title": "Collections",
+              "type": "array"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalLlmAccessList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Internal Llm Access",
+        "tags": [
+          "llm-access-internal"
+        ]
       }
     },
     "/api/v1/internal/mcp-oauth/introspect": {
@@ -28244,7 +29114,7 @@
     },
     "/api/v1/portal/review-tasks/{task_id}/ai-check": {
       "post": {
-        "description": "Ask the central chat provider whether the stored excerpt pairs of a\n`contradiction` task really contradict each other about the same\nsubject; stored in `details.ai_check` (kept until the set of pairs\nchanges, `pairs_digest`). 422 for other kinds or a task without pairs,\n503 when no provider is configured, 502 when it fails, 409 when the\npairs changed during the check (reload the task and retry).",
+        "description": "Ask the LLM of the task's knowledge space whether the stored excerpt pairs of a\n`contradiction` task really contradict each other about the same\nsubject; stored in `details.ai_check` (kept until the set of pairs\nchanges, `pairs_digest`). 422 for other kinds or a task without pairs,\n503 when the space has no LLM access, 502 when it fails, 409 when the\npairs changed during the check (reload the task and retry).",
         "operationId": "ai_check_review_task_api_v1_portal_review_tasks__task_id__ai_check_post",
         "parameters": [
           {

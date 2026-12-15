@@ -1,5 +1,5 @@
 """The collection-sync chain's watchdog (review after v0.7.39, mirrors
-Weave-Ingest's P3-07): a chain whose next tick was lost -- Celery 5.7 drops
+Weave-Ingest's): a chain whose next tick was lost -- Celery 5.7 drops
 reserved countdown messages on a broker connection loss, and Redis gives
 them back only after the visibility timeout (now at least 2 h) -- is
 restarted within one check interval after its lock expired, instead of

@@ -163,7 +163,7 @@ it('shows an open comparison read-only to someone who cannot reprocess the docum
 it('polls a running comparison until every variant is terminal', async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
-    // P3-15: sections already while one variant runs; its cells are not present.
+    // Sections already while one variant runs; its cells are not present.
     const running: BenchmarkRun = {
       ...completed, status: 'running',
       variants: [completed.variants[0], { ...completed.variants[1], status: 'RUNNING', quality_grade: null }, completed.variants[2]],

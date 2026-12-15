@@ -19,6 +19,7 @@ import { EmptyState, Notice, PortalPage, RequiredMark } from './shared';
 import { ImportSyncSummary } from './import-sync';
 import { KnowledgeTabs } from './page-tabs';
 import { SpaceGlossary } from './glossary';
+import { SpaceLlmAccessPanel } from './space-llm-access';
 import { PendingJoinRequests, SpaceInvites } from './space-invites';
 
 /** Bounds the "Im Chat verfügbar" counts and state chips below to the most recent N documents visible to the user. */
@@ -308,6 +309,7 @@ export function KnowledgeDetail({ id }: { id: string }) {
         </div>
       </section>
       {space.can_manage && <SpaceInvites collectionId={id} onAccessChanged={() => void load()} />}
+      {space.can_manage && <SpaceLlmAccessPanel collectionId={id} />}
       <section className="portal-panel" aria-labelledby="space-maintenance-title">
         <header className="portal-section-heading"><h2 id="space-maintenance-title">{t('portal.spaces.maintenanceTitle')}</h2></header>
         <div className="grid gap-4 px-5 pb-5 text-sm">

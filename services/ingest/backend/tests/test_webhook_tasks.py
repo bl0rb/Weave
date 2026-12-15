@@ -783,7 +783,7 @@ def test_deliver_webhook_non_pending_is_a_noop(db_session) -> None:
     mock_send.assert_not_called()
 
 
-# --- Lease and reconciler (P1-05) -------------------------------------------
+# --- Lease and reconciler -------------------------------------------
 #
 # A delivery whose queue message is lost (failed enqueue, a broker that drops
 # messages, a worker killed mid-send) used to stay 'pending' for good. Now
@@ -1612,7 +1612,7 @@ def test_process_job_failed_path_swallows_webhook_dispatch_errors(monkeypatch, t
     assert 'conversion exploded' in (job.error_message or '')
 
 
-# --- Outbox: deliveries commit together with the terminal status (P1-06) ----
+# --- Outbox: deliveries commit together with the terminal status ----
 #
 # The completion hooks stage their delivery rows in the transaction that
 # writes the job/run's terminal status and only enqueue after that commit:
@@ -1945,7 +1945,7 @@ def test_a_connection_deleted_before_the_commit_never_fails_the_terminal_write(d
     assert _job_deliveries(job.id) == []
 
 
-# --- P3-08: stable delivery id ---------------------------------------------------
+# --- Stable delivery id ---------------------------------------------------
 
 
 def _capture_fetch(statuses, captured):

@@ -8,6 +8,7 @@ import { PortalHome } from './home';
 
 const navigation = vi.hoisted(() => ({ replace: vi.fn() }));
 vi.mock('next/navigation', () => ({ useRouter: () => navigation }));
+vi.mock('./space-llm-access', () => ({ SpaceLlmAccessPanel: () => null }));
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ user: { id: 'u-ada', username: 'Ada' } }) }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
 const api = vi.mocked(apiJson);

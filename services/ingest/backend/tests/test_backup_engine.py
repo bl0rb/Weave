@@ -32,6 +32,7 @@ from app.models.models import (
     BrandingConfig,
     ChatProviderConfig,
     Collection,
+    CollectionLlmAccess,
     CollectionVisibility,
     DocumentRelease,
     ImportAuthType,
@@ -1182,6 +1183,8 @@ def test_key_change_by_export_and_forced_import_into_the_same_database(monkeypat
 
     db, admin = _bootstrap_admin(SessionFactory)
     try:
+        db.add(Collection(id='llm-space', slug='llm-space', name='LLM'))
+        db.flush()
         db.add_all([
             AuthProvider(
                 slug='kc', display_name='Keycloak', issuer_url='https://idp.example.com', client_id='client-1',
@@ -1195,6 +1198,12 @@ def test_key_change_by_export_and_forced_import_into_the_same_database(monkeypat
             VlConnection(
                 name='VL', base_url='https://vl.example.com', model='m',
                 api_key_encrypted=security.encrypt_vl_api_key(plain('vl_connections', 'api_key_encrypted')),
+            ),
+            CollectionLlmAccess(
+                collection_id='llm-space',
+                api_key_encrypted=security.encrypt_chat_provider_api_key(
+                    plain('collection_llm_access', 'api_key_encrypted')
+                ),
             ),
             ChatProviderConfig(
                 api_key_encrypted=security.encrypt_chat_provider_api_key(

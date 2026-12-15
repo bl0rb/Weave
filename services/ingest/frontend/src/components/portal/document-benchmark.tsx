@@ -14,6 +14,7 @@ import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
 import { BenchmarkForm } from './benchmark-form';
 import { EmptyState, Notice, PortalPage } from './shared';
+import { backendText } from '@/i18n/backend';
 
 type T = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
@@ -174,7 +175,7 @@ export function BenchmarkComparison({ run, canAdopt, onAdopt, onCancel, cancelli
             {variant.used_fallback && <span className="portal-badge portal-badge-warning" title={t('portal.benchmark.fallbackHint')}>{t('portal.benchmark.fallback')}</span>}
           </p>
           {variant.duration_seconds != null && <p className="portal-field-hint">{t('portal.benchmark.duration', { seconds: formatNumber(Math.round(variant.duration_seconds * 10) / 10) })}</p>}
-          {variant.status === 'FAILED' && !variant.cancelled && variant.error_message && <p className="portal-field-error">{variant.error_message}</p>}
+          {variant.status === 'FAILED' && !variant.cancelled && variant.error_message && <p className="portal-field-error">{backendText(variant.error_message)}</p>}
           {canAdopt && !run.stale && variant.status === 'FINISHED' && run.sections !== null
             && <Button size="sm" onClick={() => onAdopt(variant)}><CheckCheck size={15} aria-hidden="true" />{t('portal.benchmark.adopt')}</Button>}
           {canAdopt && onCancel && !isTerminalVariant(variant)

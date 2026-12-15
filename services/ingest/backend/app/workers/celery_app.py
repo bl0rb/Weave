@@ -21,11 +21,11 @@ _visibility_timeout = max(_hard_time_limit, int(settings.celery_broker_visibilit
 # chains) runs on the default queue. Only a separate worker pool keeps that
 # work from waiting behind OCR: the Helm chart runs two (ingest-worker on
 # the OCR lanes, ingest-worker-io on weave.ingest.default), and Compose too
-# (weave-ingest-worker and weave-ingest-worker-io, P3-21). A worker picks
+# (weave-ingest-worker and weave-ingest-worker-io). A worker picks
 # its queues with -Q (CELERY_QUEUES in worker.Dockerfile, default: all).
 OCR_QUEUE = 'weave.ingest.ocr'
 DEFAULT_QUEUE = 'weave.ingest.default'
-# P3-20: a second OCR lane for jobs someone is waiting for (an upload that
+# A second OCR lane for jobs someone is waiting for (an upload that
 # asks for it -- the portal does for up to three files --, a restart or
 # reprocess, a retry with a lower profile, the variants of a profile
 # comparison). Every OCR worker consumes both lanes (a
@@ -56,11 +56,11 @@ celery_app.conf.update(
 	},
 )
 
-# P3-01: every message carries the moment it was published (ISO 8601, UTC)
+# Every message carries the moment it was published (ISO 8601, UTC)
 # as the message header weave_enqueued_at; a worker reads it as
 # self.request.weave_enqueued_at. A redelivered message (visibility timeout,
 # lost worker) is not published again and keeps its stamp, so its wait
-# includes the previous attempt; P3-02 marks such attempts. A countdown
+# includes the previous attempt (processing_info.attempts marks it). A countdown
 # message is stamped when sent, not when due. task.retry() publishes anew
 # and carries the old request's headers along: it gets a fresh stamp
 # (Celery's retries header is > 0), so a wait for a migration before the
@@ -96,7 +96,7 @@ def parse_utc(value) -> datetime | None:
 
 
 def enqueued_at(request) -> datetime | None:
-    """First publish time of the message behind a task request (P3-01)."""
+    """First publish time of the message behind a task request."""
     return parse_utc(getattr(request, ENQUEUED_AT_HEADER, None))
 
 

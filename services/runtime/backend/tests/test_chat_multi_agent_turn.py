@@ -1,5 +1,4 @@
-"""End-to-end tests for a MULTI-subagent bot's turn (rollout plan "Schritt 3
--- LangGraph mit mehreren Subagenten", app/services/chat.py's
+"""End-to-end tests for a MULTI-subagent bot's turn (app/services/chat.py's
 `_run_multi_agent_turn_blocking`/`_stream_deferred_multi_agent`,
 app/services/agent_graph.py's `run_graph`) -- both POST /internal/chat
 (blocking) and POST /internal/chat/stream, real HTTP round trips through the
@@ -314,7 +313,7 @@ def test_multi_agent_turn_streams_trace_then_deltas_then_sources_and_done(tmp_pa
 
 
 def test_multi_agent_turn_stream_emits_status_events_and_streams_several_deltas(tmp_path, monkeypatch):
-    # Rollout plan "Schritt 4 -- Administration und Streaming": planning,
+    # Planning,
     # each subagent's start+finish, merging, and answering must each
     # surface a status event, in that relative order, all before the FIRST
     # delta -- and the graph's own `answer` node must now stream several

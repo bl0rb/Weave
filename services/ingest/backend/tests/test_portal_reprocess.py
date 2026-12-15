@@ -106,7 +106,7 @@ def test_portal_reprocess_queues_selected_profile_and_clears_previous_result(mon
     assert updated['markdown_sha256'] != preview['markdown_sha256']
     assert client.post(release_url, json={'markdown_sha256': preview['markdown_sha256']}).status_code == 409
     assert client.post(release_url, json={'markdown_sha256': updated['markdown_sha256']}).status_code == 202
-    # P3-20: reprocessing one document from the portal is interactive.
+    # Reprocessing one document from the portal is interactive.
     assert process_job_lanes == [(job.id, 'weave.ingest.ocr.interactive')]
 
 

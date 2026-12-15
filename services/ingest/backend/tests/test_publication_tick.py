@@ -124,7 +124,7 @@ def test_tick_reenqueue_retries_a_transient_send_task_failure_and_succeeds(monke
 
 
 def test_tick_lateness_parses_iso_eta() -> None:
-    # P3-01: a countdown tick is late against its eta; a kickstarted tick
+    # A countdown tick is late against its eta; a kickstarted tick
     # (no eta) against its publish stamp. Naive values are UTC.
     from datetime import datetime, timezone
 
@@ -185,7 +185,7 @@ def test_late_tick_logs_a_warning(monkeypatch, caplog) -> None:
 
 
 def test_kickstart_while_chain_alive_is_a_noop(monkeypatch) -> None:
-    """P3-07: the watchdog (and worker_ready) send a token-less tick; while a
+    """The watchdog (and worker_ready) send a token-less tick; while a
     live chain holds the lock it stands down -- no work, no second chain."""
     fake = _FakeLockRedis(value='live-chain-token')
     monkeypatch.setattr(publication_tasks.Redis, 'from_url', lambda *a, **kw: fake)

@@ -1,7 +1,6 @@
 """The measurement gates of the admin "Benchmark" area (docs/betrieb.md section 13.1).
 
-Every change of Phase 5 in docs/plan-aufgaben-pods.md is bound to a gate: a
-measured value and a threshold. This catalog lists each gate once, with
+A gate is a measured value and, where one exists, a threshold. This catalog lists each gate once, with
 where its numbers come from:
 
 - ``measured``: Weave-Ingest computes it from its own database. The SQL is
@@ -10,9 +9,9 @@ where its numbers come from:
 - ``partial``: the database part is measured here; the rest (kubectl top,
   pod events, cgroup counters) needs the command in section 13.1.
 - ``staging``: measurable, but the gate only holds under the staging
-  conditions the plan names (e.g. CELERY_MAX_TASKS_PER_CHILD=1000); the
+  conditions (e.g. CELERY_MAX_TASKS_PER_CHILD=1000); the
   value is shown, never judged.
-- ``sampler``: sampled by the browser from the admin system status (P4-05).
+- ``sampler``: sampled by the browser from the admin system status.
 - ``command``: Ingest cannot reach the data (chat traces in weave_api,
   service logs, the cluster); the admin area names the section with the
   command.
@@ -29,8 +28,8 @@ from typing import Callable, Literal
 from app.core.config import settings
 
 Kind = Literal['measured', 'partial', 'staging', 'sampler', 'command']
-# ok: no action; triggered: the threshold is reached, the Phase 5 change is due;
-# attention: a guideline is exceeded (no Phase 5 change behind it);
+# ok: no action; triggered: the threshold is reached, an adjustment is due;
+# attention: a guideline is exceeded;
 # insufficient: too little data for a verdict; info: values without a threshold here.
 Status = Literal['ok', 'triggered', 'attention', 'insufficient', 'info', 'staging_only']
 
@@ -47,9 +46,9 @@ class Verdict:
 class Gate:
     id: str
     group: Literal['ocr', 'vl', 'memory', 'queues', 'knowledge', 'chat', 'database', 'resources']
-    plan: tuple[str, ...]
     kind: Kind
-    # Bold paragraph title in docs/betrieb.md section 13 / 13.1.
+    # Bold paragraph title in docs/betrieb.md section 13 / 13.1; ties the query to
+    # its documentation (tests/test_gate_catalog.py), not part of the API.
     section: str
     queries: tuple[str, ...] = ()
     evaluate: Callable[[list[Rows]], Verdict] | None = None
@@ -258,9 +257,9 @@ WHERE a->>'outcome' = 'finished' AND updated_at > now() - interval '1 day' AND b
 GROUP BY 1 ORDER BY 1;
 '''
 
-# --- evaluation (thresholds from docs/plan-aufgaben-pods.md "## Mess-Gates") ---
+# --- evaluation ---
 
-# A profile's sample counts from this many jobs on (P5-03, P5-04, M1).
+# A profile's sample counts from this many jobs on.
 MIN_JOBS_PER_PROFILE = 20
 
 
@@ -328,7 +327,7 @@ def _vl_lost_pages(results: list[Rows]) -> Verdict:
     return Verdict('triggered' if (lost or 0) > 2 or (aborted or 0) > 5 else 'ok', values)
 
 
-# P5-03: the OCR limit follows the heaviest default profile, so each of these
+# The OCR limit follows the heaviest default profile, so each of these
 # needs its own sample (structurev3 counts once, in any size).
 DEFAULT_PROFILES = ('ppocrv6_tiny', 'ppocrv6_small', 'ppocrv6_medium')
 
@@ -350,13 +349,13 @@ def _memory(results: list[Rows]) -> Verdict:
     limit = round(p99 * 1.3)
     return Verdict('triggered', {
         'profil': heaviest.get('profil'), 'rss_peak_p99_mb': round(p99), 'limits_memory_vorschlag_mb': limit,
-        # Above 8 GiB there is no default limit, but a required setting (P5-03).
+        # Above 8 GiB there is no default limit, but a required setting.
         'ohne_vorgabelimit': limit > 8192,
     })
 
 
 def _pipeline_load(results: list[Rows]) -> Verdict:
-    """M1/P5-04 is the PP-StructureV3 pipeline cache; PaddleOCR-VL caches per process already.
+    """Only the PP-StructureV3 pipeline is judged; PaddleOCR-VL caches per process already.
     The sample is the number of pipeline builds (cache misses), not of jobs. The golden
     comparison on 5 reference documents stays a manual step."""
     ready = [row for row in results[0]
@@ -392,8 +391,8 @@ def _losses(results: list[Rows]) -> Verdict:
 
 
 def _cold_start(results: list[Rows]) -> Verdict:
-    """Only the first claim's extra time per profile. The gates (download share of the
-    cold start for P5-06, node provisioning for P5-10) need the pod timestamps of
+    """Only the first claim's extra time per profile. The rest (download share of the
+    cold start, node provisioning) needs the pod timestamps of
     section 13.1, so the database part never decides them."""
     extra = {}
     for row in results[0]:
@@ -419,35 +418,35 @@ def _connections(results: list[Rows]) -> Verdict:
 
 
 GATES: tuple[Gate, ...] = (
-    Gate('job_duration', 'ocr', (), 'measured', 'Auftragsdauer je Profil und Seitenzahl', (DURATION_SQL,), _duration),
-    Gate('queue_wait', 'queues', (), 'measured', 'Wartezeit je Queue und Profil', (QUEUE_WAIT_SQL,), _info),
-    Gate('bulk_vs_bulk', 'queues', ('P5-13',), 'measured', 'Massen- gegen Massenstart', (BULK_VS_BULK_SQL,),
+    Gate('job_duration', 'ocr', 'measured', 'Auftragsdauer je Profil und Seitenzahl', (DURATION_SQL,), _duration),
+    Gate('queue_wait', 'queues', 'measured', 'Wartezeit je Queue und Profil', (QUEUE_WAIT_SQL,), _info),
+    Gate('bulk_vs_bulk', 'queues', 'measured', 'Massen- gegen Massenstart', (BULK_VS_BULK_SQL,),
          _bulk_vs_bulk),
-    Gate('vl_share', 'vl', ('P5-14',), 'measured', 'VL-Anteil im OCR-Pool', (VL_SHARE_SQL, OCR_WAIT_P95_SQL), _vl_share),
-    Gate('vl_latency', 'vl', ('P5-01',), 'measured', 'VL-Seitenlatenz je Verbindung', (VL_LATENCY_SQL,), _vl_latency),
-    Gate('vl_lost_pages', 'vl', ('P5-02',), 'measured', 'Verlorene bezahlte VL-Seiten', (VL_LOST_PAGES_SQL,),
+    Gate('vl_share', 'vl', 'measured', 'VL-Anteil im OCR-Pool', (VL_SHARE_SQL, OCR_WAIT_P95_SQL), _vl_share),
+    Gate('vl_latency', 'vl', 'measured', 'VL-Seitenlatenz je Verbindung', (VL_LATENCY_SQL,), _vl_latency),
+    Gate('vl_lost_pages', 'vl', 'measured', 'Verlorene bezahlte VL-Seiten', (VL_LOST_PAGES_SQL,),
          _vl_lost_pages),
-    Gate('memory', 'memory', ('P5-03',), 'partial', 'Speicher und Laden je Profil', (MEMORY_SQL,), _memory),
-    Gate('pipeline_load', 'memory', ('P5-04',), 'partial', 'Speicher und Laden je Profil', (MEMORY_SQL,),
+    Gate('memory', 'memory', 'partial', 'Speicher und Laden je Profil', (MEMORY_SQL,), _memory),
+    Gate('pipeline_load', 'memory', 'partial', 'Speicher und Laden je Profil', (MEMORY_SQL,),
          _pipeline_load),
-    Gate('memory_slope', 'memory', ('P5-05',), 'staging', 'Speicherverlauf im Kindprozess', (M2_SLOPE_SQL,), _staging),
-    Gate('fallback_share', 'ocr', (), 'measured', 'Fallback-Anteil', (FALLBACK_SQL,), _fallback),
-    Gate('losses', 'ocr', (), 'partial', 'Verluste nach Ursache', (LOSSES_SQL,), _losses),
-    Gate('cold_start', 'ocr', ('P5-06', 'P5-10'), 'partial', 'Kaltstart des OCR-Pods', (COLD_START_SQL,), _cold_start),
-    Gate('ocr_threads', 'resources', ('P5-07',), 'partial', 'OCR-Threads', (OCR_THROUGHPUT_SQL,), _info),
-    Gate('tick_lateness', 'queues', (), 'staging', 'Tick-Verspätung und Pool-Trennung', (TICK_LATENESS_SQL,), _staging),
-    Gate('queue_age', 'queues', ('P5-08',), 'sampler', 'Wartezeit IO- und knowledge-Queue'),
-    Gate('withdrawal_retries', 'knowledge', ('P5-15',), 'measured', '`index_document`-Dauer und Sperren',
+    Gate('memory_slope', 'memory', 'staging', 'Speicherverlauf im Kindprozess', (M2_SLOPE_SQL,), _staging),
+    Gate('fallback_share', 'ocr', 'measured', 'Fallback-Anteil', (FALLBACK_SQL,), _fallback),
+    Gate('losses', 'ocr', 'partial', 'Verluste nach Ursache', (LOSSES_SQL,), _losses),
+    Gate('cold_start', 'ocr', 'partial', 'Kaltstart des OCR-Pods', (COLD_START_SQL,), _cold_start),
+    Gate('ocr_threads', 'resources', 'partial', 'OCR-Threads', (OCR_THROUGHPUT_SQL,), _info),
+    Gate('tick_lateness', 'queues', 'staging', 'Tick-Verspätung und Pool-Trennung', (TICK_LATENESS_SQL,), _staging),
+    Gate('queue_age', 'queues', 'sampler', 'Wartezeit IO- und knowledge-Queue'),
+    Gate('withdrawal_retries', 'knowledge', 'measured', '`index_document`-Dauer und Sperren',
          (WITHDRAWALS_SQL,), _withdrawals),
-    Gate('index_document', 'knowledge', ('P3-10', 'P5-15'), 'command', '`index_document`-Dauer und Sperren'),
-    Gate('connections', 'database', ('P5-11',), 'partial', 'Verbindungen und Bedarf', (CONNECTIONS_SQL,), _connections),
-    Gate('embedding_errors', 'chat', ('P5-09', 'P5-18'), 'command', '`embedding_error` und `rerank_error`'),
-    Gate('reranker_agent', 'chat', (), 'command', 'Reranker im Agentenmodus'),
-    Gate('turn_grace', 'chat', ('P2-11',), 'command', 'Turn-Dauer für die Chat-Grace'),
-    Gate('prepare_context', 'chat', ('P5-17',), 'command', '`prepare_context_ms` und interne Aufrufe'),
-    Gate('orphaned_conversations', 'chat', ('P5-16',), 'command', 'Verwaiste Doppel-Konversationen'),
-    Gate('retrieval_db_time', 'database', ('P5-12',), 'command', 'DB-Zeit von Retrieval und Primärlast'),
-    Gate('requests_limits', 'resources', ('P5-03',), 'command', 'Requests und Limits'),
+    Gate('index_document', 'knowledge', 'command', '`index_document`-Dauer und Sperren'),
+    Gate('connections', 'database', 'partial', 'Verbindungen und Bedarf', (CONNECTIONS_SQL,), _connections),
+    Gate('embedding_errors', 'chat', 'command', '`embedding_error` und `rerank_error`'),
+    Gate('reranker_agent', 'chat', 'command', 'Reranker im Agentenmodus'),
+    Gate('turn_grace', 'chat', 'command', 'Turn-Dauer für die Chat-Grace'),
+    Gate('prepare_context', 'chat', 'command', '`prepare_context_ms` und interne Aufrufe'),
+    Gate('orphaned_conversations', 'chat', 'command', 'Verwaiste Doppel-Konversationen'),
+    Gate('retrieval_db_time', 'database', 'command', 'DB-Zeit von Retrieval und Primärlast'),
+    Gate('requests_limits', 'resources', 'command', 'Requests und Limits'),
 )
 
 GATES_BY_ID: dict[str, Gate] = {gate.id: gate for gate in GATES}

@@ -9,6 +9,7 @@ import { useVisiblePolling } from '@/lib/data-cache';
 import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { Badge, ConfirmDialog, ErrorNotice, LoadingState, SectionCard, Toggle, errorMessage } from './admin-shared';
+import { backendText } from '@/i18n/backend';
 
 // Re-ingest: re-process every document and re-import every connection with
 // the current conversion and quality rating (app/api/reingest.py). Starting
@@ -544,7 +545,7 @@ function RunRow({ run }: { run: Run }) {
         <div className="min-w-0 flex-1">
           <RunStatusBadge status={run.status} />
           <RunMeta run={run} />
-          {run.error_message && <p className="mt-1 text-xs text-red-600">{run.error_message}</p>}
+          {run.error_message && <p className="mt-1 text-xs text-red-600">{backendText(run.error_message)}</p>}
           <div className="mt-2 grid gap-3 sm:grid-cols-2">
             {kinds.map((kind) => (
               <KindProgress key={kind} run={run} kind={kind} />

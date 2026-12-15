@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scale test for a Weave staging installation (P4-07, docs/betrieb.md section 13.2).
+"""Scale test for a Weave staging installation (docs/betrieb.md section 13.2).
 
 Standard library only, so it runs on any operator machine with Python 3.11+.
 Three subcommands:
@@ -27,7 +27,7 @@ Three subcommands:
         embedding_error/rerank_error flags of the final trace.
 
     scale_test.py report --ingest FILE --chat FILE [--baseline FILE] ...
-        Checks the written runs against the thresholds of P4-07 and exits 1
+        Checks the written runs against the thresholds and exits 1
         when one is missed, 0 when all hold, 2 on unusable input. A check
         without data (no turn with retrieval, no claimed job) is a miss, not
         a pass. --wait-from (the moment the pool reached maxReplicas) counts
@@ -682,7 +682,7 @@ def _parser() -> argparse.ArgumentParser:
     chat.add_argument("--allow-http", action="store_true")
     chat.add_argument("--out", required=True, help="Ergebnisdatei (JSON)")
 
-    check = sub.add_parser("report", help="Laeufe gegen die Schwellen aus P4-07 pruefen")
+    check = sub.add_parser("report", help="Laeufe gegen die Schwellen pruefen")
     check.add_argument("--ingest", help="Ergebnis von ingest-burst")
     check.add_argument("--chat", help="Ergebnis von chat-load unter Last")
     check.add_argument("--baseline", help="Ergebnis von chat-load ohne Last (fuer TTFT)")

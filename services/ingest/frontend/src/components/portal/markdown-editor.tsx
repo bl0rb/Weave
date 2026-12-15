@@ -32,7 +32,7 @@ export function MarkdownEditor({ preview, artifacts, onSaved, onCancel }: {
     try {
       onSaved(await editPortalDocument(preview.id, draft, preview.markdown_sha256, needsGradeC && gradeCAccepted));
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && /grade C/i.test(err.detail)) {
+      if (err instanceof ApiError && err.status === 409 && /grade C/i.test(err.raw)) {
         setNeedsGradeC(true);
       } else {
         setError(portalError(err, locale));

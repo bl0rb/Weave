@@ -99,6 +99,7 @@ export const chat: Record<keyof typeof de, string> = {
 
   // Shared by source-cards.tsx and sources-panel.tsx
   'sources.imagesLabel': 'Images from the sources',
+  'sources.uncited': 'Searched, not cited',
   'sources.uncitedHint': 'The answer cites none of these sources; they were only searched.',
   // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
   'image.external': 'External image: {host}',
@@ -271,4 +272,19 @@ export const chat: Record<keyof typeof de, string> = {
   'noAccess.text': 'Your account has not been granted access to any knowledge space yet. Please ask an administrator to grant you access to a knowledge space.',
   'noAccess.logout': 'Log out',
   'noAccess.retry': 'Check again',
+  // One sentence per lib/errors.ts ErrorKind
+  'error.invalid_token': 'The token was not accepted. Please check it and try again.',
+  'error.auth_expired': 'Your sign-in has expired or is invalid. Please sign in again.',
+  'error.no_access': 'Your account has no access to any knowledge space.',
+  'error.gateway_unreachable': 'Weave-API is not reachable right now. Please try again shortly.',
+  'error.rate_limited': 'Too many requests in a short time. Please wait a moment and try again.',
+  'error.conversation_not_found': 'This conversation was not found. Please send your message again.',
+  'error.conversation_bot_mismatch': 'This conversation belongs to another bot. Please choose the original bot or start a new conversation.',
+  'error.validation_error': 'The request was invalid and was not sent.',
+  'error.rejected': 'The gateway rejected the request.',
+  'error.stream_interrupted': 'The connection was interrupted during the answer. Please try again.',
+  'error.stream_error': 'An error occurred while generating the answer. Please try again.',
+  'error.unknown': 'An unexpected error occurred.',
+  'login.tokenMissing': 'Please enter a token.',
+  'messageBubble.spacesWithoutLlm': 'Not searched because no LLM access is approved: {names}',
 };

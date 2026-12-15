@@ -125,8 +125,7 @@ class ManagedBotWrite(BaseModel):
     weak_context_below: float | None = Field(default=None, ge=0, le=1)
     query_rewrite: bool | None = None
     uncertainty_hint: bool = True
-    # Agent-mode configuration (Weave-Runtime's `BotConfig.agent`, rollout
-    # plan "Schritt 4 -- Administration und Streaming") -- validated here
+    # Agent-mode configuration (Weave-Runtime's `BotConfig.agent`) -- validated here
     # via `AgentConfig` (this module, a field-for-field mirror of Runtime's
     # own model) so a malformed shape gives a readable 422 at save time
     # rather than only surfacing as a Runtime-side bot-load failure the

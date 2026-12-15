@@ -240,7 +240,7 @@ class RetrievalConfig(BaseModel):
 
 
 class SubagentLimits(BaseModel):
-    """Per-subagent research budget (rollout plan step 1/3) -- enforced by
+    """Per-subagent research budget -- enforced by
     `app/services/agents.py`'s `run_subagent`, never here: this model only
     carries the numbers, it has no access to a running turn to bound."""
 
@@ -269,8 +269,8 @@ SUBAGENT_TOOLS = ('search_knowledge', 'memory_lookup')
 
 
 class SubagentConfig(BaseModel):
-    """One research profile inside an agent-mode bot's roster (rollout
-    plan's "Subagents are research profiles managed inside the main bot") --
+    """One research profile inside an agent-mode bot's roster ("Subagents
+    are research profiles managed inside the main bot") --
     NOT a separate bot, NOT a separate identity: a subagent inherits the
     asking user's own rights entirely (see app/services/scope.py's
     `effective_scope`), it only ever NARROWS what the main bot itself may
@@ -282,9 +282,9 @@ class SubagentConfig(BaseModel):
 
     # Unique within one bot's own `agent.subagents` list (see AgentConfig's
     # own `_unique_subagent_ids` validator) -- addressed by the main
-    # agent's own `research_area(agent_id, question)` tool call (rollout
-    # plan step 3), never exposed to the model as anything richer than this
-    # slug plus `description`.
+    # agent's own `research_area(agent_id, question)` tool call,
+    # never exposed to the model as anything richer than this slug plus
+    # `description`.
     id: str
     name: str
     description: str | None = None
@@ -304,7 +304,7 @@ class SubagentConfig(BaseModel):
     # -- unlike `RetrievalConfig.collections`'s own "empty = no restriction"
     # convention, a subagent's empty `collections` never means "inherit
     # everything": the whole point of "explicitly allowed collections" per
-    # the rollout plan is that a subagent's own reach is always named, not
+    # the agent mode is that a subagent's own reach is always named, not
     # defaulted.
     collections: list[str] = Field(default_factory=list, max_length=1000)
     filters: RetrievalFilters = Field(default_factory=RetrievalFilters)
@@ -368,8 +368,8 @@ class SubagentConfig(BaseModel):
 
 class AgentLimits(BaseModel):
     """Turn-wide agent-mode budget, on top of each subagent's own
-    `SubagentLimits` -- rollout plan step 4's "Start values" (this rollout
-    round only actually enforces `timeout_seconds`/`max_searches`-shaped
+    `SubagentLimits` -- the "Start values" (this version
+    only actually enforces `timeout_seconds`/`max_searches`-shaped
     numbers via ONE subagent, see app/services/chat.py's own agent-turn
     docstring; `max_parallel`/`max_followups`/`budget_searches` are carried
     here now so a bot's YAML already declares its full intended budget
@@ -386,7 +386,7 @@ class AgentLimits(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    """`BotConfig.agent` -- opts one LLM bot into agent mode (rollout plan's
+    """`BotConfig.agent` -- opts one LLM bot into agent mode (the agent mode's
     "Aktivierung ist pro Bot"). `enabled=False` (the default) keeps the
     existing direct-RAG turn byte-for-byte unchanged for every bot that
     doesn't set this block at all, or sets it with `enabled: false` --
@@ -688,7 +688,7 @@ class BotConfig(BaseModel):
 
     @model_validator(mode='after')
     def _agent_mode_is_valid(self) -> 'BotConfig':
-        """Two structural rules for `agent.enabled` (rollout plan step 3's
+        """Two structural rules for `agent.enabled` (the agent mode's
         "Aktivierung ist pro Bot", "nur fuer provider != 'n8n'", "vor
         Aktivierung pruefen, dass das konfigurierte Modell Tool-Calls
         unterstuetzt"):

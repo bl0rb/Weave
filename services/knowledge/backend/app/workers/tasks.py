@@ -191,7 +191,7 @@ def _mark_unexpected_failure(db: Session, document_id: str, error: str) -> None:
 
 
 def _mark_time_limit_exceeded(db: Session, document_id: str, error: str) -> Session:
-    """P3-10: terminal transition after the soft time limit. The limit may
+    """Terminal transition after the soft time limit. The limit may
     have fired while PostgreSQL waited for a lock (lineage advisory lock,
     row lock): psycopg then leaves the connection mid-query and a rollback
     on it fails -- so the session is discarded and a fresh one writes the
@@ -565,7 +565,7 @@ def _index_document_unlocked(self, document_id: str, *, reindex: bool = False) -
 
 @celery_app.task(
     name=INDEX_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True,
-    # P3-10: a run (including the wait for the lineage and row locks) stops
+    # A run (including the wait for the lineage and row locks) stops
     # at the soft limit and ends FAILED with a readable reason; the hard
     # limit is the backstop if the soft one is swallowed.
     soft_time_limit=settings.index_task_soft_time_limit_seconds,
@@ -585,7 +585,7 @@ def index_document(self, document_id: str, reindex: bool = False) -> None:
         _index_document_unlocked(self, document_id, reindex=reindex)
 
 
-# P3-10: post_index and delete_vectors swallow their own errors (best
+# post_index and delete_vectors swallow their own errors (best
 # effort), so a soft limit would never reach them -- only a hard backstop.
 @celery_app.task(name=POST_INDEX_TASK_NAME, acks_late=True, reject_on_worker_lost=True, time_limit=600)
 def post_index_document(document_id: str, stale_keys: list[str] | None = None) -> None:
@@ -640,11 +640,11 @@ def _kickstart_collection_sync_tick(sender=None, **kwargs) -> None:  # pragma: n
         logger.exception('Failed to kickstart the collection-sync tick chain')
 
 
-# Watchdog for the collection-sync chain (mirrors Weave-Ingest's P3-07
+# Watchdog for the collection-sync chain (mirrors Weave-Ingest's
 # TickWatchdog). worker_ready kickstarts the chain once per worker start; a
 # chain lost later -- its next tick is a countdown message that Celery 5.7
 # drops on a broker connection loss and Redis gives back only after the
-# visibility timeout (at least 2 h, P3-10) -- would leave the permission
+# visibility timeout (at least 2 h) -- would leave the permission
 # mirror, the redrives, the lost-PENDING sweep and memory scheduling dead
 # until then. Every check interval, a missing lock means no live chain: a
 # token-less kickstart restarts it. A redundant kickstart is a no-op (the

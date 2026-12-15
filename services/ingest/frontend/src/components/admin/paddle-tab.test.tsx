@@ -25,7 +25,7 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-it('shows the enforced time limit read-only and saves only the default profile (P3-22)', async () => {
+it('shows the enforced time limit read-only and saves only the default profile', async () => {
   render(<PaddleTab />);
   expect(await screen.findByText(/1500 s/)).toBeTruthy();
   // No editable timeout any more: it is the Celery soft limit from the deployment.

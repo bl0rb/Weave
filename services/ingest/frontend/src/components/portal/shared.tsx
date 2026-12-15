@@ -8,6 +8,7 @@ import { bulkPortalAction, dateLabel, documentState, documentUrl, portalError, t
 import { useIndexingStatus } from '@/lib/use-indexing-status';
 import { safeExternalUrl } from '@/lib/utils';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 
 export function PortalPage({ title, description, eyebrow = null, actions, tabs, children }: {
   title: string; description?: string; eyebrow?: string | null; actions?: React.ReactNode; tabs?: React.ReactNode; children: React.ReactNode;
@@ -164,12 +165,24 @@ export function QualityGradeLegend() {
   </details>;
 }
 
+/** The labels the backend gives an origin without a name of its own (backend app/api/portal.py `_source`). */
+const FIXED_ORIGIN_LABEL: Record<PortalSource['kind'], string> = {
+  upload: 'Hochgeladen', confluence: 'Confluence-Seite', website: 'Webseite', api: 'API-Datensatz', mail: 'E-Mail-Anhang', unknown: 'Unbekannte Herkunft',
+};
+const SENDER_ONLY = /^E-Mail von [^\s()]+@[^\s()]+$/;
+
+/** An origin's label. Page titles and mail subjects are content and stay as they are; only the fixed labels are translated. */
+export function originLabel(source: PortalSource): string {
+  const fixed = source.label === FIXED_ORIGIN_LABEL[source.kind] || (source.kind === 'mail' && SENDER_ONLY.test(source.label));
+  return fixed ? backendText(source.label) : source.label;
+}
+
 /** The origin line under a document's name: a link to the original (Confluence) page, "Hochgeladen von anna" for an upload (plus its folder, if it was filed into one), otherwise the source's own label. Only an http(s) URL becomes a link. */
 export function SourceLabel({ source }: { source: PortalSource }) {
   const { t } = useI18n();
   const url = safeExternalUrl(source.url);
-  if (url) return <a href={url} target="_blank" rel="noopener noreferrer">{source.label}</a>;
-  const label = source.kind === 'upload' && source.uploaded_by ? t('portal.documents.uploadedBy', { name: source.uploaded_by }) : source.label;
+  if (url) return <a href={url} target="_blank" rel="noopener noreferrer">{originLabel(source)}</a>;
+  const label = source.kind === 'upload' && source.uploaded_by ? t('portal.documents.uploadedBy', { name: source.uploaded_by }) : originLabel(source);
   return <>{source.path ? `${label} · ${source.path}` : label}</>;
 }
 
@@ -177,9 +190,9 @@ export function SourceLabel({ source }: { source: PortalSource }) {
 export function SourceOrigin({ document }: { document: PortalDocument }) {
   const { source } = document;
   const url = safeExternalUrl(source?.url);
-  if (url) return <> · <a href={url} target="_blank" rel="noopener noreferrer">{source?.label}</a></>;
-  if (source?.path) return <> · {source.label}: {source.path}</>;
-  if (source?.url) return <> · {source.label}</>;
+  if (source && url) return <> · <a href={url} target="_blank" rel="noopener noreferrer">{originLabel(source)}</a></>;
+  if (source?.path) return <> · {originLabel(source)}: {source.path}</>;
+  if (source?.url) return <> · {originLabel(source)}</>;
   return null;
 }
 

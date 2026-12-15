@@ -423,7 +423,7 @@ def reconcile_pending_webhooks() -> dict[str, int]:
 # docstring), so there is at most one WebhookDelivery created per event here
 # -- never a loop over "every connection subscribed to this event".
 #
-# Outbox (P1-06): the stage_* functions only add the delivery row to the
+# Outbox: the stage_* functions only add the delivery row to the
 # caller's session -- no flush, no commit, no network call. The caller
 # commits it in the same transaction that writes the job's or run's terminal
 # status (or, for document.review_due, the task's "sent" mark) and only then

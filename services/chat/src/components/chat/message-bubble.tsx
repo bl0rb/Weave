@@ -12,12 +12,13 @@ import { GuardBanner } from '@/components/chat/guard-banner';
 import { ErrorBanner } from '@/components/chat/error-banner';
 import { MarkdownImage } from '@/components/chat/markdown-image';
 import { useI18n } from '@/i18n/provider';
-import { answerSpaces, citedSourcesByRef, spaceColor } from '@/lib/knowledge-spaces';
+import { answerNotices, answerSpaces, citedSourcesByRef, spaceColor } from '@/lib/knowledge-spaces';
 import { normalizeAnswerMarkdown, remarkChatBreaks, splitAnswerSources } from '@/lib/markdown';
 import { AnswerCitationsContext, AnswerSpacesFooter, CitationHighlightProvider, CitationSpan, rehypeCitations } from '@/components/chat/citations';
 import type { MessageKey } from '@/i18n/messages';
 import { AnswerFeedback } from '@/components/chat/answer-feedback';
 import type { MessageFeedback } from '@/types/weave-api';
+import { answerText, progressText } from '@/lib/server-texts';
 
 function AnswerMarkdown({ content, citedRefs, passages = true }: { content: string; citedRefs: Set<number>; passages?: boolean }) {
   return (
@@ -82,7 +83,7 @@ export function MessageBubble({
   onFeedbackChange,
   showSources = true,
 }: MessageBubbleProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const clarification =
     message.role !== 'user' && !message.streaming ? (message.trace?.clarification ?? null) : null;
   const suggestions =
@@ -94,12 +95,13 @@ export function MessageBubble({
   const followUps = onFollowUp ? (suggestions?.follow_ups ?? []) : [];
   const isUser = message.role === 'user';
   const sourceCount = message.sources?.length ?? 0;
+  const citedCount = message.sources?.filter((source) => !source.uncited).length ?? 0;
   // Searched but not cited: counted per document, never as evidence.
   const uncitedCount = sourcesUncited(message.sources) ? displaySources(message.sources ?? []).length : 0;
-  // The answer's knowledge spaces, in order of first appearance: their
-  // notices go below the answer (shown even when the bot hides its sources:
-  // the flag is the point), and an answer mixing spaces colours its `[N]`
-  // citations and their passages by space.
+  // The answer's knowledge spaces, in order of first appearance: an answer
+  // mixing spaces colours its `[N]` citations and their passages by space.
+  // The notices go below the answer, even when the bot hides its sources:
+  // the flag is the point.
   const spaces = useMemo(() => (isUser ? [] : answerSpaces(message.sources)), [isUser, message.sources]);
   const citations = useMemo(() => {
     const byRef = citedSourcesByRef(isUser ? null : message.sources);
@@ -113,10 +115,13 @@ export function MessageBubble({
     }
     return { messageId: message.id, byRef, colorByRef, mixed, showSources };
   }, [isUser, message.id, message.sources, spaces, showSources]);
+  // A guard reply already names them in its own text.
+  const withoutLlm = message.trace?.needs_retrieval && !message.trace.guard?.triggered ? message.trace.spaces_without_llm ?? [] : [];
+  const progressLine = message.progressLine ? progressText(message.progressLine, locale) : null;
   const citedRefs = useMemo(() => new Set(citations.byRef.keys()), [citations]);
   const answer = useMemo(
-    () => splitAnswerSources(isUser ? '' : normalizeAnswerMarkdown(message.content)),
-    [isUser, message.content]
+    () => splitAnswerSources(isUser ? '' : normalizeAnswerMarkdown(answerText(message.content, locale))),
+    [isUser, message.content, locale]
   );
 
   return (
@@ -137,7 +142,7 @@ export function MessageBubble({
           <AnswerHead
             assistantName={assistantName ?? t('chat.messageBubble.defaultAssistantName')}
             working={message.streaming}
-            sourceCount={sourceCount}
+            citedCount={citedCount}
             uncitedCount={uncitedCount}
             guardTriggered={message.trace?.guard?.triggered ?? false}
           />
@@ -179,11 +184,11 @@ export function MessageBubble({
                 is cleared by chat-app.tsx the moment real answer text
                 starts arriving (`onDelta`). */}
             <span className="sr-only">
-              {message.progressLine ?? (message.slowResponse ? t('chat.messageBubble.stillWorking') : t('chat.messageBubble.generating'))}
+              {progressLine ?? (message.slowResponse ? t('chat.messageBubble.stillWorking') : t('chat.messageBubble.generating'))}
             </span>
-            {message.progressLine || message.slowResponse ? (
+            {progressLine || message.slowResponse ? (
               <span className="text-xs" aria-hidden="true">
-                {message.progressLine ?? t('chat.messageBubble.stillWorking')}
+                {progressLine ?? t('chat.messageBubble.stillWorking')}
               </span>
             ) : null}
             <ThinkingDots />
@@ -249,7 +254,10 @@ export function MessageBubble({
             ))}
           </div>
         ) : null}
-        {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} messageId={message.id} uncited={uncitedCount > 0} /> : null}
+        {!isUser && !message.streaming && withoutLlm.length > 0 ? (
+          <p className="mt-2 text-xs text-[var(--muted)]">{t('chat.messageBubble.spacesWithoutLlm', { names: withoutLlm.join(', ') })}</p>
+        ) : null}
+        {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} notices={answerNotices(message.sources)} messageId={message.id} /> : null}
         {/* Only on the ≥1180px layout that has a sources panel at all (see
             globals.css's `.chat-sources-panel-control`); below it the
             inline source cards right after carry their own toggle. */}
@@ -305,14 +313,14 @@ export function MessageBubble({
 function AnswerHead({
   assistantName,
   working,
-  sourceCount,
+  citedCount,
   uncitedCount = 0,
   guardTriggered,
 }: {
   assistantName: string;
   /** Still streaming: the mark keeps weaving, like a "thinking" indicator. */
   working?: boolean;
-  sourceCount: number;
+  citedCount: number;
   /** Documents searched but not cited by the answer (0 = it cites its sources). */
   uncitedCount?: number;
   guardTriggered: boolean;
@@ -330,9 +338,9 @@ function AnswerHead({
         <span className="rounded-full bg-[var(--surface-2)] px-2 py-0.5 text-[11px] font-semibold text-[var(--muted)]">
           {t('chat.messageBubble.searchedNotCited', { count: uncitedCount })}
         </span>
-      ) : sourceCount > 0 ? (
+      ) : citedCount > 0 ? (
         <span className="rounded-full bg-[var(--ok-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--ok)]">
-          {t('chat.messageBubble.sourcedBy', { count: sourceCount })}
+          {t('chat.messageBubble.sourcedBy', { count: citedCount })}
         </span>
       ) : guardTriggered ? (
         <span className="rounded-full bg-[var(--warn-bg)] px-2 py-0.5 text-[11px] font-semibold text-[var(--warn)]">

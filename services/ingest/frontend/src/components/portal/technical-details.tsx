@@ -22,6 +22,8 @@ import { useAuth } from '@/lib/auth-context';
 import { peekCached, setCached } from '@/lib/data-cache';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
+import { backendText } from '@/i18n/backend';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 const CAPABILITIES_PATH = '/api/v1/paddle/capabilities';
 const API = API_BASE_URL;
@@ -213,7 +215,7 @@ export function TechnicalDetailsButton({ jobId, className, extraActions, onJobCh
                 {settings?.mode === 'mail_attachment' && mailMessageIdFromSettings(settings) && (
                   <span className="portal-badge portal-badge-success gap-1"><Mail className="h-3 w-3" aria-hidden="true" /> {t('portal.jobs.browser.mailAttachment')}</span>
                 )}
-                <span className="text-[var(--muted)]">{t('portal.jobDetail.createdLabel', { date: new Date(job.created_at).toLocaleString() })}</span>
+                <span className="text-[var(--muted)]">{t('portal.jobDetail.createdLabel', { date: new Date(job.created_at).toLocaleString(INTL_LOCALE[activeLocale()]) })}</span>
               </div>
               {isAdmin && (selectedProfileId || selectedProfileLabel || converter || (pageCount !== null && blockCount !== null)) && (
                 <section className="space-y-1">
@@ -277,7 +279,7 @@ export function TechnicalDetailsButton({ jobId, className, extraActions, onJobCh
                               {entry.content_sha256 ? entry.content_sha256.slice(0, 12) : '-'}
                             </td>
                             <td><span className="portal-badge portal-badge-neutral">{entry.status}</span></td>
-                            <td>{new Date(entry.created_at).toLocaleString()}</td>
+                            <td>{new Date(entry.created_at).toLocaleString(INTL_LOCALE[activeLocale()])}</td>
                             <td>{entry.uploaded_by ?? '-'}</td>
                           </tr>
                         ))}
@@ -413,7 +415,7 @@ export function RestartWithProfileDialog({ jobId, jobLabel, onClose, onRestarted
     });
     if (!response.ok) {
       const payload = await response.json().catch(() => ({}));
-      const detail = typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.restartFailed');
+      const detail = typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.restartFailed');
       setError(detail);
       setStarting(false);
       return;

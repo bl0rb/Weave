@@ -1,4 +1,4 @@
-"""P3-12 on real PostgreSQL: the redrive claim waits at most 2 s for a row
+"""Lost PENDING documents on real PostgreSQL: the redrive claim waits at most 2 s for a row
 that a running index_document holds locked, so the collection-sync tick
 never hangs behind a long index run."""
 
