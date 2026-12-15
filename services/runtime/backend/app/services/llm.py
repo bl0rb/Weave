@@ -559,21 +559,27 @@ def _chat_completions_url(base_url: str) -> str:
 # its answer would hold a turn's thread, or fill the memory.
 _OWNER_STREAM_SECONDS = 600.0
 _OWNER_MAX_BYTES = 8 * 1024 * 1024
+# A stream carries one JSON object per token, reasoning included.
+_OWNER_STREAM_MAX_BYTES = 64 * 1024 * 1024
 
 
 class _BoundedStream(httpx.SyncByteStream):
-    def __init__(self, inner: httpx.SyncByteStream, deadline: float) -> None:
+    """Raises `LLMError` itself, not an httpx error: asking again would only
+    run into the same limit, on the owner's bill."""
+
+    def __init__(self, inner: httpx.SyncByteStream, deadline: float, max_bytes: int) -> None:
         self._inner = inner
         self._deadline = deadline
+        self._max_bytes = max_bytes
 
     def __iter__(self) -> Iterator[bytes]:
         size = 0
         for chunk in self._inner:
             size += len(chunk)
-            if size > _OWNER_MAX_BYTES:
-                raise httpx.ReadError('the answer is too large')
+            if size > self._max_bytes:
+                raise LLMError('the answer of the LLM is too large', transient=False)
             if time.monotonic() > self._deadline:
-                raise httpx.ReadTimeout('the answer took too long')
+                raise LLMError('the answer of the LLM took too long', transient=False)
             yield chunk
 
     def close(self) -> None:
@@ -584,9 +590,10 @@ class _OwnerEndpointTransport(PublicOnlyTransport):
     """For an address a knowledge space's owner entered: public only, and the
     answer has an end (`seconds`) and a size limit."""
 
-    def __init__(self, seconds: float) -> None:
+    def __init__(self, seconds: float, max_bytes: int) -> None:
         super().__init__()
         self._seconds = seconds
+        self._max_bytes = max_bytes
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         deadline = time.monotonic() + self._seconds
@@ -595,8 +602,8 @@ class _OwnerEndpointTransport(PublicOnlyTransport):
         response = super().handle_request(request)
         if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
             response.close()
-            raise httpx.DecodingError('compressed answer refused')
-        response.stream = _BoundedStream(response.stream, deadline)
+            raise LLMError('the LLM answered compressed, which was not asked for', transient=False)
+        response.stream = _BoundedStream(response.stream, deadline, self._max_bytes)
         return response
 
 
@@ -652,7 +659,8 @@ class OpenAICompatibleLLM:
     def _post(self, url: str, headers: dict[str, str], payload: dict) -> httpx.Response:
         if not self._public_only:
             return httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
-        with httpx.Client(transport=_OwnerEndpointTransport(self._timeout), timeout=self._timeout) as client:
+        transport = _OwnerEndpointTransport(self._timeout, _OWNER_MAX_BYTES)
+        with httpx.Client(transport=transport, timeout=self._timeout) as client:
             return client.post(url, headers=headers, json=payload)
 
     @contextmanager
@@ -661,7 +669,7 @@ class OpenAICompatibleLLM:
             with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
                 yield response
             return
-        transport = _OwnerEndpointTransport(max(self._timeout, _OWNER_STREAM_SECONDS))
+        transport = _OwnerEndpointTransport(max(self._timeout, _OWNER_STREAM_SECONDS), _OWNER_STREAM_MAX_BYTES)
         with httpx.Client(transport=transport, timeout=self._timeout) as client:
             with client.stream('POST', url, headers=headers, json=payload) as response:
                 yield response

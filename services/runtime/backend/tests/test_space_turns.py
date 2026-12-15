@@ -421,6 +421,7 @@ def test_own_spaces_answer_while_the_global_llm_is_unavailable(world, monkeypatc
     world.hits = ['tier', 'recht']
     response = chat_service.handle_chat(_ask(collections=['tier', 'recht']))
     assert [section.title for section in response.trace.sections] == ['Tier', 'Recht']
+    assert chat_service.handle_chat(_ask('Hallo', collections=['tier', 'recht'])).answer.startswith('Antwort von tier-model')
     world.hits = ['tier', 'allgemein']
     answer = chat_service.handle_chat(_ask()).answer
     events = list(chat_service.handle_chat_stream(_ask()))
@@ -489,6 +490,37 @@ def test_an_overview_of_everything_leaves_no_space_out(memory_world, monkeypatch
     for collections, titles in ((['tier', 'recht'], ['Tier', 'Recht']), (None, ['Allgemein', 'Tier', 'Recht'])):
         response = chat_service.handle_chat(_ask('Welche Dokumente gibt es?', collections=collections))
         assert [section.title for section in response.trace.sections] == titles
+
+
+def test_a_question_about_one_document_asks_only_the_spaces_with_hits(memory_world, monkeypatch):
+    monkeypatch.setattr(chat_service.settings, 'knowledge_memory_mode', 'extractive')
+    for hits, url in ((['allgemein'], 'https://global.example'), (['recht'], 'https://recht.example')):
+        memory_world.hits = hits
+        memory_world.calls.clear()
+        response = chat_service.handle_chat(_ask('Worum geht es in der Hundesatzung?'))
+        assert [call.url for call in memory_world.calls] == [url] and response.trace.sections is None
+
+
+def test_an_overview_the_llm_router_chose_still_reaches_own_spaces(memory_world, monkeypatch):
+    from app.services import router
+
+    monkeypatch.setattr(chat_service.settings, 'knowledge_memory_mode', 'extractive')
+    monkeypatch.setattr(router, 'route', lambda *_a, **_k: router.RouterDecision(
+        intent='overview', confidence=1.0, needs_retrieval=True, needs_tool=False,
+    ))
+    memory_world.hits = ['recht']
+    response = chat_service.handle_chat(_ask('Was behandelt die Hundesatzung?', collections=['tier', 'recht']))
+    assert response.answer == 'Antwort von recht-model [1]'
+
+
+def test_the_document_list_has_no_section_for_documents_without_a_space(memory_world, monkeypatch):
+    monkeypatch.setattr(chat_service.settings, 'knowledge_memory_mode', 'extractive')
+    memory_world.bot = memory_world.bot.model_copy(update={
+        'retrieval': memory_world.bot.retrieval.model_copy(update={'include_uncollected': True}),
+    })
+    memory_world.readable = ['tier']
+    response = chat_service.handle_chat(_ask('Welche Dokumente gibt es?'))
+    assert response.answer == 'Antwort von tier-model [1]'
 
 
 def test_the_list_of_spaces_names_those_with_their_own_llm(memory_world, monkeypatch):
@@ -602,6 +634,26 @@ def test_fetch_space_llm_asks_in_parts(monkeypatch):
     slugs = [f'bereich-{n}' for n in range(450)]
     access = fetch_space_llm(slugs)
     assert sizes == [200, 200, 50] and all(access.mode(slug) == 'global' for slug in slugs)
+
+
+def test_fetch_glossary_asks_in_parts(monkeypatch):
+    from app.core.config import settings
+    from app.services.chat_config_client import fetch_glossary
+
+    monkeypatch.setattr(settings, 'chat_config_base_url', 'http://ingest:8000')
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'token')
+
+    def get(_url, *, params, **_kwargs):
+        assert len(params['collections']) <= 200
+        response = Mock(status_code=200)
+        response.json.return_value = {'items': [
+            {'collection': slug, 'term': 'T', 'meaning': 'M'} for slug in params['collections']
+        ]}
+        return response
+
+    monkeypatch.setattr('app.services.chat_config_client.httpx.get', get)
+    slugs = [f'bereich-{n}' for n in range(450)]
+    assert [item['collection'] for item in fetch_glossary(slugs)] == slugs
 
 
 def test_the_evaluation_judge_sees_only_approved_spaces(world):

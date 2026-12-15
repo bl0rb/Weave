@@ -149,6 +149,10 @@ def fetch_managed_bots() -> list[dict] | None:
         raise ChatConfigUnavailable('Zentrale Bot-Konfiguration hat ungültige Daten geliefert.') from exc
 
 
+# Slugs per request: the routes limit their number, httpx the URL's length.
+_SLUG_BATCH = 200
+
+
 def fetch_glossary(collections: list[str]) -> list[dict] | None:
     """The effective glossary entries of the given spaces (slugs) from the
     source catalog: one item per space and term with `collection`,
@@ -162,8 +166,13 @@ def fetch_glossary(collections: list[str]) -> list[dict] | None:
         return None
     if not base_url or not token:
         raise ChatConfigUnavailable('Zentrale Glossar-Konfiguration ist unvollständig.')
-    if not collections:
-        return []
+    return [
+        item for start in range(0, len(collections), _SLUG_BATCH)
+        for item in _glossary_part(base_url, token, collections[start:start + _SLUG_BATCH])
+    ]
+
+
+def _glossary_part(base_url: str, token: str, collections: list[str]) -> list[dict]:
     try:
         response = httpx.get(
             f'{base_url}/api/v1/internal/glossary',
@@ -171,7 +180,7 @@ def fetch_glossary(collections: list[str]) -> list[dict] | None:
             params={'collections': collections},
             timeout=settings.chat_config_timeout_seconds,
         )
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise ChatConfigUnavailable('Glossar ist vorübergehend nicht erreichbar.') from exc
     if response.status_code != 200:
         raise ChatConfigUnavailable('Glossar ist vorübergehend nicht verfügbar.')
@@ -212,9 +221,6 @@ class SpaceLlmAccess:
         return space.mode if space is not None else 'none'
 
 
-_SPACE_LLM_BATCH = 200
-
-
 def fetch_space_llm(collections: list[str]) -> SpaceLlmAccess | None:
     """The LLM access of these spaces, fresh per turn. ``None`` in standalone
     mode (no owners, no approvals, no restriction). Any failure raises: an
@@ -227,13 +233,12 @@ def fetch_space_llm(collections: list[str]) -> SpaceLlmAccess | None:
         raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.')
     spaces: dict[str, SpaceLlm] = {}
     memory_mode: str | None = None
-    # In parts: the route limits the number of slugs, httpx the URL's length.
-    for start in range(0, len(collections), _SPACE_LLM_BATCH):
+    for start in range(0, len(collections), _SLUG_BATCH):
         try:
             response = httpx.get(
                 f'{base_url}/api/v1/internal/llm-access',
                 headers={'Authorization': f'Bearer {token}'},
-                params={'collections': collections[start:start + _SPACE_LLM_BATCH]},
+                params={'collections': collections[start:start + _SLUG_BATCH]},
                 timeout=settings.chat_config_timeout_seconds,
             )
         except (httpx.HTTPError, httpx.InvalidURL) as exc:

@@ -1383,3 +1383,20 @@ def test_cards_stop_at_the_deadline(_llm_mode, monkeypatch):
 
         assert len(model.card_calls) == 1
         assert memory.claim_due_collections(db) == [SLUG]
+
+
+def test_a_space_approved_before_the_central_llm_was_set_up_catches_up(_llm_mode, monkeypatch):
+    monkeypatch.setattr(settings, 'memory_debounce_seconds', 0)
+    get = _get(access=_access(), provider=_provider(enabled=False))
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', get), \
+            patch('app.services.memory._post', side_effect=_model([_card()])):
+        _space(db)
+        _doc(db)
+        assert memory.claim_due_collections(db) == [SLUG]
+        memory.build_collection_memory(db, SLUG)
+        assert memory.claim_due_collections(db) == []
+        get.side_effect = _get().side_effect
+        assert memory.claim_due_collections(db) == [SLUG]
+        memory.build_collection_memory(db, SLUG)
+        db.expire_all()
+        assert _rows(db, 'collection')[0].last_error is None and len(_cards(db)) == 1

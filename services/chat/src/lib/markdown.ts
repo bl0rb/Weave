@@ -56,6 +56,9 @@ export interface AnswerSourcesSplit {
 // Ends a source list: an answer written in sections (`### <knowledge space>`)
 // goes on after the list of one of them.
 const SECTION_HEADING = /^#{1,3}\s+\S/;
+// So does what Weave-Runtime adds below it (see server-texts.ts, both languages).
+const RUNTIME_NOTICE =
+  /^(?:Nicht berücksichtigt, weil eine Antwort höchstens|Not included because an answer has at most|Für diesen Bereich konnte keine Antwort|No answer could be generated for this space|Für den Bereich .+ liegen keine Ergebnisse vor|There are no results for .+; the research was incomplete)/;
 
 /**
  * Splits a source list the model appended to its answer ("Quellen" heading
@@ -78,7 +81,7 @@ export function splitAnswerSources(content: string): AnswerSourcesSplit {
       headingIndex = index;
       endIndex = lines.length;
       label = match[1];
-    } else if (headingIndex >= 0 && endIndex === lines.length && SECTION_HEADING.test(line)) {
+    } else if (headingIndex >= 0 && endIndex === lines.length && (SECTION_HEADING.test(line) || RUNTIME_NOTICE.test(line))) {
       endIndex = index;
     }
   }

@@ -19,6 +19,15 @@ describe('splitAnswerSources', () => {
     expect(splitAnswerSources('### A\n\nText\n\n### Quellen\n- a.pdf\n\n### B\n\nText\n\n### Quellen\n- b.pdf').sources).toBe('- b.pdf');
   });
 
+  it.each([
+    'Nicht berücksichtigt, weil eine Antwort höchstens 5 Abschnitte hat: HR. Frage nach diesen Bereichen einzeln.',
+    'Not included because an answer has at most 5 sections: HR. Ask about these spaces one at a time.',
+  ])('keeps a notice below the source list visible: %s', (notice) => {
+    expect(splitAnswerSources(`Text\n\nQuellen:\n- a.pdf\n\n${notice}`)).toEqual({
+      body: `Text\n\n${notice}`, sourcesLabel: 'Quellen', sources: '- a.pdf',
+    });
+  });
+
   it('ignores a heading without text before or after it', () => {
     expect(splitAnswerSources('Quellen\n- a.pdf').sourcesLabel).toBeNull();
     expect(splitAnswerSources('Antwort.\n\nQuellen').sourcesLabel).toBeNull();

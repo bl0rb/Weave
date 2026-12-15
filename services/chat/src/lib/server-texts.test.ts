@@ -15,6 +15,7 @@ describe('answerText', () => {
 
   it('leaves generated answers and the German UI alone', () => {
     expect(answerText('Die Frist beträgt 30 Tage.', 'en')).toBe('Die Frist beträgt 30 Tage.');
+    expect(answerText('constructor', 'en')).toBe('constructor');
     expect(answerText('Ich habe dazu keine belegten Informationen gefunden.', 'de')).toBe('Ich habe dazu keine belegten Informationen gefunden.');
   });
 

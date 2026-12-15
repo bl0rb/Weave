@@ -265,6 +265,7 @@ def fetch_llm_config(endpoint: str = 'default') -> LlmConfig | None:
 
 LLM_NONE_MESSAGE = 'Kein LLM-Zugang für diesen Wissensbereich freigegeben, extraktiv aufgebaut.'
 LLM_UNREACHABLE_MESSAGE = 'LLM-Zugang des Wissensbereichs nicht abrufbar, extraktiv aufgebaut.'
+LLM_NOT_CONFIGURED_MESSAGE = 'Kein zentrales LLM verfügbar, extraktiv aufgebaut.'
 # Spaces per request: their slugs travel in the query string.
 _ACCESS_BATCH = 200
 
@@ -326,14 +327,19 @@ def _touch_spaces_with_new_access(db: Session) -> None:
     access and which have one now: nothing else tells this service about an
     approval or a new own access. The run they get replaces `last_error`, so
     a model that then fails is not retried from here."""
-    slugs = db.scalars(
-        select(KnowledgeMemory.collection_slug).where(
+    waiting = dict(db.execute(
+        select(KnowledgeMemory.collection_slug, KnowledgeMemory.last_error).where(
             KnowledgeMemory.kind == KIND_COLLECTION,
-            KnowledgeMemory.last_error.in_((LLM_NONE_MESSAGE, LLM_UNREACHABLE_MESSAGE)),
+            KnowledgeMemory.last_error.in_(
+                (LLM_NONE_MESSAGE, LLM_UNREACHABLE_MESSAGE, LLM_NOT_CONFIGURED_MESSAGE)
+            ),
             KnowledgeMemory.dirty_since.is_(None), KnowledgeMemory.building_since.is_(None),
         )
-    ).all()
+    ).tuples().all())
     db.commit()  # no transaction held open across the requests
+    if LLM_NOT_CONFIGURED_MESSAGE in waiting.values() and fetch_llm_config(settings.memory_llm_endpoint) is None:
+        waiting = {slug: error for slug, error in waiting.items() if error != LLM_NOT_CONFIGURED_MESSAGE}
+    slugs = list(waiting)
     for start in range(0, len(slugs), _ACCESS_BATCH):
         batch = slugs[start:start + _ACCESS_BATCH]
         access = _space_access(batch)
@@ -711,7 +717,7 @@ def build_collection_memory(
             if llm is None:
                 error = {
                     'none': LLM_NONE_MESSAGE, 'unavailable': LLM_UNREACHABLE_MESSAGE,
-                }.get(access, 'Kein zentrales LLM verfügbar, extraktiv aufgebaut.')
+                }.get(access, LLM_NOT_CONFIGURED_MESSAGE)
         # Bodies are deferred: only the documents summarized in this run load
         # theirs, one at a time, so a large collection does not pull every
         # markdown body into the worker's memory.

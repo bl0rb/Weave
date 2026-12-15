@@ -82,9 +82,10 @@ def test_an_owners_endpoint_cannot_hold_or_flood_a_turn(monkeypatch, chunks, hea
     _resolve(monkeypatch, '93.184.216.34')
     monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', handle)
     monkeypatch.setattr(llm, '_OWNER_MAX_BYTES', 1000)
+    monkeypatch.setattr(llm, '_OWNER_STREAM_MAX_BYTES', 1000)
     monkeypatch.setattr(llm, '_OWNER_STREAM_SECONDS', 0.1)
     provider = llm.OpenAICompatibleLLM(
-        base_url='https://llm.example.com', model='m', api_key='k', timeout=0.1, max_attempts=1, public_only=True,
+        base_url='https://llm.example.com', model='m', api_key='k', timeout=0.1, public_only=True,
     )
     started = time.monotonic()
     with pytest.raises(llm.LLMError):

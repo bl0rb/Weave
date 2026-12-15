@@ -4,6 +4,9 @@ import type { Locale } from '@/i18n/config';
 // They are translated here for an English UI. Generated answers, texts an admin
 // configured and names (knowledge spaces, agents, documents) stay as they are.
 
+/** Not `map[key]`: an answer can be "constructor". */
+const own = (map: Record<string, string>, key: string) => Object.hasOwn(map, key) ? map[key] : undefined;
+
 /** Replies that are a whole answer. */
 const REPLIES: Record<string, string> = {
   'Ich habe dazu keine belegten Informationen gefunden.': 'I found no documented information on this.',
@@ -46,7 +49,7 @@ export function answerText(text: string, locale: Locale): string {
   if (locale === 'de') return text;
   const notSearched = NOT_SEARCHED.exec(text);
   const reply = notSearched ? text.slice(0, notSearched.index) : text;
-  const translated = REPLIES[reply.trim()]
+  const translated = own(REPLIES, reply.trim())
     ?? NOTICES.reduce((value, [pattern, target]) => value.replace(pattern, target), reply.replace(WHICH_DOCUMENT, 'Your question matches several documents: $1. Which one do you mean?'));
   if (!notSearched) return translated;
   return `${translated}${notSearched[1]}Not searched because no LLM access is approved: ${notSearched[2]}. Owners can enter their own access in the portal or request the global one.`;
@@ -55,5 +58,5 @@ export function answerText(text: string, locale: Locale): string {
 /** The message of a `status` event in the UI language. */
 export function progressText(text: string, locale: Locale): string {
   if (locale === 'de') return text;
-  return PROGRESS[text] ?? AGENT_PROGRESS.reduce((value, [pattern, target]) => value.replace(pattern, target), text);
+  return own(PROGRESS, text) ?? AGENT_PROGRESS.reduce((value, [pattern, target]) => value.replace(pattern, target), text);
 }

@@ -120,19 +120,24 @@ def plan(request: ChatRequest) -> list[TurnScope]:
     with_llm = {slug: name for slug, name in names.items() if access.mode(slug) != 'none'}
     decision, _, branch = bot_graph.choose_route(replace(context, space_names=with_llm), state['message'])
     searched: tuple[str, ...] = ()
-    if branch == 'overview':
-        named = chat_service.named_spaces(state['message'], names)
+    message = state['message']
+    named = chat_service.named_spaces(message, names) if branch == 'overview' else []
+    lists_spaces = branch == 'overview' and router_service.answered_from_bot_overview(message)
+    if named:
         found = [slug for slug in named if slug in with_llm]
-        if not named and router_service.asks_about_space_contents(state['message']):
-            found = [*shared_slugs, *own]
-        elif not found and shared_available:
-            # "Was weißt du?": the list of spaces in its prompt answers it.
-            return [replace(shared, decision=decision)]
-    elif branch in _SEARCH_BRANCHES:
+    elif lists_spaces and router_service.asks_about_space_contents(message):
+        # "Welche Dokumente gibt es?": every space answers for itself.
+        found = [slug for slug in (*shared_slugs, *own) if slug in with_llm]
+    elif lists_spaces:
+        # "Was weißt du?": the list of spaces in the shared prompt answers it.
+        found = []
+    elif branch == 'overview' or branch in _SEARCH_BRANCHES:
         searched = (*shared_slugs, *own)
         found = _spaces_with_hits(request, context, state, list(searched))
-    else:
+    elif shared_available:
         return [replace(shared, decision=decision)]
+    else:
+        found = []
     shared = replace(shared, decision=decision, searched=searched)
 
     def own_section(slug: str) -> TurnScope:
@@ -141,7 +146,8 @@ def plan(request: ChatRequest) -> list[TurnScope]:
     shared_found = [slug for slug in found if slug in shared_slugs]
     own_found = [slug for slug in found if slug not in shared_slugs]
     if not own_found:
-        return [shared] if shared_found or (shared_slugs and shared_available) else [own_section(own[0])]
+        use_shared = shared_found or (shared_available and (shared_slugs or lists_spaces))
+        return [shared] if use_shared else [own_section(own[0])]
     if not shared_found and len(own_found) == 1:
         return [own_section(own_found[0])]
     scopes = [own_section(slug) for slug in own_found]
