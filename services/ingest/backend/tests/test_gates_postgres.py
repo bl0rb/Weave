@@ -8,6 +8,7 @@ time across all pods.
 
 import json
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -190,8 +191,7 @@ def test_every_measurable_gate_runs_on_postgres(gate_db):
 def test_measurements_run_read_only(gate_db, monkeypatch):
     gate = gate_catalog.GATES_BY_ID['fallback_share']
     monkeypatch.setitem(gate_catalog.GATES_BY_ID, 'fallback_share',
-                        gate_catalog.Gate(gate.id, gate.group, gate.plan, gate.kind, gate.section,
-                                          ('CREATE TABLE gate_probe (i int)',), gate.evaluate))
+                        replace(gate, queries=('CREATE TABLE gate_probe (i int)',)))
     result = gate_measurements.measure('fallback_share')
     assert result['status'] == 'error' and 'read-only' in result['detail']
     with gate_db() as db:
@@ -201,8 +201,7 @@ def test_measurements_run_read_only(gate_db, monkeypatch):
 def test_a_slow_query_ends_at_the_statement_timeout(gate_db, monkeypatch):
     gate = gate_catalog.GATES_BY_ID['fallback_share']
     monkeypatch.setitem(gate_catalog.GATES_BY_ID, 'fallback_share',
-                        gate_catalog.Gate(gate.id, gate.group, gate.plan, gate.kind, gate.section,
-                                          ('SELECT pg_sleep(5)',), gate.evaluate))
+                        replace(gate, queries=('SELECT pg_sleep(5)',)))
     monkeypatch.setattr(gate_measurements, 'statement_timeout_ms', lambda: 200)
     result = gate_measurements.measure('fallback_share')
     assert result['status'] == 'timeout'
