@@ -1,4 +1,4 @@
-"""Technical identities (Schritt 5 -- "Technische Identitaeten, MCP und
+"""Technical identities ("Technische Identitaeten, MCP und
 REST"): admin CRUD for standalone-integration credentials, and the internal
 introspection endpoint Weave-Tools calls to resolve one of these tokens
 into a Scope (see that service's app/services/scope.py). Follows the same

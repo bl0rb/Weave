@@ -18,6 +18,7 @@ import { AnswerCitationsContext, AnswerSpacesFooter, CitationHighlightProvider, 
 import type { MessageKey } from '@/i18n/messages';
 import { AnswerFeedback } from '@/components/chat/answer-feedback';
 import type { MessageFeedback } from '@/types/weave-api';
+import { serverText } from '@/lib/server-texts';
 
 function AnswerMarkdown({ content, citedRefs, passages = true }: { content: string; citedRefs: Set<number>; passages?: boolean }) {
   return (
@@ -82,7 +83,7 @@ export function MessageBubble({
   onFeedbackChange,
   showSources = true,
 }: MessageBubbleProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const clarification =
     message.role !== 'user' && !message.streaming ? (message.trace?.clarification ?? null) : null;
   const suggestions =
@@ -113,10 +114,13 @@ export function MessageBubble({
     }
     return { messageId: message.id, byRef, colorByRef, mixed, showSources };
   }, [isUser, message.id, message.sources, spaces, showSources]);
+  // A guard reply already names them in its own text.
+  const withoutLlm = message.trace?.needs_retrieval && !message.trace.guard?.triggered ? message.trace.spaces_without_llm ?? [] : [];
+  const progressLine = message.progressLine ? serverText(message.progressLine, locale) : null;
   const citedRefs = useMemo(() => new Set(citations.byRef.keys()), [citations]);
   const answer = useMemo(
-    () => splitAnswerSources(isUser ? '' : normalizeAnswerMarkdown(message.content)),
-    [isUser, message.content]
+    () => splitAnswerSources(isUser ? '' : normalizeAnswerMarkdown(serverText(message.content, locale))),
+    [isUser, message.content, locale]
   );
 
   return (
@@ -179,11 +183,11 @@ export function MessageBubble({
                 is cleared by chat-app.tsx the moment real answer text
                 starts arriving (`onDelta`). */}
             <span className="sr-only">
-              {message.progressLine ?? (message.slowResponse ? t('chat.messageBubble.stillWorking') : t('chat.messageBubble.generating'))}
+              {progressLine ?? (message.slowResponse ? t('chat.messageBubble.stillWorking') : t('chat.messageBubble.generating'))}
             </span>
-            {message.progressLine || message.slowResponse ? (
+            {progressLine || message.slowResponse ? (
               <span className="text-xs" aria-hidden="true">
-                {message.progressLine ?? t('chat.messageBubble.stillWorking')}
+                {progressLine ?? t('chat.messageBubble.stillWorking')}
               </span>
             ) : null}
             <ThinkingDots />
@@ -248,6 +252,9 @@ export function MessageBubble({
               </button>
             ))}
           </div>
+        ) : null}
+        {!isUser && !message.streaming && withoutLlm.length > 0 ? (
+          <p className="mt-2 text-xs text-[var(--muted)]">{t('chat.messageBubble.spacesWithoutLlm', { names: withoutLlm.join(', ') })}</p>
         ) : null}
         {!isUser && !message.streaming ? <AnswerSpacesFooter spaces={spaces} messageId={message.id} uncited={uncitedCount > 0} /> : null}
         {/* Only on the ≥1180px layout that has a sources panel at all (see

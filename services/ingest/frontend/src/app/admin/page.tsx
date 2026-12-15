@@ -83,6 +83,7 @@ function Overview() {
   const retrieval = useAdminJson<RetrievalConfig>('/api/v1/auth/admin/retrieval-provider');
   const reindex = useAdminJson<ReindexStatus>('/api/v1/admin/retrieval-provider/reindex-status');
   const rebuild = useAdminJson<RebuildStatus>('/api/v1/admin/knowledge/rebuild-status');
+  const llmAccess = useAdminJson<{ items: { effective: string }[] }>('/api/v1/auth/admin/llm-access');
   const workerLogs = useAdminJson<WorkerLogsResponse>('/api/v1/auth/admin/worker-logs?limit=5');
 
   const latestExport = backup.data
@@ -99,6 +100,7 @@ function Overview() {
   const enabledProviders = (providers.data?.items ?? []).filter((p) => p.enabled);
   const failedEmbeddings = reindex.data?.by_status.failed ?? 0;
   const failedDeliveries = rebuild.data?.failed ?? 0;
+  const spacesWithoutLlm = (llmAccess.data?.items ?? []).filter((item) => item.effective === 'none').length;
 
   const recentErrorLog = workerLogs.data?.items.find((e) => e.level === 'ERROR' || e.level === 'CRITICAL') ?? null;
   const recentWarningLog = workerLogs.data?.items.find((e) => e.level === 'WARNING') ?? null;
@@ -220,6 +222,15 @@ function Overview() {
       detail: t('admin.overview.attention.chatProvider.detail'),
       href: '/admin/ki?bereich=chat-llm',
       label: t('admin.overview.attention.chatProvider.cta'),
+    });
+  }
+  if (spacesWithoutLlm > 0) {
+    attention.push({
+      id: 'llm-access',
+      title: t('admin.overview.attention.llmAccess.title', { count: spacesWithoutLlm }),
+      detail: t('admin.overview.attention.llmAccess.detail'),
+      href: '/admin/ki?bereich=llm-zugaenge',
+      label: t('admin.overview.attention.view'),
     });
   }
   if (failedEmbeddings > 0) {

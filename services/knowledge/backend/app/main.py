@@ -145,7 +145,7 @@ def readiness(db: Session = Depends(get_db)) -> JSONResponse:
 # live worker answers it -- one predating the command with
 # {'error': "KeyError('weave_version')"}, which still proves it alive.
 # `versions` maps every answering worker to its release version, or null.
-# P4-05: `queues` lists both queues with their depth and the age of the
+# `queues` lists both queues with their depth and the age of the
 # oldest waiting message, read alongside the broadcast; reported only when
 # the broadcast did not fail and the broker answered. The read is connect,
 # handshake and one pipelined round trip, each bounded by
@@ -169,7 +169,7 @@ def _ping_workers() -> tuple[int, dict]:
     versions = _worker_versions(replies)
     if not versions:
         return 503, _with_queues({'status': 'unavailable', 'workers': 0, 'versions': {}}, waiting)
-    # P3-11: a background-pool worker answers too, but only the index pool
+    # A background-pool worker answers too, but only the index pool
     # indexes new releases. A worker that does not report its queues
     # (older release, consumer still starting) counts as an index worker.
     queues = _worker_queues(replies)
@@ -196,7 +196,7 @@ def _queue_snapshot() -> list[dict] | None:
     on publish and BRPOPs on delivery: LINDEX -1 is the next message out.
     A message a lost worker child rejects back (acks_late with
     reject_on_worker_lost) is LPUSHed again, to the far end, LINDEX 0, with
-    its old P3-01 stamp; a message restored after the visibility timeout
+    its old publish stamp; a message restored after the visibility timeout
     goes to the head. The older stamp of both ends is the reported age; an
     old message somewhere in the middle is only seen once it reaches an end.
     """

@@ -123,13 +123,13 @@ def _reenqueue_next_tick(token: str | None) -> None:
             try:
                 time.sleep(_REENQUEUE_BACKOFF_SECONDS)
             except SoftTimeLimitExceeded:
-                # P3-10: the tick's soft limit must not end the chain here.
+                # The tick's soft limit must not end the chain here.
                 pass
 
 
 _REDRIVE_MAX_PER_TICK = 50
 _REDRIVE_CANDIDATE_LIMIT = 200
-# P3-12: a PENDING document that never made progress (both attempt counters
+# A PENDING document that never made progress (both attempt counters
 # 0) this long after its last change had its index message lost (Redis
 # restarted without persistence, a send that failed after the commit).
 # Code default like the other redrive constants.
@@ -250,8 +250,8 @@ def _claim_and_dispatch(due, *, status: DocumentStatus, reindex: bool) -> int:
     updated_at, {counter column: observed value}).
 
     SH-03 fix 2: the claim keeps a concurrent legitimate retry or a second
-    redrive from causing a duplicate attempt (see _redrive_counter). P3-12:
-    on PostgreSQL the claim waits at most 2 s for the row lock
+    redrive from causing a duplicate attempt (see _redrive_counter).
+    On PostgreSQL the claim waits at most 2 s for the row lock
     (SET LOCAL lock_timeout): a running index_document holds it until its
     commit, and the tick must not hang behind it -- such a document is
     skipped this tick."""
@@ -307,7 +307,7 @@ def _index_queue_backlog() -> int | None:
 
 
 def _redrive_lost_pending() -> int:
-    """P3-12: re-send index_document for PENDING documents that never made
+    """Re-send index_document for PENDING documents that never made
     progress (index_attempts and embedding_attempts both 0) and have not
     changed for _PENDING_REDRIVE_SECONDS -- their message was lost. Runs
     only while the index queue is empty (under a steady backlog, never; a
@@ -411,7 +411,7 @@ def _run_sync() -> int:
 
 @celery_app.task(
     name=TICK_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True,
-    # P3-10: stop the work before the leadership lock (TTL three ticks)
+    # Stop the work before the leadership lock (TTL three ticks)
     # could lapse under this tick; each step catches it and the chain
     # re-enqueues. No hard limit: a kill would end the chain.
     soft_time_limit=_sync_lock_ttl_seconds() - settings.collection_sync_tick_seconds,
@@ -447,7 +447,7 @@ def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried:
     if token is None:
         logger.info('collection sync: leadership lock unavailable (already held elsewhere, or lease lost); standing down')
         return
-    # One outer finally (P3-10): the soft time limit may fire anywhere, also
+    # One outer finally: the soft time limit may fire anywhere, also
     # inside an except handler below; the next tick is sent regardless.
     try:
         try:
@@ -462,7 +462,7 @@ def collection_sync_tick(self, lock_token: str | None = None, kickstart_retried:
         except Exception:
             logger.exception('collection sync: stalled index retry re-drive failed')
         try:
-            # P3-12: PENDING documents whose index message was lost.
+            # PENDING documents whose index message was lost.
             _redrive_lost_pending()
         except Exception:
             logger.exception('collection sync: lost PENDING sweep failed')

@@ -1135,7 +1135,7 @@ def test_document_intent_returns_the_polite_v1_placeholder_with_no_llm_call(monk
     assert resp.status_code == 200
     body = resp.json()
 
-    assert 'V2' in body['answer'] or 'V3' in body['answer']
+    assert 'spätere Version' in body['answer']
     assert body['sources'] == []
     trace = body['trace']
     assert trace['intent'] == 'document'

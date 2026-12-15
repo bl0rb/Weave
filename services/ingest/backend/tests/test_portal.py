@@ -1638,7 +1638,7 @@ def test_retry_of_a_withdrawn_release_is_refused(monkeypatch):
         assert db.get(DocumentRelease, release_id).status == 'failed'
 
 
-# --- P3-06: auto-release safety net ---------------------------------------------
+# --- Auto-release safety net ---------------------------------------------
 
 # The sweep is global over the shared test database. Its clock runs 30 days
 # ahead here, so rows other tests left behind are long out of its window;

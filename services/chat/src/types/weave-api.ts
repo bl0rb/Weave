@@ -318,6 +318,11 @@ export interface ChatTrace {
    * the complete trace (the stream's closing `trace` event, a stored
    * message), see `Suggestions`. Optional: older traces lack it. */
   suggestions?: Suggestions | null;
+  /** One entry per section when the answer was written by several LLMs, each
+   * for its own knowledge spaces. Optional: older traces lack it. */
+  sections?: { title: string; collections: string[]; model: string | null; failed: boolean }[] | null;
+  /** Names of spaces in scope that were not searched: no LLM may see them. */
+  spaces_without_llm?: string[];
 }
 
 /** Weave-Runtime's `ChatTrace.suggestions`. Every entry is a standalone
@@ -350,8 +355,7 @@ export interface Clarification {
 
 /**
  * A short, transient progress line for an agent-mode turn (Weave-Runtime's
- * own `ChatStreamStatusEvent`, rollout plan "Schritt 4 -- Administration
- * und Streaming") — sent zero to many times between `trace` and the
+ * own `ChatStreamStatusEvent`) — sent zero to many times between `trace` and the
  * terminal event, never for a non-agent-mode turn. `message` is a fixed,
  * pre-rendered German string built on the Runtime side; it never carries a
  * prompt, a query, a token, or any private reasoning. `agent_id`/

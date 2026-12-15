@@ -186,3 +186,33 @@ it('switches an existing connection to mTLS only', async () => {
   expect(body).toEqual({ auth_mode: 'mtls', client_certificate_id: 'cert-1' });
   expect(await screen.findByText('Authentifizierung gespeichert.')).toBeTruthy();
 });
+
+it('changes the knowledge spaces of an existing identity, including one no longer listed', async () => {
+  json.mockImplementation(async (path, init) => {
+    if (path === '/api/v1/auth/admin/technical-identities') return { items: [{ ...savedIdentity, allowed_collections: ['handbuch', 'geloescht'] }] };
+    if (path === CERTS_PATH) return { items: [certificate] };
+    if (path === '/api/v1/collections') return { items: [{ slug: 'handbuch', name: 'Handbuch' }, { slug: 'vertrieb', name: 'Vertrieb' }] };
+    if (path === '/api/v1/auth/admin/technical-identities/ident-1' && init?.method === 'PUT') return savedIdentity;
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<TechnicalIdentitiesTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Wissensbereiche von n8n-Integration bearbeiten' }));
+  expect((screen.getByRole('checkbox', { name: 'handbuch' }) as HTMLInputElement).checked).toBe(true);
+  expect((screen.getByRole('checkbox', { name: 'vertrieb' }) as HTMLInputElement).checked).toBe(false);
+  fireEvent.click(screen.getByRole('checkbox', { name: 'geloescht' }));
+  fireEvent.click(screen.getByRole('checkbox', { name: 'vertrieb' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  expect(await screen.findByText(/^Wissensbereiche gespeichert/)).toBeTruthy();
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'PUT')?.[1]?.body as string);
+  expect(body).toEqual({ allowed_collections: ['handbuch', 'vertrieb'] });
+});
+
+it('does not offer knowledge spaces for a revoked identity', async () => {
+  json.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/technical-identities') return { items: [{ ...savedIdentity, revoked_at: '2026-09-05T08:00:00Z' }] };
+    return { items: [] };
+  });
+  render(<TechnicalIdentitiesTab />);
+  await screen.findByText('n8n-Integration');
+  expect(screen.queryByRole('button', { name: 'Wissensbereiche von n8n-Integration bearbeiten' })).toBeNull();
+});

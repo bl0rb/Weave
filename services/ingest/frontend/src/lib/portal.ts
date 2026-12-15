@@ -3,6 +3,7 @@ import { DEFAULT_LOCALE, INTL_LOCALE, type Locale } from '@/i18n/config';
 import { translate } from '@/i18n/messages';
 import { currentReleaseStatus, isIndexReady, publicationState, type IndexingItem } from './indexing-status';
 import type { DocumentReview } from './document-freshness';
+import { backendText } from '@/i18n/backend';
 
 /** Roles on a knowledge space (ADR 0008): owner > member > reader. */
 export type CollectionRole = 'owner' | 'member' | 'reader';
@@ -148,7 +149,7 @@ export function documentState(document: PortalDocument, live?: IndexingItem, loc
   }
   if (document.review_decision === 'skipped') return { label: translate(locale, 'portal.documents.state.skipped'), tone: 'neutral' };
   if (document.review_decision === 'parked') return { label: translate(locale, 'portal.documents.state.parked'), tone: 'neutral' };
-  if (document.status === 'FAILED') return { label: translate(locale, 'portal.documents.state.failed'), tone: 'error', hint: document.error_message || undefined };
+  if (document.status === 'FAILED') return { label: translate(locale, 'portal.documents.state.failed'), tone: 'error', hint: document.error_message ? backendText(document.error_message, locale) : undefined };
   if (document.status === 'RUNNING') return { label: translate(locale, 'portal.documents.state.running'), tone: 'working' };
   if (document.status === 'PENDING') return { label: translate(locale, 'portal.documents.state.pending'), tone: 'neutral' };
   if (document.quality_grade?.toUpperCase() === 'C') return { label: translate(locale, 'portal.documents.state.qualityC'), tone: 'warning' };

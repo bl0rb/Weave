@@ -7,6 +7,8 @@ import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
 import { Badge, ConfirmDialog, ErrorNotice, Field, LoadingState, SectionCard, errorMessage, inputClass } from './admin-shared';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 // ADR-0009: Administration › KI › Wissensgedächtnis -- the knowledge-memory
 // settings (projected to Weave-Knowledge and Runtime) and its metrics.
@@ -21,11 +23,16 @@ type CollectionMetrics = {
   overview_generator: string | null; built_at: string | null; pending: boolean; building: boolean;
   last_run_at: string | null; last_duration_ms: number | null; last_error: string | null;
   llm_calls: number; llm_failures: number;
+  cards?: number; cards_enabled?: boolean; cards_documents?: number; cards_documents_built?: number;
+  cards_documents_failed?: number; cards_built_at?: string | null;
 };
 export type MemoryStatus = {
   mode: string; llm_endpoint: string; documents: number; summarized: number; summarized_llm: number;
   llm_calls: number; llm_failures: number; collections_total: number; collections_built: number;
   collections_pending: number; collections_building: number; last_run_at: string | null;
+  // Optional: a Weave-Knowledge before the card metrics does not send them.
+  cards?: number; collections_cards_enabled?: number; cards_documents?: number; cards_documents_built?: number;
+  cards_documents_failed?: number;
   collections: CollectionMetrics[];
 };
 
@@ -41,7 +48,7 @@ const MODE_TEXT = {
 } as const;
 
 function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleString() : '–';
+  return value ? new Date(value).toLocaleString(INTL_LOCALE[activeLocale()]) : '–';
 }
 
 export function KnowledgeMemoryTab() {
@@ -127,6 +134,52 @@ function Metric({ label, value, hint }: { label: string; value: string | number;
   </div>;
 }
 
+/** Knowledge cards (ADR-0009 §13) per knowledge space, from the same status as the memory metrics. */
+function KnowledgeCardsMetrics({ status }: { status: MemoryStatus }) {
+  const { t } = useI18n();
+  if (status.collections_cards_enabled === undefined) return null;
+  const { cards = 0, cards_documents: documents = 0, cards_documents_built: built = 0, cards_documents_failed: failed = 0 } = status;
+  return <section className="space-y-4 border-t border-slate-100 pt-6">
+    <div>
+      <h3 className="font-semibold text-slate-950">{t('admin.memory.cards.title')}</h3>
+      <p className="mt-1 text-sm text-slate-500">{t('admin.memory.cards.description')}</p>
+    </div>
+    {status.mode !== 'llm' && <p className="rounded-lg bg-amber-50 px-4 py-3 text-sm text-amber-800">{t('admin.memory.cards.needsLlm')}</p>}
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <Metric label={t('admin.memory.cards.total')} value={cards} hint={t('admin.memory.cards.totalHint', { documents: built })} />
+      <Metric label={t('admin.memory.metrics.coverage')} value={`${documents ? Math.round((built / documents) * 100) : 0} %`} hint={t('admin.memory.cards.coverageHint', { built, documents })} />
+      <Metric label={t('admin.memory.cards.spaces')} value={`${status.collections_cards_enabled} / ${status.collections_total}`} hint={t('admin.memory.cards.spacesHint')} />
+      <Metric label={t('admin.memory.cards.failed')} value={failed} hint={t('admin.memory.cards.failedHint', { waiting: Math.max(0, documents - built - failed) })} />
+    </div>
+    {status.collections.length > 0 && <div className="overflow-x-auto">
+      <table className="w-full text-left text-sm" aria-label={t('admin.memory.cards.title')}>
+        <thead className="text-xs uppercase tracking-wide text-slate-500">
+          <tr>
+            <th className="py-2 pr-4">{t('admin.memory.metrics.col.space')}</th>
+            <th className="py-2 pr-4">{t('admin.memory.cards.col.state')}</th>
+            <th className="py-2 pr-4">{t('admin.memory.cards.total')}</th>
+            <th className="py-2 pr-4">{t('admin.memory.metrics.col.documents')}</th>
+            <th className="py-2 pr-4">{t('admin.memory.cards.failed')}</th>
+            <th className="py-2">{t('admin.memory.cards.col.builtAt')}</th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {status.collections.map(item => (
+            <tr key={item.collection}>
+              <td className="py-2 pr-4 font-medium text-slate-950">{item.name}</td>
+              <td className="py-2 pr-4"><Badge tone={item.cards_enabled ? 'emerald' : 'slate'}>{t(item.cards_enabled ? 'admin.memory.cards.on' : 'admin.memory.cards.off')}</Badge></td>
+              <td className="py-2 pr-4">{item.cards ?? 0}</td>
+              <td className="py-2 pr-4">{item.cards_enabled ? t('admin.memory.metrics.summarizedOf', { summarized: item.cards_documents_built ?? 0, documents: item.cards_documents ?? 0 }) : '–'}</td>
+              <td className="py-2 pr-4">{item.cards_enabled ? item.cards_documents_failed ?? 0 : '–'}</td>
+              <td className="py-2">{formatDate(item.cards_built_at ?? null)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>}
+  </section>;
+}
+
 export function KnowledgeMemoryMetricsCard() {
   const { t } = useI18n();
   const [status, setStatus] = useState<MemoryStatus | null>(null);
@@ -198,7 +251,7 @@ export function KnowledgeMemoryMetricsCard() {
                   </td>
                   <td className="py-2 pr-4">
                     {formatDate(item.last_run_at)}{item.last_duration_ms !== null && ` · ${(item.last_duration_ms / 1000).toFixed(1)} s`}
-                    {item.last_error && <span className="mt-0.5 block text-xs text-red-600">{item.last_error}</span>}
+                    {item.last_error && <span className="mt-0.5 block text-xs text-red-600">{backendText(item.last_error)}</span>}
                   </td>
                   <td className="py-2 pr-4">{t('admin.memory.metrics.callsCell', { calls: item.llm_calls, failures: item.llm_failures })}</td>
                   <td className="py-2 text-right">
@@ -219,6 +272,7 @@ export function KnowledgeMemoryMetricsCard() {
           </table>
         </div>
       )}
+      <KnowledgeCardsMetrics status={status} />
     </div>}
     {spaceTarget && (
       <ConfirmDialog

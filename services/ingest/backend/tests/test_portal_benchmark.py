@@ -137,7 +137,7 @@ def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched, proc
         assert variant.document_version == 1 and variant.previous_job_id is None
         assert variant.lineage_id == variant.id  # never part of the document's chain
         assert variant.owner_id == user.id and variant.status == JobStatus.PENDING
-        assert variant.processing_info['execution'] == {'status': 'queued', 'lane': 'interactive'}  # P3-05, P3-20
+        assert variant.processing_info['execution'] == {'status': 'queued', 'lane': 'interactive'}
         assert [tag.name for tag in variant.tags] == ['vertrag']
         settings_info = variant.processing_info['settings']
         assert 'collection_id' not in settings_info and 'webhook_connection_id' not in settings_info
@@ -165,7 +165,7 @@ def test_start_creates_three_hidden_variants_of_the_same_upload(dispatched, proc
     assert stats.status_code == 200 and sum(space['total'] for space in stats.json()['spaces']) == 1
     assert client.post(f'/api/v1/jobs/{variants[0].id}/restart').status_code == 409
     assert client.delete(f'/api/v1/jobs/{variants[0].id}').status_code == 409
-    # P3-20: the comparison's variants run on the interactive lane.
+    # The comparison's variants run on the interactive lane.
     assert sorted(process_job_lanes) == sorted((variant['job_id'], 'weave.ingest.ocr.interactive') for variant in body['variants'])
 
 
@@ -260,7 +260,7 @@ def test_get_returns_null_then_progress_then_aligned_sections(dispatched):
 
     _finish(first.id, '# Guide\n\nText.\n\n# Anhang\n\nTabelle.\n')
     running = client.get(url).json()
-    # P3-15: sections from the first finished variant on; the others count
+    # Sections from the first finished variant on; the others count
     # as without a result until they finish.
     assert running['status'] == 'running'
     assert running['variants'][0]['quality_grade'] == 'A' and running['variants'][1]['quality_grade'] is None
@@ -313,7 +313,7 @@ def test_adopt_replaces_the_complete_extraction(dispatched):
         assert info['settings']['previous_profile_id'] == 'ppocrv6_tiny_structurev3'
         assert info['settings']['collection_id'] == collection.id
         assert info['execution']['quality_gate']['grade'] == 'B' and info['execution']['page_count'] == 2
-        # Marks the adoption for the auto-release sweep (P3-06): no inline
+        # Marks the adoption for the auto-release sweep: no inline
         # release ever ran for it.
         assert info['execution']['adopted_from_comparison'] == run_id
         assert info['runtime'] == {'engine': 'paddle'}
@@ -595,7 +595,7 @@ def test_variant_jobs_are_only_as_visible_as_their_source_document(dispatched):
         assert mate_client.get(path).status_code == 404, path
 
 
-# --- P3-14: cancel one variant ------------------------------------------------
+# --- Cancel one variant ------------------------------------------------
 
 
 def _cancel_url(job_id: str, variant_id: str) -> str:
@@ -669,9 +669,9 @@ def test_cancel_variant_guards(dispatched):
 
 
 def test_adopt_finished_variant_while_others_still_run(dispatched):
-    """P3-15: the first finished result can be adopted at once; the
+    """The first finished result can be adopted at once; the
     variants still processing are deleted with it and their workers stop
-    (P3-13: the claim is gone)."""
+    (the claim is gone)."""
     user, collection, job, client = _document('bench-early')
     preview = _preview(client, job.id)
     run_id = _start(client, job.id, preview['markdown_sha256']).json()['id']

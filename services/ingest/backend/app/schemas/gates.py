@@ -21,11 +21,7 @@ class GateResultResponse(BaseModel):
 class GateResponse(BaseModel):
     id: str
     group: str
-    # Phase 5 changes of docs/plan-aufgaben-pods.md bound to this gate.
-    plan: list[str]
     kind: Literal['measured', 'partial', 'staging', 'sampler', 'command']
-    # Paragraph of docs/betrieb.md section 13.1 with the query or command.
-    section: str
     measurable: bool
     result: GateResultResponse | None
 

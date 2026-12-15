@@ -21,6 +21,7 @@ import {
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
 import { EmptyState, Notice, PortalPage } from './shared';
+import { backendText } from '@/i18n/backend';
 
 /**
  * 'Prüfaufgaben' (/pruefaufgaben): the knowledge owners' inbox of review
@@ -66,6 +67,11 @@ const VERDICT_LABEL: Record<AiCheckVerdict, MessageKey> = {
 };
 const VERDICT_TONE: Record<AiCheckVerdict, string> = { contradiction: 'error', no_contradiction: 'success', unclear: 'warning' };
 const KIND_ICON: Record<ReviewTaskKind, typeof CircleQuestionMark> = { knowledge_gap: CircleQuestionMark, answer_feedback: MessageSquareX, review_due: Clock, contradiction: GitCompare };
+
+/** The title the backend composed, in the UI language; an unanswered question stays as it was asked. */
+function taskTitle(task: Pick<ReviewTask, 'kind' | 'title'>): string {
+  return task.kind === 'unanswered' ? task.title : backendText(task.title);
+}
 
 const kindLabel = (t: T, kind: string) => (kind in KIND_LABEL ? t(KIND_LABEL[kind as ReviewTaskKind]) : kind);
 const statusLabel = (t: T, status: string) => (status in STATUS_LABEL ? t(STATUS_LABEL[status as ReviewTaskStatus]) : status);
@@ -464,7 +470,7 @@ function TaskRow({ task, selected, onSelect }: { task: ReviewTask; selected: boo
       <span className={`portal-task-icon ${iconTone}`} aria-hidden="true"><Icon size={18} /></span>
       <span className="portal-task-text">
         <button type="button" className="portal-review-task-open" data-task-id={task.id} aria-current={selected ? 'true' : undefined} onClick={onSelect}>
-          <strong>{task.title}</strong>
+          <strong>{taskTitle(task)}</strong>
         </button>
         <small>
           {kindLabel(t, task.kind)} · {task.collection.name || task.collection.slug}
@@ -546,7 +552,7 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
           <p className="portal-eyebrow">
             {task ? [taskOrigin ? t(ORIGIN_LABEL[taskOrigin]) : '', kindLabel(t, task.kind)].filter(Boolean).join(' · ') : t('portal.reviewTasks.detail.eyebrow')}
           </p>
-          <h2 id="review-task-detail-title" ref={headingRef} tabIndex={-1}>{task?.title ?? t('portal.reviewTasks.loading')}</h2>
+          <h2 id="review-task-detail-title" ref={headingRef} tabIndex={-1}>{task ? taskTitle(task) : t('portal.reviewTasks.loading')}</h2>
         </div>
         <Button variant="ghost" size="icon" onClick={onClose} aria-label={t('portal.reviewTasks.detail.close')}><X size={18} aria-hidden="true" /></Button>
       </div>
@@ -564,7 +570,7 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
             <div><dt>{t('portal.reviewTasks.detail.assignee')}</dt><dd>{task.assignee?.username ?? t('portal.reviewTasks.detail.unassigned')}</dd></div>
             {task.resolved_at && <div><dt>{t('portal.reviewTasks.detail.resolvedAt')}</dt><dd>{formatDate(task.resolved_at)}</dd></div>}
           </dl>
-          {task.resolution_note && <p className="portal-review-task-note"><strong>{t('portal.reviewTasks.detail.resolutionNote')}</strong> {task.resolution_note}</p>}
+          {task.resolution_note && <p className="portal-review-task-note"><strong>{t('portal.reviewTasks.detail.resolutionNote')}</strong> {backendText(task.resolution_note)}</p>}
 
           {task.document && task.kind !== 'contradiction' && (
             <p className="portal-review-task-document">

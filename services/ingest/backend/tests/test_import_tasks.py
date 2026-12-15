@@ -774,7 +774,7 @@ def test_ocr_attachment_spawns_child_job(sent, client_holder) -> None:
     assert len(children) == 1
     child = children[0]
     assert child.status == JobStatus.PENDING
-    assert child.processing_info['execution'] == {'status': 'queued'}  # P3-05: the PENDING sweep may re-send it
+    assert child.processing_info['execution'] == {'status': 'queued'}  # The PENDING sweep may re-send it
     assert child.original_filename == 'report.pdf'
     assert child.upload_path.endswith(f'/{child.id}.pdf')  # real extension: the worker needs the suffix
     assert stored_bytes(child.upload_object_id) == PDF_BYTES
@@ -1170,7 +1170,7 @@ def _run_deliveries(run_id: str) -> list[tuple[str, str]]:
 
 
 def test_finalize_run_commits_import_run_finished_delivery_with_the_run(monkeypatch, client_holder) -> None:
-    """P1-06: the delivery row is part of the run's FINISHED commit, so a
+    """The delivery row is part of the run's FINISHED commit, so a
     refused message (or a worker that dies right after that commit) can no
     longer leave a finished run without its webhook."""
     from sqlalchemy import event as sa_event

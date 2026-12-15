@@ -276,7 +276,7 @@ def test_chat_with_existing_conversation_forwards_history_and_appends_the_new_tu
     assert recorder.calls[0]['message'] == 'Zweite Frage'
     assert recorder.calls[0]['history'] == [
         {'role': 'user', 'content': 'Erste Frage'},
-        {'role': 'assistant', 'content': 'Erste Antwort'},
+        {'role': 'assistant', 'content': 'Erste Antwort', 'collections': ['__none__']},
     ]
 
     messages = (
@@ -591,3 +591,25 @@ def test_chat_accepts_a_bot_id_of_exactly_255_characters(db_session, monkeypatch
 
     assert response.status_code == 200
     assert recorder.calls[0]['bot_id'] == 'b' * 255
+
+
+def test_history_names_the_spaces_each_answer_rests_on():
+    """Weave-Runtime shows an answer only to an LLM that may see its spaces
+    (ADR 0011); one without sources may retell any earlier answer."""
+    from types import SimpleNamespace
+
+    from app.models.models import MessageRole
+    from app.services.conversations import build_history
+
+    def message(number, role, content, sources=None):
+        return SimpleNamespace(id=number, role=role, content=content, sources=sources)
+
+    conversation = SimpleNamespace(messages=[
+        message(1, MessageRole.ASSISTANT, 'Hallo'),
+        message(2, MessageRole.ASSISTANT, 'Aus zwei', [{'collection': 'tier'}, {'collection': None}]),
+        message(3, MessageRole.USER, 'Fasse zusammen'),
+        message(4, MessageRole.ASSISTANT, 'Zusammenfassung', []),
+        message(5, MessageRole.ASSISTANT, 'Aus Recht', [{'collection': 'recht'}]),
+    ])
+    history = build_history(conversation, limit=4)
+    assert [turn.get('collections') for turn in history] == [['__none__', 'tier'], None, ['__none__', 'tier'], ['recht']]

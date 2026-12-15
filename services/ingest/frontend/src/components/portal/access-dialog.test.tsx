@@ -121,7 +121,7 @@ it('shows the 422 detail and keeps the dialog open', async () => {
   await teamsLoaded();
   fireEvent.click(screen.getByRole('button', { name: 'Freigabe speichern' }));
 
-  expect(await screen.findByText('Unknown user or team id(s): t-recht')).toBeTruthy();
+  expect(await screen.findByText('Unbekannte Personen oder Gruppen: t-recht')).toBeTruthy();
   expect(onSaved).not.toHaveBeenCalled();
   expect(onClose).not.toHaveBeenCalled();
 });

@@ -311,7 +311,7 @@ def test_stream_document_intent_streams_the_v1_placeholder_with_no_llm_call(monk
     assert trace['model'] is None
 
     reconstructed = ''.join(event['text'] for event in events if event['type'] == 'delta')
-    assert 'V2' in reconstructed or 'V3' in reconstructed
+    assert 'spätere Version' in reconstructed
     assert next(event for event in events if event['type'] == 'sources')['sources'] == []
 
 

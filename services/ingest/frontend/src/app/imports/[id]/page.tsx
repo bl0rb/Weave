@@ -24,6 +24,8 @@ import {
 } from '@/lib/imports';
 import { useI18n } from '@/i18n/provider';
 import { useAuth } from '@/lib/auth-context';
+import { backendText } from '@/i18n/backend';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 const POLL_INTERVAL_MS = 2500;
 const MAX_POLL_BACKOFF_MS = 30_000;
@@ -184,7 +186,7 @@ export default function ImportRunPage() {
     <PortalPage
       eyebrow={t('portal.importDetail.eyebrow')}
       title={runTitle(run, locale)}
-      description={`${run.scope_type === 'space' ? t('portal.importDetail.scopeSpaceLabel', { value: run.scope_value }) : run.scope_type === 'url' ? t('portal.imports.scopeUrl', { value: run.scope_value }) : run.scope_type === 'api' ? runScopeLabel(run, locale) : t('portal.importDetail.scopePageLabel', { value: run.scope_value })}${run.owner ? ` · ${t('portal.importDetail.startedBy', { name: run.owner.username })}` : ''} · ${new Date(run.created_at).toLocaleString()}`}
+      description={`${run.scope_type === 'space' ? t('portal.importDetail.scopeSpaceLabel', { value: run.scope_value }) : run.scope_type === 'url' ? t('portal.imports.scopeUrl', { value: run.scope_value }) : run.scope_type === 'api' ? runScopeLabel(run, locale) : t('portal.importDetail.scopePageLabel', { value: run.scope_value })}${run.owner ? ` · ${t('portal.importDetail.startedBy', { name: run.owner.username })}` : ''} · ${new Date(run.created_at).toLocaleString(INTL_LOCALE[activeLocale()])}`}
       actions={<>
         {run.can_sync && <ImportSyncButton runId={run.id} />}
         <span className={`rounded px-2 py-1 text-[13px] ${runStatusChip[run.status]}`}>{run.status}</span>
@@ -206,7 +208,7 @@ export default function ImportRunPage() {
         <MissingConfluencePages runId={run.id} pages={run.missing_pages ?? []} canRemove={run.can_remove_missing ?? false} onChanged={async () => setRun(await apiJson<ImportRunDetail>(`/api/v1/import/runs/${run.id}`, { cache: 'no-store' }))} />
         {run.error_message && (
           <p className="mb-4 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-            {run.error_message}
+            {backendText(run.error_message)}
           </p>
         )}
 
@@ -288,7 +290,7 @@ export default function ImportRunPage() {
                     className="rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
                   >
                     <p className="font-semibold">{entry.title || (entry.page_id ? t('portal.importDetail.pageNumberFallback', { id: entry.page_id }) : t('portal.importDetail.runNoteFallback'))}</p>
-                    <p className="mt-0.5">{entry.error}</p>
+                    <p className="mt-0.5">{backendText(entry.error)}</p>
                   </li>
                 ))}
               </ul>

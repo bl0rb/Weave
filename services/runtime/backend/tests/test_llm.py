@@ -629,7 +629,7 @@ def test_openai_compatible_llm_chat_with_tools_retries_5xx_then_succeeds(monkeyp
     assert mock_post.call_count == 2
 
 
-# --- iter_chat_stream: client cancel (P3-16) ------------------------------------
+# --- iter_chat_stream: client cancel ------------------------------------
 
 
 class _ClosingStreamCtx(_FakeStreamCtx):
@@ -691,7 +691,7 @@ def test_iter_chat_stream_closes_the_provider_stream_when_its_caller_stops_early
         assert ctx.exited is True
 
 
-# --- with_limits (P3-19) -------------------------------------------------------
+# --- with_limits -------------------------------------------------------
 
 
 def test_with_limits_never_raises_the_timeout_and_keeps_the_endpoint():

@@ -39,7 +39,7 @@ any LLMProvider-shaped object as streaming-capable, even one that only ever
 implements the required `chat()` method, by falling back to that provider's
 whole answer as a single delta.
 
-Tool calling (rollout plan "Tool-Calls und ein Subagent", app/services/
+Tool calling (app/services/
 agents.py's `run_subagent`): both providers also implement `chat_with_tools(
 messages, tools, model, temperature) -> LLMToolResult`, the one additional
 method a bot needs for `bot.agent.enabled` (app/schemas/bot.py) -- a plain
@@ -68,12 +68,14 @@ import threading
 import time
 from collections import deque
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx
 
 from app.core.config import settings
+from app.core.public_transport import PublicOnlyTransport
 
 logger = logging.getLogger(__name__)
 
@@ -579,7 +581,11 @@ class OpenAICompatibleLLM:
         model: str | None = None,
         timeout: float | None = None,
         max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
+        public_only: bool = False,
     ) -> None:
+        # The address was entered by a knowledge space's owner, not an admin:
+        # see app/core/public_transport.py.
+        self._public_only = public_only
         resolved_base_url = base_url if base_url is not None else settings.llm_base_url
         self._base_url = resolved_base_url.rstrip('/')
         self._api_key = api_key if api_key is not None else settings.llm_api_key
@@ -595,7 +601,24 @@ class OpenAICompatibleLLM:
         return OpenAICompatibleLLM(
             base_url=self._base_url, api_key=self._api_key, model=self._default_model,
             timeout=min(self._timeout, timeout), max_attempts=min(self._max_attempts, max_attempts),
+            public_only=self._public_only,
         )
+
+    def _post(self, url: str, headers: dict[str, str], payload: dict) -> httpx.Response:
+        if not self._public_only:
+            return httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+        with httpx.Client(transport=PublicOnlyTransport(), timeout=self._timeout) as client:
+            return client.post(url, headers=headers, json=payload)
+
+    @contextmanager
+    def _stream(self, url: str, headers: dict[str, str], payload: dict) -> Iterator[httpx.Response]:
+        if not self._public_only:
+            with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
+                yield response
+            return
+        with httpx.Client(transport=PublicOnlyTransport(), timeout=self._timeout) as client:
+            with client.stream('POST', url, headers=headers, json=payload) as response:
+                yield response
 
     def chat(
         self,
@@ -612,7 +635,7 @@ class OpenAICompatibleLLM:
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+                response = self._post(url, headers, payload)
             except httpx.HTTPError as exc:
                 if attempt >= self._max_attempts:
                     raise LLMError(
@@ -687,7 +710,7 @@ class OpenAICompatibleLLM:
 
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
+                response = self._post(url, headers, payload)
             except httpx.HTTPError as exc:
                 if attempt >= self._max_attempts:
                     raise LLMError(
@@ -768,7 +791,7 @@ class OpenAICompatibleLLM:
                 return
             started = False
             try:
-                with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
+                with self._stream(url, headers, payload) as response:
                     if response.status_code == 200:
                         for delta in _iter_sse_deltas(response, url=url, cancel=cancel):
                             started = True

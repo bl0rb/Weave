@@ -1,4 +1,4 @@
-"""Tests fuer scripts/scale_test.py (P4-07): Auswertung, Schwellen, Token-Schutz
+"""Tests fuer scripts/scale_test.py: Auswertung, Schwellen, Token-Schutz
 und die HTTP-Ablaeufe gegen einen nachgebauten Server (kein Netz)."""
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ def _http_error(url: str, status: int, body: str) -> urllib.error.HTTPError:
 
 def test_percentile_and_threshold_check(tmp_path, capsys):
     """Perzentil nach dem naechsten Rang (wie das awk in docs/betrieb.md),
-    Schwellen aus P4-07 und der Exit-Code des Berichts."""
+    Schwellen und der Exit-Code des Berichts."""
     assert st.percentile([], 0.95) is None
     assert st.percentile([3.0], 0.95) == 3.0
     values = [float(v) for v in range(1, 21)]  # 1..20

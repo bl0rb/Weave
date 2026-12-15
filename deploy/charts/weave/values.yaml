@@ -154,7 +154,7 @@ env:
     # ingestWorker.resources.
     - WORKER_CPUS
     - WORKER_MEMORY_LIMIT
-    # Compose-IO-Worker (P3-21); im Chart ingestWorkerIo.resources bzw.
+    # Compose-IO-Worker; im Chart ingestWorkerIo.resources bzw.
     # ingestWorkerIo.concurrency.
     - WORKER_IO_MEMORY_LIMIT
     - INGEST_IO_WORKER_CONCURRENCY
@@ -262,7 +262,7 @@ ingestBackend:
       failureThreshold: 3
 
 # Zwei Worker-Pools aus demselben Image (ADR-0001): ingestWorker
-# verarbeitet nur die OCR-Queues weave.ingest.ocr und (P3-20) die
+# verarbeitet nur die OCR-Queues weave.ingest.ocr und die
 # interaktive Spur weave.ingest.ocr.interactive -- ein Auftrag belegt einen
 # Platz minutenlang; Einzel-Uploads, Neuverarbeitungen und Vergleiche
 # warten nicht hinter einem Collection-Start --, ingestWorkerIo alles andere (Confluence-Import,
@@ -316,7 +316,7 @@ ingestWorker:
   # 1 GiB.
   scratch:
     sizeLimit: 2Gi
-  # Kein Speicherlimit, bis P5-03 den Bedarf gemessen hat (Modelle plus
+  # Kein Speicherlimit, bis der Bedarf gemessen ist (Modelle plus
   # Parallelitaet); kein CPU-Limit ab Werk. Pflicht ist limits.cpu nur mit
   # autoscaling.ingestWorker.engine hpa (siehe autoscaling unten).
   resources:
@@ -388,7 +388,7 @@ ingestWorker:
       # true: alle Repliken laufen sicher auf einem Knoten (Einzelknoten,
       # Affinity) -- dann genuegt ReadWriteOnce, und die Pruefung schweigt.
       sameNodeReplicas: false
-  # P3-23: ein initContainer (model-warmup, dasselbe Image) laedt die
+  # Ein initContainer (model-warmup, dasselbe Image) laedt die
   # OCR-Modelle in den Modell-Cache herunter, bevor der Worker seinen ersten
   # Auftrag annimmt. Sonst bezahlte der erste Auftrag jedes neuen Pods den
   # Download (mehrere hundert MB) in seinem eigenen Zeitlimit. Geladen wird
@@ -649,13 +649,13 @@ knowledgeWorker:
     readiness:
       enabled: false
 
-# P3-11: eigener Pool fuer die langen Hintergrundauftraege von Weave-Knowledge
+# Eigener Pool fuer die langen Hintergrundauftraege von Weave-Knowledge
 # -- reindex_all (Neuberechnung aller Vektoren, Stunden) und build_memory
 # (Wissensgedaechtnis, bis etwa eine Stunde Modellaufrufe). Sie laufen auf
 # der Queue weave.knowledge.background und belegen so nie die Plaetze, die
 # neue Freigaben indizieren. Gleiches Image und gleiche Umgebung wie
 # knowledgeWorker (knowledgeWorker.image gilt fuer beide). enabled=false: der
-# knowledgeWorker arbeitet beide Queues ab, wie vor P3-11.
+# knowledgeWorker arbeitet beide Queues ab, wie ohne eigenen Pool.
 knowledgeWorkerBackground:
   enabled: true
   replicas: 1
@@ -963,9 +963,9 @@ toolsBackend:
   # als eigener uvicorn-Prozess, nicht im selben Container. Anders als die
   # REST-Oberflaeche hat er kein eigenes Diensttoken -- er authentifiziert
   # jeden Aufruf allein ueber den Authorization-Header, den der Aufrufer
-  # schon mitbringt (Personal-, Delegations- oder seit Schritt 5 auch
+  # schon mitbringt (Personal-, Delegations- oder auch
   # technische Identitaets-Token, alle ueber denselben resolve_scope()).
-  # Standardmaessig AN (Schritt 5: "Der MCP-Dienst wird in der Bereit-
+  # Standardmaessig AN ("Der MCP-Dienst wird in der Bereit-
   # stellung bewusst aktiviert") -- eine externe Integration oder ein
   # externer KI-Agent braucht diesen Weg, um Weave-Tools ueberhaupt per MCP
   # erreichen zu koennen. Beide ASGI-Anwendungen sind zustandslos, also ist
@@ -999,7 +999,7 @@ chat:
   # Abschalten (weave.drainGrace in templates/_helpers.tpl): das Chat-
   # Frontend (Next.js) leitet den Stream der api weiter; Frist wie api. Ob
   # Next.js unter `npm run start` SIGTERM mit offenen Streams sauber
-  # abwartet, ist noch nicht im Cluster geprueft (P4-07).
+  # abwartet, ist noch nicht im Cluster geprueft.
   terminationGracePeriodSeconds: 240
   preStopSleepSeconds: 10
   service:
@@ -1676,7 +1676,7 @@ podDisruptionBudgets:
 # fuer einen einzigen Auftrag mehrere Repliken hoch. Mit limits.cpu gleich
 # requests.cpu haelt ein Auftrag hoechstens 2 Repliken (100 % gegen Ziel
 # 75 %). Empfohlen ist die CPU-HPA fuer OCR trotzdem erst, wenn die Modelle
-# im initContainer laden (P3-23): bis dahin zaehlt die HPA das Laden beim
+# im initContainer laden: bis dahin zaehlt die HPA das Laden beim
 # Start als Last. Bis dahin feste Repliken oder engine keda.
 #
 # `behavior` je Block: wie schnell die HPA (bzw. das ScaledObject) auf- und

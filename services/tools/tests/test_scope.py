@@ -507,7 +507,7 @@ def test_expired_delegation_token_ttl_uses_configured_default(monkeypatch):
     assert payload['iat'] >= before
 
 
-# --- Technical-Identity-Token (Schritt 5) ------------------------------------
+# --- Technical-Identity-Token ------------------------------------
 
 
 def test_valid_technical_identity_token_resolves_scope_via_ingest():

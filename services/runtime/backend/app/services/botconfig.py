@@ -375,8 +375,7 @@ def _managed_bot(raw: dict) -> BotConfig:
                 'streaming': bool(raw.get('streaming', False)),
                 'auth_token': raw.get('auth_token') or None,
             } if not is_llm else None,
-            # Optional, opaque agent-mode block (rollout plan "Schritt 2 --
-            # Tool-Calls und ein Subagent") -- Ingest persists this verbatim
+            # Optional, opaque agent-mode block -- Ingest persists this verbatim
             # as a JSON column (services/ingest/backend/app/models/models.py's
             # `ManagedBot.agent_config`, projected over the wire under the
             # `agent` key -- app/schemas/managed_bots.py's

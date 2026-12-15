@@ -42,7 +42,7 @@ def bounded_connect_args(database_url: str, statement_timeout_ms: int) -> dict:
     """connect_args that bound how long one connection can hang on
     PostgreSQL: connect, a statement, a lock wait, and unacknowledged TCP
     data (a blackholed server). For code that must never stall for long --
-    writes and log lines from the Celery master (K13). Empty on sqlite."""
+    writes and log lines from the Celery master. Empty on sqlite."""
     if database_url.startswith('sqlite'):
         return {}
     return {

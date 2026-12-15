@@ -52,14 +52,14 @@ def test_weave_version_control_command_is_registered(monkeypatch):
     assert Panel.data['weave_version'] is weave_version
     assert Panel.meta['weave_version'].type == 'inspect'
     monkeypatch.setenv('WEAVE_VERSION', '0.7.39')
-    # No consumer state (as in this call): queues unknown (P3-11).
+    # No consumer state (as in this call): queues unknown.
     assert weave_version(None) == {'version': '0.7.39', 'queues': None}
     monkeypatch.delenv('WEAVE_VERSION')
     assert weave_version(None) == {'version': None, 'queues': None}
 
 
 def test_publish_stamps_enqueued_at():
-    # P3-01: same publish stamp as Weave-Ingest (header weave_enqueued_at),
+    # Same publish stamp as Weave-Ingest (header weave_enqueued_at),
     # set once.
     from datetime import datetime, timedelta, timezone
 
@@ -80,7 +80,7 @@ def test_publish_stamps_enqueued_at():
 
 
 def test_publish_path_stamps_new_and_retried_messages() -> None:
-    # P3-01 through Celery's real publish path (in-memory broker): a new
+    # The publish stamp through Celery's real publish path (in-memory broker): a new
     # message is stamped; a caller's stamp is kept; a retry (Celery's
     # retries header > 0, which carries the old request's headers along)
     # gets a fresh one.
@@ -108,7 +108,7 @@ def test_publish_path_stamps_new_and_retried_messages() -> None:
     assert abs(datetime.now(timezone.utc) - datetime.fromisoformat(retried[ENQUEUED_AT_HEADER])) < timedelta(seconds=60)
 
 
-# --- P3-10: visibility timeout and time limits ------------------------------------
+# --- Visibility timeout and time limits ------------------------------------
 
 
 def test_visibility_timeout_outlasts_longest_countdown_plus_index_limit():
@@ -155,7 +155,7 @@ def test_task_time_limits():
     assert (reindex_all.soft_time_limit, reindex_all.time_limit) == (None, None)
 
 
-# --- P3-11: background queue ------------------------------------------------------
+# --- Background queue ------------------------------------------------------
 
 
 def _queue_of(task_name: str) -> str:

@@ -1570,7 +1570,7 @@ def upload_document_to_collection(
     # large batches PENDING forever once the limit was hit. Empty = upload
     # only (start later via POST /collections/{id}/start).
     profile_id: str = Form(''),
-    # P3-20: someone waits for this document (the portal sends it for an
+    # Someone waits for this document (the portal sends it for an
     # upload of a few files): it goes to the interactive OCR lane instead of
     # queueing behind a collection start. Default: the bulk lane.
     interactive: bool = Form(False),
@@ -1637,8 +1637,8 @@ def upload_document_to_collection(
     except DuplicateUploadError as exc:
         return _duplicate_upload_response(exc.predecessor)
     if start_profile_id is not None:
-        # The PENDING sweep re-sends it should the message be lost (P3-05),
-        # to the same lane (P3-20).
+        # The PENDING sweep re-sends it should the message be lost,
+        # to the same lane.
         job.processing_info = job_attempts.with_lane(job_attempts.mark_queued(job.processing_info), interactive)
     db.commit()
 
@@ -1761,7 +1761,7 @@ def upload_document(
     tags: str = Form(''),
     password: str = Form(''),
     webhook_connection_id: str = Form(''),
-    # P3-20: opt-in, like the collection upload: an integration that loops
+    # Opt-in, like the collection upload: an integration that loops
     # over many files stays on the bulk lane unless it asks.
     interactive: bool = Form(False),
     db: Session = Depends(get_db),
@@ -1821,7 +1821,7 @@ def upload_document(
         )
     except DuplicateUploadError as exc:
         return _duplicate_upload_response(exc.predecessor)
-    # The PENDING sweep re-sends it should the message be lost (P3-05).
+    # The PENDING sweep re-sends it should the message be lost.
     job.processing_info = job_attempts.with_lane(job_attempts.mark_queued(job.processing_info), interactive)
     db.commit()
 
@@ -1964,7 +1964,7 @@ def restart_pending_jobs(request: Request, db: Session = Depends(get_db), user: 
     # reset whichever jobs happen to sort last, live ones included. Locked
     # and judged under the lock, like the reaper: a job a worker is claiming
     # right now is skipped, and one it claimed a moment ago has a fresh
-    # heartbeat -- its new attempt must not be overwritten (P3-02).
+    # heartbeat -- its new attempt must not be overwritten.
     stuck_running = db.scalars(
         select(Job)
         .where(lost_running_job_filter(datetime.now(timezone.utc)))
@@ -2008,7 +2008,7 @@ def _fence_out_attempt(job: Job) -> None:
     """A job requeued by hand (restart, restart-pending, lower profile,
     folder restart): fence out a presumed-lost attempt -- its heartbeat and
     result write find the claim gone -- and close it in the attempt history
-    as lost/admin_requeue (P3-02). A job that was not running has no open
+    as lost/admin_requeue. A job that was not running has no open
     attempt and keeps its history as it is."""
     job.processing_info = job_attempts.close_attempt(
         job.processing_info,
@@ -2075,7 +2075,7 @@ def _prepare_requeue(
                 'detail': detail,
             },
         }
-    # P3-20: the lane of this send, for a re-send of an unclaimed message.
+    # The lane of this send, for a re-send of an unclaimed message.
     job.processing_info = job_attempts.with_lane(job.processing_info, interactive)
     job.status = JobStatus.PENDING
     _fence_out_attempt(job)
@@ -2087,7 +2087,7 @@ def _enqueue_requeued(
     job_id: str, profile_id: str | None, mode: str | None, email: str | None, department: str | None,
     *, interactive: bool = False,
 ) -> None:
-    """`interactive` (P3-20) for a restart of one job (also the portal's
+    """`interactive` for a restart of one job (also the portal's
     reprocess); a bulk action leaves it on the bulk lane."""
     enqueue_process_job(
         job_id, effective_pipeline_profile_id(profile_id), mode, email, department, interactive=interactive,

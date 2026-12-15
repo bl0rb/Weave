@@ -1,12 +1,12 @@
-"""Instruction-driven clean-up of a meeting transcript through the central
-chat provider (the `transcript_instructions` upload option for `.vtt`).
+"""Instruction-driven clean-up of a meeting transcript through the LLM of
+its knowledge space (the `transcript_instructions` upload option for `.vtt`).
 
 The deterministic converter (app/services/vtt_transcript.py) only removes
 what is safely recognisable as boilerplate. What else should go -- a
 recurring "wie gesagt", the small talk of the first five minutes, a
 speaker who should be renamed, "Du" rewritten as "Sie" -- differs per
 team and per meeting, so the uploader states it in free text and the
-admin-configured `default` ChatProviderConfig row applies it.
+LLM of the space (app/services/llm_access.py) applies it.
 
 Guard rails: the request is scoped to editing (system prompt forbids
 additions, summaries and answering the instructions as if they were
@@ -28,9 +28,8 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import ChatProviderConfig
+from app.services import llm_access
 from app.services import safe_fetch as safe_fetch_module
-from app.services import security
 from app.services.chat_provider import chat_completions_url
 
 logger = logging.getLogger(__name__)
@@ -69,24 +68,23 @@ def normalize_instructions(raw: str) -> str:
     return value
 
 
-def load_refinement(db: Session, instructions: str) -> TranscriptRefinement:
-    """Resolve the `default` chat provider for a job that carries
+def load_refinement(db: Session, instructions: str, collection_id: str | None) -> TranscriptRefinement:
+    """Resolve the LLM of the job's knowledge space for a job that carries
     instructions. Raises RuntimeError with a user-facing message (it lands
     in job.error_message) when no usable provider is configured."""
-    row = db.get(ChatProviderConfig, 'default')
-    if row is None or not row.enabled or not row.base_url or not row.model:
+    target = llm_access.target_for(db, collection_id)
+    if target is None:
         raise RuntimeError(
-            'Aufbereitungs-Anweisungen benötigen einen aktivierten zentralen Chat-Provider (Administration › KI-Endpunkte)'
+            'Aufbereitungs-Anweisungen benötigen einen LLM-Zugang für den Wissensbereich (eigener Zugang oder Genehmigung des globalen)'
         )
-    api_key = security.decrypt_chat_provider_api_key(row.api_key_encrypted) if row.api_key_encrypted else ''
     return TranscriptRefinement(
         instructions=instructions,
-        base_url=row.base_url,
-        model=row.model,
-        api_key=api_key,
-        timeout_seconds=float(row.timeout_seconds or 60.0),
-        temperature=row.temperature,
-        provider_name=row.name or 'default',
+        base_url=target.base_url,
+        model=target.model,
+        api_key=target.api_key,
+        timeout_seconds=target.timeout_seconds,
+        temperature=target.temperature,
+        provider_name=target.name,
     )
 
 
@@ -161,7 +159,7 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
 def refine_transcript(markdown: str, refinement: TranscriptRefinement) -> str:
     """Apply the instructions to the rendered transcript body, chunk by
     chunk. Raises RuntimeError when nothing at all comes back."""
-    # P3-13: a job whose claim is gone stops before its next paid call.
+    # A job whose claim is gone stops before its next paid call.
     from app.services.paddle_service import _raise_if_cancelled  # noqa: PLC0415 - paddle_service imports this module
 
     chunks = split_into_chunks(markdown)

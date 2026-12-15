@@ -22,6 +22,7 @@ import {
   inputClass,
   saveResponseAsFile,
 } from './admin-shared';
+import { backendText } from '@/i18n/backend';
 
 const BASE_PATH = '/api/v1/admin/backup';
 const MIN_PASSPHRASE_LENGTH = 12;
@@ -340,7 +341,7 @@ function TargetStateBadge({ state, error }: { state: TargetState | null; error: 
       {state.reasons.length > 0 && (
         <ul className="mt-2 list-disc space-y-0.5 pl-5">
           {state.reasons.map((reason) => (
-            <li key={reason}>{reason}</li>
+            <li key={backendText(reason)}>{backendText(reason)}</li>
           ))}
         </ul>
       )}
@@ -516,7 +517,7 @@ function ExportRunRow({ run }: { run: BackupRun }) {
           </p>
         )}
         {run.status === 'failed' && run.error_message && (
-          <p className="mt-1 text-xs text-red-600">{run.error_message}</p>
+          <p className="mt-1 text-xs text-red-600">{backendText(run.error_message)}</p>
         )}
       </div>
     </li>
@@ -599,7 +600,7 @@ function ImportForm({
         let detail = t('admin.backup.importFailedFallback', { status: response.status });
         try {
           const responseBody = await response.json();
-          if (typeof responseBody?.detail === 'string') detail = responseBody.detail;
+          if (typeof responseBody?.detail === 'string') detail = backendText(responseBody.detail);
         } catch {
           // Non-JSON error body — keep the generic message.
         }
@@ -668,7 +669,7 @@ function ImportRunStatusPanel({ run }: { run: BackupRun }) {
     return (
       <div className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
         <p className="font-medium">{t('admin.backup.restoreFailed')}</p>
-        {run.error_message && <p className="mt-1">{run.error_message}</p>}
+        {run.error_message && <p className="mt-1">{backendText(run.error_message)}</p>}
       </div>
     );
   }
@@ -693,7 +694,7 @@ function ImportRunStatusPanel({ run }: { run: BackupRun }) {
         {report.warnings.length > 0 && (
           <ul className="mt-2 list-disc space-y-0.5 pl-5 text-xs text-amber-800">
             {report.warnings.map((warning, index) => (
-              <li key={index}>{warning}</li>
+              <li key={index}>{backendText(warning)}</li>
             ))}
           </ul>
         )}

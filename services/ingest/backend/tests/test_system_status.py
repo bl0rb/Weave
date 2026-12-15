@@ -345,7 +345,7 @@ def test_database_down_skips_the_revision_read(monkeypatch):
     }
 
 
-# P4-05: queue depth and the age of the oldest message ------------------------
+# Queue depth and the age of the oldest message ------------------------
 
 _INGEST_QUEUES = ('weave.ingest.ocr.interactive', 'weave.ingest.ocr', 'weave.ingest.default')
 _KNOWLEDGE_QUEUES = ('weave.knowledge.index', 'weave.knowledge.background')
@@ -380,7 +380,7 @@ def test_admin_status_reports_queue_depth_and_head_age(monkeypatch, broker):
     # and the next one delivered.
     broker.lpush('weave.ingest.ocr', _message(now - timedelta(seconds=300)))
     broker.lpush('weave.ingest.ocr', _message(now - timedelta(seconds=10)))
-    # A message without the P3-01 stamp (published by an older release).
+    # A message without the publish stamp (published by an older release).
     broker.lpush('weave.ingest.default', _message(None))
 
     body = _admin_client().get('/api/v1/auth/admin/system-status?refresh=true').json()
@@ -479,7 +479,7 @@ def test_knowledge_queue_without_any_worker_still_shows(monkeypatch, broker):
 
 
 def test_knowledge_without_queue_report_adds_no_rows(monkeypatch, broker):
-    """A Knowledge predating P4-05, or one whose broker read failed, sends no
+    """A Knowledge predating the queue report, or one whose broker read failed, sends no
     ``queues``; its rows are left out instead of guessed."""
     monkeypatch.setattr(settings, 'system_status_targets', ['knowledge=http://k:8000'])
     monkeypatch.setattr(settings, 'knowledge_admin_token', 'knowledge-admin-secret')

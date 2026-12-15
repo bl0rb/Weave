@@ -211,13 +211,13 @@ def test_clean_title_strips_markdown_prefix_quotes_and_whitespace():
     assert _clean_title('**  "" ##') == ''
 
 
-def test_title_messages_ask_for_the_question_topic_and_truncate_the_answer():
+def test_title_messages_ask_for_the_question_topic_and_never_send_the_answer():
     from app.api.internal import _title_messages
 
-    system, user = _title_messages('Wie beantrage ich Urlaub?', 'a' * 1000)
+    system, user = _title_messages('Wie beantrage ich Urlaub?')
     assert system['role'] == 'system' and 'THEMA der Nutzerfrage' in system['content']
     assert 'sechs Wörter' in system['content'] and 'Markdown' in system['content']
-    assert user['content'] == 'Frage: Wie beantrage ich Urlaub?\nAntwort (nur Kontext): ' + 'a' * 300
+    assert user['content'] == 'Frage: Wie beantrage ich Urlaub?'
 
 
 def test_conversation_title_endpoint_sanitizes_the_model_output(monkeypatch):

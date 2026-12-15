@@ -8,6 +8,7 @@ import { bulkPortalAction, dateLabel, documentState, documentUrl, portalError, t
 import { useIndexingStatus } from '@/lib/use-indexing-status';
 import { safeExternalUrl } from '@/lib/utils';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 
 export function PortalPage({ title, description, eyebrow = null, actions, tabs, children }: {
   title: string; description?: string; eyebrow?: string | null; actions?: React.ReactNode; tabs?: React.ReactNode; children: React.ReactNode;
@@ -168,8 +169,8 @@ export function QualityGradeLegend() {
 export function SourceLabel({ source }: { source: PortalSource }) {
   const { t } = useI18n();
   const url = safeExternalUrl(source.url);
-  if (url) return <a href={url} target="_blank" rel="noopener noreferrer">{source.label}</a>;
-  const label = source.kind === 'upload' && source.uploaded_by ? t('portal.documents.uploadedBy', { name: source.uploaded_by }) : source.label;
+  if (url) return <a href={url} target="_blank" rel="noopener noreferrer">{backendText(source.label)}</a>;
+  const label = source.kind === 'upload' && source.uploaded_by ? t('portal.documents.uploadedBy', { name: source.uploaded_by }) : backendText(source.label);
   return <>{source.path ? `${label} · ${source.path}` : label}</>;
 }
 
@@ -177,9 +178,9 @@ export function SourceLabel({ source }: { source: PortalSource }) {
 export function SourceOrigin({ document }: { document: PortalDocument }) {
   const { source } = document;
   const url = safeExternalUrl(source?.url);
-  if (url) return <> · <a href={url} target="_blank" rel="noopener noreferrer">{source?.label}</a></>;
-  if (source?.path) return <> · {source.label}: {source.path}</>;
-  if (source?.url) return <> · {source.label}</>;
+  if (url) return <> · <a href={url} target="_blank" rel="noopener noreferrer">{backendText(source?.label ?? '')}</a></>;
+  if (source?.path) return <> · {backendText(source.label)}: {source.path}</>;
+  if (source?.url) return <> · {backendText(source.label)}</>;
   return null;
 }
 

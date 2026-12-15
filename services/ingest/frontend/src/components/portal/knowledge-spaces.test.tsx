@@ -19,6 +19,7 @@ vi.mock('next/navigation', async importOriginal => ({
 // The space glossary section has its own requests and tests (glossary.test.tsx).
 vi.mock('./glossary', () => ({ SpaceGlossary: () => null }));
 // Invitation links and join requests too (space-invites.test.tsx).
+vi.mock('./space-llm-access', () => ({ SpaceLlmAccessPanel: () => null }));
 vi.mock('./space-invites', () => ({ SpaceInvites: () => null, PendingJoinRequests: () => null }));
 
 const json = vi.mocked(apiJson);
@@ -299,7 +300,7 @@ it('reindexes a knowledge space after confirmation, explaining that nothing is r
 });
 
 it('lists the space\'s Confluence imports with schedule, last run and error, and syncs only its own', async () => {
-  const website = { ...sync, id: 's3', source_id: 'web', source_name: 'Gesetze im Internet', source_kind: 'website', scope_type: 'url', scope_value: 'https://www.gesetze-im-internet.de/vwvfg/', root_page_title: 'VwVfG', options: { crawl_scope: 'prefix', include_attachments: true, legal_source: true }, last_error: 'https://www.gesetze-im-internet.de/vwvfg/ returned HTTP 403 (access denied by the server)' };
+  const website = { ...sync, id: 's3', source_id: 'web', source_name: 'Gesetze im Internet', source_kind: 'website', scope_type: 'url', scope_value: 'https://www.gesetze-im-internet.de/vwvfg/', root_page_title: 'VwVfG', options: { crawl_scope: 'prefix', include_attachments: true, legal_source: true }, last_error: 'https://www.gesetze-im-internet.de/vwvfg/ lieferte HTTP 403 (access denied by the server)' };
   mockDetail({ syncs: [sync, { ...sync, id: 's2', collection_id: 'other' }, website] });
   render(<KnowledgeDetail id="area-1" />);
   const list = await screen.findByRole('list', { name: 'Zugeordnete Quellen' });
@@ -313,7 +314,7 @@ it('lists the space\'s Confluence imports with schedule, last run and error, and
   // Website source: origin, start URL, scope with options and a readable error next to the raw one.
   expect(list.textContent).toContain('Herkunft: Website · Gesetze im Internet · https://www.gesetze-im-internet.de/vwvfg/');
   expect(list.textContent).toContain('Umfang: Bereich unter der Startadresse · inkl. verlinkter Dokumente · Rechtsquelle');
-  expect(list.textContent).toContain('Fehler: Zugriff verweigert – Zugangsdaten der Verbindung prüfen. (https://www.gesetze-im-internet.de/vwvfg/ returned HTTP 403');
+  expect(list.textContent).toContain('Fehler: Zugriff verweigert – Zugangsdaten der Verbindung prüfen. (https://www.gesetze-im-internet.de/vwvfg/ lieferte HTTP 403');
   fireEvent.click(screen.getByRole('button', { name: 'Jetzt synchronisieren' }));
   expect(await screen.findByText('Synchronisierung gestartet.')).toBeTruthy();
   const runs = json.mock.calls.filter(([path, init]) => init?.method === 'POST' && String(path).startsWith('/api/v1/import/syncs/'));

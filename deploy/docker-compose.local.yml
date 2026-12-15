@@ -6,7 +6,7 @@
 #
 # Paths are relative to this file (deploy/), pointing into ../services/<dienst>.
 # The worker image carries PaddleOCR and is several GB; both ingest workers
-# (OCR and IO, P3-21) sit behind the "ocr" profile so the rest of the stack
+# (OCR and IO) sit behind the "ocr" profile so the rest of the stack
 # comes up in a couple of minutes:
 #   docker compose ... --profile ocr up -d weave-ingest-worker weave-ingest-worker-io
 services:

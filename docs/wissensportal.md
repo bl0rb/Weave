@@ -218,6 +218,15 @@ Unter **Administration → Chat & LLM** pflegen Administratoren den OpenAI-kompa
 
 Unter **Weitere LLM-Endpunkte** legen Administratoren zusätzliche, benannte Endpunkte an (seit v0.7.1), etwa ein Modell mit nativen Tool-Aufrufen. Die ID besteht aus Kleinbuchstaben, Ziffern und Bindestrichen; der **Anzeigename** erscheint später in der Modellauswahl im Chat. Jeder Endpunkt lässt sich einzeln testen, deaktivieren und löschen — solange ein Bot ihn verwendet, verweigert Ingest das Löschen. Im Bot-Formular legt **LLM-Endpunkt** fest, womit der Bot antwortet (leer = zentraler Endpunkt); **Im Chat zur Auswahl anbieten** gibt Nutzern pro Chat die Wahl zwischen diesem und weiteren Endpunkten, **Alle aktiven Endpunkte** entspricht `['*']`. Ein Subagent im Agentenmodus kann einen eigenen Endpunkt nutzen; zur Wahl stehen nur Endpunkte mit Tool-Aufrufen. In YAML-Bots heißen die Felder `model.endpoint` und `model.endpoints`.
 
+## LLM-Zugang je Wissensbereich
+
+Jeder Wissensbereich entscheidet selbst, welches LLM seine Inhalte sieht (ADR-0011). Besitzer öffnen dafür den Wissensbereich, Abschnitt **LLM-Zugang**:
+
+- **Eigener Zugang:** Adresse (OpenAI-kompatibel), Modell und API-Schlüssel eintragen, speichern, testen. Nur dieses LLM beantwortet dann Fragen zu diesem Bereich, unabhängig vom Bot. Die Adresse muss `https` verwenden und öffentlich erreichbar sein; interne Ziele trägt der Betrieb in `CHAT_LLM_PRIVATE_HOST_ALLOWLIST` ein. Wird die Adresse ohne neuen Schlüssel geändert, löscht Weave den alten.
+- **Globaler Zugang:** Ohne eigenen Zugang beantragen Besitzer die Nutzung des globalen. Ein Admin genehmigt ihn unter **Administration → Bots & KI → LLM-Zugänge**, einzeln oder für mehrere Bereiche, und kann ihn jederzeit zurückziehen. Beides wirkt ab der nächsten Frage.
+
+Ohne einen der beiden Zugänge durchsucht der Chat den Bereich nicht und sagt das in der Antwort. Betrifft eine Frage Bereiche mit verschiedenen Zugängen, besteht die Antwort aus einem Abschnitt je LLM. Auch Wissensgedächtnis, Wissenskarten, KI-Analyse, KI-Prüfung und die Aufbereitung von Transkripten richten sich nach diesem Zugang. Nicht erfasst sind Such-API, MCP und die Vision-Modelle der Texterkennung.
+
 ## Erscheinungsbild anpassen
 
 Unter **Administration → Betrieb → Erscheinungsbild** legen Administratoren das Branding für Portal und Chat fest (seit v0.7.25). **Primärfarbe** (Schaltflächen, Links, aktive Navigation, Fokus) und **Akzentfarbe** (hinterlegte Flächen wie aktive Reiter) werden als Hex-Code eingegeben, z. B. `#1d6a53`; ohne Akzentfarbe gilt die Primärfarbe. Text- und Kontrastfarben für helles und dunkles Theme leitet Ingest daraus ab, die gespeicherte Palette wird im Reiter angezeigt. **Standard** setzt eine Farbe zurück.

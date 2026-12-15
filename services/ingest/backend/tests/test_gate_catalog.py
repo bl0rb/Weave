@@ -1,8 +1,7 @@
 """The gate catalog of the admin Benchmark area (app/services/gate_catalog.py).
 
 The SQL of every measured gate is the query of docs/betrieb.md section 13.1,
-word for word; the thresholds are those of docs/plan-aufgaben-pods.md
-"## Mess-Gates". The SQL itself runs against PostgreSQL in
+word for word. The SQL itself runs against PostgreSQL in
 test_gates_postgres.py.
 """
 
@@ -35,9 +34,7 @@ def test_every_section_names_a_paragraph_of_section_13():
         assert f'**{gate.section}**' in section_13 or f'**{gate.section}.**' in section_13, gate.id
 
 
-def test_every_phase5_gate_of_the_plan_is_in_the_catalog():
-    covered = {ref for gate in gc.GATES for ref in gate.plan}
-    assert {f'P5-{n:02d}' for n in range(1, 19)} <= covered
+def test_gate_ids_are_unique():
     assert len(gc.GATES_BY_ID) == len(gc.GATES)
 
 
@@ -148,7 +145,7 @@ def test_losses_suspect_an_oom_on_worker_died_or_heartbeat_stale(cause, status):
 
 
 def test_cold_start_only_reports_the_extra_time_of_the_first_claim():
-    """P5-06 and P5-10 need the pod timestamps; the database part never decides them."""
+    """The verdict needs the pod timestamps; the database part never decides it."""
     verdict = _verdict('cold_start', [{'profil': 'p', 'erster_p50_s': 300.0, 'folgende_p50_s': 100.0, 'pods': 2},
                                       {'profil': 'q', 'erster_p50_s': None, 'folgende_p50_s': 3.0, 'pods': 0}])
     assert (verdict.status, verdict.values) == ('info', {'mehrzeit_erster_auftrag_s': {'p': 200.0}})

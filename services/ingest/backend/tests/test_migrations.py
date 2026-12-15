@@ -2258,3 +2258,20 @@ def test_0079_worker_log_job_id_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'job_id' in {column['name'] for column in inspect(engine).get_columns('worker_log_entries')}
     engine.dispose()
+
+
+def test_0080_collection_llm_access_starts_without_any_approval(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "collection_llm_access.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0080_collection_llm_access')
+    columns = {column['name'] for column in inspect(engine).get_columns('collection_llm_access')}
+    assert {'base_url', 'api_key_encrypted', 'global_status', 'decided_by_id'} <= columns
+    with engine.connect() as connection:
+        assert connection.execute(text('SELECT count(*) FROM collection_llm_access')).scalar_one() == 0
+    command.downgrade(cfg, '0079_worker_log_job_id')
+    assert 'collection_llm_access' not in inspect(engine).get_table_names()
+    engine.dispose()

@@ -138,11 +138,11 @@ export function SpaceInvites({ collectionId, onAccessChanged }: { collectionId: 
             {INVITE_EXPIRY_DAYS.map(days => <option key={days ?? 'none'} value={days ?? ''}>{days ? t('invites.create.expiry.days', { count: days }) : t('invites.create.expiry.none')}</option>)}
           </select>
         </label>
-        <Button type="submit" size="sm" disabled={creating}><Link2 size={15} aria-hidden="true" />{t('invites.create.submit')}</Button>
+        <Button type="submit" disabled={creating}><Link2 size={15} aria-hidden="true" />{t('invites.create.submit')}</Button>
       </form>
       {created && <div className="grid gap-2 rounded-lg border border-[var(--line)] bg-[var(--surface-2,transparent)] p-3">
         <label className="block text-sm font-medium text-[var(--ink-2)]">{t('invites.created.label')}
-          <input readOnly className={`${inputClass} font-mono text-xs`} value={created} onFocus={event => event.currentTarget.select()} />
+          <input readOnly className={`${inputClass} !font-mono !text-xs`} value={created} onFocus={event => event.currentTarget.select()} />
         </label>
         <div className="flex flex-wrap items-center gap-3">
           <Button type="button" size="sm" variant="outline" onClick={() => void copy()}>{copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}{copied ? t('invites.created.copied') : t('invites.created.copy')}</Button>

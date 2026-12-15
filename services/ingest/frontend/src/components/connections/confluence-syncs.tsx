@@ -20,6 +20,7 @@ import {
 } from '@/lib/imports';
 import { syncScopeLabel } from '@/components/portal/import-sync';
 import { useI18n } from '@/i18n/provider';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 /** The configured imports (syncs) of one connection (Confluence, website or API): what is
  * imported where, its auto-sync schedule and state, and the actions to run,
@@ -189,14 +190,14 @@ function SyncRow({ sync, confluence, onChanged, onRemove }: { sync: ImportSync; 
 
       <p className="mt-1.5 text-slate-500">
         {sync.last_success_at
-          ? t('portal.connections.confluence.syncLastSuccess', { date: new Date(sync.last_success_at).toLocaleString() })
+          ? t('portal.connections.confluence.syncLastSuccess', { date: new Date(sync.last_success_at).toLocaleString(INTL_LOCALE[activeLocale()]) })
           : t('portal.connections.confluence.syncNeverSucceeded')}
         {sync.next_refresh_at && (
           <>
             {' · '}
             {new Date(sync.next_refresh_at) <= new Date()
               ? t('portal.connections.confluence.nextRefreshDue')
-              : t('portal.connections.confluence.nextRefresh', { date: new Date(sync.next_refresh_at).toLocaleString() })}
+              : t('portal.connections.confluence.nextRefresh', { date: new Date(sync.next_refresh_at).toLocaleString(INTL_LOCALE[activeLocale()]) })}
           </>
         )}
       </p>
@@ -207,7 +208,7 @@ function SyncRow({ sync, confluence, onChanged, onRemove }: { sync: ImportSync; 
             {t(`portal.connections.confluence.runStatus.${lastRun.status}`)}
           </Link>
           <span className="text-slate-500">
-            {new Date(lastRun.finished_at ?? lastRun.created_at).toLocaleString()} ·{' '}
+            {new Date(lastRun.finished_at ?? lastRun.created_at).toLocaleString(INTL_LOCALE[activeLocale()])} ·{' '}
             {lastRun.is_refresh ? t('portal.connections.confluence.lastRunRefresh') : t('portal.connections.confluence.lastRunManual')}
           </span>
         </p>

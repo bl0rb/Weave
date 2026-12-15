@@ -98,7 +98,8 @@ export function LoginForm({ weaveLoginUrl, ssoLoginUrl, ssoError, conversationId
       }
 
       const body = (await res.json().catch(() => null)) as MappedError | null;
-      setFormError(body?.message ?? t('chat.login.genericFailure'));
+      // The route's only validation error is an empty token field.
+      setFormError(body?.kind ? t(body.kind === 'validation_error' ? 'chat.login.tokenMissing' : `chat.error.${body.kind}`) : t('chat.login.genericFailure'));
     } catch {
       setFormError(t('chat.login.networkFailure'));
     } finally {

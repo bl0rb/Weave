@@ -12,6 +12,7 @@ import { testFailureDetail, useImportSourceTest } from '@/lib/use-import-source-
 import { useI18n } from '@/i18n/provider';
 import { WebsiteSetupDialog } from './website-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 /** Verbindungen › Websites: the signed-in user's website / intranet
  * connections (credentials live here, write-only) and the sources set up
@@ -138,7 +139,7 @@ export function WebsiteConnectionsTab() {
                     )}
                     <dl className="mt-2 space-y-1 text-xs text-slate-500">
                       <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.baseUrlLabel')}</dt><dd className="break-all">{source.base_url}</dd></div>
-                      <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.createdLabel')}</dt><dd>{new Date(source.created_at).toLocaleDateString()}</dd></div>
+                      <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.createdLabel')}</dt><dd>{new Date(source.created_at).toLocaleDateString(INTL_LOCALE[activeLocale()])}</dd></div>
                     </dl>
                   </div>
                   <div className="flex flex-shrink-0 items-center gap-1">

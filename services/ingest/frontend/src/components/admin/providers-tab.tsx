@@ -26,6 +26,7 @@ import {
   useAdminList,
 } from '@/components/admin/admin-shared';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 
 const DEFAULT_SCOPES = 'openid profile email';
 
@@ -217,7 +218,7 @@ function TestResult({ result }: { result: ProviderTestResponse }) {
         )}
         {result.ok ? t('admin.providers.testSuccess') : t('admin.providers.testFailed')}
       </div>
-      {result.detail && <p className="mt-1 text-xs">{result.detail}</p>}
+      {result.detail && <p className="mt-1 text-xs">{backendText(result.detail)}</p>}
       {(result.issuer || result.authorization_endpoint || result.token_endpoint) && (
         <dl className="mt-2 space-y-1 text-xs">
           {result.issuer && (

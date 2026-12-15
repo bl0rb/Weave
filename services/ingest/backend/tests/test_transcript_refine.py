@@ -124,15 +124,15 @@ def test_load_refinement_requires_an_enabled_default_provider():
     try:
         db.query(ChatProviderConfig).delete()
         db.commit()
-        with pytest.raises(RuntimeError, match='zentralen Chat-Provider'):
-            transcript_refine.load_refinement(db, 'entferne X')
+        with pytest.raises(RuntimeError, match='LLM-Zugang für den Wissensbereich'):
+            transcript_refine.load_refinement(db, 'entferne X', None)
 
         db.add(ChatProviderConfig(
             id='default', name='Zentral', enabled=True, base_url='https://llm.example.com/v1', model='gpt-test',
             api_key_encrypted=security.encrypt_chat_provider_api_key('sk-live'), timeout_seconds=45.0, temperature=0.2,
         ))
         db.commit()
-        refinement = transcript_refine.load_refinement(db, 'entferne X')
+        refinement = transcript_refine.load_refinement(db, 'entferne X', None)
         assert refinement == TranscriptRefinement(
             instructions='entferne X', base_url='https://llm.example.com/v1', model='gpt-test', api_key='sk-live',
             timeout_seconds=45.0, temperature=0.2, provider_name='Zentral',
@@ -141,8 +141,8 @@ def test_load_refinement_requires_an_enabled_default_provider():
         row = db.get(ChatProviderConfig, 'default')
         row.enabled = False
         db.commit()
-        with pytest.raises(RuntimeError, match='zentralen Chat-Provider'):
-            transcript_refine.load_refinement(db, 'entferne X')
+        with pytest.raises(RuntimeError, match='LLM-Zugang für den Wissensbereich'):
+            transcript_refine.load_refinement(db, 'entferne X', None)
     finally:
         db.query(ChatProviderConfig).delete()
         db.commit()

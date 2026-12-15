@@ -178,13 +178,22 @@ def replace_title(db: Session, conversation: Conversation, title: str) -> None:
     db.commit()
 
 
+def _source_spaces(sources: list | dict | None) -> set[str]:
+    """The spaces of a stored answer's sources; '__none__' for a document
+    without one (Weave-Runtime's NO_COLLECTION_SENTINEL)."""
+    return {
+        str(source.get('collection') or '__none__')
+        for source in (sources if isinstance(sources, list) else []) if isinstance(source, dict)
+    }
+
+
 def build_history(
     conversation: Conversation,
     *,
     limit: int | None = None,
     exclude_message_id: int | None = None,
 ) -> list[dict]:
-    """Return `conversation.messages` as the `[{role, content}]` shape
+    """Return `conversation.messages` as the `[{role, content, collections?}]` shape
     Weave-Runtime's chat contract expects, oldest first, capped to the
     `limit` most recent turns (default `settings.history_max_messages`,
     resolved here rather than baked into the signature so a test's
@@ -201,6 +210,17 @@ def build_history(
     if limit is None:
         limit = settings.history_max_messages
 
+    # Which knowledge spaces each answer rests on, so Weave-Runtime shows it
+    # only to an LLM that may see them (ADR 0011). An answer without sources
+    # may still retell an earlier one: it counts as resting on all of them.
+    spaces_by_message: dict[int, list[str]] = {}
+    seen: set[str] = set()
+    for message in conversation.messages:
+        if message.role == MessageRole.ASSISTANT:
+            own = _source_spaces(message.sources)
+            seen |= own
+            spaces_by_message[message.id] = sorted(own or seen)
+
     # conversation.messages is already ordered ASC by Message.id (see the
     # relationship's order_by in app/models/models.py) -- oldest first.
     messages = [m for m in conversation.messages if m.id != exclude_message_id]
@@ -210,4 +230,10 @@ def build_history(
         messages = messages[-limit:]
     # Weave-Runtime refuses history items over 32,000 characters; a long
     # stored answer must not break every later turn of its conversation.
-    return [{'role': m.role.value, 'content': m.content[:HISTORY_CONTENT_MAX_CHARS]} for m in messages]
+    return [
+        {
+            'role': m.role.value, 'content': m.content[:HISTORY_CONTENT_MAX_CHARS],
+            **({'collections': spaces_by_message[m.id]} if m.id in spaces_by_message else {}),
+        }
+        for m in messages
+    ]

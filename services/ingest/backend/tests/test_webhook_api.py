@@ -368,7 +368,7 @@ def test_webhook_connection_test_answers_429_when_probe_slots_are_busy() -> None
 
 
 def test_send_still_returns_201_when_the_broker_refuses_the_message() -> None:
-    """P1-05: the row is committed before the enqueue, so a broker outage
+    """The row is committed before the enqueue, so a broker outage
     must not turn into a 500 (the client would retry and queue a second
     delivery). The reconciler sends the pending row after its grace window."""
     user = create_test_user(username='wh_broker_down', email='wh_broker_down@example.com')

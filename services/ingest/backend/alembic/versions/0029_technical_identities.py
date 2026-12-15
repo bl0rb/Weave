@@ -1,4 +1,4 @@
-"""add technical_identities + technical_identity_audit (Schritt 5)
+"""add technical_identities + technical_identity_audit
 
 Revision ID: 0029_technical_identities
 Revises: 0028_managed_bot_agent_config

@@ -18,7 +18,7 @@ from app.workers.celery_app import celery_app
 logger = logging.getLogger(__name__)
 
 BUILD_TASK_NAME = 'weave.knowledge.build_memory'
-# P3-11: the claim the tick took for this build (memory.claim_due_builds),
+# The claim the tick took for this build (memory.claim_due_builds),
 # as a message header -- an older worker ignores it, while a new task
 # argument would fail there with a TypeError during a rollout.
 CLAIM_HEADER = 'weave_memory_claimed_at'
@@ -26,7 +26,7 @@ CLAIM_HEADER = 'weave_memory_claimed_at'
 
 @celery_app.task(name=BUILD_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
 def build_memory(self, collection_slug: str) -> None:
-    """Build one collection's memory. Runs on the background queue (P3-11),
+    """Build one collection's memory. Runs on the background queue,
     so it may wait behind a long reindex_all: with the claim from its header
     it does nothing once the tick has claimed the collection again. It stops
     before further model work at a deadline that leaves the claim margin

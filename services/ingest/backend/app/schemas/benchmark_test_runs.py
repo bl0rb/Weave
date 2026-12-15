@@ -163,7 +163,7 @@ class BenchmarkTestRunProfileReport(BaseModel):
     losses: int
     fallback: int
     suggested_memory_limit_mb: int | None
-    # M1 (docs/betrieb.md section 13.1); None outside the structure profiles or without data.
+    # Whether the pipeline load time reaches its threshold (docs/betrieb.md section 13.1); None outside the structure profiles or without data.
     m1: bool | None
 
 

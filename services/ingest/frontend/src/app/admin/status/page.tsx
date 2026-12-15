@@ -14,6 +14,7 @@ import {
   type JobActivity, type LoadedAdminSystemStatus, type QueueStatus, type SchemaState, type SystemArea, type SystemStatusValue, type SystemVersions,
   type VersionState, type VersionWarning,
 } from '@/lib/system-status';
+import { backendText } from '@/i18n/backend';
 
 const POLL_MS = 30_000;
 const AREAS: SystemArea[] = ['portal', 'processing', 'chat'];
@@ -99,7 +100,7 @@ function SystemStatusView() {
                         </th>
                         <td className="px-5 py-3"><Badge tone={TONE[component.status]}>{t(`admin.system.status.${component.status}`)}</Badge></td>
                         <td className="px-5 py-3 tabular-nums text-[var(--ink-2)]">{component.latency_ms === null ? '—' : `${component.latency_ms} ms`}</td>
-                        <td className="px-5 py-3 text-[var(--ink-2)]">{component.detail ?? '—'}</td>
+                        <td className="px-5 py-3 text-[var(--ink-2)]">{component.detail ? backendText(component.detail) : '—'}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -200,7 +201,7 @@ function VersionsSection({ versions, t }: { versions: SystemVersions | undefined
   );
 }
 
-/** Waiting messages per broker queue and how long the oldest one has waited (P4-05). */
+/** Waiting messages per broker queue and how long the oldest one has waited. */
 function QueuesSection({ queues, jobs, t }: { queues: QueueStatus[]; jobs: JobActivity | null; t: Translate }) {
   return (
     <SectionCard title={t('admin.system.queues.title')} description={t('admin.system.queues.description')}>

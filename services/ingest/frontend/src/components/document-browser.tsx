@@ -14,6 +14,8 @@ import { API_BASE_URL } from '@/lib/api-base';
 import { peekCached, setCached, useVisiblePolling } from '@/lib/data-cache';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
+import { backendText } from '@/i18n/backend';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 const CAPABILITIES_PATH = '/api/v1/paddle/capabilities';
 
@@ -468,7 +470,7 @@ export function DocumentBrowser({
       const response = await apiFetch(url.toString(), { method: 'DELETE' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        alert(typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.folderDeleteFailed'));
+        alert(typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.folderDeleteFailed'));
         return;
       }
       if (selectedFolder === folderPath || selectedFolder.startsWith(`${folderPath}/`)) {
@@ -512,7 +514,7 @@ export function DocumentBrowser({
       const response = await apiFetch(`/api/v1/folders/${encodeFolderPath(folderPath)}/restart`, { method: 'POST' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.folderRestartFailed');
+        const detail = typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.folderRestartFailed');
         alert(detail);
         return;
       }
@@ -563,7 +565,7 @@ export function DocumentBrowser({
       const response = await apiFetch(`/api/v1/jobs/${jobId}/restart`, { method: 'POST' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.restartFailed');
+        const detail = typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.restartFailed');
         alert(detail);
         return;
       }
@@ -588,7 +590,7 @@ export function DocumentBrowser({
       });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.restartFailed');
+        const detail = typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.restartFailed');
         alert(detail);
         return false;
       }
@@ -629,7 +631,7 @@ export function DocumentBrowser({
       const response = await apiFetch(`/api/v1/jobs/${job.id}/retry-lower-profile`, { method: 'POST' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        const detail = typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.retryLowerFailed');
+        const detail = typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.retryLowerFailed');
         alert(detail);
         return;
       }
@@ -1032,7 +1034,7 @@ export function DocumentBrowser({
                       <Link
                         href={`/jobs/${job.id}`}
                         className="line-clamp-2 font-medium text-slate-950 hover:text-emerald-700"
-                        title={t('portal.jobs.browser.uploadedAt', { date: new Date(job.created_at).toLocaleString() })}
+                        title={t('portal.jobs.browser.uploadedAt', { date: new Date(job.created_at).toLocaleString(INTL_LOCALE[activeLocale()]) })}
                       >
                         {job.original_filename}
                       </Link>
@@ -1052,8 +1054,8 @@ export function DocumentBrowser({
                     {job.status === 'FAILED' && (
                       <p className="mt-1 text-xs text-amber-700">
                         {typeof job.processing_info?.execution?.warning === 'string'
-                          ? job.processing_info.execution.warning
-                          : job.error_message || t('portal.jobs.browser.processingStoppedFallback')}
+                          ? backendText(job.processing_info.execution.warning)
+                          : (job.error_message && backendText(job.error_message)) || t('portal.jobs.browser.processingStoppedFallback')}
                       </p>
                     )}
                     {usedFallbackForJob(job) && (

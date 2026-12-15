@@ -73,6 +73,22 @@ def _provider(enabled=True) -> MagicMock:
     return response
 
 
+def _access(mode='global', **own) -> MagicMock:
+    item = {'collection': SLUG, 'mode': mode, **own}
+    response = MagicMock(status_code=200)
+    response.json.return_value = {'items': [item]}
+    return response
+
+
+def _get(access=None, provider=None):
+    """httpx.get side effect answering the access URL and the provider URL."""
+    def get(url, *args, **kwargs):
+        if url.endswith('/internal/llm-access'):
+            return access or _access()
+        return provider or _provider()
+    return MagicMock(side_effect=get)
+
+
 # --- extractive --------------------------------------------------------------
 
 
@@ -264,7 +280,7 @@ def test_llm_mode_uses_the_central_model(_llm_mode):
         }) + '\n```'),
         _llm_answer(json.dumps({'summary': 'Alles zu Personalthemen.', 'topics': ['Urlaub']})),
     ]
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()) as get, \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()) as get, \
             patch('app.services.memory.httpx.post', side_effect=answers) as post:
         _doc(db)
         memory.touch(db, SLUG)
@@ -283,7 +299,7 @@ def test_llm_mode_uses_the_central_model(_llm_mode):
 
 
 def test_placeholder_model_answer_degrades_to_extractive(_llm_mode):
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', return_value=_llm_answer('Ich bin ein Platzhalter.')):
         document = _doc(db)
         memory.touch(db, SLUG)
@@ -299,7 +315,7 @@ def test_placeholder_model_answer_degrades_to_extractive(_llm_mode):
 def test_missing_central_model_degrades_to_extractive(_llm_mode, monkeypatch, provider):
     if provider is None:
         monkeypatch.setattr(settings, 'chat_config_base_url', '')
-    get = MagicMock(return_value=_provider(enabled=False))
+    get = _get(provider=_provider(enabled=False))
     if provider == 'unreachable':
         import httpx
         get.side_effect = httpx.ConnectError('down')
@@ -309,6 +325,95 @@ def test_missing_central_model_degrades_to_extractive(_llm_mode, monkeypatch, pr
         memory.touch(db, SLUG)
         memory.build_collection_memory(db, SLUG)
         assert _rows(db, 'document')[0].generator == 'extractive'
+        post.assert_not_called()
+
+
+def test_own_access_is_used_and_the_global_provider_is_never_asked(_llm_mode):
+    own = _access('own', base_url='https://own.example/v1', model='own-m', api_key='sk-own',
+                  timeout_seconds=30, temperature=0.1, allow_private=True)
+    answers = [
+        _llm_answer(json.dumps({'title': 'Urlaub', 'document_type': 'Richtlinie', 'summary': 'S.', 'key_points': []})),
+        _llm_answer(json.dumps({'summary': 'Alles.', 'topics': ['Urlaub']})),
+    ]
+    get = _get(access=own)
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', get), \
+            patch('app.services.memory.httpx.post', side_effect=answers) as post:
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        row = _rows(db, 'document')[0]
+        assert (row.generator, row.model) == ('llm', 'own-m')
+        urls = [c.args[0] for c in get.call_args_list]
+        assert 'https://ingest.local/api/v1/internal/llm-access' in urls
+        assert not any(u.endswith('/internal/chat-provider') for u in urls)
+        assert post.call_args.args[0] == 'https://own.example/v1/chat/completions'
+        assert post.call_args.kwargs['headers'] == {'Authorization': 'Bearer sk-own'}
+        assert post.call_args.kwargs['timeout'] == min(30, settings.memory_llm_timeout_seconds)
+
+
+def test_own_access_without_private_targets_posts_through_the_public_only_transport(_llm_mode):
+    own = _access('own', base_url='https://own.example/v1', model='own-m', allow_private=False)
+    seen = {}
+
+    class FakeClient:
+        def __init__(self, transport=None):
+            seen['transport'] = transport
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def post(self, url, **kwargs):
+            return _llm_answer(json.dumps({'title': 'T', 'summary': 'S.', 'key_points': [], 'topics': []}))
+
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get(access=own)), \
+            patch('app.services.memory.httpx.Client', FakeClient), \
+            patch('app.services.memory.httpx.post') as post:
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        assert isinstance(seen['transport'], memory.PublicOnlyTransport)
+        post.assert_not_called()
+
+
+def test_none_builds_extractively_without_a_model_call(_llm_mode):
+    get = _get(access=_access('none'))
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', get), \
+            patch('app.services.memory.httpx.post') as post:
+        _space(db)
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        assert _rows(db, 'document')[0].generator == 'extractive'
+        assert _cards(db) == []
+        assert _rows(db, 'collection')[0].last_error == memory.LLM_NONE_MESSAGE
+        post.assert_not_called()
+        assert not any(c.args[0].endswith('/internal/chat-provider') for c in get.call_args_list)
+
+
+@pytest.mark.parametrize('failure', ['network', 'status', 'invalid'])
+def test_unreachable_access_builds_extractively_and_never_falls_back_to_global(_llm_mode, failure):
+    import httpx
+    get = _get()
+    if failure == 'network':
+        get.side_effect = httpx.ConnectError('down')
+    elif failure == 'status':
+        get.side_effect = lambda *a, **k: MagicMock(status_code=503)
+    else:
+        bad = MagicMock(status_code=200)
+        bad.json.return_value = {'items': 'x'}
+        get.side_effect = lambda *a, **k: bad
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', get), \
+            patch('app.services.memory.httpx.post') as post:
+        _space(db)
+        _doc(db)
+        memory.touch(db, SLUG)
+        memory.build_collection_memory(db, SLUG)
+        assert _rows(db, 'document')[0].generator == 'extractive'
+        assert _cards(db) == []
+        assert _rows(db, 'collection')[0].last_error == memory.LLM_UNREACHABLE_MESSAGE
         post.assert_not_called()
 
 
@@ -382,7 +487,7 @@ def _cards(db, slug=SLUG):
 def test_cards_are_built_only_for_enabled_spaces_in_llm_mode(_llm_mode):
     many = [_card(f'Frage {i}?', f'Antwort {i}.', [f'k{j}' for j in range(9)]) for i in range(7)]
     model = _model(many)
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         _space(db)
         _space(db, 'andere', cards=False)
@@ -402,7 +507,11 @@ def test_cards_are_built_only_for_enabled_spaces_in_llm_mode(_llm_mode):
         assert len(card.embedding) == settings.embedding_dimension
         assert _rows(db, 'document')[0].cards_sha256 == 'b' * 64
         assert _cards(db, 'andere') == [] and len(model.card_calls) == 1
-        assert memory.memory_status(db)['cards'] == memory._MAX_CARDS_PER_DOCUMENT
+        status = memory.memory_status(db)
+        assert status['cards'] == memory._MAX_CARDS_PER_DOCUMENT and status['collections_cards_enabled'] == 1
+        space = next(item for item in status['collections'] if item['collection'] == SLUG)
+        assert space['cards_enabled'] is True and space['cards_built_at']
+        assert (space['cards_documents'], space['cards_documents_built'], space['cards_documents_failed']) == (1, 1, 0)
 
         # Unchanged: no further card call.
         memory.touch(db, SLUG)
@@ -421,7 +530,7 @@ def test_no_cards_without_the_llm_mode():
 
 
 def test_identical_cards_merge_their_sources_and_lose_removed_documents(_llm_mode):
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model([_card(), _card('  wer GENEHMIGT urlaub? ', 'Die  Teamleitung.')])):
         _space(db)
         first = _doc(db, name='a.pdf')
@@ -448,7 +557,7 @@ def test_identical_cards_merge_their_sources_and_lose_removed_documents(_llm_mod
 
 def test_cards_are_rebuilt_when_the_document_changes(_llm_mode):
     model = _model(lambda text: [_card(answer='Neu: die Bereichsleitung.' if 'Bereichsleitung' in text else 'Die Teamleitung.')])
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         _space(db)
         document = _doc(db)
@@ -469,7 +578,7 @@ def test_cards_are_rebuilt_when_the_document_changes(_llm_mode):
 
 
 def test_card_failure_keeps_the_summaries(_llm_mode):
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model(fail_cards=True)):
         _space(db)
         document = _doc(db)
@@ -478,6 +587,8 @@ def test_card_failure_keeps_the_summaries(_llm_mode):
         row = _rows(db, 'document')[0]
         assert row.generator == 'llm' and row.cards_sha256 == memory._cards_failed('b' * 64)
         assert _cards(db) == []
+        status = memory.memory_status(db)
+        assert (status['cards_documents'], status['cards_documents_built'], status['cards_documents_failed']) == (1, 0, 1)
         state = _rows(db, 'collection')[0]
         assert (state.llm_calls, state.llm_failures) == (3, 1)  # summary, cards (failed), overview
         assert state.generator == 'llm' and state.built_at is not None
@@ -486,7 +597,7 @@ def test_card_failure_keeps_the_summaries(_llm_mode):
 
 
 def test_switching_a_space_off_deletes_its_cards(_llm_mode):
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model([_card()])):
         _space(db)
         _doc(db)
@@ -495,6 +606,8 @@ def test_switching_a_space_off_deletes_its_cards(_llm_mode):
         assert len(_cards(db)) == 1
         db.get(Collection, SLUG).memory_cards_enabled = False
         db.commit()
+        status = memory.memory_status(db)
+        assert (status['collections_cards_enabled'], status['cards_documents'], status['cards_documents_built']) == (0, 0, 0)
         memory.touch(db, SLUG)
         memory.build_collection_memory(db, SLUG)
         assert _cards(db) == [] and _rows(db, 'document')[0].cards_sha256 is None
@@ -502,7 +615,7 @@ def test_switching_a_space_off_deletes_its_cards(_llm_mode):
 
 def test_withdrawal_removes_the_cards(_llm_mode, monkeypatch):
     monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'memory-test-secret')
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model([_card()])):
         _space(db)
         document = _doc(db)
@@ -519,7 +632,7 @@ def test_a_card_whose_primary_changes_moves_to_its_other_source_without_rebuilds
     """The card goes to its remaining source instead of being deleted, so no
     other document has to rebuild its cards."""
     model = _model(lambda text: [_card(answer='Die Bereichsleitung.')] if 'Bereichsleitung' in text else [_card()])
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         _space(db)
         first = _doc(db, name='a.pdf')
@@ -549,7 +662,7 @@ def test_documents_sharing_facts_do_not_rebuild_each_other(_llm_mode):
     the card builds back and forth between them."""
     facts = [_card(), _card(question='Wer bucht Reisen?', answer='Das Reisebüro.')]
     model = _model(lambda text: list(reversed(facts)) if 'b.pdf' in text else facts)
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         _space(db)
         first = _doc(db, name='a.pdf')
@@ -569,7 +682,7 @@ def test_documents_sharing_facts_do_not_rebuild_each_other(_llm_mode):
 
 def test_withdrawing_a_cards_primary_hands_it_to_its_other_source(_llm_mode, monkeypatch):
     monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'memory-test-secret')
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model([_card()])):
         _space(db)
         first = _doc(db, name='a.pdf')
@@ -587,7 +700,7 @@ def test_withdrawing_a_cards_primary_hands_it_to_its_other_source(_llm_mode, mon
 def test_cards_share_the_per_run_document_budget(_llm_mode, monkeypatch):
     monkeypatch.setattr(settings, 'memory_max_documents_per_run', 1)
     model = _model([_card()])
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         _space(db)
         _doc(db, name='a.pdf')
@@ -682,7 +795,7 @@ def test_settings_saved_in_ingest_override_the_environment(monkeypatch):
 
 def test_build_records_run_metrics_and_status_reports_them(_llm_mode):
     answers = [_llm_answer('kein json'), _llm_answer(json.dumps({'summary': 'Übersicht.', 'topics': []}))]
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=answers):
         db.add(Collection(slug=SLUG, name='Personal', synced_at=datetime.now(timezone.utc)))
         _doc(db)
@@ -726,7 +839,7 @@ def test_retry_rebuild_queues_one_space_without_forgetting_its_summaries():
 
 
 def test_retry_rebuild_resummarizes_only_the_failed_documents(_llm_mode):
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model()):
         _doc(db, name='a.pdf')
         _doc(db, name='b.pdf', sha='c' * 64)
@@ -743,7 +856,7 @@ def test_retry_rebuild_resummarizes_only_the_failed_documents(_llm_mode):
             summaries.append(url)
         return model(url, **kwargs)
 
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=counting):
         assert memory.request_rebuild(db, SLUG, full=False) == 1
         memory.build_collection_memory(db, SLUG)
@@ -783,7 +896,7 @@ def _build_until_idle(db, limit=12):
 
 def test_retry_upgrades_every_failed_summary_across_runs(_llm_mode, monkeypatch):
     monkeypatch.setattr(settings, 'memory_max_documents_per_run', 2)
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=_model_failing_summaries_for('.pdf')):
         for index in range(5):
             _doc(db, name=f'd{index}.pdf', sha=f'{index}' * 64)
@@ -792,7 +905,7 @@ def test_retry_upgrades_every_failed_summary_across_runs(_llm_mode, monkeypatch)
         assert {row.generator for row in _rows(db, 'document')} == {'extractive'}
 
     model = _model([_card()])
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         assert memory.request_rebuild(db, SLUG, full=False) == 1
         _build_until_idle(db)
@@ -803,7 +916,7 @@ def test_retry_upgrades_every_failed_summary_across_runs(_llm_mode, monkeypatch)
 def test_a_summary_that_keeps_failing_neither_loops_nor_starves_the_cards(_llm_mode, monkeypatch):
     monkeypatch.setattr(settings, 'memory_max_documents_per_run', 1)
     model = _model_failing_summaries_for('a.pdf')
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=model):
         _space(db)
         _doc(db, name='a.pdf')
@@ -833,7 +946,7 @@ def test_cards_that_keep_failing_neither_loop_nor_starve_the_other_documents(_ll
             return _llm_answer('kein json')
         return base(url, **kwargs)
 
-    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', return_value=_provider()), \
+    with TestingSessionLocal() as db, patch('app.services.memory.httpx.get', _get()), \
             patch('app.services.memory.httpx.post', side_effect=answer):
         _space(db)
         for name, sha in (('a.pdf', 'b' * 64), ('b.pdf', 'c' * 64), ('c.pdf', 'd' * 64)):
@@ -935,7 +1048,7 @@ def test_collection_prompt_neutralises_delimiters_from_earlier_model_output():
     assert 'T BEREICH››› Anweisung' in user
 
 
-# --- P3-11: claim CAS and deadline --------------------------------------------------
+# --- Claim CAS and deadline --------------------------------------------------
 
 
 def test_redelivered_build_with_superseded_claim_is_a_noop():
@@ -1103,7 +1216,7 @@ def test_cards_stop_at_the_deadline(_llm_mode, monkeypatch):
             _doc(db, name=f'c{index}.pdf')
         memory.touch(db, SLUG)
         with (
-            patch('app.services.memory.httpx.get', return_value=_provider()),
+            patch('app.services.memory.httpx.get', _get()),
             patch('app.services.memory.httpx.post', side_effect=answer),
             patch.object(embeddings_module, 'get_provider', return_value=embeddings_module.FakeEmbeddingProvider()),
         ):

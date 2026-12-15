@@ -27,6 +27,7 @@
 }
 
 :root {
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%235a6863' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
   --background: #f7f8f5;
   --foreground: #203b33;
   --surface: #ffffff;
@@ -83,6 +84,7 @@
 }
 
 :root.dark {
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' fill='none' stroke='%23a3a7b0' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m4 6 4 4 4-4'/%3E%3C/svg%3E");
   /* Neutral dark grey; green stays the accent only (links, focus, active nav, primary buttons). */
   --background: #16171a;
   --foreground: #e6e7ea;
@@ -181,7 +183,7 @@ html:has(#weave-branding) .brand-input:focus { border-color: var(--accent) !impo
 /* White marks on the light dark-mode space/status colors are unreadable: dark text instead. */
 html.dark :is(.portal-space-mark, .portal-pipe-human .portal-pipe-n) { color: #141518; }
 /* Form controls need a visible boundary (>= 3:1 against the surface). */
-html.dark input, html.dark select, html.dark textarea { background: var(--surface-2) !important; color: var(--ink) !important; border-color: #6b6f78 !important; }
+html.dark input, html.dark select, html.dark textarea { background-color: var(--surface-2) !important; color: var(--ink) !important; border-color: #6b6f78 !important; }
 /* portal-* and shell-* below are token-driven (var(--bg)/var(--ink)/...),
    which already flip under :root.dark — no per-class dark overrides needed. */
 
@@ -196,7 +198,7 @@ body :is(a, button, input, select, textarea):focus-visible {
 .portal-page :is(a, button, input, select, textarea):focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
 .portal-header { display: flex; justify-content: space-between; align-items: center; gap: 28px; margin-bottom: 36px; }
 .portal-header > div:first-child { min-width: 0; }
-.portal-eyebrow { font-size: 10px; font-weight: 700; letter-spacing: .16em; color: var(--muted); margin-bottom: 10px; }
+.portal-eyebrow { font-size: 13px; font-weight: 500; color: var(--muted); margin-bottom: 10px; }
 .portal-header h1 { font-size: 30px; line-height: 1.2; font-weight: 600; max-width: 840px; overflow-wrap: anywhere; }
 .portal-description { margin-top: 14px; max-width: 680px; font-size: 15px; line-height: 1.65; color: var(--muted); }
 .portal-actions { display: flex; flex-wrap: wrap; max-width: 100%; flex-shrink: 0; }
@@ -262,8 +264,10 @@ body :is(a, button, input, select, textarea):focus-visible {
 .portal-page label:not(.portal-choice), .portal-page legend { font-weight: 600; font-size: 14px; }
 .portal-page form .text-xs { font-size: 13px; }
 /* `font: inherit` alone handed a field its label's size (fields sit inside their <label>). */
-.portal-page :is(input:not([type='checkbox']):not([type='radio']), select, textarea) { display: block; background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); width: 100%; margin-top: 6px; }
-.portal-page :is(input:not([type='checkbox']):not([type='radio']), select) { height: 40px; padding: 0 12px; }
+.portal-page :is(input:not([type='checkbox']):not([type='radio']), select, textarea) { display: block; background-color: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); width: 100%; margin-top: 6px; }
+.portal-page input:not([type='checkbox']):not([type='radio']) { height: 40px; padding: 0 12px; }
+/* Own chevron: the native arrow sits at the border, whatever the padding. */
+.portal-page select, select.ui-control { height: 40px; padding: 0 36px 0 12px; appearance: none; background-image: var(--select-chevron); background-repeat: no-repeat; background-position: right 12px center; }
 .portal-page textarea { min-height: 96px; padding: 10px 12px; }
 .portal-page :is(input:not([type='checkbox']):not([type='radio']), select, textarea):focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .portal-page input[type='file'] { height: auto; padding: 14px; }
@@ -271,12 +275,16 @@ body :is(a, button, input, select, textarea):focus-visible {
 .portal-page :is(input, select, textarea):disabled { cursor: not-allowed; opacity: .55; }
 .portal-page fieldset { min-width: 0; }
 .portal-page legend { margin-bottom: 14px; }
-.portal-page input:is([type='checkbox'], [type='radio']) { accent-color: var(--accent); width: 16px; height: 16px; margin-top: 3px; flex-shrink: 0; }
+.portal-page input:is([type='checkbox'], [type='radio']) { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; flex-shrink: 0; }
+/* Top-aligned rows: centre the box on the first text line. */
+.portal-page :is(.portal-choice, .items-start) > input:is([type='checkbox'], [type='radio']) { margin-top: 3px; }
 .portal-choice { display: flex; align-items: flex-start; gap: 10px; font-size: 14px; font-weight: 400; line-height: 1.6; margin: 10px 0; }
 .portal-access-confirm { padding: 13px; background: var(--warn-bg); border-radius: var(--radius-control); color: var(--warn); }
 .portal-field-hint { font-size: 13px; font-weight: 400; line-height: 1.6; color: var(--muted); margin-top: 8px; }
 .portal-optional { font-weight: 400; color: var(--muted); margin-left: 6px; }
 .portal-required { font-weight: 700; color: var(--err); margin-left: 3px; }
+/* The form grid already spaces its rows. */
+.portal-form > :is(.portal-choice, .portal-approval, .portal-field-hint) { margin: 0; }
 .portal-form-actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 12px; }
 .portal-search { display: block; }
 .portal-search input { max-width: 480px; }
@@ -687,9 +695,7 @@ html.dark .portal-access-picker input[type='search'] { background: transparent !
 /* Compact role select. The .portal-access-grant-row scope gives the same
    specificity as the generic `.portal-page :is(input…, select…)` field rule,
    which (earlier in the file) otherwise turns it into a full-width 40px block. */
-select.portal-role-select, .portal-page .portal-access-grant-row select.portal-role-select { display: inline-block; width: auto; min-width: 8.5rem; height: 34px; margin: 0; padding: 0 10px; flex-shrink: 0; font-size: 13px; font-weight: 600; background-color: var(--surface); cursor: pointer; }
-/* Checkbox/radio sit centred in their rows (the generic rule adds margin-top: 3px for top-aligned labels). */
-.portal-page .portal-access-grant-row input[type='checkbox'], .portal-access-mode-option input[type='radio'] { margin-top: 0; }
+select.portal-role-select, .portal-page .portal-access-grant-row select.portal-role-select { display: inline-block; width: auto; min-width: 8.5rem; height: 34px; margin: 0; padding: 0 30px 0 10px; background-position: right 10px center; flex-shrink: 0; font-size: 13px; font-weight: 600; background-color: var(--surface); cursor: pointer; }
 /* Group filter + selection count on one baseline. */
 .portal-access-teams-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; }
 .portal-page .portal-access-teams-bar input[type='search'] { flex: 1 1 16rem; max-width: 24rem; margin-top: 0; }
@@ -769,7 +775,7 @@ html.dark .branding-color-field input { background: transparent !important; }
    (settings, jobs, document browser, webhook dialogs, processing). Token-
    driven so dark mode Just Works without the html.dark !important patches
    further up this file. */
-.ui-control { display: block; width: 100%; background: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); transition: border-color .15s, box-shadow .15s; }
+.ui-control { display: block; width: 100%; background-color: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); transition: border-color .15s, box-shadow .15s; }
 .ui-control:not(textarea) { height: 40px; padding: 0 12px; }
 textarea.ui-control { min-height: 96px; padding: 10px 12px; }
 .ui-control::placeholder { color: var(--muted); }

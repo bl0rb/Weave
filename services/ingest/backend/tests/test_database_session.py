@@ -72,7 +72,7 @@ def test_module_level_engine_was_built_without_pool_kwargs_in_test_env() -> None
 
 
 def test_bounded_connect_args_cap_every_wait_on_postgres():
-    # K13 (P3-03): writes and log lines from the Celery master must never
+    # Writes and log lines from the Celery master must never
     # hang for long on a stuck database.
     from app.database.session import bounded_connect_args
 

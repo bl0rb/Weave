@@ -25,6 +25,7 @@ import { peekCached, setCached } from '@/lib/data-cache';
 import { useI18n } from '@/i18n/provider';
 import { translate, type MessageKey } from '@/i18n/messages';
 import { DEFAULT_LOCALE } from '@/i18n/config';
+import { backendText } from '@/i18n/backend';
 
 // react-markdown + remark-gfm + rehype-sanitize are only needed for the
 // "Rendered" tab (the default tab is "Raw" for everything but Confluence
@@ -365,7 +366,7 @@ function JobDetails({ jobId, openEditOnLoad }: { jobId: string; openEditOnLoad: 
   }
 
   const selectedProfileId = typeof settings?.profile_id === 'string' ? settings.profile_id : null;
-  const warning = typeof execution?.warning === 'string' ? execution.warning : null;
+  const warning = typeof execution?.warning === 'string' ? backendText(execution.warning) : null;
   const suggestedLowerProfile =
     (typeof execution?.suggested_profile_id === 'string' ? execution.suggested_profile_id : null) ||
     (selectedProfileId ? LOWER_PROFILE_RETRY_MAP[selectedProfileId] ?? null : null);
@@ -379,7 +380,7 @@ function JobDetails({ jobId, openEditOnLoad }: { jobId: string; openEditOnLoad: 
       const response = await apiFetch(`/api/v1/jobs/${job.id}/retry-lower-profile`, { method: 'POST' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
-        setLoadError(typeof payload?.detail === 'string' ? payload.detail : t('portal.jobs.browser.alert.retryLowerFailed'));
+        setLoadError(typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.retryLowerFailed'));
         return;
       }
       await refreshJob();

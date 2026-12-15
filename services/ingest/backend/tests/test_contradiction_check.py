@@ -9,7 +9,7 @@ from app.models.models import ChatProviderConfig, ReviewTask
 from app.services import contradiction_check, quality_tasks
 from app.services import safe_fetch as safe_fetch_module
 from app.services import security
-from tests.conftest import login_as
+from tests.conftest import approve_global_llm, login_as
 from tests.test_quality_contradictions import _contradiction_tasks, _knowledge_token, _post, _report  # noqa: F401
 from tests.test_quality_review_tasks import _db, _job, _seed_tasks, _setup, _space, _tasks  # noqa: F401
 
@@ -72,6 +72,7 @@ _GOOD = json.dumps({
 
 def _contradiction(space=None):
     space = space or _space()
+    approve_global_llm(space.id)
     a, b = _job(space, 'aws.md'), _job(space, 'faq.md')
     _post(_report(
         space, a, b, excerpt='Siehe [AWS](/jobs/7c4bed78-ff6a-43c5-80d4-6ab973b6f507).',
@@ -192,7 +193,7 @@ def test_check_ends_the_read_transaction_before_the_provider_call(monkeypatch):
     monkeypatch.setattr(safe_fetch_module, 'safe_fetch', fake)
     with _db() as db:
         result = contradiction_check.check_contradiction(
-            db, pairs=[{'excerpt': 'a', 'other_excerpt': 'b'}], titles=('a.md', 'b.md')
+            db, collection_id=None, pairs=[{'excerpt': 'a', 'other_excerpt': 'b'}], titles=('a.md', 'b.md')
         )
     assert result.verdict == 'no_contradiction'
     assert seen == [(False, 60.0, 'test-model')]

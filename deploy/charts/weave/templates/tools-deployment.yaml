@@ -18,7 +18,7 @@ main.py bekaeme sie den nicht, und das faellt nicht beim Start auf, sondern
 erst beim ersten Werkzeugaufruf.
 
 Deshalb steht unten ein zweites Deployment aus DEMSELBEN Image mit
-ueberschriebenem command -- und dessen Standard ist seit Schritt 5 AN
+ueberschriebenem command -- und dessen Standard ist AN
 (toolsBackend.mcp.enabled=true, siehe values.yaml: "Der MCP-Dienst wird in
 der Bereitstellung bewusst aktiviert"). Die Begruendung ist die der
 Compose-Datei: anders als die REST-Spiegelung, die mit TOOLS_API_TOKEN eine

@@ -34,6 +34,8 @@ import {
   webhookEventLabel,
 } from '@/lib/webhooks';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 export function WebhookConnectionsTab() {
   const { t, locale } = useI18n();
@@ -250,7 +252,7 @@ export function WebhookConnectionsTab() {
                         </div>
                         <div className="flex gap-2">
                           <dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.webhooks.createdLabel')}</dt>
-                          <dd>{new Date(connection.created_at).toLocaleDateString()}</dd>
+                          <dd>{new Date(connection.created_at).toLocaleDateString(INTL_LOCALE[activeLocale()])}</dd>
                         </div>
                       </dl>
                       <div className="mt-2 flex flex-wrap gap-1.5">
@@ -330,7 +332,7 @@ export function WebhookConnectionsTab() {
                   <div className="min-w-0">
                     <p className="truncate text-sm font-medium text-slate-950">{eventLabel[delivery.event]}</p>
                     <p className="mt-0.5 text-xs text-slate-500">
-                      {t('portal.connections.webhooks.viaLabel', { name: delivery.connection_name, date: new Date(delivery.created_at).toLocaleString() })}
+                      {t('portal.connections.webhooks.viaLabel', { name: delivery.connection_name, date: new Date(delivery.created_at).toLocaleString(INTL_LOCALE[activeLocale()]) })}
                       {delivery.http_status !== null && <span className="ml-2">{t('portal.connections.webhooks.httpStatus', { status: delivery.http_status })}</span>}
                     </p>
                   </div>
@@ -353,7 +355,7 @@ export function WebhookConnectionsTab() {
                 </div>
                 {expandedDeliveryId === delivery.id && delivery.error_message && (
                   <p className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
-                    {delivery.error_message}
+                    {backendText(delivery.error_message)}
                   </p>
                 )}
               </li>
@@ -426,7 +428,7 @@ function TestResult({ result }: { result: WebhookConnectionTestResponse }) {
         {result.ok ? <CircleCheck className="h-4 w-4 flex-shrink-0" /> : <CircleX className="h-4 w-4 flex-shrink-0" />}
         {result.ok ? t('portal.connections.webhooks.testSuccess') : t('portal.connections.webhooks.testFailed')}
       </div>
-      {result.detail && <p className="mt-1 text-xs">{result.detail}</p>}
+      {result.detail && <p className="mt-1 text-xs">{backendText(result.detail)}</p>}
     </div>
   );
 }

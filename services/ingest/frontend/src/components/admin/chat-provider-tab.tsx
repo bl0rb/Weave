@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
 import { ErrorNotice, Field, LoadingState, SectionCard, Toggle, apiSend, errorMessage, inputClass } from './admin-shared';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 
 export type ChatProviderConfig = {
   id?: string;
@@ -169,7 +170,7 @@ export function ChatProviderTab({
             {!isDefault && config.configured && <Button variant="outline" onClick={remove}><Trash2 className="h-4 w-4" />{t('admin.chatProvider.endpoints.delete')}</Button>}
             <span aria-live="polite" className="text-sm text-slate-600">{message}</span>
           </div>
-          {testResult && <div role="status" className={`rounded-xl border px-4 py-3 text-sm ${testResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>{testResult.detail}{testResult.latency_ms !== null ? ` · ${testResult.latency_ms} ms` : ''}</div>}
+          {testResult && <div role="status" className={`rounded-xl border px-4 py-3 text-sm ${testResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>{backendText(testResult.detail)}{testResult.latency_ms !== null ? ` · ${testResult.latency_ms} ms` : ''}</div>}
           <p className="text-xs text-slate-500">{t('admin.chatProvider.apiKeyNote')}</p>
         </div>
       )}

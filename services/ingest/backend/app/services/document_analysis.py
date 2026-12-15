@@ -1,8 +1,6 @@
 """On-demand LLM recommendation ("Handlungsempfehlung") for the portal review
-page, answered by the central `default` chat provider.
-
-Same provider access as app/services/transcript_refine.py: the admin-
-configured ChatProviderConfig row, reached through safe_fetch with the
+page, answered by the LLM of the document's knowledge space
+(app/services/llm_access.py), reached through safe_fetch with the
 chat-LLM private-host allowlist. The model only sees the quality-gate result
 and a capped excerpt of the markdown; it must answer with strict JSON that is
 validated here, invalid items are dropped. Errors carry no base_url -- the
@@ -16,12 +14,13 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import ChatProviderConfig
+from app.models.models import CollectionLlmAccess
+from app.services import llm_access
 from app.services import safe_fetch as safe_fetch_module
-from app.services import security
 from app.services.chat_provider import chat_completions_url
 
 logger = logging.getLogger(__name__)
@@ -50,15 +49,14 @@ class AnalysisResult:
     recommendations: list[dict[str, str]]
 
 
-def _usable_row(db: Session) -> ChatProviderConfig | None:
-    row = db.get(ChatProviderConfig, 'default')
-    if row is None or not row.enabled or not row.base_url or not row.model:
-        return None
-    return row
-
-
 def analysis_configured(db: Session) -> bool:
-    return _usable_row(db) is not None
+    """Whether the feature is offered at all; the document's knowledge space
+    decides per call (app/services/llm_access.py)."""
+    return llm_access.global_target(db) is not None or db.scalar(
+        select(CollectionLlmAccess.collection_id).where(
+            CollectionLlmAccess.enabled.is_(True), CollectionLlmAccess.base_url != '', CollectionLlmAccess.model != '',
+        ).limit(1)
+    ) is not None
 
 
 def _excerpt(markdown: str) -> str:
@@ -131,52 +129,52 @@ def _parse(content: str) -> AnalysisResult:
 
 
 def analyze_document(
-    db: Session, *, quality: dict[str, Any], findings: list[dict[str, Any]], markdown: str, locale: str
+    db: Session, *, collection_id: str | None, quality: dict[str, Any], findings: list[dict[str, Any]], markdown: str,
+    locale: str,
 ) -> AnalysisResult:
-    """Ask the central chat provider for a recommendation.
+    """Ask the LLM of the document's knowledge space for a recommendation.
     Raises AnalysisNotConfigured / AnalysisFailed."""
-    row = _usable_row(db)
-    if row is None:
+    target = llm_access.target_for(db, collection_id)
+    if target is None:
         raise AnalysisNotConfigured
-    api_key = security.decrypt_chat_provider_api_key(row.api_key_encrypted) if row.api_key_encrypted else ''
     payload: dict[str, object] = {
-        'model': row.model,
+        'model': target.model,
         'messages': [
             {'role': 'system', 'content': _system_prompt(locale)},
             {'role': 'user', 'content': _user_prompt(quality, findings, markdown)},
         ],
         'max_tokens': _MAX_OUTPUT_TOKENS,
-        'temperature': row.temperature if row.temperature is not None else _DEFAULT_TEMPERATURE,
+        'temperature': target.temperature if target.temperature is not None else _DEFAULT_TEMPERATURE,
     }
     headers = {'Content-Type': 'application/json'}
-    if api_key:
-        headers['Authorization'] = f'Bearer {api_key}'
+    if target.api_key:
+        headers['Authorization'] = f'Bearer {target.api_key}'
     try:
         response = safe_fetch_module.safe_fetch(
-            chat_completions_url(row.base_url),
+            chat_completions_url(target.base_url),
             method='POST',
             headers=headers,
             body=json.dumps(payload).encode(),
-            timeout=float(row.timeout_seconds or 60.0),
+            timeout=target.timeout_seconds,
             max_bytes=_MAX_RESPONSE_BYTES,
             allowed_private_hosts=frozenset(settings.chat_llm_private_host_allowlist),
         )
     except safe_fetch_module.SafeFetchError as exc:
         # base_url is admin-configured and may name an internal host: log only.
-        logger.warning('chat provider "%s" unreachable for document analysis', row.name or 'default')
+        logger.warning('chat provider "%s" unreachable for document analysis', target.name)
         raise AnalysisFailed('provider unreachable') from exc
     if response.status_code >= 400:
-        logger.warning('chat provider "%s" answered HTTP %s for document analysis', row.name or 'default', response.status_code)
+        logger.warning('chat provider "%s" answered HTTP %s for document analysis', target.name, response.status_code)
         raise AnalysisFailed(f'HTTP {response.status_code}')
     try:
         content = json.loads(response.body)['choices'][0]['message']['content']
         if not isinstance(content, str):
             raise TypeError
     except (ValueError, KeyError, IndexError, TypeError) as exc:
-        logger.warning('chat provider "%s" returned a non-OpenAI answer for document analysis', row.name or 'default')
+        logger.warning('chat provider "%s" returned a non-OpenAI answer for document analysis', target.name)
         raise AnalysisFailed('unexpected response format') from exc
     try:
         return _parse(content)
     except AnalysisFailed:
-        logger.warning('chat provider "%s" returned an unusable analysis', row.name or 'default')
+        logger.warning('chat provider "%s" returned an unusable analysis', target.name)
         raise

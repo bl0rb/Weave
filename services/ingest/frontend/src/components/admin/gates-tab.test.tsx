@@ -23,22 +23,21 @@ const result = (gate_id: string, status: string, values: Record<string, unknown>
 const LIST = {
   statement_timeout_ms: 10000,
   gates: [
-    { id: 'bulk_vs_bulk', group: 'queues', plan: ['P5-13'], kind: 'measured', section: 'Massen- gegen Massenstart',
+    { id: 'bulk_vs_bulk', group: 'queues', kind: 'measured',
       measurable: true, result: result('bulk_vs_bulk', 'triggered', { kleine_auftraege: 3, warten_p95_min: 41.25 },
         [[{ kleine_auftraege: 3, warten_p95_min: 41.25 }]]) },
-    { id: 'queue_age', group: 'queues', plan: ['P5-08'], kind: 'sampler', section: 'Wartezeit IO- und knowledge-Queue',
+    { id: 'queue_age', group: 'queues', kind: 'sampler',
       measurable: false, result: null },
-    { id: 'fallback_share', group: 'ocr', plan: [], kind: 'measured', section: 'Fallback-Anteil', measurable: true,
+    { id: 'fallback_share', group: 'ocr', kind: 'measured', measurable: true,
       result: null },
-    { id: 'losses', group: 'ocr', plan: [], kind: 'partial', section: 'Verluste nach Ursache', measurable: true,
+    { id: 'losses', group: 'ocr', kind: 'partial', measurable: true,
       result: result('losses', 'attention', { ursachen: { heartbeat_stale: 2, drained: 1 } }) },
-    { id: 'memory', group: 'memory', plan: ['P5-03'], kind: 'partial', section: 'Speicher und Laden je Profil',
+    { id: 'memory', group: 'memory', kind: 'partial',
       measurable: true, result: result('memory', 'insufficient', {
         fehlende_profile: ['ppocrv6_small', '*_structurev3'], mindestens_auftraege: 20 }) },
-    { id: 'memory_slope', group: 'memory', plan: ['P5-05'], kind: 'staging', section: 'Speicherverlauf im Kindprozess',
+    { id: 'memory_slope', group: 'memory', kind: 'staging',
       measurable: true, result: null },
-    { id: 'embedding_errors', group: 'chat', plan: ['P5-09', 'P5-18'], kind: 'command',
-      section: '`embedding_error` und `rerank_error`', measurable: false, result: null },
+    { id: 'embedding_errors', group: 'chat', kind: 'command', measurable: false, result: null },
   ],
 };
 
@@ -65,15 +64,16 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('groups the gates and shows verdict, values, plan and where the command is', async () => {
+it('groups the gates and shows verdict and values', async () => {
   serve();
   render(<GatesTab />);
   const queues = within((await screen.findByRole('heading', { name: 'Warteschlangen' })).closest('section')!);
   expect(screen.getAllByRole('heading', { level: 2 }).map(heading => heading.textContent)).toEqual([
     'Warteschlangen', 'OCR-Verarbeitung', 'Speicher und Modellladen', 'Chat und Suche']);
   const bulk = queues.getByRole('rowheader', { name: /Massen- gegen Massenstart/ }).closest('tr')!;
-  expect(bulk.textContent).toContain('P5-13');
-  expect(within(bulk).getByText('Änderung fällig')).toBeTruthy();
+  expect(within(bulk).getByText('Anpassung empfohlen')).toBeTruthy();
+  // The query's column names are translated, too.
+  expect(within(bulk).getByRole('columnheader', { name: 'Kleine Aufträge', hidden: true })).toBeTruthy();
   expect(bulk.textContent).toContain('Kleine Aufträge: 3');
   expect(bulk.textContent).toContain('Wartezeit p95 (min): 41,25');
 
@@ -84,10 +84,9 @@ it('groups the gates and shows verdict, values, plan and where the command is', 
   expect(row(/Speicherverlauf im Kindprozess/).textContent).toContain('Gilt nur unter Staging-Bedingungen');
   expect(row(/Fallback-Anteil/).textContent).toContain('Noch nicht gemessen');
 
-  // Not reachable from Weave-Ingest: no button, the paragraph with the command instead.
+  // Not reachable from Weave-Ingest: no button.
   const chat = row(/Embedding- und Rerank-Fehler/);
   expect(chat.textContent).toContain('Nur per Befehl');
-  expect(chat.textContent).toContain('„embedding_error und rerank_error“ in docs/betrieb.md §13.1');
   expect(within(chat).queryByRole('button')).toBeNull();
   expect(screen.getByText(/Jede Abfrage endet nach 10 s/)).toBeTruthy();
 });
@@ -108,7 +107,7 @@ it('shows why a measurement gave no verdict', async () => {
   const bulk = await screen.findByRole('rowheader', { name: /Massen- gegen Massenstart/ });
   fireEvent.click(within(bulk.closest('tr')!).getByRole('button', { name: 'Massen- gegen Massenstart messen' }));
   await waitFor(() => expect(row(/Massen- gegen Massenstart/).textContent).toContain('Zeitlimit erreicht'));
-  expect(row(/Massen- gegen Massenstart/).textContent).toContain('statement timeout (10000 ms)');
+  expect(row(/Massen- gegen Massenstart/).textContent).toContain('(10000 ms)');
 });
 
 it('measures all measurable gates one after the other and stops at the rate limit', async () => {
@@ -124,7 +123,7 @@ it('measures all measurable gates one after the other and stops at the rate limi
   expect(screen.getByText(/Too many requests/)).toBeTruthy();
 });
 
-it('samples the age of the oldest message for P5-08 every 30 seconds', async () => {
+it('samples the age of the oldest message every 30 seconds', async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   serve();
   // The third sample finds the queue empty (depth 0, no oldest message): 0 s.
@@ -245,7 +244,7 @@ it('keeps the last verdict when another measurement is running and ends "Alle me
   fireEvent.click(await screen.findByRole('button', { name: 'Alle messen' }));
   await waitFor(() => expect(screen.getByText(/Abgebrochen nach 0 von 5: Messung läuft schon/)).toBeTruthy());
   const bulk = row(/Massen- gegen Massenstart/);
-  expect(bulk.textContent).toContain('Änderung fällig');
+  expect(bulk.textContent).toContain('Anpassung empfohlen');
   expect(bulk.textContent).toContain('Kleine Aufträge: 3');
   expect(bulk.textContent).toContain('Messung läuft schon: another measurement is running');
   expect(api.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);

@@ -11,6 +11,7 @@ import { useI18n } from '@/i18n/provider';
 import type { MessageKey } from '@/i18n/messages';
 import { BackLink } from '@/components/back-link';
 import { EmptyState, Notice, PortalPage } from './shared';
+import { backendText } from '@/i18n/backend';
 
 type T = (key: MessageKey, vars?: Record<string, string | number>) => string;
 
@@ -142,7 +143,7 @@ function DiffView({ diff, t }: { diff: DocumentDiff; t: T }) {
           <span className="portal-pill">{t('portal.diff.sectionStats', { changed: stats.sections_changed, added: stats.sections_added, removed: stats.sections_removed })}</span>
         </p>
       </div>
-      {diff.summary.length ? <ul className="portal-diff-summary">{diff.summary.map((line, index) => <li key={index}>{line}</li>)}</ul>
+      {diff.summary.length ? <ul className="portal-diff-summary">{diff.summary.map((line, index) => <li key={index}>{backendText(line)}</li>)}</ul>
         : <p className="portal-diff-summary portal-field-hint">{t('portal.diff.noSummary')}</p>}
     </section>
     {diff.sections.length ? diff.sections.map((section, index) => <DiffSection key={`${section.heading_path.join('\u0000')}-${index}`} section={section} t={t} />)
@@ -165,10 +166,10 @@ function DiffSection({ section, t }: { section: DocumentDiffSection; t: T }) {
 }
 
 function DiffHunk({ hunk, t }: { hunk: DocumentDiffHunk; t: T }) {
-  if (hunk.op === 'equal') return <>{hunk.target.map((line, index) => <DiffLine key={index} kind="equal" line={line} t={t} />)}</>;
+  if (hunk.op === 'equal') return <>{hunk.target.map((line, index) => <DiffLine key={index} kind="equal" line={backendText(line)} t={t} />)}</>;
   return <Fragment>
-    {(hunk.op === 'delete' || hunk.op === 'replace') && hunk.base.map((line, index) => <DiffLine key={`d${index}`} kind="del" line={line} t={t} />)}
-    {(hunk.op === 'insert' || hunk.op === 'replace') && hunk.target.map((line, index) => <DiffLine key={`i${index}`} kind="ins" line={line} t={t} />)}
+    {(hunk.op === 'delete' || hunk.op === 'replace') && hunk.base.map((line, index) => <DiffLine key={`d${index}`} kind="del" line={backendText(line)} t={t} />)}
+    {(hunk.op === 'insert' || hunk.op === 'replace') && hunk.target.map((line, index) => <DiffLine key={`i${index}`} kind="ins" line={backendText(line)} t={t} />)}
   </Fragment>;
 }
 

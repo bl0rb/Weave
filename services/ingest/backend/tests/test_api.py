@@ -159,7 +159,7 @@ def test_upload_creates_job(monkeypatch, tmp_path, process_job_lanes):
     assert called['profile_id'] == 'ppocrv6_tiny'
     assert called['mode'] == 'single'
     assert called['email'] == 'single@example.com'
-    # P3-20: the API upload stays on the bulk lane unless the caller asks
+    # The API upload stays on the bulk lane unless the caller asks
     # (an integration looping over many files must not crowd the lane).
     assert process_job_lanes == []
     response = client.post(
@@ -173,7 +173,7 @@ def test_upload_creates_job(monkeypatch, tmp_path, process_job_lanes):
     db = TestingSessionLocal()
     job = db.get(Job, payload['job_id'])
     assert job is not None
-    # P3-05: committed as dispatched before the send, so the PENDING sweep
+    # Committed as dispatched before the send, so the PENDING sweep
     # can re-send a lost message.
     assert job.processing_info['execution'] == {'status': 'queued', 'lane': 'bulk'}
     assert job.upload_path.startswith('inbox/')
@@ -1304,7 +1304,7 @@ def test_restart_pending_requeues_only_running_jobs_whose_worker_is_gone(monkeyp
     lost = db.get(Job, 'restart-lost')
     assert lost.status == JobStatus.PENDING
     assert lost.claim_token is None
-    # P3-02: the abandoned attempt is closed as an admin requeue; the live
+    # The abandoned attempt is closed as an admin requeue; the live
     # job's attempt keeps running.
     [attempt] = lost.processing_info['attempts']
     assert (attempt['outcome'], attempt['cause']) == ('lost', 'admin_requeue')
@@ -1316,7 +1316,7 @@ def test_restart_pending_requeues_only_running_jobs_whose_worker_is_gone(monkeyp
 
 @pytest.mark.parametrize('action', ['restart', 'retry-lower-profile', 'folder-restart'])
 def test_manual_requeue_of_a_lost_job_closes_its_attempt(monkeypatch, tmp_path, action, process_job_lanes):
-    # P3-02: every requeue by hand fences out the presumed-lost attempt and
+    # Every requeue by hand fences out the presumed-lost attempt and
     # closes it as lost/admin_requeue, keeping the history.
     from datetime import datetime, timedelta, timezone
 
@@ -1370,7 +1370,7 @@ def test_manual_requeue_of_a_lost_job_closes_its_attempt(monkeypatch, tmp_path, 
     assert (lost['outcome'], lost['cause']) == ('lost', 'admin_requeue')
     assert lost['ended_at']
     db.close()
-    # P3-20: a restart of one job is interactive; a whole folder is bulk.
+    # A restart of one job is interactive; a whole folder is bulk.
     expected = [] if action == 'folder-restart' else [(job_id, 'weave.ingest.ocr.interactive')]
     assert process_job_lanes == expected
 
@@ -1851,7 +1851,7 @@ def test_update_paddle_settings(monkeypatch):
 
 
 def test_paddle_settings_timeout_is_the_enforced_soft_limit_and_read_only(monkeypatch):
-    """P3-22: the timeout shown is the Celery soft limit that actually
+    """The timeout shown is the Celery soft limit that actually
     stops a conversion; a client that still sends the old field is accepted,
     but nothing it sends changes it."""
     from app.core.config import settings

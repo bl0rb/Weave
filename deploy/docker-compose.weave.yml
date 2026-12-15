@@ -70,7 +70,7 @@
 #
 #   TOOLS_INTROSPECTION_TOKEN
 #     Shared by: weave-tools-backend (caller, resolves a technical-identity
-#     'wti_...' token into its granted collections -- Schritt 5) and
+#     'wti_...' token into its granted collections) and
 #     weave-ingest-backend (verifier of POST /api/v1/internal/technical-
 #     identities/introspect). A distinct secret from
 #     INTROSPECTION_SERVICE_TOKEN above -- different upstream, different
@@ -194,7 +194,7 @@ x-s3vectors-env: &s3vectors-env
 
 name: weave-ingest
 
-# Shared environment of the two ingest worker services (P3-21):
+# Shared environment of the two ingest worker services:
 # weave-ingest-worker (OCR) and weave-ingest-worker-io (everything else).
 # Each adds only its queues and pool knobs.
 x-ingest-worker-env: &ingest-worker-env
@@ -439,7 +439,7 @@ services:
       RERANK_BATCH_SIZE: ${RERANKER_BATCH_SIZE:-16}
       RERANK_THREADS: ${RERANKER_THREADS:-4}
       KNOWLEDGE_INGEST_API_TOKEN: ${KNOWLEDGE_INGEST_API_TOKEN:?KNOWLEDGE_INGEST_API_TOKEN is required}
-      # Schritt 5 (technische Identitaeten): gates POST /api/v1/internal/
+      # Technische Identitaeten: gates POST /api/v1/internal/
       # technical-identities/introspect -- the SAME shared value documented
       # in the file header, verified by weave-tools-backend below.
       TOOLS_INTROSPECTION_TOKEN: ${TOOLS_INTROSPECTION_TOKEN:?TOOLS_INTROSPECTION_TOKEN is required}
@@ -483,7 +483,7 @@ services:
       - weave_data
 
   weave-ingest-worker:
-    # OCR worker (P3-21): only the OCR queue, so ticks, release deliveries and
+    # OCR worker: only the OCR queue, so ticks, release deliveries and
     # webhooks never wait behind a running conversion -- those run in
     # weave-ingest-worker-io below. Same image and environment.
     security_opt:
@@ -497,11 +497,11 @@ services:
     mem_limit: ${WORKER_MEMORY_LIMIT:-3g}
     cpus: ${WORKER_CPUS:-2.0}
     # Warm shutdown: a running OCR may finish (the Celery hard limit stops it
-    # anyway); a job cut off is requeued uncounted (P3-04).
+    # anyway); a job cut off is requeued uncounted.
     stop_grace_period: 120s
     environment:
       <<: *ingest-worker-env
-      # Both OCR lanes: bulk and (P3-20) interactive -- single uploads,
+      # Both OCR lanes: bulk and interactive -- single uploads,
       # restarts and comparisons do not wait behind a collection start.
       CELERY_QUEUES: weave.ingest.ocr,weave.ingest.ocr.interactive
       # Container reads CELERY_WORKER_CONCURRENCY (worker.Dockerfile's CMD
@@ -530,7 +530,7 @@ services:
       - weave_data
 
   weave-ingest-worker-io:
-    # IO worker (P3-21): the default queue -- ticks and reapers, release
+    # IO worker: the default queue -- ticks and reapers, release
     # deliveries, webhooks, imports, reingest. Same image as the OCR worker,
     # no models loaded, so no model volume and a small memory limit.
     security_opt:
@@ -695,7 +695,7 @@ services:
     # Celery worker consuming the `weave.knowledge.index` queue (docs/adr/0001:
     # every service gets its own named queue on the shared Redis instance).
     # The long background tasks (reindex_all, the memory build) run in
-    # weave-knowledge-worker-background below (P3-11) -- start both.
+    # weave-knowledge-worker-background below -- start both.
     # Same image as weave-knowledge -- only the command differs, mirroring
     # how weave-ingest-worker/weave-ingest-backend split today.
     security_opt:
@@ -737,7 +737,7 @@ services:
       # Re-embedding run lock (guided embedding change): orphaned after this
       # long without a heartbeat. API and worker must agree.
       REINDEX_STALE_SECONDS: ${REINDEX_STALE_SECONDS:-300}
-      # P3-10: broker visibility timeout and index time limit (weave.yaml).
+      # Broker visibility timeout and index time limit (weave.yaml).
       CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS: ${CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS:-7200}
       INDEX_TASK_SOFT_TIME_LIMIT_SECONDS: ${INDEX_TASK_SOFT_TIME_LIMIT_SECONDS:-1800}
       # ADR-0009 knowledge memory, built by this worker ('off' | 'extractive' | 'llm').
@@ -759,7 +759,7 @@ services:
       - weave_data
 
   weave-knowledge-worker-background:
-    # P3-11: the long background tasks of Weave-Knowledge -- reindex_all
+    # The long background tasks of Weave-Knowledge -- reindex_all
     # (re-embedding everything, hours) and the knowledge memory build (up to
     # an hour of model calls) -- on their own queue weave.knowledge.background,
     # so they never hold the slots that index new releases. Same image and
@@ -1283,13 +1283,13 @@ services:
     # MCP server (app/mcp_server.py, streamable-HTTP transport at /mcp) --
     # it is its own uvicorn process by design (see that module's
     # docstring), run below as its OWN container (weave-tools-mcp) from
-    # this SAME image with the CMD overridden. Schritt 5 deliberately
+    # this SAME image with the CMD overridden. It is deliberately
     # enables it: an external integration or an external AI agent reaches
     # Weave-Tools' knowledge access via MCP, so this compose stack -- not
     # only the Helm chart -- starts it by default. Unlike the REST surface
     # (which needs its own TOOLS_API_TOKEN gate), the MCP surface
     # authenticates every call solely via the Authorization header a
-    # caller already carries (Personal-, Delegations- or, since Schritt 5,
+    # caller already carries (Personal-, Delegations- or
     # technical-identity token, all through the same resolve_scope()).
     security_opt:
       - no-new-privileges:true
@@ -1326,7 +1326,7 @@ services:
       # issuer.
       WEAVE_DELEGATION_SECRET: ${WEAVE_DELEGATION_SECRET:?WEAVE_DELEGATION_SECRET is required}
       DELEGATION_TOKEN_TTL_SECONDS: ${DELEGATION_TOKEN_TTL_SECONDS:-300}
-      # Schritt 5 (technische Identitaeten): Weave-Tools is the CALLER here
+      # Technische Identitaeten: Weave-Tools is the CALLER here
       # too, resolving a 'wti_...' token via Weave-Ingest's own technical-
       # identity introspection -- TOOLS_INTROSPECTION_TOKEN is the SAME
       # shared value documented in the file header, verified by

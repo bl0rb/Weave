@@ -277,7 +277,7 @@ class Job(Base):
     # recovery_count counts consecutive reclaims after a lost worker and is
     # reset by every terminal result. drained_at is stamped by a warm
     # shutdown (rollout, scale-in) on the jobs its worker still runs: losing
-    # such a job is no crash and does not count (0078, P3-04); the next
+    # such a job is no crash and does not count (0078); the next
     # claim clears it.
     claim_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -594,6 +594,44 @@ class ChatProviderConfig(Base):
     )
 
 
+class CollectionLlmAccess(Base):
+    """Which LLM may see the content of one knowledge space (ADR 0011): the
+    owner's own access, else the global one once an admin approved it. No row
+    means neither. Read through app/services/llm_access.py only."""
+
+    __tablename__ = 'collection_llm_access'
+
+    collection_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('collections.id', ondelete='CASCADE'), primary_key=True
+    )
+    # The owner's own OpenAI-compatible endpoint; unset while base_url is ''.
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
+    base_url: Mapped[str] = mapped_column(String(1024), default='', server_default='', nullable=False)
+    model: Mapped[str] = mapped_column(String(255), default='', server_default='', nullable=False)
+    api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    timeout_seconds: Mapped[float] = mapped_column(Float, default=60.0, server_default='60', nullable=False)
+    temperature: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # none | requested | approved | denied | revoked
+    global_status: Mapped[str] = mapped_column(String(16), default='none', server_default='none', nullable=False)
+    requested_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True
+    )
+    requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    request_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    decided_by_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True
+    )
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    decision_note: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), server_default=func.now(),
+        onupdate=lambda: datetime.now(timezone.utc), nullable=False,
+    )
+
+    requested_by: Mapped['User | None'] = relationship(foreign_keys=[requested_by_id])
+    decided_by: Mapped['User | None'] = relationship(foreign_keys=[decided_by_id])
+
+
 class RetrievalProviderConfig(Base):
     """Singleton admin configuration projected to Knowledge and Retrieval."""
 
@@ -729,8 +767,7 @@ class ManagedBot(Base):
     collections: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
     require_sources: Mapped[bool] = mapped_column(Boolean, default=True, server_default='1', nullable=False)
     # Opaque agent-mode configuration (Weave-Runtime's `BotConfig.agent`,
-    # app/schemas/bot.py in that service -- rollout plan "Schritt 2 --
-    # Tool-Calls und ein Subagent"). Stored and projected verbatim, with NO
+    # app/schemas/bot.py in that service). Stored and projected verbatim, with NO
     # shape validation on this side at all (same posture as
     # `retrieval_filters` above) -- Runtime's own pydantic validation is
     # what actually rejects a malformed block, when that bot is next
@@ -1831,7 +1868,7 @@ class WorkerLogEntry(Base):
     task_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     task_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # The job the task was working on (log_capture._job_id_of), so one
-    # job's lines can be read across every pod it ran on (P4-04).
+    # job's lines can be read across every pod it ran on.
     job_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     message: Mapped[str] = mapped_column(Text, nullable=False)
     exc_text: Mapped[str | None] = mapped_column(Text, nullable=True)

@@ -1,4 +1,4 @@
-"""Model warm-up for an OCR worker pod (P3-23).
+"""Model warm-up for an OCR worker pod.
 
 Runs once before the worker starts -- in the Helm chart as the init
 container `model-warmup` of the OCR pool (ingestWorker.modelWarmup, only
@@ -14,7 +14,7 @@ inside its own time limit.
 
 Profiles: MODEL_WARMUP_PROFILES (comma-separated), or by default the admin
 default profile; plus the lower profiles an admin may retry a job with
-(the lower-profile retry, P1-02). The local VL model (paddlevl) is warmed
+(the lower-profile retry). The local VL model (paddlevl) is warmed
 like the OCR profiles; remote profiles (openai_vision, vl:*) have nothing
 to download and are skipped. An unknown profile id counts as a failure.
 

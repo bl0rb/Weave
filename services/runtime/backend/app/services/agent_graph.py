@@ -1,10 +1,9 @@
-"""LangGraph orchestrator-worker flow for a multi-subagent research turn
-(rollout plan "Schritt 3 -- LangGraph mit mehreren Subagenten") -- the
-successor to Schritt 2's own single-subagent `agents.run_subagent`, used by
+"""LangGraph orchestrator-worker flow for a multi-subagent research turn -- the
+successor to the single-subagent `agents.run_subagent`, used by
 app/services/chat.py exactly when a bot's agent mode has MORE than one
 configured subagent (see that module's own `_prepare_context`, the
 `len(bot.agent.subagents) > 1` branch); a bot with exactly one subagent keeps
-using Schritt 2's own bot_graph.py's `agent_single` node
+using bot_graph.py's `agent_single` node
 completely unchanged.
 
 Pipeline (docs.langchain.com/oss/python/langgraph/workflows-agents' own
@@ -13,7 +12,7 @@ tool -- `research_area(agent_id, question)` -- decides which available
 research agent(s) should investigate which subquestion(s); a plain text
 reply with no tool call is the "simple path", falling back to the single
 best-matching agent) -> fan-out via `langgraph.types.Send` to a `research`
-worker node per planned subquestion (each one, in turn, Schritt 2's own
+worker node per planned subquestion (each one, in turn, the
 `agents.run_subagent`, bounded by its own `SubagentLimits` AND this turn's
 shared `AgentLimits.budget_searches`) -> `merge` (dedupe hits, tag
 contradicting facts, decide whether an up-to-`AgentLimits.max_followups`
@@ -31,7 +30,7 @@ bot.agent.limits.max_parallel)`, passed to `compiled.invoke(...)` in
 `run_graph` below, is what keeps at most `max_parallel` `research` workers
 running at once, never this module's own bookkeeping.
 
-Failure semantics mirror the rollout plan's own wording exactly: a subagent
+Failure semantics mirror the agent mode's own wording exactly: a subagent
 that came back `'failed'`/`'partial'` with no facts at all is INCOMPLETE
 research, never silently treated as "no information" -- `_answer` appends a
 fixed, German, per-agent sentence naming the gap ("Für den Bereich <name>
@@ -77,7 +76,7 @@ RESEARCH_AREA_TOOL = 'research_area'
 # below, is the graph's own analogue of app/services/chat.py's
 # `bot_graph._agent_single`/`bot_graph._agent_multi` worker functions
 # `result_queue.put((kind, payload))` calls: `kind` is `'status'` (a
-# `ChatStreamStatusEvent`, rollout plan "Schritt 4") or `'delta'` (one
+# `ChatStreamStatusEvent`) or `'delta'` (one
 # incremental piece of the final answer's own text, `_answer`'s own
 # streaming below) -- calling it with `None` (the default, `handle_chat`'s
 # own blocking path, and `run_graph`'s own callers that pass nothing) is a
@@ -174,8 +173,8 @@ class GraphState(TypedDict):
 
 
 def research_area_tool_schema(available: list[AvailableAgent]) -> dict:
-    """The ONE tool the main bot's own planner LLM is offered -- rollout
-    plan step 3's `research_area(agent_id, question)`. `agent_id` is
+    """The ONE tool the main bot's own planner LLM is offered --
+    `research_area(agent_id, question)`. `agent_id` is
     constrained, via a JSON-schema `enum`, to exactly the ids in
     `available` -- the model can never even SYNTACTICALLY name an agent
     outside its own offered roster (`_plan`'s own validation below still
@@ -275,13 +274,13 @@ def _plan(
                 plan.append({'agent_id': agent_id, 'subquestion': question})
 
     if not plan:
-        # Simple path (rollout plan step 3: "a direct text answer without
+        # Simple path ("a direct text answer without
         # tool calls = simple path -> run the single best-matching
         # subagent"). `available[0]` is always that best match --
         # app/services/chat.py's `_available_agents_for_graph` orders
         # `available` starting with exactly the subagent
-        # `_select_subagent` (Schritt 2) would itself have picked -- so
-        # falling back to it here reproduces Schritt 2's own single-subagent
+        # `_select_subagent` would itself have picked -- so
+        # falling back to it here reproduces the single-subagent
         # choice, just researched through this graph's own
         # research/merge/answer machinery instead of a separate code path.
         plan = [{'agent_id': available[0]['agent_id'], 'subquestion': state['question']}]
@@ -331,7 +330,7 @@ def _research(
     progress_cb: ProgressCallback | None = None,
     memory: bool = False,
 ) -> dict:
-    """One `Send('research', ...)` worker invocation -- Schritt 2's own
+    """One `Send('research', ...)` worker invocation -- the
     `agents.run_subagent`, for exactly one planned subquestion. Runs however
     many of these `RunnableConfig(max_concurrency=...)` (see `run_graph`)
     allows at once; each subagent's OWN `llm_provider` instance
@@ -360,7 +359,7 @@ def _research(
         ))
         return {'results': [result]}
 
-    # Shared `AgentLimits.budget_searches` (rollout plan step 4's turn-wide
+    # Shared `AgentLimits.budget_searches` (the agent mode's turn-wide
     # budget, on top of each subagent's own `SubagentLimits.max_searches`):
     # capped here, per dispatched worker, to this worker's own share of the
     # round's remaining budget (`_dispatch`), so the workers of one round
@@ -403,7 +402,7 @@ def _merge(
     is worth it: any subquestion this round came back `'failed'`/
     `'partial'`, or with zero facts at all, up to `limits.max_followups`
     ROUNDS total (never per gap) and only while the shared budget/overall
-    deadline/cancellation still allow it -- rollout plan step 4's own
+    deadline/cancellation still allow it -- the agent mode's own
     "detect subquestions with... status failed/partial or empty facts ->
     up to limits.max_followups follow-up research rounds while
     budget_searches remains".
@@ -473,7 +472,7 @@ def _subject_key(text: str, *, words: int = 4) -> str:
 
 
 def _detect_contradictions(results: list[agents_service.SubagentResult]) -> list[str]:
-    """A cheap, purely lexical heuristic (rollout plan step 4's own "as
+    """A cheap, purely lexical heuristic (the agent mode's own "as
     judged by a cheap heuristic or one LLM call"): facts from different
     subagents (or the same one, across rounds) whose first few words match
     (a crude stand-in for "same subject") but whose full text does not are
@@ -539,7 +538,7 @@ def _answer(
     if bot.guard.require_sources and not sources:
         # No facts/sources at all -- the existing response guard applies
         # exactly as it already does for the direct-RAG and single-subagent
-        # paths (rollout plan step 5's own failure semantics).
+        # paths (the agent mode's own failure semantics).
         return {'final_answer': bot.guard.no_context_reply, 'guard_triggered': True}
 
     gap_notes = _gap_notes(results, subagents_by_id)
@@ -578,7 +577,7 @@ def _answer(
             _emit(progress_cb, 'delta', delta)
         answer = ''.join(pieces)
     if gap_notes:
-        # Rollout plan step 5: "mit brauchbaren Teilantworten antwortet der
+        # "mit brauchbaren Teilantworten antwortet der
         # Hauptbot und benennt die Lücke" -- appended as fixed, deterministic
         # German sentences rather than left to the LLM's own compliance with
         # the context block's "name any open points" instruction, exactly
@@ -644,7 +643,7 @@ class GraphOutcome:
     """`run_graph`'s own return shape -- everything app/services/chat.py's
     bot_graph.py's `agent_multi` node need to
     build a `bot_graph.TurnState`, and nothing more: no internal prompts, no raw
-    tool-calling transcript, no per-round intermediate state (rollout plan's
+    tool-calling transcript, no per-round intermediate state (the agent mode's
     own "internal prompts/reasoning are never exposed"). `sources` is
     already `[]` whenever `guard_triggered` is True, mirroring
     `bot_graph._agent_single`'s own identical convention."""
@@ -705,8 +704,7 @@ def run_graph(
     turn's own `bot.agent.limits.timeout_seconds` deadline can ever stop
     the graph early.
 
-    `progress_cb` (optional, rollout plan "Schritt 4 -- Administration und
-    Streaming"): forwarded to every node -- see `ProgressCallback`'s own
+    `progress_cb` (optional): forwarded to every node -- see `ProgressCallback`'s own
     docstring above. `None` (the default, `handle_chat`'s own blocking
     path) means every node's own `_emit(...)` call is a no-op, exactly
     reproducing this function's pre-Schritt-4 behaviour.

@@ -1,6 +1,5 @@
 """Unit tests for app/services/agent_graph.py's `run_graph` -- the LangGraph
-orchestrator-worker flow for a multi-subagent turn (rollout plan "Schritt 3
--- LangGraph mit mehreren Subagenten"). Exercised entirely with `FakeLLM`'s
+orchestrator-worker flow for a multi-subagent turn. Exercised entirely with `FakeLLM`'s
 own scripted `tool_responses` (one instance per subagent PLUS one for the
 main bot's own planner/answer calls, see this module's own `_providers`
 helper) and a monkeypatched `app.services.retrieval_client.search` -- no
@@ -79,7 +78,7 @@ def _final_answer(facts: list[dict] | None = None, open_points: list[str] | None
 def _planner(*calls: tuple[str, str]) -> FakeLLM:
     """A planner FakeLLM whose one scripted `chat_with_tools` reply calls
     `research_area` once per `(agent_id, question)` pair -- several pairs
-    means several subquestions (rollout plan step 3)."""
+    means several subquestions."""
     tool_calls = [
         ToolCall(id=f'p{i}', name=ag.RESEARCH_AREA_TOOL, arguments={'agent_id': agent_id, 'question': question})
         for i, (agent_id, question) in enumerate(calls)
@@ -254,7 +253,7 @@ def test_open_point_triggers_a_follow_up_round_for_that_agent():
 def test_simple_question_with_no_tool_call_falls_back_to_single_best_matching_agent():
     # An unscripted `chat_with_tools` call (no `tool_responses` queued at
     # all) falls back to FakeLLM's own deterministic `chat()` reply with no
-    # tool_calls -- exactly the "simple path" (rollout plan step 3).
+    # tool_calls -- exactly the "simple path".
     planner = FakeLLM()
     it_llm = FakeLLM(tool_responses=[
         LLMToolResult(content=None, tool_calls=[_tool_call('s1')], model='fake-chat'),
@@ -416,7 +415,7 @@ def test_worker_started_near_the_graph_deadline_stops_at_the_deadline():
     assert update['results'][0].status == 'partial'
 
 
-# --- answer: client cancel (P3-16) -------------------------------------------
+# --- answer: client cancel -------------------------------------------
 
 
 def test_answer_stops_streaming_when_cancelled():

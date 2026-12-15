@@ -321,6 +321,25 @@ Besitzer eines Bereichs bzw. Bots, z. B. mit persönlichem API-Token):
 curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$INGEST_URL/api/v1/directory/teams" | jq '.items[] | {id, name}'
 ```
 
+### 3.5 Upgrade-Hinweis: LLM-Zugang je Wissensbereich (harter Schnitt)
+
+Mit Migration `0080_collection_llm_access` darf kein LLM mehr einen Wissensbereich
+auswerten, der weder einen eigenen Zugang noch eine Genehmigung für den globalen
+hat (ADR-0011). **Nach dem Update ist kein bestehender Bereich genehmigt:** Der Chat
+durchsucht keinen Wissensbereich, bis ein Admin sie unter Administration → Bots & KI →
+LLM-Zugänge genehmigt (alle auswählen, „Ausgewählte genehmigen“) oder Besitzer einen
+eigenen Zugang eintragen. Dokumente ohne Wissensbereich sind nicht betroffen.
+
+Reihenfolge: zuerst Weave-Ingest, dann direkt die Bereiche genehmigen, dann
+Weave-Runtime, Weave-Knowledge und Weave-API. Eine neue Runtime gegen ein altes Ingest
+beantwortet keine Wissensfragen (`503`), weil sie den Zugang nicht abfragen kann. Das
+Zurückrollen von Ingest (Downgrade auf `0079`) löscht Genehmigungen und hinterlegte
+Schlüssel.
+
+Durchgesetzt wird der Zugang von Runtime und Knowledge: Bis sie aktualisiert sind, nutzen
+sie weiter für jeden Bereich den globalen. Beide verbinden sich mit den Adressen der
+Besitzer selbst; wer eigene Egress-Regeln betreibt, muss diese Ziele auf 443 freigeben.
+
 ## 4. Pflichtwerte
 
 Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.

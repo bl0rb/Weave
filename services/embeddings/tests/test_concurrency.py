@@ -134,7 +134,7 @@ def test_health_stays_responsive_while_encoder_is_busy(monkeypatch):
     assert health_resp.status_code == 200
 
 
-# --- reserved query lane (P3-17) ---------------------------------------------
+# --- reserved query lane ---------------------------------------------
 
 
 def _post_typed(test_client: TestClient, input_type: str | None, count: int = 1):
@@ -259,7 +259,7 @@ def test_query_lane_settings_reject_values_that_would_break_it():
     assert Settings(_env_file=None, embeddings_query_max_concurrent=0).embeddings_query_max_concurrent == 0
 
 
-# --- per-request timing (P4-03) ----------------------------------------------
+# --- per-request timing ----------------------------------------------
 
 
 def _server_timing(response) -> dict[str, float]:

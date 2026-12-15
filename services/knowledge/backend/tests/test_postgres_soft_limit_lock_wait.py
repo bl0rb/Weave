@@ -1,4 +1,4 @@
-"""P3-10 on real PostgreSQL: the soft time limit of index_document fires
+"""Soft time limit on real PostgreSQL: the soft time limit of index_document fires
 while it waits for the lineage lock. psycopg leaves that connection
 mid-query, so a rollback on it fails; the document must still end FAILED
 with the readable reason."""

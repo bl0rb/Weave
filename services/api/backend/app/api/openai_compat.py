@@ -113,8 +113,7 @@ def _stream_openai_chunks(*, chunk_id: str, created: int, model: str, events: It
       non-streaming `chat_completions()` below already drops `trace`
       entirely and has no equivalent for `sources` either -- see
       OpenAIChatCompletionResponse's own docstring on `usage` for the same
-      "nothing authoritative to map this onto" reasoning). `status`
-      (rollout plan "Schritt 4 -- Administration und Streaming") is a
+      "nothing authoritative to map this onto" reasoning). `status` is a
       transient progress line meant for a live chat UI, not something an
       OpenAI-compatible client has any chunk shape to receive at all --
       this is a deliberate, permanent drop, not a gap to fill in later.

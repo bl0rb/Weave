@@ -4,11 +4,11 @@ excerpt pair really state incompatible things about the same subject?
 Weave-Knowledge's detector is lexical (similar chunks with differing
 numbers/dates), so many reports are false alarms -- e.g. numbers taken from
 an id inside a link, or two values about different subjects. The reviewer
-can ask the central `default` chat provider for a second opinion
+can ask the LLM of the task's knowledge space for a second opinion
 (POST /api/v1/portal/review-tasks/{id}/ai-check, app/api/review_tasks.py).
 
-Same provider access as app/services/document_analysis.py: the admin-
-configured ChatProviderConfig row, reached through safe_fetch with the
+Same provider access as app/services/document_analysis.py: the space's
+LLM (app/services/llm_access.py), reached through safe_fetch with the
 chat-LLM private-host allowlist. The model only sees capped excerpts; it must
 answer with strict JSON that is validated here, invalid pair items are
 dropped. Errors carry no base_url -- the caller maps them to a generic API
@@ -25,9 +25,8 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import ChatProviderConfig
+from app.services import llm_access
 from app.services import safe_fetch as safe_fetch_module
-from app.services import security
 from app.services.chat_provider import chat_completions_url
 
 logger = logging.getLogger(__name__)
@@ -60,15 +59,8 @@ class CheckResult:
     pairs: list[dict[str, Any]] = field(default_factory=list)
 
 
-def _usable_row(db: Session) -> ChatProviderConfig | None:
-    row = db.get(ChatProviderConfig, 'default')
-    if row is None or not row.enabled or not row.base_url or not row.model:
-        return None
-    return row
-
-
-def check_configured(db: Session) -> bool:
-    return _usable_row(db) is not None
+def check_configured(db: Session, collection_id: str | None) -> bool:
+    return llm_access.target_for(db, collection_id) is not None
 
 
 def _cap(value: Any, limit: int) -> str:
@@ -158,21 +150,19 @@ def _parse(content: str, pair_count: int) -> CheckResult:
 
 
 def check_contradiction(
-    db: Session, *, pairs: list[dict[str, Any]], titles: tuple[str, str], locale: str = 'de'
+    db: Session, *, collection_id: str | None, pairs: list[dict[str, Any]], titles: tuple[str, str], locale: str = 'de'
 ) -> CheckResult:
-    """Ask the central chat provider whether the excerpt pairs (task
+    """Ask the LLM of the task's knowledge space whether the excerpt pairs (task
     orientation: `excerpt` = document A) contradict each other.
     Raises CheckNotConfigured / CheckFailed."""
-    row = _usable_row(db)
-    if row is None:
+    target = llm_access.target_for(db, collection_id)
+    if target is None:
         db.rollback()
         raise CheckNotConfigured
-    model, base_url, name = row.model, row.base_url, row.name or 'default'
-    timeout = float(row.timeout_seconds or 60.0)
-    api_key = security.decrypt_chat_provider_api_key(row.api_key_encrypted) if row.api_key_encrypted else ''
+    model, base_url, name = target.model, target.base_url, target.name
+    timeout, api_key = target.timeout_seconds, target.api_key
     # The provider call can take up to `timeout`: don't hold the read
-    # transaction (and its connection) idle across it. `row` is expired from
-    # here on -- only the locals above are used.
+    # transaction (and its connection) idle across it.
     db.rollback()
     pairs = pairs[:_MAX_PAIRS]
     payload: dict[str, object] = {

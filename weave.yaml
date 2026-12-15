@@ -349,7 +349,7 @@ shared:
       - {service: ingest, var: TOOLS_INTROSPECTION_TOKEN}
       - {service: tools, var: TOOLS_INTROSPECTION_TOKEN}
     comment: >
-      Schritt 5 (technische Identitaeten): Tools calls Ingest's own POST
+      Technische Identitaeten: Tools calls Ingest's own POST
       /api/v1/internal/technical-identities/introspect to resolve a
       standalone integration's 'wti_...' token into its granted
       collections; Ingest verifies this token on that route. A completely

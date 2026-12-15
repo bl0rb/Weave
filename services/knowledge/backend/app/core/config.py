@@ -111,13 +111,13 @@ class Settings(BaseSettings):
     # app/services/embeddings.py's _DEFAULT_MAX_ATTEMPTS).
     embedding_request_timeout_seconds: float = 180.0
     embedding_max_attempts: int = 6
-    # P3-10: Redis hands an unacked message out again after this long,
+    # Redis hands an unacked message out again after this long,
     # although a worker still holds it. It must outlast the longest
     # countdown (the embedding retry backoff, up to 3600 s) plus an index
     # run; app/workers/celery_app.py raises it to that floor. Higher means a
     # task of a killed worker is redelivered later (reindex_all: up to 2 h).
     celery_broker_visibility_timeout_seconds: int = 7200
-    # P3-10: index_document stops after this long (soft limit; the hard
+    # index_document stops after this long (soft limit; the hard
     # limit is 60 s later) and the document ends FAILED with a readable
     # reason -- an already indexed one keeps its previous index. Covers
     # the wait for the lineage and row locks too.

@@ -70,7 +70,7 @@ def _around():
 
 @pytest.fixture(autouse=True)
 def _index_queue_empty(monkeypatch):
-    """P3-12: the lost-PENDING sweep asks Redis for the index queue's
+    """The lost-PENDING sweep asks Redis for the index queue's
     length; no test talks to a real Redis."""
     backlog = {'value': 0}
     monkeypatch.setattr(collection_sync_tasks, '_index_queue_backlog', lambda: backlog['value'])
@@ -438,7 +438,7 @@ def test_redrive_ignores_a_document_that_indexed_successfully_after_a_transient_
 
 
 def test_tick_reenqueues_after_soft_time_limit_in_sync(sent, monkeypatch):
-    """P3-10: the tick's soft time limit (lock TTL minus one interval) can
+    """The tick's soft time limit (lock TTL minus one interval) can
     fire anywhere in its work; the chain must carry on."""
     from celery.exceptions import SoftTimeLimitExceeded
 
@@ -455,7 +455,7 @@ def test_tick_reenqueues_after_soft_time_limit_in_sync(sent, monkeypatch):
     assert sent == [(collection_sync_tasks.TICK_TASK_NAME, ['token-xyz'])]
 
 
-# --- P3-12: PENDING documents that never made progress -------------------------
+# --- PENDING documents that never made progress -------------------------
 
 
 def _hours_ago(hours: float) -> datetime:
@@ -547,7 +547,7 @@ def test_tick_runs_the_lost_pending_sweep(sent_kw, monkeypatch):
 
 
 def test_claim_never_takes_a_document_whose_status_changed_meanwhile(sent_kw):
-    """P3-12: the claim re-checks the status it selected: a document indexed
+    """The claim re-checks the status it selected: a document indexed
     between the candidate read and the claim is not re-sent."""
     indexed = _make_document(status=DocumentStatus.INDEXED, index_attempts=0, updated_at=_hours_ago(2))
     observed = _hours_ago(2)

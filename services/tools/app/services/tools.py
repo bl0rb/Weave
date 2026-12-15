@@ -41,7 +41,7 @@ def _retrieval_headers() -> dict[str, str]:
 
 
 def _audit(*, scope: Scope, tool: str, collection: str | None, result_count: int | None, denied: bool) -> None:
-    """One structured log line per tool call (Schritt 5's own audit
+    """One structured log line per tool call (the audit
     requirement for the technical-identity path, but written for every
     `scope.kind` alike -- an external integration's calls are exactly as
     auditable as a human's own). Deliberately never includes the caller's

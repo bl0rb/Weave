@@ -842,8 +842,11 @@ def _prepare_glossary_turn(monkeypatch, *, collections, glossary=None):
     from app.core.config import settings
     from app.schemas.chat import ChatRequest
     from app.services import chat as chat_service
+    from app.services import space_turns
 
     bot = _bot_with_collections([], include_uncollected=True)
+    monkeypatch.setattr(space_turns, 'load_bot', lambda _bot_id: bot)
+    monkeypatch.setattr(chat_service, 'fetch_space_llm', lambda *_: None)
     monkeypatch.setattr(chat_service, 'load_bot', lambda _bot_id: bot)
     monkeypatch.setattr(chat_service, 'fetch_chat_provider', lambda *_: None)
     monkeypatch.setattr(
@@ -868,7 +871,8 @@ def _prepare_glossary_turn(monkeypatch, *, collections, glossary=None):
 
     monkeypatch.setattr('app.services.chat_config_client.httpx.get', ingest)
     request = ChatRequest(bot_id='test-bot', message='Was bedeutet KV?', collections=collections)
-    context, _state = chat_service._prepare_context(request, streaming=False)
+    [scope] = space_turns.plan(request)
+    context, _state = chat_service._prepare_context(request, streaming=False, scope=scope)
     return context.bot.system_prompt, calls
 
 

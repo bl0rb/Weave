@@ -156,7 +156,7 @@ EMPTY_QUEUES = [
 
 @pytest.fixture(autouse=True)
 def broker_lists(monkeypatch):
-    """/workers reads the queue depths from the broker (P4-05); never a real Redis."""
+    """/workers reads the queue depths from the broker; never a real Redis."""
     import app.main as main_module
 
     lists = _BrokerLists()
@@ -220,7 +220,7 @@ def test_workers_counts_old_workers_with_a_null_version(workers_endpoint, versio
 
 
 def test_workers_needs_a_worker_on_the_index_queue(workers_endpoint, version_broadcast, monkeypatch):
-    """P3-11: the background pool answers too; only a worker consuming
+    """The background pool answers too; only a worker consuming
     weave.knowledge.index keeps the row healthy."""
     version_broadcast.replies = [{'bg': {'version': '0.8.0', 'queues': ['weave.knowledge.background']}}]
     resp = client.get('/workers', headers=ADMIN_HEADERS)
@@ -272,7 +272,7 @@ def test_workers_reports_queue_depth(workers_endpoint, version_broadcast, broker
     broker_lists.lpush('weave.knowledge.index', _message(now - timedelta(seconds=90)))
     broker_lists.lpush('weave.knowledge.index', _message(now - timedelta(seconds=5)))
     broker_lists.lpush('weave.knowledge.index', _message(now))
-    # Published by a release without the P3-01 stamp: counted, no age.
+    # Published by a release without the publish stamp: counted, no age.
     broker_lists.lpush('weave.knowledge.background', _message(None))
     version_broadcast.replies = [{'w1': {'version': '0.8.0', 'queues': ['weave.knowledge.index']}}]
 

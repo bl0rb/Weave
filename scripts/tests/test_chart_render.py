@@ -24,7 +24,7 @@ ALL_AUTOSCALING = [
         "ingestBackend", "ingestWorker", "ingestWorkerIo", "knowledge",
         "knowledgeWorker", "retrieval", "api", "toolsMcp",
     )
-] + ["ingestWorker.resources.limits.cpu=1"]  # OCR-HPA nach CPU braucht ein CPU-Limit (P2-08)
+] + ["ingestWorker.resources.limits.cpu=1"]  # OCR-HPA nach CPU braucht ein CPU-Limit
 
 pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="helm nicht im PATH")
 
@@ -65,12 +65,12 @@ def test_no_shared_storage_and_two_worker_pools() -> None:
 
     ocr = _env(deployments["t-weave-ingest-worker"])
     io = _env(deployments["t-weave-ingest-worker-io"])
-    # P3-20: the OCR pool serves the bulk and the interactive lane.
+    # The OCR pool serves the bulk and the interactive lane.
     assert ocr["CELERY_QUEUES"] == "weave.ingest.ocr,weave.ingest.ocr.interactive"
     assert io["CELERY_QUEUES"] == "weave.ingest.default"
     assert io["CELERY_WORKER_CONCURRENCY"] == "4"
     assert ocr["WORKER_TMP_DIR"] == io["WORKER_TMP_DIR"] == "/scratch/tasks"
-    # RollingUpdate: a running OCR job may run to Celery's hard limit (P2-04).
+    # RollingUpdate: a running OCR job may run to Celery's hard limit.
     assert deployments["t-weave-ingest-worker"]["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 1830
 
 
@@ -103,7 +103,7 @@ def test_keda_replaces_the_ocr_hpa_and_keeps_passwords_out_of_the_manifest() -> 
     scaled = next(doc for doc in docs if doc["kind"] == "ScaledObject")
     triggers = {trigger["name"]: trigger for trigger in scaled["spec"]["triggers"]}
     assert triggers["waiting"]["metadata"]["listName"] == "weave.ingest.ocr"
-    # P3-20: jobs waiting on the interactive lane count as work too.
+    # Jobs waiting on the interactive lane count as work too.
     assert triggers["interactive"]["metadata"]["listName"] == "weave.ingest.ocr.interactive"
     assert "RUNNING" in triggers["running"]["metadata"]["query"]
     auths = [doc for doc in docs if doc["kind"] == "TriggerAuthentication"]
@@ -156,7 +156,7 @@ def test_keda_sums_waiting_and_running_jobs() -> None:
         "spec"]["advanced"]["scalingModifiers"]["target"] == "2"
 
 
-# --- HPA-Verhalten (P2-08) -------------------------------------------------
+# --- HPA-Verhalten -------------------------------------------------
 
 HPA_KEYS = {
     "ingestBackend": "ingest-backend", "ingestWorker": "ingest-worker", "ingestWorkerIo": "ingest-worker-io",
@@ -694,7 +694,7 @@ def test_shared_value_check_ignores_what_does_not_reach_a_container(sets: tuple[
 
 # --- Ressourcen: Requests ab Werk, optionale Pflichtpruefung ------------------
 
-# Jeder resources-Block, den das Chart in einen Pod schreibt (P2-02).
+# Jeder resources-Block, den das Chart in einen Pod schreibt.
 RESOURCE_PATHS = (
     "ingestBackend", "ingestWorker", "ingestWorkerIo", "ingestFrontend",
     "knowledge", "knowledgeWorker", "knowledgeWorkerBackground", "retrieval", "runtime", "api",
@@ -731,9 +731,9 @@ def test_every_workload_has_requests_by_default() -> None:
             # Ohne Requests ist der Pod BestEffort: zuerst verdraengt, und
             # eine HPA auf ihn meldet "missing request for cpu".
             assert requests.get("cpu") and requests.get("memory"), (name, container["name"], resources)
-            # Ein CPU-Limit drosselt; ab Werk gibt es keins (P2-08 regelt den OCR-Pool).
+            # Ein CPU-Limit drosselt; ab Werk gibt es keins.
             assert "cpu" not in (resources.get("limits") or {}), (name, container["name"])
-    # Das OCR-Speicherlimit bleibt bis zur Messung offen (P5-03).
+    # Das OCR-Speicherlimit bleibt bis zur Messung offen.
     ocr = specs["t-weave-ingest-worker"]["containers"][0]["resources"]
     assert (str(ocr["requests"]["cpu"]), ocr["requests"]["memory"]) == ("1", "2Gi")
     assert "limits" not in ocr
@@ -753,7 +753,7 @@ def test_cnpg_cluster_has_requests_by_default() -> None:
 def test_latency_critical_pods_request_cpu_and_memory() -> None:
     specs = _pod_specs(_docs(*MODEL_SERVICES_ON))
     expected = {
-        # Startwerte (C11.10, C7.9); P5-03 kalibriert sie nach Messung.
+        # Startwerte bis zur Messung.
         "t-weave-api": ("200m", "384Mi", "1Gi"),
         "t-weave-runtime": ("250m", "384Mi", "1Gi"),
         "t-weave-retrieval": ("250m", "256Mi", None),
@@ -778,7 +778,7 @@ def test_require_resources_is_off_by_default_and_passes_when_everything_is_sized
 
 
 def test_require_resources_flags_the_open_ocr_memory_limit_of_the_defaults() -> None:
-    # Ab Werk fehlt das OCR-Speicherlimit absichtlich (P5-03): wer die
+    # Ab Werk fehlt das OCR-Speicherlimit absichtlich: wer die
     # Pruefung einschaltet, muss es selbst setzen.
     proc = _render("global.requireResources=true")
     assert proc.returncode != 0
@@ -881,7 +881,7 @@ def test_requests_within_limits_render(sets: tuple[str, ...]) -> None:
     assert proc.returncode == 0, proc.stderr
 
 
-# --- HPA-Bezugswert, Ingest-Pools, replikasichere Volumes (P2-03) ------------
+# --- HPA-Bezugswert, Ingest-Pools, replikasichere Volumes ------------
 
 @pytest.mark.parametrize(("key", "path"), [
     ("ingestBackend", "ingestBackend"),
@@ -1012,14 +1012,14 @@ def test_runtime_rwo_bots_use_recreate() -> None:
 
 def test_io_pool_grace_covers_the_import_chunk_budget() -> None:
     # A chunk holds its slot for at most IMPORT_CHUNK_BUDGET_SECONDS (300 s)
-    # plus one page; the IO grace lets it finish on a warm shutdown (P2-05).
+    # plus one page; the IO grace lets it finish on a warm shutdown.
     io = _deployment(_docs(), "t-weave-ingest-worker-io")
     assert io["spec"]["template"]["spec"]["terminationGracePeriodSeconds"] == 360
 
 
 def test_io_pool_recycles_children_less_often() -> None:
     # The IO pool loads no models; a tick every 30 s otherwise recycles a
-    # child (and its DB pool) every few minutes (P2-12). OCR keeps the
+    # child (and its DB pool) every few minutes. OCR keeps the
     # value from weave.yaml.
     docs = _docs()
     assert _env(_deployment(docs, "t-weave-ingest-worker-io"))["CELERY_MAX_TASKS_PER_CHILD"] == "100"
@@ -1071,7 +1071,7 @@ def test_ocr_grace_follows_the_deployment_strategy() -> None:
     explicit_recreate = _docs("ingestWorker.modelCache.persistence.enabled=true",
                               "ingestWorker.terminationGracePeriodSeconds=600")
     assert _grace(explicit_recreate, "t-weave-ingest-worker") == 600
-    # The IO pool keeps its own value (P2-05).
+    # The IO pool keeps its own value.
     assert _grace(rolling, "t-weave-ingest-worker-io") == 360
 
 
@@ -1147,7 +1147,7 @@ def test_recreate_with_autoscaling_still_counts_the_drain() -> None:
     proc = _render(*base, "postgresql.maxConnections=205")
     assert proc.returncode != 0
     assert "knowledgeWorker" in _overlap_pools(proc.stderr)
-    # 219 = 216 before P3-11 plus the knowledge background pool (1 pod x 3).
+    # 219 = 216 plus the knowledge background pool (1 pod x 3).
     assert _render(*base, "postgresql.maxConnections=218").returncode != 0
     assert _render(*base, "postgresql.maxConnections=219").returncode == 0
 
@@ -1162,7 +1162,7 @@ def test_non_numeric_grace_fails(sets: tuple[str, ...]) -> None:
     assert "terminationGracePeriodSeconds muss eine ganze Zahl" in proc.stderr
 
 
-# --- PodDisruptionBudgets und Autoscaler-Schutz (P2-10) ----------------------
+# --- PodDisruptionBudgets und Autoscaler-Schutz ----------------------
 
 # Je Workload: (Schalter zum Einschalten, Replikenschluessel, autoscaling-Schluessel, Komponente)
 _PDB_WORKLOADS = {
@@ -1269,7 +1269,7 @@ def test_ocr_pods_opt_out_of_autoscaler_eviction() -> None:
     assert off["cluster-autoscaler.kubernetes.io/safe-to-evict"] == "false"
 
 
-# --- Chat-Pfad: Grace und preStop (P2-11) ------------------------------------
+# --- Chat-Pfad: Grace und preStop ------------------------------------
 
 _CHAT_PATH = {"runtime": (210, 10), "api": (240, 10), "retrieval": (30, 5), "chat": (240, 10)}
 
@@ -1354,7 +1354,7 @@ def _notes(*sets: str) -> str:
 
 
 def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
-    """P3-09: the default (bundled Redis, no persistence) loses queued tasks
+    """The default (bundled Redis, no persistence) loses queued tasks
     on every Redis restart; NOTES says what heals itself and when."""
     warning = "Redis ohne Persistenz"
     notes = _notes()
@@ -1366,7 +1366,7 @@ def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
 
 
 
-# --- P3-11: Hintergrund-Pool fuer Weave-Knowledge ---------------------------
+# --- Hintergrund-Pool fuer Weave-Knowledge ---------------------------
 
 
 def _worker_command(docs: list[dict], name: str) -> list[str]:
@@ -1436,7 +1436,7 @@ def test_knowledge_background_pool_rejects_autoscaling_and_name_collisions() -> 
 
 
 # ---------------------------------------------------------------------------
-# P3-21: Compose trennt OCR- und IO-Worker
+# Compose trennt OCR- und IO-Worker
 # ---------------------------------------------------------------------------
 
 
@@ -1451,7 +1451,7 @@ def test_compose_splits_ocr_and_io_workers() -> None:
     ocr_queues = set(ocr["environment"]["CELERY_QUEUES"].split(","))
     io_queues = set(io["environment"]["CELERY_QUEUES"].split(","))
     assert io_queues == {"weave.ingest.default"}
-    # P3-20: the OCR worker serves both OCR lanes.
+    # The OCR worker serves both OCR lanes.
     assert ocr_queues == {"weave.ingest.ocr", "weave.ingest.ocr.interactive"} and not ocr_queues & io_queues
     # Together they consume what the image consumes without CELERY_QUEUES.
     dockerfile = (REPO_ROOT / "services" / "ingest" / "backend" / "worker.Dockerfile").read_text()
@@ -1483,7 +1483,7 @@ def test_compose_splits_ocr_and_io_workers() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P3-23: Modell-Warmup im initContainer des OCR-Pools
+# Modell-Warmup im initContainer des OCR-Pools
 # ---------------------------------------------------------------------------
 
 

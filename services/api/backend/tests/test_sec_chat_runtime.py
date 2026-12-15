@@ -93,7 +93,7 @@ def test_chat_continuing_a_conversation_releases_db_connection(monkeypatch, call
     )
     assert second.status_code == 200
     assert seen == [0, 0]
-    assert histories[1] == [{'role': 'user', 'content': 'Eins'}, {'role': 'assistant', 'content': 'Antwort'}]
+    assert histories[1] == [{'role': 'user', 'content': 'Eins'}, {'role': 'assistant', 'content': 'Antwort', 'collections': []}]
     assert db_session.query(Message).count() == 4
 
 

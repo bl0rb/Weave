@@ -974,7 +974,7 @@ def test_collection_list_size_is_one_aggregate_query_ready_for_postgres():
 
 
 def test_collection_uploads_are_marked_dispatched_only_when_sent(monkeypatch, process_job_lanes):
-    # P3-05: a collection upload without a start waits for a manual start and
+    # A collection upload without a start waits for a manual start and
     # carries no marker (the PENDING sweep must never start it); an upload
     # with a start profile and POST /start mark the job as queued.
     from app.api import routes
@@ -1012,7 +1012,7 @@ def test_collection_uploads_are_marked_dispatched_only_when_sent(monkeypatch, pr
     finally:
         db.close()
     assert {entry[0] for entry in sent} == {waiting, started}
-    # P3-20: a collection upload with a start and POST /start stay on the bulk lane ...
+    # A collection upload with a start and POST /start stay on the bulk lane ...
     assert process_job_lanes == []
     # ... unless the uploader asks for the interactive lane (the portal does for a few files).
     interactive_job = upload('interactive.pdf', profile_id='ppocrv6_tiny', interactive='true')
@@ -1020,7 +1020,7 @@ def test_collection_uploads_are_marked_dispatched_only_when_sent(monkeypatch, pr
 
 
 def test_collection_start_keeps_the_result_of_finished_jobs(monkeypatch):
-    # P3-05: /start marks only the PENDING jobs it starts; a finished job
+    # /start marks only the PENDING jobs it starts; a finished job
     # keeps its execution (quality gate, timings) untouched.
     from app.api import routes
 

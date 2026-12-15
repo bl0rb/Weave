@@ -25,6 +25,7 @@ import { currentReleaseStatus } from '@/lib/indexing-status';
 import { useI18n } from '@/i18n/provider';
 import { translate, type MessageKey } from '@/i18n/messages';
 import type { Locale } from '@/i18n/config';
+import { backendText } from '@/i18n/backend';
 
 /** How many open review documents the detail page's previous/next navigation pages through. */
 const REVIEW_QUEUE_LIMIT = 200;
@@ -262,7 +263,7 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
         }} /> : <><p className="portal-field-hint">{t('portal.reviews.previewHint')}</p>{highlight && findings.length > 0 ? <HighlightedMarkdown markdown={preview.markdown} findings={findings} /> : <MarkdownView markdown={preview.markdown} jobId={preview.id} artifacts={artifacts} />}</>}</article>
       <aside className="portal-panel portal-release-panel"><ShieldCheck size={27} /><h2>{reprocessOpen ? t('portal.reviews.reprocessHeading') : t('portal.reviews.releaseHeading')}</h2>
         {decided && nextId && nextId !== id && <Link replace className={buttonVariants({ className: 'mb-5 w-full' })} href={`/reviews/${encodeURIComponent(nextId)}`}>{t('portal.reviews.nextAfterDecision')}</Link>}
-        <dl><dt>{t('portal.reviews.qualityLabel')}</dt><dd>{preview.quality_grade ? t('portal.documents.grade', { grade: preview.quality_grade }) : t('portal.reviews.noAutoRating')}</dd><dt>{t('portal.reviews.originLabel')}</dt><dd>{preview.source?.url ? <a href={preview.source.url} target="_blank" rel="noopener noreferrer">{preview.source.label}</a> : preview.source?.path ? `${preview.source.label}: ${preview.source.path}` : preview.source?.label}{provenance(preview, t, locale).map(line => <span key={line} className="block text-[13px] text-[var(--muted)]">{line}</span>)}</dd><dt>{t('portal.documents.columnAdded')}</dt><dd>{dateLabel(preview.created_at, locale)}</dd></dl>
+        <dl><dt>{t('portal.reviews.qualityLabel')}</dt><dd>{preview.quality_grade ? t('portal.documents.grade', { grade: preview.quality_grade }) : t('portal.reviews.noAutoRating')}</dd><dt>{t('portal.reviews.originLabel')}</dt><dd>{preview.source?.url ? <a href={preview.source.url} target="_blank" rel="noopener noreferrer">{backendText(preview.source.label)}</a> : preview.source?.path ? `${backendText(preview.source.label)}: ${preview.source.path}` : backendText(preview.source?.label ?? '')}{provenance(preview, t, locale).map(line => <span key={line} className="block text-[13px] text-[var(--muted)]">{line}</span>)}</dd><dt>{t('portal.documents.columnAdded')}</dt><dd>{dateLabel(preview.created_at, locale)}</dd></dl>
         <details className="portal-quality-reason"><summary>{preview.quality_grade ? t('portal.reviews.whyGrade', { grade: preview.quality_grade }) : t('portal.reviews.whyNoGrade')}</summary>
           {preview.quality ? <>
             <ul>

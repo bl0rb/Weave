@@ -28,7 +28,7 @@ def list_gates() -> GateListResponse:
     return GateListResponse(
         gates=[
             GateResponse(
-                id=gate.id, group=gate.group, plan=list(gate.plan), kind=gate.kind, section=gate.section,
+                id=gate.id, group=gate.group, kind=gate.kind,
                 measurable=bool(gate.queries), result=results.get(gate.id),
             )
             for gate in GATES
@@ -47,5 +47,5 @@ def measure_gate(gate_id: str, request: Request) -> dict:
     except gate_measurements.NotMeasurable:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            'This gate is not measured by Weave-Ingest; see its paragraph in docs/betrieb.md section 13.1',
+            'Weave-Ingest cannot measure this value',
         ) from None

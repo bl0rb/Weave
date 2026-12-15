@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, type FormEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, KeyRound, LockKeyhole, Plus, RefreshCw, ShieldOff } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Library, LockKeyhole, Plus, RefreshCw, ShieldOff } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
@@ -70,6 +70,7 @@ export function TechnicalIdentitiesTab() {
   const spaces = useAdminList<KnowledgeSpace>('/api/v1/collections');
   const certificates = useAdminList<ClientCertificate>(CLIENT_CERTIFICATES_PATH);
   const [creating, setCreating] = useState(false);
+  const [editingSpaces, setEditingSpaces] = useState<TechnicalIdentity | null>(null);
   const [editingAuth, setEditingAuth] = useState<TechnicalIdentity | null>(null);
   const [revoking, setRevoking] = useState<TechnicalIdentity | null>(null);
   const [rotating, setRotating] = useState<TechnicalIdentity | null>(null);
@@ -137,6 +138,7 @@ export function TechnicalIdentitiesTab() {
                 </div>
               </div>
               <div className="flex flex-wrap gap-1">
+                {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setEditingSpaces(item)} aria-label={t('admin.identities.spacesEditAria', { name: item.name })}><Library size={15} />{t('admin.identities.knowledgeSpacesLegend')}</Button>}
                 <Button variant="ghost" size="sm" onClick={() => setEditingAuth(item)} aria-label={t('admin.identities.authEditAria', { name: item.name })}><LockKeyhole size={15} />{t('admin.identities.authEdit')}</Button>
                 <Button variant="ghost" size="sm" onClick={() => setRotating(item)} aria-label={t('admin.identities.rotateAria', { name: item.name })}><RefreshCw size={15} />{t('admin.identities.rotate')}</Button>
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setRevoking(item)} aria-label={t('admin.identities.revokeAria', { name: item.name })}><ShieldOff size={15} />{t('admin.identities.revoke')}</Button>}
@@ -158,6 +160,17 @@ export function TechnicalIdentitiesTab() {
       onCreated={async created => {
         setCreating(false);
         setIssuedToken(created);
+        await identities.reload();
+      }}
+    />}
+
+    {editingSpaces && <SpacesDialog
+      identity={editingSpaces}
+      spaces={spaces.items}
+      onClose={() => setEditingSpaces(null)}
+      onSaved={async () => {
+        setEditingSpaces(null);
+        setNotice(t('admin.identities.spacesSavedNotice'));
         await identities.reload();
       }}
     />}
@@ -229,6 +242,25 @@ function AuthFields({ mode, certificateId, certificates, onModeChange, onCertifi
   </>;
 }
 
+/** The knowledge spaces granted to an identity. Shared by the create dialog and SpacesDialog. */
+function SpacesField({ spaces, selected, onChange }: {
+  spaces: Pick<KnowledgeSpace, 'slug'>[];
+  selected: string[];
+  onChange: (slugs: string[]) => void;
+}) {
+  const { t } = useI18n();
+  const toggle = (slug: string) => onChange(selected.includes(slug) ? selected.filter(item => item !== slug) : [...selected, slug]);
+  return <fieldset>
+    <legend className="text-sm font-medium text-slate-700">{t('admin.identities.knowledgeSpacesLegend')}</legend>
+    <p className="mt-1 text-xs text-slate-400">{t('admin.identities.knowledgeSpacesHint')}</p>
+    {spaces.length ? <div className="mt-2 grid max-h-36 gap-2 overflow-y-auto rounded-xl border border-slate-200 p-3 sm:grid-cols-2">
+      {spaces.map(space => <label key={space.slug} className="flex items-center gap-2 text-sm text-slate-700">
+        <input type="checkbox" checked={selected.includes(space.slug)} onChange={() => toggle(space.slug)} />{space.slug}
+      </label>)}
+    </div> : <p className="mt-2 text-sm text-amber-700">{t('admin.identities.noSpacesAvailable')}</p>}
+  </fieldset>;
+}
+
 function CreateDialog({ spaces, certificates, onClose, onCreated }: {
   spaces: KnowledgeSpace[];
   certificates: ClientCertificate[];
@@ -245,8 +277,6 @@ function CreateDialog({ spaces, certificates, onClose, onCreated }: {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const canSave = Boolean(name.trim() && !saving && (authMode === 'bearer' || certificateId));
-
-  const toggle = (slug: string) => setCollections(current => current.includes(slug) ? current.filter(item => item !== slug) : [...current, slug]);
 
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -276,18 +306,51 @@ function CreateDialog({ spaces, certificates, onClose, onCreated }: {
       <Field label={t('admin.identities.descriptionLabel')}><textarea className={inputClass} rows={2} value={description} onChange={event => setDescription(event.target.value)} /></Field>
       <Field label={t('admin.identities.expiryLabel')} hint={t('admin.identities.expiryHint')}><input className={inputClass} type="number" min={1} max={3650} value={expiresInDays} onChange={event => setExpiresInDays(event.target.value)} placeholder={t('admin.identities.expiryPlaceholder')} /></Field>
       <AuthFields mode={authMode} certificateId={certificateId} certificates={certificates} onModeChange={setAuthMode} onCertificateChange={setCertificateId} />
-      <fieldset>
-        <legend className="text-sm font-medium text-slate-700">{t('admin.identities.knowledgeSpacesLegend')}</legend>
-        <p className="mt-1 text-xs text-slate-400">{t('admin.identities.knowledgeSpacesHint')}</p>
-        {spaces.length ? <div className="mt-2 grid max-h-36 gap-2 overflow-y-auto rounded-xl border border-slate-200 p-3 sm:grid-cols-2">
-          {spaces.map(space => <label key={space.slug} className="flex items-center gap-2 text-sm text-slate-700">
-            <input type="checkbox" checked={collections.includes(space.slug)} onChange={() => toggle(space.slug)} />{space.slug}
-          </label>)}
-        </div> : <p className="mt-2 text-sm text-amber-700">{t('admin.identities.noSpacesAvailable')}</p>}
-      </fieldset>
+      <SpacesField spaces={spaces} selected={collections} onChange={setCollections} />
       <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
         <Button type="submit" disabled={!canSave}>{saving ? t('admin.identities.creating') : t('admin.identities.save')}</Button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function SpacesDialog({ identity, spaces, onClose, onSaved }: {
+  identity: TechnicalIdentity;
+  spaces: KnowledgeSpace[];
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [collections, setCollections] = useState(identity.allowed_collections);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  // A granted space missing from the list (e.g. deleted since) stays visible,
+  // so saving never drops or keeps a grant the admin cannot see.
+  const missing = identity.allowed_collections.filter(slug => !spaces.some(space => space.slug === slug));
+  const options = [...spaces, ...missing.map(slug => ({ slug }))];
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (saving) return;
+    setSaving(true); setError(null);
+    try {
+      await apiJson<TechnicalIdentity>(`${BASE_PATH}/${encodeURIComponent(identity.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowed_collections: collections }),
+      });
+      await onSaved();
+    } catch (err) { setError(errorMessage(err)); setSaving(false); }
+  }
+
+  return <Modal title={t('admin.identities.spacesModalTitle', { name: identity.name })} onClose={onClose}>
+    <ErrorNotice message={error} />
+    <form className="space-y-5" onSubmit={save}>
+      <SpacesField spaces={options} selected={collections} onChange={setCollections} />
+      <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
+        <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
+        <Button type="submit" disabled={saving}>{saving ? t('admin.identities.authSaving') : t('admin.identities.authSave')}</Button>
       </div>
     </form>
   </Modal>;

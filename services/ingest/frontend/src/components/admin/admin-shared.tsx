@@ -160,12 +160,12 @@ export function Badge({
   const tones: Record<string, string> = {
     emerald: 'bg-emerald-50 text-emerald-700',
     slate: 'bg-slate-100 text-slate-600',
-    red: 'bg-red-50 text-red-700',
-    amber: 'bg-amber-50 text-amber-700',
+    red: 'bg-[var(--err-bg)] text-[var(--err)]',
+    amber: 'bg-[var(--warn-bg)] text-[var(--warn)]',
   };
   return (
     <span
-      className={`inline-flex h-6 items-center rounded-full px-2.5 text-xs font-semibold uppercase tracking-wide ${tones[tone]}`}
+      className={`inline-flex min-h-6 items-center rounded-xl px-2.5 py-1 text-xs leading-4 font-semibold uppercase tracking-wide ${tones[tone]}`}
     >
       {children}
     </span>
@@ -189,9 +189,9 @@ export function Field({
       {label}
       {children}
       {error ? (
-        <span className="mt-1.5 block text-xs font-normal text-red-600">{error}</span>
+        <span className="mt-2 block text-[13px] font-normal text-[var(--err)]">{error}</span>
       ) : (
-        hint && <span className="mt-1.5 block text-xs font-normal text-[var(--muted)]">{hint}</span>
+        hint && <span className="mt-2 block text-[13px] font-normal text-[var(--muted)]">{hint}</span>
       )}
     </label>
   );

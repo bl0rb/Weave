@@ -1,4 +1,4 @@
-"""Attempt history of an OCR job: processing_info.attempts (P3-02).
+"""Attempt history of an OCR job: processing_info.attempts.
 
 One entry per claim of process_job, oldest first, capped at attempts_kept().
 Every writer that ends or abandons an attempt closes it here, so the history
@@ -8,7 +8,7 @@ explains each loss instead of only counting it (Job.recovery_count):
       "host": "weave-ingest-worker-7f9c-abcde",  # pod or container name
       "claim": "3f2a9c1e",                       # first 8 chars of claim_token
       "task_id": "…", "queue": "weave.ingest.ocr",
-      "queued_at": "…",       # first publish time of the message (P3-01)
+      "queued_at": "…",       # first publish time of the message
       "redelivered": false,   # same task_id as an earlier attempt
       "started_at": "…", "ended_at": "…",
       "outcome": "running" | "finished" | "fallback" | "failed" | "stopped" | "lost",
@@ -40,12 +40,12 @@ CAUSE_RECLAIMED = 'reclaimed'
 CAUSE_ADMIN_REQUEUE = 'admin_requeue'
 CAUSE_WORKER_DIED = 'worker_died'
 CAUSE_HARD_TIME_LIMIT = 'hard_time_limit'
-# P3-14: a benchmark variant cancelled from the portal.
+# A benchmark variant cancelled from the portal.
 CAUSE_CANCELLED = 'cancelled'
 
 _MIN_KEPT = 10
 
-# P3-05: execution.status of a PENDING job whose process_job message was
+# execution.status of a PENDING job whose process_job message was
 # sent ('queued' at creation, 'requeued' by every requeue). Only such jobs
 # may be re-sent by the PENDING sweep: a PENDING job without it waits for a
 # manual start (collection uploads, e-mail uploads).
@@ -70,7 +70,7 @@ LANE_BULK = 'bulk'
 
 
 def with_lane(info: Any, interactive: bool) -> dict:
-    """processing_info with the OCR lane (P3-20) the job's next message goes
+    """processing_info with the OCR lane the job's next message goes
     to, in execution.lane. Set with the queued/requeued marker before the
     commit that precedes the send, so a re-send of a message nobody claimed
     (PENDING sweep, restart-pending) goes to the same lane. A claim replaces
@@ -94,7 +94,7 @@ def lane_is_interactive(info: Any, interactive_queue: str) -> bool:
 
 
 def attempts_kept() -> int:
-    """Entries kept per job. At least every attempt the drained cap (P3-04,
+    """Entries kept per job. At least every attempt the drained cap (
     more than 2 x job_max_recoveries drained attempts) has to see, plus the
     loss that ends the job and the current attempt."""
     return max(_MIN_KEPT, 2 * max(1, int(settings.job_max_recoveries)) + 2)
@@ -140,7 +140,7 @@ def last_loss(info: Any) -> dict | None:
 def drains_in_a_row(info: Any) -> int:
     """Newest attempts lost to a warm shutdown, counted back to the first
     attempt that ended otherwise (finished, failed, a crash, a manual
-    requeue): the drain cap of P3-04 is per run, like recovery_count."""
+    requeue): the drain cap is per run, like recovery_count."""
     count = 0
     for entry in reversed(attempts(info)):
         if entry.get('outcome') != LOST or entry.get('cause') != CAUSE_DRAINED:

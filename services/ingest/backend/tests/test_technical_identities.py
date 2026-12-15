@@ -1,4 +1,4 @@
-"""Schritt 5 -- technical identities: admin CRUD (create/update/rotate/
+"""Technical identities: admin CRUD (create/update/rotate/
 revoke), the raw-token-shown-once discipline, and the internal introspection
 endpoint Weave-Tools calls (active/inactive semantics, service-token gate,
 last_used_at touch, denied-attempt auditing).

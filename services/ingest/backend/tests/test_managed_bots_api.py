@@ -502,8 +502,7 @@ def test_n8n_bot_still_requires_a_webhook():
 
 def test_agent_config_round_trips_through_admin_and_internal_projections(monkeypatch):
     """The `agent` block (Weave-Runtime's `BotConfig.agent`) is validated on
-    save via `AgentConfig` (rollout plan "Schritt 4 -- Administration und
-    Streaming", a field-for-field mirror of Runtime's own model, see
+    save via `AgentConfig` (a field-for-field mirror of Runtime's own model, see
     schemas/managed_bots.py) -- create it, see the CANONICAL (defaults
     filled in) shape echoed back on the admin response, update it, and see
     the update echoed on both the admin AND the internal (Runtime-facing)

@@ -64,7 +64,7 @@ describe('parseSseStream', () => {
     expect(events).toEqual([{ type: 'delta', text: 'after the bad frame' }]);
   });
 
-  it('parses a status event (rollout plan "Schritt 4 -- Administration und Streaming")', async () => {
+  it('parses a status event', async () => {
     const events = await collect([
       'data: {"type":"status","stage":"researching","agent_id":"it-support","agent_name":"IT Support","state":null,"message":"IT Support wird durchsucht"}\n\n',
       'data: {"type":"done"}\n\n',

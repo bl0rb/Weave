@@ -1,6 +1,6 @@
 """`effective_scope` -- the single, pure Collections-intersection function
-every future delegation (subagent `search_knowledge` calls, per the agent-
-mode rollout plan) must use, generalizing app/services/chat.py's existing
+every future delegation (subagent `search_knowledge` calls, in agent
+mode) must use, generalizing app/services/chat.py's existing
 two-axis `_resolve_rights_scope`/`_apply_collections_filter` pair (user
 rights x main-bot collections x per-request filter) to a fourth axis: a
 subagent's own explicitly allowed collections.

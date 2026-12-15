@@ -254,6 +254,9 @@ ENCRYPTED_COLUMNS: dict[str, dict[str, tuple[Callable[[str], str], Callable[[str
     'chat_provider_config': {
         'api_key_encrypted': (security.decrypt_chat_provider_api_key, security.encrypt_chat_provider_api_key),
     },
+    'collection_llm_access': {
+        'api_key_encrypted': (security.decrypt_chat_provider_api_key, security.encrypt_chat_provider_api_key),
+    },
     'retrieval_provider_config': {
         'embedding_api_key_encrypted': (
             security.decrypt_retrieval_provider_api_key, security.encrypt_retrieval_provider_api_key,

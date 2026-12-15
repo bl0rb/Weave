@@ -1,6 +1,6 @@
 /**
  * Central place that turns "something went wrong talking to Weave-API"
- * into one understandable German sentence — never a raw status code, a
+ * into one understandable sentence (`chat.error.<kind>`) — never a raw status code, a
  * stack trace, or an upstream `detail` string shown as if it were meant
  * for an end user. Pure and isomorphic (no fetch, no cookies) so it is
  * usable from Route Handlers, client components, and plain unit tests
@@ -11,6 +11,8 @@
  * for anyone building a developer-facing view (this UI's Trace panel) —
  * it is just never interpolated into `message` itself.
  */
+
+import { translateDefault } from '@/i18n/messages';
 
 export type ErrorKind =
   | 'invalid_token'
@@ -28,7 +30,8 @@ export type ErrorKind =
 
 export interface MappedError {
   kind: ErrorKind;
-  /** Always German, always safe to render directly to the end user. */
+  /** German fallback for callers without a locale (API answers, logs); the UI
+   * renders `chat.error.<kind>` in its own language instead. */
   message: string;
   /** Raw upstream detail, if any — for a developer/trace view only. */
   detail: string | null;
@@ -38,36 +41,10 @@ export interface MappedError {
   conversationId?: string;
 }
 
-const MESSAGES: Record<ErrorKind, string> = {
-  invalid_token: 'Das Token wurde nicht akzeptiert. Bitte prüfe es und versuche es erneut.',
-  auth_expired: 'Deine Anmeldung ist abgelaufen oder ungültig. Bitte melde dich erneut an.',
-  no_access: 'Dein Konto hat keine Freigabe für einen Wissensbereich.',
-  gateway_unreachable: 'Weave-API ist gerade nicht erreichbar. Bitte versuche es in Kürze erneut.',
-  rate_limited: 'Zu viele Anfragen kurz hintereinander. Bitte warte einen Moment und versuche es erneut.',
-  // FINDING 5: this used to promise "Es wird stattdessen eine neue
-  // Konversation gestartet." — chat-app.tsx only clears `conversationId`
-  // (so the NEXT turn starts fresh) and never resends the failed turn
-  // itself. An automatic one-shot retry was considered instead of fixing
-  // the wording, but rejected: it would have to either silently resend the
-  // user's exact wording without giving them a chance to review it first
-  // (the request/context that made this conversation_id stale could just
-  // as easily have made the message itself stale), or risk being
-  // confusing about which of two now-visible user turns is "the" one that
-  // actually went through. Neither is worth it just to keep a promise the
-  // text didn't need to make — the honest, simpler fix is to describe what
-  // actually happens.
-  conversation_not_found: 'Diese Konversation wurde nicht gefunden. Bitte sende deine Nachricht erneut.',
-  conversation_bot_mismatch:
-    'Diese Konversation gehört zu einem anderen Bot. Bitte wähle den ursprünglichen Bot oder starte eine neue Konversation.',
-  validation_error: 'Die Anfrage war ungültig und wurde nicht gesendet.',
-  rejected: 'Die Anfrage wurde vom Gateway abgelehnt.',
-  stream_interrupted: 'Die Verbindung wurde während der Antwort unterbrochen. Bitte versuche es erneut.',
-  stream_error: 'Bei der Erzeugung der Antwort ist ein Fehler aufgetreten. Bitte versuche es erneut.',
-  unknown: 'Es ist ein unerwarteter Fehler aufgetreten.',
-};
-
+/** `conversation_not_found` only asks to resend: the failed turn is never
+ * resent automatically (chat-app.tsx just clears `conversationId`). */
 export function mappedError(kind: ErrorKind, detail: string | null = null): MappedError {
-  return { kind, message: MESSAGES[kind], detail };
+  return { kind, message: translateDefault(`chat.error.${kind}`), detail };
 }
 
 /**

@@ -1,4 +1,4 @@
-"""P3-11 on real PostgreSQL: the build claim travels as ISO 8601 text in a
+"""Memory build claims on real PostgreSQL: the build claim travels as ISO 8601 text in a
 message header and is compared with `building_since` (timestamptz) -- the
 equality must hold to the microsecond and fail for any other claim."""
 

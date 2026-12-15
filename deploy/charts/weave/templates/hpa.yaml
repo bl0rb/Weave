@@ -6,7 +6,7 @@ WARUM DAS OBJEKT WIRKLICH GEBRAUCHT WIRD
 
 Jedes Deployment laesst replicas bei eingeschaltetem Autoscaling ganz weg
 (Begruendung in ingest-backend-deployment.yaml; api, runtime, toolsBackend,
-toolsMcp und chat seit P2-09 ebenso). Ohne dieses Template haette
+toolsMcp und chat ebenso). Ohne dieses Template haette
 autoscaling.<workload>.enabled=true also GENAU EINE Wirkung: die
 Replikenzahl fiele auf 1 (beim ersten Anlegen wie beim Einschalten fuer
 einen laufenden Dienst) und bliebe dort. Das waere schlechter als gar keine
@@ -85,7 +85,7 @@ WELCHER POOL WIE SKALIEREN SOLLTE
                                 Repliken. engine hpa nur mit
                                 resources.limits.cpu (Pflicht, siehe unten)
                                 und erst empfohlen, wenn die Modelle im
-                                initContainer laden (P3-23); bis dahin
+                                initContainer laden; bis dahin
                                 zaehlt die HPA das Laden beim Start als
                                 Last und kann weitere Pods anfordern.
   ingestWorkerIo,               Feste Repliken. Ihre Auftraege warten

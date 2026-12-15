@@ -2,7 +2,7 @@
 Weave-Knowledge -- der Celery-Worker.
 
 Gleiches Image wie der Dienst, gleiche Umgebung, anderes command. Zwei
-Pools aus derselben Vorlage (P3-11):
+Pools aus derselben Vorlage:
 
   knowledgeWorker            Queue weave.knowledge.index: chunken, embedden,
                              in weave_knowledge schreiben, dazu post_index,

@@ -14,6 +14,7 @@ import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { ApiSetupDialog } from './api-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 const AUTH_BADGE: Partial<Record<ImportAuthType, MessageKey>> = {
   none: 'portal.connections.website.authNoneBadge',
@@ -138,7 +139,7 @@ export function ApiConnectionsTab() {
                     <dl className="mt-2 space-y-1 text-xs text-slate-500">
                       <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.baseUrlLabel')}</dt><dd className="break-all">{source.base_url}</dd></div>
                       <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.api.presetLabel')}</dt><dd>{presetLabel(source)}</dd></div>
-                      <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.createdLabel')}</dt><dd>{new Date(source.created_at).toLocaleDateString()}</dd></div>
+                      <div className="flex gap-2"><dt className="w-16 flex-shrink-0 font-medium">{t('portal.connections.confluence.createdLabel')}</dt><dd>{new Date(source.created_at).toLocaleDateString(INTL_LOCALE[activeLocale()])}</dd></div>
                     </dl>
                   </div>
                   <div className="flex flex-shrink-0 items-center gap-1">

@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     # to 1..300 s; anything else refuses to start.
     delegation_token_ttl_seconds: int = Field(default=300, gt=0, le=300)
 
-    # --- Technical-identity path of scope resolution (Schritt 5 --
+    # --- Technical-identity path of scope resolution (
     # app/services/scope.py's third branch). A standalone integration's own
     # long-lived 'wti_...' token, minted and administered by Weave-Ingest
     # (app/api/technical_identities.py there), never by this service.

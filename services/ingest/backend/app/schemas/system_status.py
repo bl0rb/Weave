@@ -56,7 +56,7 @@ class VersionReportResponse(BaseModel):
 
 
 class QueueStatusResponse(BaseModel):
-    """One broker queue (P4-05). ``depth`` is None when the broker could not be read.
+    """One broker queue. ``depth`` is None when the broker could not be read.
     ``oldest_age_seconds`` is the older publish stamp of the queue's two ends (a message
     requeued after a lost worker goes to the far end); None for an empty queue or when
     neither end has a readable stamp."""

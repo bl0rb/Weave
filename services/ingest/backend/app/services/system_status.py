@@ -14,7 +14,7 @@ All images of one release share one version, so a component behind the
 others is a half-finished update (e.g. a backend without the worker's
 newest migration).
 
-P4-05: the round also counts what waits in each broker queue and how old the
+The round also counts what waits in each broker queue and how old the
 oldest waiting message is, plus the RUNNING jobs and how many of them lost
 their worker (admin page only).
 """
@@ -198,7 +198,7 @@ def _queue_snapshot() -> list[dict]:
     publish and BRPOPs on delivery: LINDEX -1 is the next message out. A
     message a lost worker child rejects back (acks_late with
     reject_on_worker_lost) is LPUSHed again, to the far end, LINDEX 0, with
-    its old P3-01 stamp; one restored after the visibility timeout goes to
+    its old publish stamp; one restored after the visibility timeout goes to
     the head. The older stamp of both ends is the reported age; an old
     message somewhere in the middle is only seen once it reaches an end.
     task.retry() publishes anew with a fresh stamp; a countdown message

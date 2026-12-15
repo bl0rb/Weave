@@ -1,7 +1,7 @@
 {{/*
 Weave-Ingest, Celery-Worker -- zwei Pools aus demselben Image (ADR-0001):
 
-  ingest-worker     die OCR-Queues weave.ingest.ocr und (P3-20) die
+  ingest-worker     die OCR-Queues weave.ingest.ocr und die
                     interaktive Spur weave.ingest.ocr.interactive
                     (process_job; Einzel-Upload, Neuverarbeitung, Vergleich).
                     Ein Auftrag belegt einen Platz minutenlang; GPU, Modell-
@@ -28,7 +28,7 @@ Kein gemeinsames Volume mit dem Backend: der Worker liest das Original aus
 PostgreSQL in ein eigenes Verzeichnis unter /scratch und loescht es nach dem
 Auftrag (app/workers/tasks.py).
 
-Modell-Warmup (P3-23): im OCR-Pool laedt mit modelCache.enabled und
+Modell-Warmup: im OCR-Pool laedt mit modelCache.enabled und
 modelWarmup.enabled ein initContainer model-warmup (dasselbe Image,
 python -m app.workers.model_warmup, dieselbe Umgebung ueber
 weave.ingestWorkerEnv) die Modelle in den Cache, bevor der Worker startet.
@@ -186,7 +186,7 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- /* P3-23: the OCR pool loads its models before the worker takes a
+      {{- /* The OCR pool loads its models before the worker takes a
              job, into the model cache the worker reads (only with
              ingestWorker.modelCache). Not in the IO pool: it loads none. */}}
       {{- if $pool.ocr }}
@@ -278,7 +278,7 @@ spec:
 {{- end }}
 
 {{- /* The environment of an ingest worker container: the worker itself and
-       (P3-23) its model-warmup init container. dict: ctx, ov (overrides),
+       its model-warmup init container. dict: ctx, ov (overrides),
        cache (the pool's modelCache). */}}
 {{- define "weave.ingestWorkerEnv" -}}
 # Erst die Geheimnisse, dann die Konfiguration -- REDIS_URL traegt

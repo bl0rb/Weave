@@ -9,6 +9,7 @@ import { attachmentsProblem, splitPaths, validateEndpointConfig } from '@/lib/ap
 import type { ApiEndpointConfig, ApiHttpMethod, ApiPreviewResponse } from '@/lib/imports';
 import { useI18n } from '@/i18n/provider';
 import { Notice, RequiredMark } from './shared';
+import { backendText } from '@/i18n/backend';
 
 const PREVIEW_MARKDOWN_CHARS = 2000;
 
@@ -112,14 +113,14 @@ export function ApiPreview({ sourceId, config, disabled }: { sourceId: string; c
     </div>
     {error && <Notice error>{error}</Notice>}
     {result && <section aria-label={t('portal.sourceForm.apiPreviewResultAria')} className="grid gap-3 rounded-lg border border-[var(--line)] p-4 text-sm">
-      {!result.ok && <Notice error>{t('portal.sourceForm.apiPreviewFailed', { detail: result.detail || '' })}</Notice>}
+      {!result.ok && <Notice error>{t('portal.sourceForm.apiPreviewFailed', { detail: backendText(result.detail || '') })}</Notice>}
       {result.ok && <p>{result.total != null ? t('portal.sourceForm.apiPreviewTotal', { count: result.total }) : t('portal.sourceForm.apiPreviewFirstPage', { count: result.items_on_first_page ?? result.samples.length })}</p>}
-      {result.ok && result.detail && <p className="portal-field-hint !mt-0">{result.detail}</p>}
+      {result.ok && result.detail && <p className="portal-field-hint !mt-0">{backendText(result.detail)}</p>}
       {result.samples.length > 0 && <ul className="grid gap-1">{result.samples.map(sample => <li key={sample.id}>
         <strong>{sample.title || sample.id}</strong>
         <span className="text-[var(--muted)]"> · {t('portal.sourceForm.apiPreviewId', { id: sample.id })}{sample.version && ` · ${t('portal.sourceForm.apiPreviewVersion', { version: sample.version })}`}</span>
         {sample.source_url && <> · <a className="font-medium text-[var(--accent)] underline" href={sample.source_url} target="_blank" rel="noopener noreferrer">{t('portal.sourceForm.apiPreviewOpen')}</a></>}
-        {sample.error && <span className="block text-red-700">{sample.error}</span>}
+        {sample.error && <span className="block text-red-700">{backendText(sample.error)}</span>}
       </li>)}</ul>}
       {first && !first.error && <>
         <pre className="max-h-80 overflow-auto whitespace-pre-wrap rounded-md bg-[var(--surface-2)] p-3 text-xs">{first.markdown.length > PREVIEW_MARKDOWN_CHARS ? `${first.markdown.slice(0, PREVIEW_MARKDOWN_CHARS)}…` : first.markdown}</pre>

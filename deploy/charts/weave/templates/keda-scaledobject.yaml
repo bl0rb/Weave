@@ -12,7 +12,7 @@ Replik):
   waiting   (redis) wartende Nachrichten in der Liste weave.ingest.ocr
             (Celery/Kombu legt je Queue eine Redis-Liste dieses Namens an).
   interactive (redis) dasselbe fuer die interaktive Spur
-            weave.ingest.ocr.interactive (P3-20: Einzel-Upload,
+            weave.ingest.ocr.interactive (Einzel-Upload,
             Neuverarbeitung, Vergleichsvarianten).
   running   (postgresql) laufende Auftraege (jobs.status = RUNNING -- auch
             solche, deren Worker schon weg ist, bis der Reaper sie

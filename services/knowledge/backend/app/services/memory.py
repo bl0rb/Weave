@@ -35,6 +35,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, defer
 
 from app.core.config import settings
+from app.core.public_transport import PublicOnlyTransport
 from app.models.models import Collection, Document, DocumentStatus, KnowledgeCard, KnowledgeMemory
 from app.services.chunker import parse_frontmatter
 from app.services import embeddings as embeddings_service
@@ -72,7 +73,7 @@ def _card_embedding_seconds() -> int:
 
 
 def build_deadline_seconds() -> int:
-    """P3-11: seconds after its start a build stops taking on model work.
+    """Seconds after its start a build stops taking on model work.
     The build's hard limit is _build_stale_seconds() - 60 (the tick sets it
     per message); after the last deadline check passes, one more model call
     (a summary, a card generation or the overview, each up to the LLM
@@ -179,7 +180,7 @@ def claim_due_builds(db: Session) -> list[tuple[str, str]]:
     """Collections whose rebuild is due, each claimed (`building_since`) so
     the next tick does not enqueue it a second time, with the claim as ISO
     8601 text: the build proceeds only while that claim is still the
-    current one (P3-11). Also marks collections
+    current one. Also marks collections
     holding an indexed document without any summary yet -- the safety net for
     a lost trigger and the backfill right after the feature is switched on."""
     refresh_settings()
@@ -206,7 +207,7 @@ def claim_due_builds(db: Session) -> list[tuple[str, str]]:
             or_(KnowledgeMemory.building_since.is_(None), stale),
             # A stale claim is due by itself: its build died after it had
             # cleared dirty_since, and a redelivery of its message is a no-op
-            # with the old claim (P3-11).
+            # with the old claim.
             or_(KnowledgeMemory.dirty_since <= now - timedelta(seconds=settings.memory_debounce_seconds), stale),
         )
     ).all()
@@ -225,6 +226,8 @@ class LlmConfig:
     model: str
     api_key: str = ''
     temperature: float | None = None
+    timeout_seconds: float | None = None  # None: settings.memory_llm_timeout_seconds
+    public_only: bool = False  # own access: reach public addresses only
 
 
 def fetch_llm_config(endpoint: str = 'default') -> LlmConfig | None:
@@ -255,6 +258,48 @@ def fetch_llm_config(endpoint: str = 'default') -> LlmConfig | None:
         return None
 
 
+LLM_NONE_MESSAGE = 'Kein LLM-Zugang für diesen Wissensbereich freigegeben, extraktiv aufgebaut.'
+LLM_UNREACHABLE_MESSAGE = 'LLM-Zugang des Wissensbereichs nicht abrufbar, extraktiv aufgebaut.'
+
+
+def fetch_space_llm(slug: str) -> tuple[str, LlmConfig | None]:
+    """The LLM of one knowledge space as (mode, config): own, global, none or
+    unavailable. Anything but a clear answer is `unavailable`; the global
+    provider is only used when the space is approved for it."""
+    base_url = settings.chat_config_base_url.rstrip('/')
+    token = settings.weave_ingest_api_token
+    if not base_url or not token:
+        return 'unavailable', None
+    try:
+        response = httpx.get(
+            f'{base_url}/api/v1/internal/llm-access', headers={'Authorization': f'Bearer {token}'}, timeout=5,
+            params={'collections': slug},
+        )
+        if response.status_code != 200:
+            return 'unavailable', None
+        item = next((i for i in response.json().get('items') or [] if i.get('collection') == slug), None)
+        if item is None:
+            return 'none', None
+        mode = item.get('mode')
+        if mode == 'global':
+            return 'global', fetch_llm_config(settings.memory_llm_endpoint)
+        if mode == 'own':
+            if not item.get('base_url') or not item.get('model'):
+                return 'unavailable', None
+            temperature = item.get('temperature')
+            timeout = item.get('timeout_seconds')
+            return 'own', LlmConfig(
+                base_url=str(item['base_url']), model=str(item['model']), api_key=str(item.get('api_key') or ''),
+                temperature=float(temperature) if temperature is not None else None,
+                timeout_seconds=float(timeout) if timeout is not None else None,
+                public_only=item.get('allow_private') is not True,
+            )
+        return 'none', None
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        logger.warning('knowledge memory: LLM access of %s unavailable; building extractively', slug, exc_info=True)
+        return 'unavailable', None
+
+
 def _chat_completions_url(base_url: str) -> str:
     normalized = base_url.rstrip('/')
     return f'{normalized}/chat/completions' if normalized.endswith('/v1') else f'{normalized}/v1/chat/completions'
@@ -269,10 +314,14 @@ def _llm_json(llm: LlmConfig, system: str, user: str) -> dict:
     if llm.temperature is not None:
         payload['temperature'] = llm.temperature
     headers = {'Authorization': f'Bearer {llm.api_key}'} if llm.api_key else {}
-    response = httpx.post(
-        _chat_completions_url(llm.base_url), json=payload, headers=headers,
-        timeout=settings.memory_llm_timeout_seconds,
-    )
+    timeout = settings.memory_llm_timeout_seconds
+    if llm.timeout_seconds is not None:
+        timeout = min(timeout, llm.timeout_seconds)
+    if llm.public_only:
+        with httpx.Client(transport=PublicOnlyTransport()) as client:
+            response = client.post(_chat_completions_url(llm.base_url), json=payload, headers=headers, timeout=timeout)
+    else:
+        response = httpx.post(_chat_completions_url(llm.base_url), json=payload, headers=headers, timeout=timeout)
     response.raise_for_status()
     content = response.json()['choices'][0]['message']['content']
     start, end = content.find('{'), content.rfind('}')
@@ -549,7 +598,7 @@ def build_collection_memory(
     drops summaries of documents no longer indexed here, then rebuilds the
     overview if its inputs changed.
 
-    P3-11: with `claimed_at` (the claim of claim_due_builds) the build runs
+    With `claimed_at` (the claim of claim_due_builds) the build runs
     only while that claim is still the current one -- a build that waited
     so long on the background pool that the tick claimed the collection
     again is a no-op. With `deadline` it stops before any further model work
@@ -589,9 +638,13 @@ def build_collection_memory(
     calls = failures = 0
     error: str | None = None
     try:
-        llm = fetch_llm_config(settings.memory_llm_endpoint) if settings.knowledge_memory_mode == 'llm' else None
-        if settings.knowledge_memory_mode == 'llm' and llm is None:
-            error = 'Kein zentrales LLM verfügbar, extraktiv aufgebaut.'
+        llm = None
+        if settings.knowledge_memory_mode == 'llm':
+            access, llm = fetch_space_llm(slug)
+            if llm is None:
+                error = {
+                    'none': LLM_NONE_MESSAGE, 'unavailable': LLM_UNREACHABLE_MESSAGE,
+                }.get(access, 'Kein zentrales LLM verfügbar, extraktiv aufgebaut.')
         # Bodies are deferred: only the documents summarized in this run load
         # theirs, one at a time, so a large collection does not pull every
         # markdown body into the worker's memory.
@@ -993,6 +1046,31 @@ def _cards_failed(snapshot: str) -> str:
     return hashlib.sha256(f'cards-failed:{snapshot}'.encode()).hexdigest()
 
 
+def _card_documents(db: Session) -> dict[str, tuple[int, int]]:
+    """Per collection, the indexed documents whose cards are built for the
+    content of their current summary, and those whose cards failed for it.
+    Every other document of an enabled space is still waiting."""
+    def rows(condition):
+        return (
+            select(KnowledgeMemory.collection_slug)
+            .join(Document, Document.id == KnowledgeMemory.document_id)
+            .where(KnowledgeMemory.kind == KIND_DOCUMENT, Document.status == DocumentStatus.INDEXED, condition)
+        )
+
+    built = dict(db.execute(
+        rows(KnowledgeMemory.cards_sha256 == KnowledgeMemory.source_sha256)
+        .add_columns(func.count()).group_by(KnowledgeMemory.collection_slug)
+    ).all())
+    failed: dict[str, int] = {}
+    for slug, snapshot, cards in db.execute(
+        rows(KnowledgeMemory.cards_sha256 != KnowledgeMemory.source_sha256)
+        .add_columns(KnowledgeMemory.source_sha256, KnowledgeMemory.cards_sha256)
+    ).all():
+        if cards == _cards_failed(snapshot):
+            failed[slug] = failed.get(slug, 0) + 1
+    return {slug: (built.get(slug, 0), failed.get(slug, 0)) for slug in set(built) | set(failed)}
+
+
 # --- Admin: metrics and manual rebuild (via Weave-Ingest) ----------------------
 
 
@@ -1055,8 +1133,8 @@ def _iso(value: datetime | None) -> str | None:
 
 
 def memory_status(db: Session) -> dict:
-    """Metrics for the admin UI: coverage, generator mix, pending work and
-    model usage, overall and per collection."""
+    """Metrics for the admin UI: coverage, generator mix, knowledge cards,
+    pending work and model usage, overall and per collection."""
     refresh_settings()
     indexed = dict(db.execute(
         select(Document.collection_slug, func.count())
@@ -1074,21 +1152,43 @@ def memory_status(db: Session) -> dict:
     states = {row.collection_slug: row for row in db.scalars(
         select(KnowledgeMemory).where(KnowledgeMemory.kind == KIND_COLLECTION)
     ).all()}
-    names = dict(db.execute(select(Collection.slug, Collection.name)).all())
-    cards = dict(db.execute(
-        select(KnowledgeCard.collection_slug, func.count()).group_by(KnowledgeCard.collection_slug)
-    ).all())
+    registry = {
+        slug: (name, enabled)
+        for slug, name, enabled in db.execute(
+            select(Collection.slug, Collection.name, Collection.memory_cards_enabled)
+        ).all()
+    }
+    names = {slug: name for slug, (name, _enabled) in registry.items()}
+    cards = {
+        slug: (count, built_at)
+        for slug, count, built_at in db.execute(
+            select(KnowledgeCard.collection_slug, func.count(), func.max(KnowledgeCard.built_at))
+            .group_by(KnowledgeCard.collection_slug)
+        ).all()
+    }
+    card_documents = _card_documents(db)
     collections = []
     for slug in sorted(set(indexed) | set(states), key=lambda s: (names.get(s) or s).casefold()):
         state = states.get(slug)
         by_generator = summarized.get(slug, {})
+        card_count, cards_built_at = cards.get(slug, (0, None))
+        cards_enabled = bool(registry.get(slug, (None, False))[1])
+        # A space switched off counts nothing, also before its next run drops
+        # what is left.
+        cards_built, cards_failed = card_documents.get(slug, (0, 0)) if cards_enabled else (0, 0)
         collections.append({
             'collection': slug,
             'name': names.get(slug) or slug,
             'documents': indexed.get(slug, 0),
             'summarized': sum(by_generator.values()),
             'summarized_llm': by_generator.get('llm', 0),
-            'cards': cards.get(slug, 0),
+            'cards': card_count,
+            'cards_enabled': cards_enabled,
+            # Documents the cards are built from; the base of the coverage.
+            'cards_documents': indexed.get(slug, 0) if cards_enabled else 0,
+            'cards_documents_built': cards_built,
+            'cards_documents_failed': cards_failed,
+            'cards_built_at': _iso(cards_built_at),
             'overview_generator': state.generator if state else None,
             'built_at': _iso(state.built_at) if state else None,
             'pending': bool(state and state.dirty_since),
@@ -1101,7 +1201,10 @@ def memory_status(db: Session) -> dict:
         })
     total = {
         key: sum(item[key] for item in collections)
-        for key in ('documents', 'summarized', 'summarized_llm', 'cards', 'llm_calls', 'llm_failures')
+        for key in (
+            'documents', 'summarized', 'summarized_llm', 'cards', 'cards_documents', 'cards_documents_built',
+            'cards_documents_failed', 'llm_calls', 'llm_failures',
+        )
     }
     runs = [item['last_run_at'] for item in collections if item['last_run_at']]
     return {
@@ -1111,6 +1214,7 @@ def memory_status(db: Session) -> dict:
         'collections_built': sum(1 for item in collections if item['built_at']),
         'collections_pending': sum(1 for item in collections if item['pending']),
         'collections_building': sum(1 for item in collections if item['building']),
+        'collections_cards_enabled': sum(1 for item in collections if item['cards_enabled']),
         'last_run_at': max(runs) if runs else None,
         **total,
         'collections': collections,

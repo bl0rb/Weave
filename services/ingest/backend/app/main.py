@@ -25,6 +25,9 @@ from app.api.runtime_config import router as runtime_config_admin_router
 from app.api.chat_provider import router_admin as chat_provider_admin_router
 from app.api.chat_provider import router_bot_admin as chat_provider_bot_admin_router
 from app.api.chat_provider import router_internal as chat_provider_internal_router
+from app.api.llm_access import router as llm_access_router
+from app.api.llm_access import router_admin as llm_access_admin_router
+from app.api.llm_access import router_internal as llm_access_internal_router
 from app.api.managed_bots import router_admin as managed_bots_admin_router
 from app.api.managed_bots import router_internal as managed_bots_internal_router
 from app.api.managed_bots import router_owner as managed_bots_owner_router
@@ -277,6 +280,9 @@ app.include_router(auth_bot_admin_router)
 app.include_router(chat_provider_admin_router)
 app.include_router(chat_provider_bot_admin_router)
 app.include_router(chat_provider_internal_router)
+app.include_router(llm_access_router)
+app.include_router(llm_access_admin_router)
+app.include_router(llm_access_internal_router)
 app.include_router(managed_bots_admin_router)
 app.include_router(managed_bots_internal_router)
 # Effective space glossary for the bot prompt: runtime service bearer only.

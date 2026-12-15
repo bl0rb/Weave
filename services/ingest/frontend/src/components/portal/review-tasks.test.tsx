@@ -276,7 +276,7 @@ describe('ReviewTasks', () => {
     const busy = await within(detailPanel()).findByRole('button', { name: 'KI prüft …' });
     expect((busy as HTMLButtonElement).disabled).toBe(true);
     fail(new ApiError(503, 'AI check not configured'));
-    expect((await within(detailPanel()).findByRole('alert')).textContent).toMatch(/KI-Prüfung ist nicht eingerichtet/);
+    expect((await within(detailPanel()).findByRole('alert')).textContent).toMatch(/kein LLM-Zugang freigegeben/);
     expect(within(detailPanel()).getByRole('button', { name: 'Mit KI prüfen' })).toBeTruthy();
   });
 

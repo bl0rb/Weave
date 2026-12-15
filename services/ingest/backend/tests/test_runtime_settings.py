@@ -30,7 +30,7 @@ def test_settings_persist_in_the_database_and_reach_other_processes(monkeypatch)
         db.commit()
     assert paddle_service.get_paddle_settings()['default_profile'] == 'ppocrv6_small'
     monkeypatch.setattr(paddle_service, '_RUNTIME_SETTINGS_CACHE_SECONDS', 0)
-    # P3-22: a stored timeout from before is ignored; the enforced soft limit is reported.
+    # A stored timeout from before is ignored; the enforced soft limit is reported.
     assert paddle_service.get_paddle_settings() == {'default_profile': 'ppocrv6_tiny', 'timeout_seconds': soft_limit}
 
 

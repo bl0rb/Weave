@@ -264,7 +264,7 @@ def test_search_source_collection_is_none_when_the_hit_itself_has_none():
     assert result.results[0].source.page is None
 
 
-# --- audit logging (Schritt 5) ------------------------------------------------
+# --- audit logging ------------------------------------------------
 
 _TECHNICAL_SCOPE = Scope(
     kind='technical', user_id='ident-1', username='n8n-integration', team=None, allowed_collections=['handbuch'],

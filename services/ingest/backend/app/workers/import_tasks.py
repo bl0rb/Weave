@@ -1203,7 +1203,7 @@ def _store_attachments(
                         # creation in import_routes.py).
                         **vl_settings_for_worker(db, options.get('ocr_profile_id')),
                     },
-                    # Sent after the commit; the PENDING sweep re-sends a lost one (P3-05).
+                    # Sent after the commit; the PENDING sweep re-sends a lost one.
                     'execution': {'status': job_attempts.QUEUED},
                 },
             )

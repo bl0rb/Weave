@@ -13,6 +13,7 @@ import { type ImportRun, type ImportRunListResponse, canEditRun, isRunActive, ru
 import { WeaveIngestLogo } from '@/components/weave-ingest-logo';
 import { useI18n } from '@/i18n/provider';
 import { useAuth } from '@/lib/auth-context';
+import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 export default function ImportsPage() {
   const { t, locale } = useI18n();
@@ -117,7 +118,7 @@ export default function ImportsPage() {
                     <td className="hidden py-3 text-slate-700 md:table-cell">
                       {formatBytes(run.artifact_bytes + run.content_bytes)}
                     </td>
-                    <td className="hidden py-3 text-slate-700 md:table-cell">{new Date(run.created_at).toLocaleString()}</td>
+                    <td className="hidden py-3 text-slate-700 md:table-cell">{new Date(run.created_at).toLocaleString(INTL_LOCALE[activeLocale()])}</td>
                     <td className="py-3 text-right">
                       {run.can_sync && <ImportSyncButton runId={run.id} compact />}
                       {canEditRun(run, user?.id) && (
