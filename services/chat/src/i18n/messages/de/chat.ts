@@ -101,6 +101,7 @@ export const chat = {
   // Shared by source-cards.tsx and sources-panel.tsx (same Source fields,
   // laid out differently — see source-cards.tsx's own docstring).
   'sources.imagesLabel': 'Bilder aus den Quellen',
+  'sources.uncited': 'Durchsucht, nicht zitiert',
   'sources.uncitedHint': 'Die Antwort zitiert keine dieser Quellen, sie wurden nur durchsucht.',
   // components/chat/markdown-image.tsx: an image that is not loaded, shown as a link
   'image.external': 'Externes Bild: {host}',

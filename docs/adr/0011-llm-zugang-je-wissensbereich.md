@@ -18,7 +18,7 @@ keinen Einfluss, und der zentrale Zugang steht jedem Bereich offen.
 | `global` | Kein eigener Zugang, ein Admin hat den globalen genehmigt | Das LLM des Bots (bzw. der Subagenten, des Wissensgedächtnisses) darf ihn nutzen |
 | `none` | Sonst | Kein LLM sieht Inhalte des Bereichs; der Chat sagt, dass die Freigabe fehlt |
 
-Ein eigener Zugang geht vor. Ist er hinterlegt, aber nicht nutzbar (Schlüssel nicht lesbar), gilt
+Ein eigener Zugang geht vor. Ist er hinterlegt, aber nicht nutzbar (Schlüssel nicht lesbar, Adresse ungültig oder nicht mehr erlaubt), gilt
 `none`, nie ersatzweise `global`. Nach dem Update ist **kein** bestehender Bereich genehmigt.
 Dokumente ohne Wissensbereich haben keinen Besitzer und folgen dem Bot.
 
@@ -44,7 +44,7 @@ Admin:
 - `POST /api/v1/auth/admin/llm-access/decision` `{collection_ids: string[], approved: bool, note?}` → `{items}`
 
 `SpaceLlmAccess`: `{collection_id, effective: own|global|none, own: {configured, enabled, base_url,
-model, has_api_key, timeout_seconds, temperature}, global_status: none|requested|approved|denied|revoked,
+model, has_api_key, timeout_seconds, temperature, problem}, global_status: none|requested|approved|denied|revoked,
 requested_by, requested_at, request_note, decided_by, decided_at, decision_note}` (Personen als
 Benutzername oder `null`). `AdminSpaceLlmAccess` ergänzt `slug`, `name` und zeigt vom eigenen Zugang
 nur Adresse und Modell, nie den Schlüssel.
@@ -62,11 +62,15 @@ Konfiguration (Standalone) gibt es keine Zugänge und keine Einschränkung.
 Betrifft eine Frage Bereiche mit verschiedenen Zugängen, bestimmt eine Vorsuche ohne LLM, welche
 Bereiche Treffer haben. Dann entsteht je Zugang ein eigener Abschnitt: eigene Suche, eigener
 Kontext, eigenes Glossar, eigenes LLM. Die Bereiche mit globalem Zugang teilen sich einen Abschnitt.
-Höchstens fünf Abschnitte. Scheitert ein Abschnitt, bleiben die anderen stehen.
+Höchstens fünf Abschnitte; weitere Bereiche mit Treffern nennt die Antwort. Scheitert ein Abschnitt,
+bleiben die anderen stehen, auch wenn das globale LLM nicht erreichbar ist.
 
 Der Gesprächsverlauf wird je Abschnitt gefiltert: Frühere Antworten, die auf anderen Bereichen
-beruhen, gehen nicht an dieses LLM (`history[].collections`). Fehlt die Angabe und kann die Person
-Bereiche ohne globalen Zugang lesen, entfällt die Antwort aus dem Verlauf. Eine Antwort aus mehreren
+beruhen, gehen nicht an dieses LLM (`history[].collections`). Dabei zählt alles, was dem LLM vorlag
+(`trace.content_spaces`: Beschreibungen, Glossar, Treffer, frühere Antworten), nicht nur die zitierten
+Quellen. Ein Widerruf blendet deshalb alle Antworten aus, bei denen der Bereich im Prompt stand.
+Fehlt die Angabe und kann die Person Bereiche ohne globalen Zugang lesen, entfällt die Antwort aus
+dem Verlauf. Das gilt auch für n8n-Bots; bei Bots ohne Suche bleibt eine Antwort ohne Angabe stehen. Eine Antwort aus mehreren
 Abschnitten beruht auf allen ihren Bereichen und fehlt deshalb in der nächsten Runde bei jedem LLM,
 das nicht alle sehen darf. Gesprächstitel entstehen nur noch aus der Frage.
 
@@ -77,14 +81,16 @@ n8n-Bots dürfen nur Bereiche mit globalem Zugang durchsuchen, weil ihr Flow sel
 ### 5. Weitere LLM-Aufrufe
 
 Wissensgedächtnis und Wissenskarten (Knowledge), KI-Prüfung von Dokumenten und Widersprüchen und die
-Aufbereitung von Transkripten (Ingest) nutzen denselben wirksamen Zugang. Ohne Zugang baut das
-Gedächtnis extraktiv, die übrigen Funktionen melden „nicht eingerichtet“.
+Aufbereitung von Transkripten (Ingest, auch im Profilvergleich) nutzen denselben wirksamen Zugang.
+Das Bewertungs-LLM der Antwortmessung (`--judge-endpoint`) sieht nur Antworten und Fundstellen aus
+Bereichen mit globalem Zugang, sonst wird lexikalisch bewertet. Ohne Zugang baut das
+Gedächtnis extraktiv und holt den Rest nach, sobald der Bereich einen Zugang hat; die übrigen Funktionen melden „nicht eingerichtet“.
 
 ### 6. Adressen
 
 Die Adresse eines eigenen Zugangs kommt nicht von einem Admin. Sie muss `https` verwenden und darf
 nur auf öffentliche Adressen zeigen; geprüft wird beim Verbinden, auf die geprüfte IP festgelegt,
-ohne Weiterleitungen. Ausnahme sind Ziele in `CHAT_LLM_PRIVATE_HOST_ALLOWLIST`
+ohne Weiterleitungen, mit Grenzen für Dauer und Größe der Antwort. Ausnahme sind Ziele in `CHAT_LLM_PRIVATE_HOST_ALLOWLIST`
 (`allow_private = true`). Der Schlüssel ist verschlüsselt gespeichert und an die Adresse gebunden.
 
 ## Folgen

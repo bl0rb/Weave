@@ -30,7 +30,6 @@ import { testFailureDetail } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 import { ConfluenceSetupDialog } from './confluence-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
-import { backendText } from '@/i18n/backend';
 import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 export function ConfluenceConnectionsTab() {
@@ -389,7 +388,7 @@ function TestResult({ result, source }: { result: ImportSourceTestResponse; sour
         {result.ok ? <CircleCheck className="h-4 w-4 flex-shrink-0" /> : <CircleX className="h-4 w-4 flex-shrink-0" />}
         {result.ok ? t('portal.connections.confluence.testSuccess') : t('portal.connections.confluence.testFailed')}
       </div>
-      {detail && <p className="mt-1 text-xs">{backendText(detail)}</p>}
+      {detail && <p className="mt-1 text-xs">{detail}</p>}
     </div>
   );
 }

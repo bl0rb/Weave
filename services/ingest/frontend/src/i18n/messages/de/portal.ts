@@ -1855,6 +1855,7 @@ export const portal = {
   'llmAccess.effective.own': 'Eigener Zugang',
   'llmAccess.effective.global': 'Globaler Zugang',
   'llmAccess.effective.none': 'Kein Zugang',
+  'llmAccess.ownProblem': 'Dein eigener Zugang ist nicht nutzbar: {reason}. Speichere ihn neu.',
   'llmAccess.effectiveText.own': 'Fragen im Chat werden mit dem eigenen LLM dieses Bereichs beantwortet ({model}).',
   'llmAccess.effectiveText.global': 'Ein Admin hat den globalen LLM-Zugang genehmigt. Fragen im Chat nutzen das LLM des Bots.',
   'llmAccess.effectiveText.none': 'Fragen im Chat werden aus diesem Wissensbereich nicht beantwortet, bis du einen eigenen Zugang einrichtest oder ein Admin den globalen Zugang genehmigt.',

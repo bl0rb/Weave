@@ -166,10 +166,10 @@ function DiffSection({ section, t }: { section: DocumentDiffSection; t: T }) {
 }
 
 function DiffHunk({ hunk, t }: { hunk: DocumentDiffHunk; t: T }) {
-  if (hunk.op === 'equal') return <>{hunk.target.map((line, index) => <DiffLine key={index} kind="equal" line={backendText(line)} t={t} />)}</>;
+  if (hunk.op === 'equal') return <>{hunk.target.map((line, index) => <DiffLine key={index} kind="equal" line={line} t={t} />)}</>;
   return <Fragment>
-    {(hunk.op === 'delete' || hunk.op === 'replace') && hunk.base.map((line, index) => <DiffLine key={`d${index}`} kind="del" line={backendText(line)} t={t} />)}
-    {(hunk.op === 'insert' || hunk.op === 'replace') && hunk.target.map((line, index) => <DiffLine key={`i${index}`} kind="ins" line={backendText(line)} t={t} />)}
+    {(hunk.op === 'delete' || hunk.op === 'replace') && hunk.base.map((line, index) => <DiffLine key={`d${index}`} kind="del" line={line} t={t} />)}
+    {(hunk.op === 'insert' || hunk.op === 'replace') && hunk.target.map((line, index) => <DiffLine key={`i${index}`} kind="ins" line={line} t={t} />)}
   </Fragment>;
 }
 

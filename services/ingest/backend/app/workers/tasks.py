@@ -1334,9 +1334,7 @@ def process_job(
         transcript_instructions = existing_settings.get('transcript_instructions')
         refinement = None
         if isinstance(transcript_instructions, str) and transcript_instructions.strip() and upload_path.suffix.lower() == '.vtt':
-            refinement = transcript_refine.load_refinement(
-                db, transcript_instructions.strip(), existing_settings.get('collection_id'),
-            )
+            refinement = transcript_refine.load_refinement(db, transcript_instructions.strip(), job)
             db.commit()
 
         _count_ocr_job_in_child()

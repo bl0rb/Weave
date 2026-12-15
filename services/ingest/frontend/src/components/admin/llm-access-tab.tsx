@@ -4,16 +4,17 @@ import { useMemo, useState } from 'react';
 import { Check, ShieldOff, X } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
+import { backendText } from '@/i18n/backend';
 import { useI18n } from '@/i18n/provider';
 import { ADMIN_LLM_ACCESS_PATH, decideGlobalLlmAccess, type AdminSpaceLlmAccess } from '@/lib/llm-access';
-import { Badge, ConfirmDialog, ErrorNotice, Field, LoadingState, Modal, SectionCard, errorMessage, inputClass, useAdminList } from './admin-shared';
+import { Badge, ConfirmDialog, ErrorNotice, Field, LoadingState, SectionCard, errorMessage, inputClass, useAdminList } from './admin-shared';
 
 type Filter = 'all' | 'requested' | 'none';
 const FILTERS: Filter[] = ['all', 'requested', 'none'];
 const EFFECTIVE_TONE = { own: 'emerald', global: 'emerald', none: 'amber' } as const;
 
 export function LlmAccessTab() {
-  const { t, formatDate } = useI18n();
+  const { t, locale, formatDate } = useI18n();
   const list = useAdminList<AdminSpaceLlmAccess>(ADMIN_LLM_ACCESS_PATH);
   const [filter, setFilter] = useState<Filter>('all');
   const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -32,9 +33,13 @@ export function LlmAccessTab() {
 
   async function decide(ids: string[], approved: boolean, note?: string) {
     setActionError(null);
-    await decideGlobalLlmAccess(ids, approved, note);
-    setSelected(new Set());
-    await list.reload();
+    try {
+      await decideGlobalLlmAccess(ids, approved, note);
+      setSelected(new Set());
+    } finally {
+      // Part of a large selection may be decided although the call failed.
+      await list.reload();
+    }
   }
   async function run(action: () => Promise<void>) {
     setBusy(true);
@@ -79,7 +84,7 @@ export function LlmAccessTab() {
             <td className="py-3 pr-2">{item.global_status !== 'approved' && <input type="checkbox" aria-label={t('admin.llmAccess.selectAria', { name: item.name })} checked={selected.has(item.collection_id)} onChange={() => toggle(item.collection_id)} />}</td>
             <td className="py-3 pr-4 font-medium text-slate-900">{item.name}</td>
             <td className="py-3 pr-4"><Badge tone={EFFECTIVE_TONE[item.effective]}>{t(`admin.llmAccess.effective.${item.effective}`)}</Badge></td>
-            <td className="py-3 pr-4 text-slate-600">{item.own.configured ? <>{item.own.base_url}<br />{item.own.model}{!item.own.enabled && ` (${t('admin.llmAccess.ownOff')})`}</> : '–'}</td>
+            <td className="py-3 pr-4 text-slate-600">{item.own.configured ? <>{item.own.base_url}<br />{item.own.model}{!item.own.enabled && ` (${t('admin.llmAccess.ownOff')})`}{item.own.enabled && item.own.problem && <><br /><span className="text-amber-800">{backendText(item.own.problem, locale)}</span></>}</> : '–'}</td>
             <td className="py-3 pr-4 text-slate-600">{globalText(item)}</td>
             <td className="py-3"><div className="flex flex-wrap justify-end gap-1">
               {item.global_status !== 'approved' && <Button variant="ghost" size="sm" disabled={busy} aria-label={t('admin.llmAccess.approveAria', { name: item.name })} onClick={() => void run(() => decide([item.collection_id], true))}><Check size={15} />{t('admin.llmAccess.approve')}</Button>}
@@ -90,13 +95,11 @@ export function LlmAccessTab() {
         </table></div>}
       </>}
     </SectionCard>
-    {denying && <Modal size="sm" title={t('admin.llmAccess.denyTitle', { name: denying.name })} onClose={() => setDenying(null)}
-      footer={<><Button variant="outline" size="sm" onClick={() => setDenying(null)}>{t('common.cancel')}</Button>
-        <Button size="sm" disabled={busy} onClick={() => void run(async () => { await decide([denying.collection_id], false, denyNote.trim() || undefined); setDenying(null); })}>{t('admin.llmAccess.deny')}</Button></>}>
-      <Field label={t('admin.llmAccess.noteLabel')} hint={t('admin.llmAccess.noteHint')}>
+    {denying && <ConfirmDialog title={t('admin.llmAccess.denyTitle', { name: denying.name })} confirmLabel={t('admin.llmAccess.deny')} onClose={() => setDenying(null)}
+      body={<Field label={t('admin.llmAccess.noteLabel')} hint={t('admin.llmAccess.noteHint')}>
         <input className={inputClass} maxLength={500} value={denyNote} onChange={event => setDenyNote(event.target.value)} />
-      </Field>
-    </Modal>}
+      </Field>}
+      onConfirm={async () => { await decide([denying.collection_id], false, denyNote.trim() || undefined); setDenying(null); }} />}
     {revoking && <ConfirmDialog title={t('admin.llmAccess.revokeTitle', { name: revoking.name })} body={<p>{t('admin.llmAccess.revokeBody')}</p>} confirmLabel={t('admin.llmAccess.revoke')} onClose={() => setRevoking(null)}
       onConfirm={async () => { await decide([revoking.collection_id], false); setRevoking(null); }} />}
   </div>;

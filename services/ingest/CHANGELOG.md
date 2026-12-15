@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in a form no longer get double spacing, checkboxes sit centred on their text, and field hints and
   errors use one size and distance everywhere. The small line above a title is no longer bold and
   widely spaced.
+- **An LLM endpoint address with an invalid port or host** is refused with 422 instead of 500, for the
+  global endpoints too.
 
 ### Changed
 - **The benchmark page names no internal planning any more:** `GET /api/v1/admin/gates` no longer
@@ -34,7 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   clean-up report that access is missing. **After the upgrade no existing space is approved**
   (`docs/betrieb.md` §3.5). A question touching spaces with different LLMs is answered in one section
   per LLM, each from its own spaces and its own part of the history. Own addresses need https and a
-  public target, checked on every connection; internal ones need `CHAT_LLM_PRIVATE_HOST_ALLOWLIST`.
+  public target, checked on every connection, and are never left by a redirect; internal ones need
+  `CHAT_LLM_PRIVATE_HOST_ALLOWLIST`. An own access that cannot be used (key unreadable, address no
+  longer allowed) counts as no access and names the reason in `own.problem`. A profile comparison uses
+  the access of the document's space. Knowledge memory catches up by itself once a space has access.
   Migration `0080_collection_llm_access`; new routes `/api/v1/collections/{id}/llm-access`,
   `/api/v1/auth/admin/llm-access`, `/api/v1/internal/llm-access`.
 - **Knowledge spaces of a technical identity can be changed:** Administration → Betrieb →

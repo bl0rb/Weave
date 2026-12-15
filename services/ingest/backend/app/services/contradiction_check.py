@@ -186,13 +186,14 @@ def check_contradiction(
             body=json.dumps(payload).encode(),
             timeout=timeout,
             max_bytes=_MAX_RESPONSE_BYTES,
+            max_redirects=target.max_redirects,
             allowed_private_hosts=frozenset(settings.chat_llm_private_host_allowlist),
         )
     except safe_fetch_module.SafeFetchError as exc:
         # base_url is admin-configured and may name an internal host: log only.
         logger.warning('chat provider "%s" unreachable for contradiction check', name)
         raise CheckFailed('provider unreachable') from exc
-    if response.status_code >= 400:
+    if response.status_code >= 300:
         logger.warning('chat provider "%s" answered HTTP %s for contradiction check', name, response.status_code)
         raise CheckFailed(f'HTTP {response.status_code}')
     try:

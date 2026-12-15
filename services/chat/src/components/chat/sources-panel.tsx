@@ -13,6 +13,7 @@ import {
   SourceImages,
   SourceOrigin,
   sourcesUncited,
+  UncitedBadge,
 } from '@/components/chat/source-cards';
 import { useI18n } from '@/i18n/provider';
 import { answerSpaces, spaceColor } from '@/lib/knowledge-spaces';
@@ -47,6 +48,7 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
   const cards = sources ? displaySources(sources) : null;
   const spaces = answerSpaces(cards);
   const mixed = spaces.length > 1;
+  const named = new Set(cards?.map((source) => source.collection ?? null)).size > 1;
   const images = evidenceImages(sources);
 
   return (
@@ -108,7 +110,7 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
               ? t('chat.sources.fetchedOn', { date: new Date(source.fetched_at).toLocaleDateString(locale === 'en' ? 'en-GB' : 'de-DE') })
               : null;
             const legal = source.legal_status ? t('chat.sources.legalStatus', { value: source.legal_status }) : null;
-            const collection = mixed ? spaceName(highlight, source.collection ?? null, formatCollection(source, t)) : formatCollection(source, t);
+            const collection = named ? spaceName(highlight, source.collection ?? null, formatCollection(source, t)) : formatCollection(source, t);
             const meta = [source.document_version != null ? formatVersion(source, t) : null, t('chat.sources.collectionLabel', { collection }), scoreText, link ? fetched : null, link ? legal : null]
               .filter(Boolean)
               .join(' · ');
@@ -116,8 +118,8 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
               <li
                 key={`${source.document_id}-${source.chunk_id}`}
                 className="source-card rounded-[var(--radius-card)] border border-[var(--line)] px-3 py-2.5 text-xs"
-                style={mixed ? spaceStyle(spaceColor(spaces, source)) : undefined}
-                data-mixed={mixed}
+                style={mixed && !source.uncited ? spaceStyle(spaceColor(spaces, source)) : undefined}
+                data-mixed={mixed && !source.uncited}
                 data-active={isHighlighted(highlight, messageId, source.ref)}
                 tabIndex={messageId && typeof source.ref === 'number' ? 0 : undefined}
                 {...highlightHandlers(highlight, messageId, source.ref)}
@@ -136,6 +138,7 @@ export function SourcesPanel({ sources, onCollapse, messageId }: SourcesPanelPro
                       {source.original_filename ?? t('chat.sources.documentFallback', { id: source.document_id })}
                     </strong>
                     {source.memory_kind ? <div className="mt-0.5"><MemoryBadge source={source} /></div> : null}
+                    {source.uncited && !uncited ? <div className="mt-0.5"><UncitedBadge source={source} /></div> : null}
                     <div className="mt-0.5 flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-[11px] text-[var(--muted)]">
                       {link ? (
                         <a

@@ -595,14 +595,14 @@ def test_chat_accepts_a_bot_id_of_exactly_255_characters(db_session, monkeypatch
 
 def test_history_names_the_spaces_each_answer_rests_on():
     """Weave-Runtime shows an answer only to an LLM that may see its spaces
-    (ADR 0011); one without sources may retell any earlier answer."""
+    (ADR 0011); an older one without sources may retell any earlier answer."""
     from types import SimpleNamespace
 
     from app.models.models import MessageRole
     from app.services.conversations import build_history
 
-    def message(number, role, content, sources=None):
-        return SimpleNamespace(id=number, role=role, content=content, sources=sources)
+    def message(number, role, content, sources=None, trace=None):
+        return SimpleNamespace(id=number, role=role, content=content, sources=sources, trace=trace)
 
     conversation = SimpleNamespace(messages=[
         message(1, MessageRole.ASSISTANT, 'Hallo'),
@@ -613,3 +613,18 @@ def test_history_names_the_spaces_each_answer_rests_on():
     ])
     history = build_history(conversation, limit=4)
     assert [turn.get('collections') for turn in history] == [['__none__', 'tier'], None, ['__none__', 'tier'], ['recht']]
+
+    # What the LLM had before it counts, not only what it cited.
+    conversation = SimpleNamespace(messages=[
+        message(1, MessageRole.ASSISTANT, 'Älter', [{'collection': 'recht'}], {
+            'retrieval': {'hits': [{'collection': 'tier', 'used': True}, {'collection': 'it', 'used': False}]},
+        }),
+        message(2, MessageRole.ASSISTANT, 'Beschreibung', [], {'content_spaces': ['tier']}),
+        message(3, MessageRole.ASSISTANT, 'Abgebrochener Abschnitt', [{'collection': 'it'}], {
+            'content_spaces': ['tier', 'it', '__none__'],
+        }),
+        message(4, MessageRole.ASSISTANT, 'Ohne Inhalte', [], {'content_spaces': []}),
+    ])
+    assert [turn['collections'] for turn in build_history(conversation, limit=9)] == [
+        ['recht', 'tier'], ['tier'], ['__none__', 'it', 'tier'], [],
+    ]

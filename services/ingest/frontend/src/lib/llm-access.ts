@@ -12,6 +12,8 @@ export type OwnLlmAccess = {
   has_api_key: boolean;
   timeout_seconds: number;
   temperature: number | null;
+  /** Why the stored access cannot be used (backend text); it then counts as no access. */
+  problem: string | null;
 };
 
 /** The LLM access of one knowledge space; people are user names. */
@@ -32,7 +34,7 @@ export type SpaceLlmAccess = {
 export type AdminSpaceLlmAccess = Omit<SpaceLlmAccess, 'own'> & {
   slug: string;
   name: string;
-  own: Pick<OwnLlmAccess, 'configured' | 'enabled' | 'base_url' | 'model'>;
+  own: Pick<OwnLlmAccess, 'configured' | 'enabled' | 'base_url' | 'model' | 'problem'>;
 };
 
 export type SpaceLlmAccessInput = {
@@ -60,5 +62,17 @@ export const requestGlobalLlmAccess = (collectionId: string, note?: string) =>
   apiJson<SpaceLlmAccess>(`${base(collectionId)}/global-request`, jsonBody(note ? { note } : {}));
 export const withdrawGlobalLlmAccess = (collectionId: string) =>
   apiJson<SpaceLlmAccess>(`${base(collectionId)}/global-request`, { method: 'DELETE' });
-export const decideGlobalLlmAccess = (collectionIds: string[], approved: boolean, note?: string) =>
-  apiJson<{ items: AdminSpaceLlmAccess[] }>(`${ADMIN_LLM_ACCESS_PATH}/decision`, jsonBody({ collection_ids: collectionIds, approved, ...(note ? { note } : {}) }));
+
+/** Spaces per decision request, below the backend's limit (schemas/llm_access.py `GlobalAccessDecision`). */
+const DECISION_CHUNK = 500;
+
+/** Decides a large selection in several requests; when one fails, the earlier ones stay decided. */
+export async function decideGlobalLlmAccess(collectionIds: string[], approved: boolean, note?: string): Promise<{ items: AdminSpaceLlmAccess[] }> {
+  const items: AdminSpaceLlmAccess[] = [];
+  for (let start = 0; start < collectionIds.length; start += DECISION_CHUNK) {
+    const collection_ids = collectionIds.slice(start, start + DECISION_CHUNK);
+    const result = await apiJson<{ items: AdminSpaceLlmAccess[] }>(`${ADMIN_LLM_ACCESS_PATH}/decision`, jsonBody({ collection_ids, approved, ...(note ? { note } : {}) }));
+    items.push(...result.items);
+  }
+  return { items };
+}

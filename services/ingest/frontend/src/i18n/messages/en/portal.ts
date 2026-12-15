@@ -1857,6 +1857,7 @@ export const portal: Record<keyof typeof de, string> = {
   'llmAccess.effective.own': 'Own access',
   'llmAccess.effective.global': 'Global access',
   'llmAccess.effective.none': 'No access',
+  'llmAccess.ownProblem': 'Your own access cannot be used: {reason}. Save it again.',
   'llmAccess.effectiveText.own': 'Questions in the chat are answered with this space\'s own LLM ({model}).',
   'llmAccess.effectiveText.global': 'An admin has approved the global LLM access. Questions in the chat use the bot\'s LLM.',
   'llmAccess.effectiveText.none': 'Questions in the chat are not answered from this knowledge space until you set up your own access or an admin approves the global access.',

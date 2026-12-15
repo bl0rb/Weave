@@ -332,26 +332,22 @@ export function CitationSpan(props: HTMLAttributes<HTMLSpanElement> & { node?: u
  */
 export function AnswerSpacesFooter({
   spaces,
+  notices: texts,
   messageId,
-  uncited = false,
 }: {
   spaces: AnswerSpace[];
+  /** All notices of the answer's sources (`answerNotices`), also of spaces it does not draw on. */
+  notices: string[];
   messageId?: string;
-  /** The answer cites none of its sources: their spaces are not what it
-   * draws on, so they are not named (their notices still show). */
-  uncited?: boolean;
 }) {
   const { t } = useI18n();
   const state = useCitationHighlight();
   const mixed = spaces.length > 1;
   // A single space is named too, so pointing at the text has something to
   // light up — unless it is only the legacy "no collection" bucket.
-  const listed = !uncited && (mixed || (spaces.length === 1 && spaces[0].collection !== null && spaces[0].refs.length > 0));
-  const notices = new Map<string, AnswerSpace[]>();
-  for (const space of spaces) {
-    if (space.notice) notices.set(space.notice, [...(notices.get(space.notice) ?? []), space]);
-  }
-  if (!listed && notices.size === 0) return null;
+  const listed = mixed || (spaces.length === 1 && spaces[0].collection !== null && spaces[0].refs.length > 0);
+  const notices = texts.map((notice) => [notice, spaces.filter((space) => space.notice === notice)] as const);
+  if (!listed && notices.length === 0) return null;
   return (
     <div className="mt-3 flex flex-col gap-2">
       {listed ? (
@@ -373,7 +369,7 @@ export function AnswerSpacesFooter({
           ))}
         </div>
       ) : null}
-      {notices.size > 0 ? (
+      {notices.length > 0 ? (
         <div
           role="note"
           aria-label={t('chat.messageBubble.noticeLabel')}
@@ -382,7 +378,7 @@ export function AnswerSpacesFooter({
         >
           <ShieldAlert className="mt-px h-3.5 w-3.5 flex-none" aria-hidden="true" />
           <span>
-            {[...notices].map(([notice, noticeSpaces], index) => (
+            {notices.map(([notice, noticeSpaces], index) => (
               <span key={notice}>
                 {index > 0 ? ' · ' : null}
                 {mixed

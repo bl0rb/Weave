@@ -6224,7 +6224,7 @@
             "items": {
               "type": "string"
             },
-            "maxItems": 500,
+            "maxItems": 2000,
             "minItems": 1,
             "title": "Collection Ids",
             "type": "array"
@@ -11487,6 +11487,17 @@
           "model": {
             "title": "Model",
             "type": "string"
+          },
+          "problem": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Problem"
           },
           "temperature": {
             "anyOf": [

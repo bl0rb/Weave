@@ -776,7 +776,8 @@ html.dark .branding-color-field input { background: transparent !important; }
    driven so dark mode Just Works without the html.dark !important patches
    further up this file. */
 .ui-control { display: block; width: 100%; background-color: var(--surface); border: 1px solid var(--line-2); border-radius: var(--radius-control); font: inherit; font-size: 15px; font-weight: 400; color: var(--ink); transition: border-color .15s, box-shadow .15s; }
-.ui-control:not(textarea) { height: 40px; padding: 0 12px; }
+/* Selects keep the wider right padding of `select.ui-control` above: room for the chevron. */
+.ui-control:not(textarea, select) { height: 40px; padding: 0 12px; }
 textarea.ui-control { min-height: 96px; padding: 10px 12px; }
 .ui-control::placeholder { color: var(--muted); }
 .ui-control:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }

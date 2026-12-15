@@ -21,13 +21,15 @@ export function SpaceLlmAccessPanel({ collectionId }: { collectionId: string }) 
   const [access, setAccess] = useState<SpaceLlmAccess | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  // Remounts the form when the stored values change, so its fields follow the server.
-  const [version, setVersion] = useState(0);
+  // Remounts the own-access form when its stored values change, so its fields follow the server.
+  const [ownVersion, setOwnVersion] = useState(0);
   const load = useCallback(() => loadSpaceLlmAccess(collectionId)
     .then(value => { setAccess(value); setError(''); })
     .catch(err => setError(portalError(err, locale))), [collectionId, locale]);
   useEffect(() => { void load(); }, [load]);
-  const apply = (value: SpaceLlmAccess, message = '') => { setAccess(value); setVersion(v => v + 1); setError(''); setNotice(message); };
+  const apply = (value: SpaceLlmAccess, message = '') => { setAccess(value); setError(''); setNotice(message); };
+  const applyOwn = (value: SpaceLlmAccess, message?: string) => { apply(value, message); setOwnVersion(v => v + 1); };
+  const fail = (message: string) => { setError(message); setNotice(''); };
 
   return <section className="portal-panel" aria-labelledby="space-llm-title">
     <header className="portal-section-heading"><h2 id="space-llm-title">{t('portal.llmAccess.title')}</h2></header>
@@ -36,18 +38,19 @@ export function SpaceLlmAccessPanel({ collectionId }: { collectionId: string }) 
       {notice && <Notice>{notice}</Notice>}
       {access && <>
         <EffectiveState access={access} />
-        <OwnAccessForm key={version} collectionId={collectionId} access={access} onChange={apply} onError={setError} />
-        <GlobalAccess collectionId={collectionId} access={access} onChange={apply} onError={setError} />
+        <OwnAccessForm key={ownVersion} collectionId={collectionId} access={access} onChange={applyOwn} onError={fail} />
+        <GlobalAccess collectionId={collectionId} access={access} onChange={apply} onError={fail} />
       </>}
     </div>
   </section>;
 }
 
 function EffectiveState({ access }: { access: SpaceLlmAccess }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   return <div className="flex flex-wrap items-center gap-3 text-sm">
     <Badge tone={EFFECTIVE_TONE[access.effective]}>{t(`portal.llmAccess.effective.${access.effective}`)}</Badge>
     <span>{access.effective === 'own' ? t('portal.llmAccess.effectiveText.own', { model: access.own.model ?? '' }) : t(`portal.llmAccess.effectiveText.${access.effective}`)}</span>
+    {access.own.enabled && access.own.problem && <p className="w-full text-amber-800">{t('portal.llmAccess.ownProblem', { reason: backendText(access.own.problem, locale) })}</p>}
   </div>;
 }
 

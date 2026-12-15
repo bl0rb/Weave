@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.api.chat_provider import managed_memory_mode
@@ -16,6 +17,7 @@ from app.database.session import get_db
 from app.models.models import Collection, CollectionLlmAccess, User
 from app.schemas.chat_provider import ChatProviderTestResponse
 from app.schemas.llm_access import (
+    MAX_SPACES,
     AdminSpaceLlmAccess,
     AdminSpaceLlmAccessList,
     GlobalAccessDecision,
@@ -51,6 +53,7 @@ def _fields(collection_id: str, row: CollectionLlmAccess | None) -> dict:
         'own': OwnLlmAccess(
             configured=bool(row.base_url), enabled=row.enabled, base_url=row.base_url, model=row.model,
             has_api_key=bool(row.api_key_encrypted), timeout_seconds=row.timeout_seconds, temperature=row.temperature,
+            problem=llm_access.own_problem(row) if row.base_url else None,
         ),
         'global_status': row.global_status,
         'requested_by': row.requested_by.username if row.requested_by else None,
@@ -62,8 +65,11 @@ def _fields(collection_id: str, row: CollectionLlmAccess | None) -> dict:
     }
 
 
-def _owned(db: Session, collection_id: str, user: User) -> Collection:
-    collection = db.get(Collection, collection_id)
+def _owned(db: Session, collection_id: str, user: User, *, lock: bool = False) -> Collection:
+    """With `lock`, owners and admins change the access of a space one after
+    the other. The lock is on the space because its access row may not exist
+    yet; read that row only afterwards."""
+    collection = db.get(Collection, collection_id, with_for_update=lock or None)
     if collection is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     _require_visible_collection(db, collection, user)
@@ -71,13 +77,24 @@ def _owned(db: Session, collection_id: str, user: User) -> Collection:
     return collection
 
 
-def _row(db: Session, collection_id: str) -> CollectionLlmAccess:
-    row = db.get(CollectionLlmAccess, collection_id)
-    if row is None:
-        row = CollectionLlmAccess(collection_id=collection_id)
-        db.add(row)
-        db.flush()
-    return row
+def _rows(db: Session, collection_ids: list[str], *, retry: bool = True) -> dict[str, CollectionLlmAccess]:
+    """The access rows of these spaces, created where missing. The spaces
+    must be locked."""
+    rows = {
+        row.collection_id: row
+        for row in db.scalars(select(CollectionLlmAccess).where(CollectionLlmAccess.collection_id.in_(collection_ids)))
+    }
+    created = {key: CollectionLlmAccess(collection_id=key) for key in collection_ids if key not in rows}
+    if created:
+        try:
+            with db.begin_nested():
+                db.add_all(created.values())
+        except IntegrityError:
+            # SQLite has no row locks: another request may have inserted one meanwhile.
+            if not retry:
+                raise
+            return _rows(db, collection_ids, retry=False)
+    return rows | created
 
 
 def _note(raw: str | None) -> str | None:
@@ -98,9 +115,9 @@ def set_own_llm_access(
     db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ) -> SpaceLlmAccess:
     enforce_rate_limit(request)
-    collection = _owned(db, collection_id, user)
+    collection = _owned(db, collection_id, user, lock=True)
     base_url = llm_access.normalize_own_base_url(payload.base_url)
-    row = _row(db, collection.id)
+    row = _rows(db, [collection.id])[collection.id]
     # The key belongs to the address it was entered for: never send it elsewhere.
     address_changed = bool(row.base_url) and row.base_url != base_url
     row.enabled = payload.enabled
@@ -123,7 +140,7 @@ def remove_own_llm_access(
 ) -> SpaceLlmAccess:
     """Removes the own endpoint with its key; an approval stays as it is."""
     enforce_rate_limit(request)
-    collection = _owned(db, collection_id, user)
+    collection = _owned(db, collection_id, user, lock=True)
     row = db.get(CollectionLlmAccess, collection.id)
     if row is not None:
         row.enabled, row.base_url, row.model, row.api_key_encrypted = False, '', '', None
@@ -142,14 +159,15 @@ def test_own_llm_access(
     row = db.get(CollectionLlmAccess, collection.id)
     if row is None or not row.base_url or not row.model:
         return ChatProviderTestResponse(ok=False, detail='Endpoint und Modell zuerst speichern')
+    problem = llm_access.own_problem(row)
+    if problem is not None:
+        return ChatProviderTestResponse(ok=False, detail=problem)
     target = llm_access.own_target(row)
-    if target is None:
-        return ChatProviderTestResponse(ok=False, detail='Gespeicherter API-Key kann nicht entschlüsselt werden')
     # The call can take as long as its timeout: hold no connection across it.
     db.rollback()
     return ChatProviderTestResponse(**test_connection(
         base_url=target.base_url, model=target.model, api_key=target.api_key,
-        timeout_seconds=min(target.timeout_seconds, 60.0),
+        timeout_seconds=min(target.timeout_seconds, 60.0), max_redirects=target.max_redirects,
     ))
 
 
@@ -159,8 +177,8 @@ def request_global_llm_access(
     db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ) -> SpaceLlmAccess:
     enforce_rate_limit(request)
-    collection = _owned(db, collection_id, user)
-    row = _row(db, collection.id)
+    collection = _owned(db, collection_id, user, lock=True)
+    row = _rows(db, [collection.id])[collection.id]
     if row.global_status == llm_access.APPROVED:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Der globale LLM-Zugang ist bereits genehmigt')
     row.global_status = 'requested'
@@ -176,7 +194,7 @@ def withdraw_global_llm_request(
     collection_id: str, request: Request, db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ) -> SpaceLlmAccess:
     enforce_rate_limit(request)
-    collection = _owned(db, collection_id, user)
+    collection = _owned(db, collection_id, user, lock=True)
     row = db.get(CollectionLlmAccess, collection.id)
     if row is not None and row.global_status == 'requested':
         row.global_status = 'none'
@@ -218,12 +236,14 @@ def decide_global_llm_access(
     revoke an approval. Effective from the next question on."""
     enforce_rate_limit(request)
     ids = list(dict.fromkeys(payload.collection_ids))
-    known = set(db.scalars(select(Collection.id).where(Collection.id.in_(ids))).all())
+    # In one order for every request, so two decisions cannot block each other.
+    known = db.scalars(
+        select(Collection.id).where(Collection.id.in_(ids)).order_by(Collection.id).with_for_update()
+    ).all()
     if len(known) != len(ids):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     now = datetime.now(timezone.utc)
-    for collection_id in ids:
-        row = _row(db, collection_id)
+    for row in _rows(db, ids).values():
         if payload.approved:
             row.global_status = llm_access.APPROVED
         else:
@@ -241,7 +261,7 @@ def decide_global_llm_access(
     '', response_model=InternalLlmAccessList, dependencies=[Depends(require_service_caller('runtime', 'knowledge'))],
 )
 def internal_llm_access(
-    response: Response, collections: list[str] = Query(default=[], max_length=2000), db: Session = Depends(get_db),
+    response: Response, collections: list[str] = Query(default=[], max_length=MAX_SPACES), db: Session = Depends(get_db),
 ) -> InternalLlmAccessList:
     """One item per asked slug, in order; an unknown space has no access."""
     response.headers['Cache-Control'] = 'no-store'
@@ -259,8 +279,6 @@ def internal_llm_access(
         row = rows.get(slug)
         mode = llm_access.effective_mode(row)
         target = llm_access.own_target(row) if mode == 'own' else None
-        if mode == 'own' and target is None:
-            mode = 'none'
         items.append(InternalLlmAccess(collection=slug, mode=mode) if target is None else InternalLlmAccess(
             collection=slug, mode=mode, base_url=target.base_url, model=target.model, api_key=target.api_key,
             timeout_seconds=target.timeout_seconds, temperature=target.temperature,

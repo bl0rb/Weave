@@ -116,6 +116,16 @@ class TurnContext:
     # and its sources are numbered from `source_offset` + 1 on.
     section: bool = False
     source_offset: int = 0
+    suggest: bool = True
+    # The spaces among `readable_slugs` this turn's LLM may see; None = all.
+    llm_spaces: frozenset[str] | None = None
+    # The spaces the answer may retell from the prompt and the history, and
+    # what an earlier search for the same question covered (space_turns.py).
+    content_spaces: tuple[str, ...] = ()
+    searched: tuple[str, ...] = ()
+    # The bot's agent mode does not apply to a space with its own LLM: what
+    # only an agent could answer is searched for instead.
+    agent_dropped: bool = False
     # `perf_counter()` of the first answer `delta` written to the client
     # (`_write_delta`), on whichever path wrote it -- a mutable holder
     # because the n8n and multi-agent nodes write deltas long before they
@@ -282,6 +292,8 @@ def choose_route(
         # back to the knowledge turn when it gets nothing.
         decision = replace(decision, intent='overview', needs_retrieval=True)
         branch = 'overview'
+    if ctx.agent_dropped and branch == 'unsupported' and bot.retrieval.enabled:
+        decision, branch = replace(decision, intent='knowledge', needs_retrieval=True), 'knowledge'
     if ctx.continue_search and branch in _CONTINUE_SEARCH_FORCED_BRANCHES:
         # "Weitersuchen" exists to search: an open question the router would
         # answer without retrieval is routed like a knowledge question --
@@ -316,7 +328,9 @@ def _n8n_scope(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     # Runs BEFORE `trace` on purpose: `resolve_collection_scope` can raise
     # RetrievalUnavailable, which must still surface as a pre-stream 503.
     ctx = runtime.context
-    return {'n8n_scope': chat_service.resolve_collection_scope(ctx.bot, ctx.user, ctx.requested_collections)}
+    return {'n8n_scope': chat_service.resolve_collection_scope(
+        ctx.bot, ctx.user, ctx.requested_collections, readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
+    )}
 
 
 def _unsupported(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
@@ -360,7 +374,8 @@ def _knowledge_step(state: TurnState, ctx: TurnContext, messages: list[dict[str,
     retrieval_start = time.perf_counter()
     result = chat_service._run_knowledge_turn(
         bot, ctx.user, state['message'], messages, ctx.requested_collections,
-        history=messages[1:], llm_provider=ctx.llm_provider, readable=ctx.readable_slugs, memory=memory,
+        history=messages[1:], llm_provider=ctx.llm_provider, readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
+        memory=memory,
         clarify=not ctx.continue_search and not ctx.section, source_offset=ctx.source_offset,
     )
     timings = _timing(state, 'retrieval_ms', retrieval_start)
@@ -415,7 +430,7 @@ def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         memory_start = time.perf_counter()
         overview = chat_service._run_overview_turn(
             bot, ctx.user, state['message'], messages, ctx.requested_collections, ctx.readable_slugs,
-            listing_only=not ctx.memory, source_offset=ctx.source_offset,
+            llm_spaces=ctx.llm_spaces, listing_only=not ctx.memory, source_offset=ctx.source_offset,
         )
         timings = _timing(state, 'memory_ms', memory_start)
     if overview is not None:
@@ -466,6 +481,7 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     if state['branch'] == 'multi_agent':
         available = chat_service._available_agents_for_graph(
             bot, ctx.user, ctx.requested_collections, allowed_teams, user_readable=ctx.readable_slugs,
+            llm_spaces=ctx.llm_spaces,
         )
         available_ids = {agent['agent_id'] for agent in available}
         resolved = {
@@ -490,9 +506,11 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             'allowed_teams': allowed_teams,
         }
 
-    subagent, endpoint_llm = chat_service._subagent_endpoint_llm(chat_service._select_subagent(bot, ctx.user), bot)
+    subagent, endpoint_llm = chat_service._subagent_endpoint_llm(
+        chat_service._select_subagent(bot, ctx.user, ctx.readable_slugs, ctx.llm_spaces), bot,
+    )
     agent_scope = chat_service._resolve_agent_scope(
-        bot, subagent, ctx.user, ctx.requested_collections, user_readable=ctx.readable_slugs,
+        bot, subagent, ctx.user, ctx.requested_collections, user_readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
     )
     subagent_model = subagent.model
     subagent_llm_provider = endpoint_llm or (
@@ -511,14 +529,20 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 # --- trace --------------------------------------------------------------------
 
 
-def _build_trace(state: TurnState, *, model: str | None, spaces_without_llm: tuple[str, ...] = ()) -> ChatTrace:
+def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> ChatTrace:
     decision = state['decision']
+    retrieval = state.get('retrieval_trace')
+    content_spaces = [*ctx.content_spaces, *(retrieval.collections if retrieval else state.get('n8n_scope') or [])]
+    if retrieval is not None and ctx.searched:
+        retrieval = retrieval.model_copy(update={
+            'collections': list(dict.fromkeys([*retrieval.collections, *ctx.searched])),
+        })
     return ChatTrace(
         intent=decision.intent,
         confidence=decision.confidence,
         needs_retrieval=decision.needs_retrieval,
         needs_tool=decision.needs_tool,
-        retrieval=state.get('retrieval_trace'),
+        retrieval=retrieval,
         clarification=state.get('clarification'),
         suggestions=state.get('suggestions'),
         model=model,
@@ -527,7 +551,8 @@ def _build_trace(state: TurnState, *, model: str | None, spaces_without_llm: tup
         guard=state.get('guard'),
         n8n=state.get('n8n_trace'),
         agent=state.get('agent_trace'),
-        spaces_without_llm=list(spaces_without_llm),
+        spaces_without_llm=list(ctx.spaces_without_llm),
+        content_spaces=list(dict.fromkeys(content_spaces)),
     )
 
 
@@ -542,7 +567,7 @@ def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             if state.get('final_answer') is None and state['branch'] in _DIRECT_BRANCHES
             else None
         )
-        opening = _build_trace(state, model=model, spaces_without_llm=runtime.context.spaces_without_llm)
+        opening = _build_trace(state, runtime.context, model=model)
         if opening.retrieval is not None and opening.retrieval.hits:
             # The hit list goes out once, with the closing trace (`_finish`).
             opening = opening.model_copy(update={'retrieval': opening.retrieval.model_copy(update={'hits': []})})
@@ -643,7 +668,8 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
     kept_sources, dropped_count = chat_service._filter_n8n_sources_by_scope(sources, scope, bot_id=bot.id)
     if require_sources and not kept_sources:
-        for delta in llm_service.iter_text_deltas(bot.guard.no_context_reply):
+        reply = chat_service.guard_reply(bot.guard.no_context_reply, 'no_context', ctx.spaces_without_llm)
+        for delta in llm_service.iter_text_deltas(reply):
             _write_delta(runtime, delta)
         return {
             'sources': [], 'streamed': True, 'guard': GuardTrace(triggered=True, reason='no_context'),
@@ -787,6 +813,8 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
                 _write_delta(runtime, delta)
         return {'streamed': True, 'final_answer': final_answer}
 
+    if ctx.streaming and ctx.cancel.is_set():
+        return {'errored': True, 'streamed': True}
     messages = state['messages']
     assert ctx.llm_provider is not None  # never an n8n bot on this path
     llm_start = time.perf_counter()
@@ -852,6 +880,7 @@ def _suggest(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     passages = chat_service.suggestion_passages(messages)
     if (
         not passages
+        or not ctx.suggest
         or state.get('errored')
         or ctx.cancel.is_set()
         or state['branch'] not in _SUGGESTION_BRANCHES
@@ -925,8 +954,7 @@ def _finish(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         # complete trace, the same `ChatTrace` the blocking route returns;
         # a consumer keeps the last `trace` it saw.
         final_trace = _build_trace(
-            {**state, 'timings_ms': timings}, model=state.get('answer_model'),
-            spaces_without_llm=runtime.context.spaces_without_llm,
+            {**state, 'timings_ms': timings}, runtime.context, model=state.get('answer_model'),
         )
         runtime.stream_writer(ChatStreamTraceEvent(trace=final_trace))
         runtime.stream_writer(ChatStreamSourcesEvent(sources=sources))

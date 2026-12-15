@@ -482,7 +482,8 @@ def _readable_collections(user: ChatUser) -> list[retrieval_client.Collection]:
 
 
 def _knowledge_overview_block(
-    bot: BotConfig, readable: list[retrieval_client.Collection], requested_collections: list[str] | None
+    bot: BotConfig, readable: list[retrieval_client.Collection], requested_collections: list[str] | None,
+    without_llm: tuple[str, ...] = (),
 ) -> str:
     """The system-prompt addition that tells the bot which knowledge this
     caller can reach through it -- the readable Collections narrowed to
@@ -516,8 +517,20 @@ def _knowledge_overview_block(
             entry += f': {_prompt_data(collection.description, _OVERVIEW_DESCRIPTION_CHARS)}'
         lines.append(entry)
     if not spaces:
-        lines.append('- (none: this user currently has no knowledge space available)')
+        lines.append(
+            '- (none you can search)' if without_llm
+            else '- (none: this user currently has no knowledge space available)'
+        )
+    if without_llm:
+        names = ', '.join(_prompt_data(name, _OVERVIEW_NAME_CHARS) for name in without_llm[:_OVERVIEW_WITHHELD_NAMES])
+        lines.append(f'- Not searchable, LLM access not approved: {names}')
     lines.append(_OVERVIEW_FENCE)
+    if without_llm:
+        lines.append(
+            'The user can read the spaces marked as not searchable, but no language model may see them yet. When '
+            'listing your knowledge, say that they are not available here until an administrator approves the global '
+            'LLM or their owner enters an own LLM access.'
+        )
     if bot.retrieval.include_uncollected:
         # Outside the fenced names on purpose: as a list entry the model
         # copied this English sentence verbatim into German answers.
@@ -543,6 +556,7 @@ def _knowledge_overview_block(
 
 _OVERVIEW_FENCE = '-----'
 _OVERVIEW_NAME_CHARS = 120
+_OVERVIEW_WITHHELD_NAMES = 20
 _OVERVIEW_DESCRIPTION_CHARS = 240
 
 
@@ -642,7 +656,9 @@ def _glossary_block(items: list[dict], names_by_slug: dict[str, str]) -> str | N
     return '\n'.join(lines)
 
 
-def _resolve_rights_scope(bot: BotConfig, user: ChatUser, readable: list[str] | None = None) -> list[str]:
+def _resolve_rights_scope(
+    bot: BotConfig, user: ChatUser, readable: list[str] | None = None, llm_spaces: frozenset[str] | None = None,
+) -> list[str]:
     """This bot+caller's own Collections READ-AUTHORITY -- everything
     `resolve_collection_scope` below resolves BEFORE that function's own
     per-request `collections` filter (`ChatRequest.collections`) is ever
@@ -722,10 +738,11 @@ def _resolve_rights_scope(bot: BotConfig, user: ChatUser, readable: list[str] | 
     docstring for how `app/api/internal.py` maps each.
     """
     if readable is None:
-        # Nobody resolved the LLM access of these spaces for this turn (an n8n
-        # bot, or the list was not available before): only spaces approved
-        # for the global LLM.
-        readable = space_llm_shared([collection.slug for collection in _readable_collections(user)])
+        readable = [collection.slug for collection in _readable_collections(user)]
+        if llm_spaces is None:
+            # Nobody resolved the LLM access of these spaces for this turn
+            # (the list was not available before).
+            llm_spaces = frozenset(space_llm_shared(readable))
     bot_collections = bot.retrieval.collections
     if bot_collections:
         readable_set = set(readable)
@@ -742,6 +759,10 @@ def _resolve_rights_scope(bot: BotConfig, user: ChatUser, readable: list[str] | 
             return [NO_COLLECTION_SENTINEL]
         return []
 
+    # The LLM access narrows last: documents without a space stay in scope
+    # even when no LLM may see any of the spaces.
+    if llm_spaces is not None:
+        real_scope = [slug for slug in real_scope if slug in llm_spaces]
     if bot.retrieval.include_uncollected:
         return [*real_scope, NO_COLLECTION_SENTINEL]
     return real_scope
@@ -807,7 +828,8 @@ def _apply_collections_filter(rights_scope: list[str], requested_collections: li
 
 
 def resolve_collection_scope(
-    bot: BotConfig, user: ChatUser, requested_collections: list[str] | None = None, *, readable: list[str] | None = None
+    bot: BotConfig, user: ChatUser, requested_collections: list[str] | None = None, *,
+    readable: list[str] | None = None, llm_spaces: frozenset[str] | None = None,
 ) -> list[str]:
     """The `allowed_collections` argument for `retrieval_client.search()` --
     the Collections-contract analogue of `_allowed_teams` above, for the
@@ -846,7 +868,7 @@ def resolve_collection_scope(
     RetrievalUnavailable/RetrievalError unchanged -- see this module's
     docstring for how `app/api/internal.py` maps each.
     """
-    return _apply_collections_filter(_resolve_rights_scope(bot, user, readable), requested_collections)
+    return _apply_collections_filter(_resolve_rights_scope(bot, user, readable, llm_spaces), requested_collections)
 
 
 def _filter_n8n_sources_by_scope(
@@ -1161,6 +1183,7 @@ def _run_knowledge_turn(
     history: list[dict[str, str]] | None = None,
     llm_provider: llm_service.LLMProvider | None = None,
     readable: list[str] | None = None,
+    llm_spaces: frozenset[str] | None = None,
     memory: bool = False,
     clarify: bool = True,
     source_offset: int = 0,
@@ -1182,7 +1205,7 @@ def _run_knowledge_turn(
     `retrieval_client.search()` itself -- see this module's docstring for
     how `app/api/internal.py` handles each.
     """
-    rights_scope = _resolve_rights_scope(bot, user, readable)
+    rights_scope = _resolve_rights_scope(bot, user, readable, llm_spaces)
     allowed_collections = _apply_collections_filter(rights_scope, requested_collections)
     if not allowed_collections:
         # Two distinct empty-scope causes, two distinct guard reasons (see
@@ -1446,6 +1469,7 @@ def _run_overview_turn(
     requested_collections: list[str] | None,
     readable: list[str] | None,
     *,
+    llm_spaces: frozenset[str] | None = None,
     listing_only: bool = False,
     source_offset: int = 0,
 ) -> tuple[list[dict[str, str]], list[Source], RetrievalTrace] | None:
@@ -1458,7 +1482,9 @@ def _run_overview_turn(
     answers less safely than before it existed."""
     if bot.retrieval.filters.model_dump(exclude_none=True):
         return None
-    allowed_collections = _apply_collections_filter(_resolve_rights_scope(bot, user, readable), requested_collections)
+    allowed_collections = _apply_collections_filter(
+        _resolve_rights_scope(bot, user, readable, llm_spaces), requested_collections,
+    )
     if not allowed_collections:
         return None
     try:
@@ -1910,7 +1936,9 @@ def _apply_min_score(
 _AGENT_ELIGIBLE_INTENTS = frozenset({'knowledge', 'document', 'action', 'complex'})
 
 
-def _select_subagent(bot: BotConfig, user: ChatUser) -> SubagentConfig:
+def _select_subagent(
+    bot: BotConfig, user: ChatUser, readable: list[str] | None = None, llm_spaces: frozenset[str] | None = None,
+) -> SubagentConfig:
     """The ONE subagent this turn researches with: the first configured
     subagent (`bot.agent.subagents`, in YAML/config order) whose own
     `collections` intersects this bot+caller's Collections read-authority
@@ -1923,7 +1951,7 @@ def _select_subagent(bot: BotConfig, user: ChatUser) -> SubagentConfig:
     own `_enabled_requires_subagents` validator (app/schemas/bot.py)
     already guarantees at least one whenever `agent.enabled` is True.
     """
-    rights_scope = set(_resolve_rights_scope(bot, user))
+    rights_scope = set(_resolve_rights_scope(bot, user, readable, llm_spaces))
     for subagent in bot.agent.subagents:
         if subagent.collections and rights_scope.intersection(subagent.collections):
             return subagent
@@ -1937,6 +1965,7 @@ def _resolve_agent_scope(
     requested_collections: list[str] | None,
     *,
     user_readable: list[str] | None = None,
+    llm_spaces: frozenset[str] | None = None,
 ) -> list[str]:
     """The effective Collections scope for ONE subagent's own
     `search_knowledge` calls -- the agent mode's "effective scope =
@@ -1976,17 +2005,22 @@ def _resolve_agent_scope(
     if user_readable is None:
         # Same read authority as every other scope resolution, including the
         # "Nur im Chat" rule for this turn's channel.
-        user_readable = space_llm_shared([collection.slug for collection in _readable_collections(user)])
+        user_readable = [collection.slug for collection in _readable_collections(user)]
+        if llm_spaces is None:
+            llm_spaces = frozenset(space_llm_shared(user_readable))
     combined_include_uncollected = bot.retrieval.include_uncollected and subagent.include_uncollected
 
     if subagent.collections:
-        return scope_service.effective_scope(
+        scope = scope_service.effective_scope(
             user_readable=user_readable,
             bot_collections=bot.retrieval.collections,
             subagent_collections=subagent.collections,
             request_filter=requested_collections,
             include_uncollected=combined_include_uncollected,
         )
+        if llm_spaces is None:
+            return scope
+        return [slug for slug in scope if slug == NO_COLLECTION_SENTINEL or slug in llm_spaces]
 
     scoped = [NO_COLLECTION_SENTINEL] if combined_include_uncollected else []
     if requested_collections is None:
@@ -2002,6 +2036,7 @@ def _available_agents_for_graph(
     allowed_teams: list[str] | None,
     *,
     user_readable: list[str] | None = None,
+    llm_spaces: frozenset[str] | None = None,
 ) -> list[agent_graph_service.AvailableAgent]:
     """`app/services/agent_graph.py`'s own `AvailableAgent` roster for a
     multi-subagent (`len(bot.agent.subagents) > 1`) turn -- one entry per
@@ -2021,13 +2056,15 @@ def _available_agents_for_graph(
     passes it in as `user_readable`.
     """
     if user_readable is None:
-        user_readable = space_llm_shared([collection.slug for collection in _readable_collections(user)])
-    preferred = _select_subagent(bot, user)
+        user_readable = [collection.slug for collection in _readable_collections(user)]
+        if llm_spaces is None:
+            llm_spaces = frozenset(space_llm_shared(user_readable))
+    preferred = _select_subagent(bot, user, user_readable, llm_spaces)
     ordered = [preferred, *[subagent for subagent in bot.agent.subagents if subagent.id != preferred.id]]
 
     available: list[agent_graph_service.AvailableAgent] = []
     for subagent in ordered:
-        scope = _resolve_agent_scope(bot, subagent, user, requested_collections, user_readable=user_readable)
+        scope = _resolve_agent_scope(bot, subagent, user, requested_collections, user_readable=user_readable, llm_spaces=llm_spaces)
         if scope:
             available.append({'agent_id': subagent.id, 'effective_scope': scope, 'allowed_teams': allowed_teams})
     return available
@@ -2157,10 +2194,13 @@ class TurnScope:
     """The knowledge spaces one run of the turn graph may use, all of them for
     the same LLM (ADR 0011; app/services/space_turns.py builds these)."""
 
-    # The caller's readable spaces this run may search. None: unknown (the
-    # list was not available, or the bot needs none), the graph then resolves
-    # them itself, limited to spaces approved for the global LLM.
+    # The caller's readable spaces whose content this run's LLM may see. None:
+    # unknown (the list was not available, or the bot needs none), the graph
+    # then resolves them itself, limited to spaces approved for the global LLM.
     readable: list[retrieval_client.Collection] | None = None
+    # Every space the caller may read, if that is more than `readable`: the
+    # bot's and the request's own limits are resolved on these.
+    rights: tuple[str, ...] | None = None
     # Further spaces to name, without their description, when asked what
     # knowledge is available: they have their own LLM.
     named_only: tuple[retrieval_client.Collection, ...] = ()
@@ -2169,33 +2209,56 @@ class TurnScope:
     knowledge_memory_mode: str | None = None
     # History answers may only rest on these spaces; None = no restriction.
     history_spaces: frozenset[str] | None = None
+    # Whether an answer whose spaces are unknown may stay in the history.
+    unknown_history: bool = False
     spaces_without_llm: tuple[str, ...] = ()
+    # What the search that chose this scope covered, if more than the scope.
+    searched: tuple[str, ...] = ()
     # The routing already decided for the question, if any.
     decision: router_service.RouterDecision | None = None
     section: bool = False
+    # Follow-up questions cost a call of their own: one section makes them.
+    suggest: bool = True
     title: str = ''
+    # Titles of the sections beyond the limit.
+    left_out: tuple[str, ...] = ()
     source_offset: int = 0
+    # `perf_counter()` when the turn began, if before this run.
+    started: float | None = None
 
 
 # Stands in for an answer this LLM may not see, so the turns still alternate.
 _HIDDEN_ANSWER = '[Answer from other knowledge spaces, not available here]'
 
 
-def _visible_history(history: list[ChatMessage], spaces: frozenset[str] | None) -> list[dict[str, str]]:
+def _may_see(turn: ChatMessage, scope: TurnScope) -> bool:
+    if turn.role == 'user' or scope.history_spaces is None:
+        return True
+    if turn.collections is None:
+        return scope.unknown_history
+    return scope.history_spaces.issuperset(turn.collections)
+
+
+def _visible_history(history: list[ChatMessage], scope: TurnScope) -> list[dict[str, str]]:
     """The prior turns for this run's LLM: an earlier answer resting on a
-    space it may not see -- or on an unknown one -- is left out. What the
-    person wrote themselves always stays."""
-    if spaces is None:
-        return [{'role': turn.role, 'content': turn.content} for turn in history]
+    space it may not see is left out. What the person wrote themselves always
+    stays."""
     return [
-        {
-            'role': turn.role,
-            'content': turn.content
-            if turn.role == 'user' or (turn.collections is not None and spaces.issuperset(turn.collections))
-            else _HIDDEN_ANSWER,
-        }
-        for turn in history
+        {'role': turn.role, 'content': turn.content if _may_see(turn, scope) else _HIDDEN_ANSWER} for turn in history
     ]
+
+
+def _content_spaces(bot: BotConfig, request: ChatRequest, scope: TurnScope) -> tuple[str, ...]:
+    """The spaces an answer of this run may retell: those in its prompt (with
+    their description and glossary) and those of the earlier answers it sees."""
+    allowed = bot.retrieval.collections
+    slugs = [space.slug for space in scope.readable or [] if not allowed or space.slug in allowed]
+    if scope.readable is not None and bot.retrieval.include_uncollected and scope.own is None:
+        slugs.append(NO_COLLECTION_SENTINEL)
+    for turn in request.history:
+        if turn.role == 'assistant' and _may_see(turn, scope):
+            slugs += turn.collections or []
+    return tuple(dict.fromkeys(slugs))
 
 
 def _prepare_context(
@@ -2211,7 +2274,7 @@ def _prepare_context(
     """
     from app.services import bot_graph  # the graph imports this module's helpers; see bot_graph.py
 
-    total_start = time.perf_counter()
+    total_start = scope.started or time.perf_counter()
     bot = load_bot(request.bot_id)
     _check_permissions(bot, request.user)
 
@@ -2226,21 +2289,33 @@ def _prepare_context(
     # bot is skipped: its system prompt never reaches an LLM here, and its
     # conversational turn must not touch Weave-Retrieval at all.
     readable_slugs: list[str] | None = None
+    llm_spaces: frozenset[str] | None = None
     space_names: dict[str, str] = {}
+    content_spaces = _content_spaces(bot, request, scope)
+    agent_dropped = scope.own is not None and bot.agent is not None and bot.agent.enabled
     if scope.own is not None:
         bot = _bot_for_own_llm(bot, scope.own)
+    if scope.readable is not None:
+        readable_slugs = [collection.slug for collection in scope.readable]
+        if scope.rights is not None:
+            llm_spaces, readable_slugs = frozenset(readable_slugs), list(scope.rights)
     if bot.retrieval.enabled and bot.model.provider != 'n8n':
         readable = scope.readable
         if readable is not None:
-            readable_slugs = [collection.slug for collection in readable]
-            overview = _knowledge_overview_block(bot, [*readable, *scope.named_only], request.collections)
+            overview = _knowledge_overview_block(
+                bot, [*readable, *scope.named_only], request.collections,
+                # Other spaces' names are no business of a space's own LLM.
+                scope.spaces_without_llm if scope.own is None else (),
+            )
             bot = bot.model_copy(update={'system_prompt': f'{bot.system_prompt}\n\n{overview}'})
             # The customer glossary of exactly the spaces this turn may
             # search (rights scope narrowed by the request's filter), fresh
             # per turn. Supplementary like the overview: an Ingest outage
             # only costs the glossary, never the turn.
             searchable = [
-                slug for slug in resolve_collection_scope(bot, request.user, request.collections, readable=readable_slugs)
+                slug for slug in resolve_collection_scope(
+                    bot, request.user, request.collections, readable=readable_slugs, llm_spaces=llm_spaces,
+                )
                 if slug != NO_COLLECTION_SENTINEL
             ]
             names_by_slug = {collection.slug: collection.name for collection in readable}
@@ -2312,13 +2387,17 @@ def _prepare_context(
     )
 
     message = request.message
-    history = _visible_history(request.history, scope.history_spaces)
+    history = _visible_history(request.history, scope)
     # Intake (app/services/intake.py): an answer the person already gave
     # goes into the system prompt -- every LLM path sees it -- and a reply
     # to the question just asked continues with the question asked before.
-    intake_state = intake_service.resolve(bot, message, history)
+    # Found in the unfiltered history: it recognises the question by its text.
+    intake_state = intake_service.resolve(
+        bot, message, [{'role': turn.role, 'content': turn.content} for turn in request.history],
+    )
     if intake_state is not None:
-        message, history = intake_state.message, intake_state.history
+        # It only ever cuts the history's end off.
+        message, history = intake_state.message, history[:len(intake_state.history)]
         if intake_state.answer is not None:
             line = intake_service.context_line(bot, intake_state.answer)
             bot = bot.model_copy(update={'system_prompt': f'{bot.system_prompt}\n\n{line}'})
@@ -2332,6 +2411,8 @@ def _prepare_context(
 
     context = bot_graph.TurnContext(
         bot=bot, user=request.user, requested_collections=request.collections, readable_slugs=readable_slugs,
+        llm_spaces=llm_spaces, content_spaces=content_spaces, searched=scope.searched,
+        agent_dropped=agent_dropped, suggest=scope.suggest,
         llm_provider=llm_provider, main_llm_factory=main_llm_factory, memory=memory, streaming=streaming,
         cancel=cancel or threading.Event(),
         intake_pending=intake_state is not None and intake_state.answer is None,
@@ -2386,9 +2467,7 @@ def run_turn(request: ChatRequest, scope: TurnScope) -> ChatResponse:
     return ChatResponse(
         answer=filter_answer_images(final_answer if final_answer is not None else final['answer']),
         sources=final.get('sources') or [],
-        trace=bot_graph._build_trace(
-            final, model=final.get('answer_model'), spaces_without_llm=context.spaces_without_llm,
-        ),
+        trace=bot_graph._build_trace(final, context, model=final.get('answer_model')),
     )
 
 
@@ -2419,13 +2498,16 @@ def handle_chat_stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepa
     return space_turns.stream(request)
 
 
-def start_turn_stream(request: ChatRequest, scope: TurnScope) -> Iterator[ChatStreamEvent | Keepalive]:
+def start_turn_stream(
+    request: ChatRequest, scope: TurnScope, cancel: threading.Event | None = None,
+) -> Iterator[ChatStreamEvent | Keepalive]:
     """One streaming run of the turn graph for one scope, waited on until its
-    opening `trace` event (see `handle_chat_stream`)."""
+    opening `trace` event (see `handle_chat_stream`). `cancel` lets a caller
+    that waits on another thread stop it before that."""
     from app.services import bot_graph
     from app.services.stream_bridge import GraphStreamBridge
 
-    cancel = threading.Event()
+    cancel = cancel or threading.Event()
     context, state = _prepare_context(request, streaming=True, cancel=cancel, scope=scope)
     bridge = GraphStreamBridge(
         bot_graph.COMPILED, state, context=context, config=bot_graph.run_config(), bot_id=context.bot.id, cancel=cancel,

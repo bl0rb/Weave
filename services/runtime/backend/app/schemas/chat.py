@@ -568,6 +568,11 @@ class ChatTrace(BaseModel):
     # Names of spaces in scope that were not searched because no LLM may see
     # them yet (no own access, the global one not approved).
     spaces_without_llm: list[str] = Field(default_factory=list)
+    # The knowledge spaces ('__none__' = documents without one) whose content
+    # the answering LLM had before it: in the prompt, the search results or
+    # earlier answers. More than the cited sources show; `ChatMessage.
+    # collections` is built from it. None: an older Weave-Runtime.
+    content_spaces: list[str] | None = None
 
 
 class ChatResponse(BaseModel):

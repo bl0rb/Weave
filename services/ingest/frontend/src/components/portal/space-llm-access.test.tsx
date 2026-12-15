@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-import { apiJson } from '@/lib/api';
+import { ApiError, apiJson } from '@/lib/api';
 import type { SpaceLlmAccess } from '@/lib/llm-access';
 import { SpaceLlmAccessPanel } from './space-llm-access';
 
@@ -12,12 +12,12 @@ const PATH = '/api/v1/collections/c1/llm-access';
 
 const none: SpaceLlmAccess = {
   collection_id: 'c1', effective: 'none',
-  own: { configured: false, enabled: false, base_url: null, model: null, has_api_key: false, timeout_seconds: 60, temperature: null },
+  own: { configured: false, enabled: false, base_url: null, model: null, has_api_key: false, timeout_seconds: 60, temperature: null, problem: null },
   global_status: 'none', requested_by: null, requested_at: null, request_note: null, decided_by: null, decided_at: null, decision_note: null,
 };
 const own: SpaceLlmAccess = {
   ...none, effective: 'own',
-  own: { configured: true, enabled: true, base_url: 'https://llm.example.com/v1', model: 'gpt-x', has_api_key: true, timeout_seconds: 30, temperature: null },
+  own: { configured: true, enabled: true, base_url: 'https://llm.example.com/v1', model: 'gpt-x', has_api_key: true, timeout_seconds: 30, temperature: null, problem: null },
 };
 let current: SpaceLlmAccess;
 
@@ -63,6 +63,12 @@ it('tests a saved access and removes it only after confirmation', async () => {
   await waitFor(() => expect(calls('DELETE')).toHaveLength(1));
 });
 
+it('says why an own access is not used', async () => {
+  current = { ...own, effective: 'none', own: { ...own.own, problem: 'Gespeicherter API-Key kann nicht entschlüsselt werden' } };
+  render(<SpaceLlmAccessPanel collectionId="c1" />);
+  expect(await screen.findByText(/nicht nutzbar: Gespeicherter API-Key kann nicht entschlüsselt werden/)).toBeTruthy();
+});
+
 it('requests the global access with a note and withdraws the request', async () => {
   render(<SpaceLlmAccessPanel collectionId="c1" />);
   fireEvent.change(await screen.findByLabelText(/^Anmerkung für die Admins/), { target: { value: 'Für das Handbuch' } });
@@ -71,4 +77,25 @@ it('requests the global access with a note and withdraws the request', async () 
   expect(JSON.parse(calls('POST', '/global-request')[0][1]?.body as string)).toEqual({ note: 'Für das Handbuch' });
   fireEvent.click(await screen.findByRole('button', { name: 'Antrag zurückziehen' }));
   await waitFor(() => expect(calls('DELETE', '/global-request')).toHaveLength(1));
+});
+
+it('keeps unsaved input of the own access when the global access is requested', async () => {
+  render(<SpaceLlmAccessPanel collectionId="c1" />);
+  fireEvent.change(await screen.findByLabelText(/^Adresse/), { target: { value: 'https://llm.example.com/v1' } });
+  fireEvent.change(screen.getByLabelText(/^API-Schlüssel/), { target: { value: 'typed' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Genehmigung beantragen' }));
+  expect(await screen.findByRole('button', { name: 'Antrag zurückziehen' })).toBeTruthy();
+  expect((screen.getByLabelText(/^Adresse/) as HTMLInputElement).value).toBe('https://llm.example.com/v1');
+  expect((screen.getByLabelText(/^API-Schlüssel/) as HTMLInputElement).value).toBe('typed');
+});
+
+it('drops the last success message when the next action fails', async () => {
+  current = own;
+  render(<SpaceLlmAccessPanel collectionId="c1" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Speichern' }));
+  expect(await screen.findByText('Der eigene Zugang ist gespeichert.')).toBeTruthy();
+  json.mockRejectedValue(new ApiError(422, 'Ein eigener LLM-Zugang braucht eine https-Adresse'));
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  expect(await screen.findByText(/braucht eine https-Adresse/)).toBeTruthy();
+  expect(screen.queryByText('Der eigene Zugang ist gespeichert.')).toBeNull();
 });

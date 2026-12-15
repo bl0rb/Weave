@@ -12,6 +12,13 @@ describe('splitAnswerSources', () => {
     }
   );
 
+  it('keeps the sections after the source list of an earlier one in the body', () => {
+    expect(splitAnswerSources('### Allgemein\n\nText [1]\n\nQuellen:\n- [1] a.pdf\n\n### Tier\n\nText [2]\n\n### HR\n\nText [3]')).toEqual({
+      body: '### Allgemein\n\nText [1]\n\n### Tier\n\nText [2]\n\n### HR\n\nText [3]', sourcesLabel: 'Quellen', sources: '- [1] a.pdf',
+    });
+    expect(splitAnswerSources('### A\n\nText\n\n### Quellen\n- a.pdf\n\n### B\n\nText\n\n### Quellen\n- b.pdf').sources).toBe('- b.pdf');
+  });
+
   it('ignores a heading without text before or after it', () => {
     expect(splitAnswerSources('Quellen\n- a.pdf').sourcesLabel).toBeNull();
     expect(splitAnswerSources('Antwort.\n\nQuellen').sourcesLabel).toBeNull();

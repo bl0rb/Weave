@@ -141,3 +141,15 @@ it('shows an empty state when both versions are identical', async () => {
   expect(screen.getByText('Keine inhaltlichen Änderungen erkannt.')).toBeTruthy();
   await waitFor(() => expect(diffCalls()).toHaveLength(1));
 });
+
+it('shows document lines as they are, also when they read like a backend message', async () => {
+  document.documentElement.lang = 'en';
+  try {
+    const lines = { base: ['nicht gefunden', 'Anhang 3'], target: ['Anhang 4'] };
+    diffResponse = () => ({ ...diff, summary: ['Abschnitt „Reise“ geändert: 1 Zeile ersetzt, 1 entfernt'], sections: [{ ...diff.sections[0], hunks: [{ op: 'equal', base: ['Anmeldung'], target: ['Anmeldung'] }, { op: 'replace', ...lines }] }] });
+    const { container } = render(<DocumentChanges id="v3" />);
+    expect(await screen.findByText('Section “Reise” changed: 1 line replaced, 1 removed')).toBeTruthy();
+    expect(screen.getByText('Anmeldung')).toBeTruthy();
+    expect([...container.querySelectorAll('del, ins')].map(line => line.textContent)).toEqual(['Entfernt: nicht gefunden', 'Entfernt: Anhang 3', 'Hinzugefügt: Anhang 4']);
+  } finally { document.documentElement.lang = ''; }
+});

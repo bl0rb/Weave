@@ -68,10 +68,23 @@ const VERDICT_LABEL: Record<AiCheckVerdict, MessageKey> = {
 const VERDICT_TONE: Record<AiCheckVerdict, string> = { contradiction: 'error', no_contradiction: 'success', unclear: 'warning' };
 const KIND_ICON: Record<ReviewTaskKind, typeof CircleQuestionMark> = { knowledge_gap: CircleQuestionMark, answer_feedback: MessageSquareX, review_due: Clock, contradiction: GitCompare };
 
-/** The title the backend composed, in the UI language; an unanswered question stays as it was asked. */
+const QUESTION_KIND: ReviewTaskKind = 'knowledge_gap';
+/** Title of a knowledge gap whose question is not known (backend services/quality_tasks.py). */
+const NO_QUESTION_TITLE = 'Unbeantwortete Frage';
+/** The title the backend composed, in the UI language; a knowledge gap is titled with the question as it was asked. */
 function taskTitle(task: Pick<ReviewTask, 'kind' | 'title'>): string {
-  return task.kind === 'unanswered' ? task.title : backendText(task.title);
+  return task.kind === QUESTION_KIND && task.title !== NO_QUESTION_TITLE ? task.title : backendText(task.title);
 }
+
+/** The notes the backend closes tasks of a kind with (services/document_freshness.py, quality_tasks.py); every other note was typed by a person. */
+const AUTOMATIC_NOTES: Record<ReviewTaskKind, string[]> = {
+  knowledge_gap: ['zurückgezogen'],
+  answer_feedback: ['zurückgezogen'],
+  review_due: ['Neue Version freigegeben', 'Als geprüft bestätigt', 'Prüfung nicht mehr fällig'],
+  contradiction: ['zurückgezogen'],
+};
+const taskNote = (task: Pick<ReviewTask, 'kind'>, note: string) =>
+  AUTOMATIC_NOTES[task.kind as ReviewTaskKind]?.includes(note) ? backendText(note) : note;
 
 const kindLabel = (t: T, kind: string) => (kind in KIND_LABEL ? t(KIND_LABEL[kind as ReviewTaskKind]) : kind);
 const statusLabel = (t: T, status: string) => (status in STATUS_LABEL ? t(STATUS_LABEL[status as ReviewTaskStatus]) : status);
@@ -570,7 +583,7 @@ function TaskDetail({ taskId, fallback, onClose, onChanged }: {
             <div><dt>{t('portal.reviewTasks.detail.assignee')}</dt><dd>{task.assignee?.username ?? t('portal.reviewTasks.detail.unassigned')}</dd></div>
             {task.resolved_at && <div><dt>{t('portal.reviewTasks.detail.resolvedAt')}</dt><dd>{formatDate(task.resolved_at)}</dd></div>}
           </dl>
-          {task.resolution_note && <p className="portal-review-task-note"><strong>{t('portal.reviewTasks.detail.resolutionNote')}</strong> {backendText(task.resolution_note)}</p>}
+          {task.resolution_note && <p className="portal-review-task-note"><strong>{t('portal.reviewTasks.detail.resolutionNote')}</strong> {taskNote(task, task.resolution_note)}</p>}
 
           {task.document && task.kind !== 'contradiction' && (
             <p className="portal-review-task-document">

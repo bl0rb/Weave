@@ -1445,7 +1445,7 @@ export const admin = {
   'llmAccess.title': 'LLM-Zugänge der Wissensbereiche',
   'llmAccess.description': 'Welches LLM Inhalte eines Wissensbereichs sehen darf: ein eigener Zugang des Besitzers, der globale Zugang nach deiner Genehmigung oder keiner.',
   'llmAccess.loading': 'LLM-Zugänge werden geladen …',
-  'llmAccess.withoutAccessNotice': '{count} Wissensbereich hat keinen LLM-Zugang und wird im Chat nicht beantwortet.|{count} Wissensbereiche haben keinen LLM-Zugang und werden im Chat nicht beantwortet. Nach dem Update ist kein bestehender Bereich genehmigt.',
+  'llmAccess.withoutAccessNotice': '{count} Wissensbereich hat keinen LLM-Zugang und wird im Chat nicht beantwortet.|{count} Wissensbereiche haben keinen LLM-Zugang und werden im Chat nicht beantwortet.',
   'llmAccess.filter': 'Anzeigen',
   'llmAccess.filter.all': 'Alle',
   'llmAccess.filter.requested': 'Offene Anträge',

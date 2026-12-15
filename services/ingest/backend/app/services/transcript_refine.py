@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.models import Job
 from app.services import llm_access
 from app.services import safe_fetch as safe_fetch_module
 from app.services.chat_provider import chat_completions_url
@@ -58,6 +59,7 @@ class TranscriptRefinement:
     timeout_seconds: float
     temperature: float | None
     provider_name: str
+    max_redirects: int = safe_fetch_module.DEFAULT_MAX_REDIRECTS
 
 
 def normalize_instructions(raw: str) -> str:
@@ -68,11 +70,11 @@ def normalize_instructions(raw: str) -> str:
     return value
 
 
-def load_refinement(db: Session, instructions: str, collection_id: str | None) -> TranscriptRefinement:
+def load_refinement(db: Session, instructions: str, job: Job) -> TranscriptRefinement:
     """Resolve the LLM of the job's knowledge space for a job that carries
     instructions. Raises RuntimeError with a user-facing message (it lands
     in job.error_message) when no usable provider is configured."""
-    target = llm_access.target_for(db, collection_id)
+    target = llm_access.target_for_job(db, job)
     if target is None:
         raise RuntimeError(
             'Aufbereitungs-Anweisungen benötigen einen LLM-Zugang für den Wissensbereich (eigener Zugang oder Genehmigung des globalen)'
@@ -85,6 +87,7 @@ def load_refinement(db: Session, instructions: str, collection_id: str | None) -
         timeout_seconds=target.timeout_seconds,
         temperature=target.temperature,
         provider_name=target.name,
+        max_redirects=target.max_redirects,
     )
 
 
@@ -135,6 +138,7 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
             body=json.dumps(payload).encode(),
             timeout=refinement.timeout_seconds,
             max_bytes=_MAX_RESPONSE_BYTES,
+            max_redirects=refinement.max_redirects,
             allowed_private_hosts=frozenset(settings.chat_llm_private_host_allowlist),
         )
     except safe_fetch_module.SafeFetchError as exc:
@@ -142,7 +146,7 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
         # keep it out of job.error_message, log-only via the chained exc.
         logger.warning('chat provider "%s" unreachable while refining transcript', label)
         raise RuntimeError(f'Chat-Provider "{label}" nicht erreichbar') from exc
-    if response.status_code >= 400:
+    if response.status_code >= 300:
         raise RuntimeError(f'Chat-Provider "{label}" antwortet mit HTTP {response.status_code}')
     try:
         content = json.loads(response.body)['choices'][0]['message']['content']

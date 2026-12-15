@@ -21,6 +21,7 @@ its cards. A card failure never fails the summary build.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -35,7 +36,7 @@ from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.orm import Session, defer
 
 from app.core.config import settings
-from app.core.public_transport import PublicOnlyTransport
+from app.core.public_transport import pin_public_address
 from app.models.models import Collection, Document, DocumentStatus, KnowledgeCard, KnowledgeMemory
 from app.services.chunker import parse_frontmatter
 from app.services import embeddings as embeddings_service
@@ -92,6 +93,7 @@ _MAX_CARDS_PER_DOCUMENT = 5
 _CARD_QUESTION_CHARS = 200
 _CARD_ANSWER_CHARS = 400
 _MAX_CARD_KEYWORDS = 6
+_MAX_ANSWER_BYTES = 1024 * 1024
 
 
 MODES = ('off', 'extractive', 'llm')
@@ -182,7 +184,8 @@ def claim_due_builds(db: Session) -> list[tuple[str, str]]:
     8601 text: the build proceeds only while that claim is still the
     current one. Also marks collections
     holding an indexed document without any summary yet -- the safety net for
-    a lost trigger and the backfill right after the feature is switched on."""
+    a lost trigger and the backfill right after the feature is switched on --
+    and, in mode 'llm', those that were given LLM access since their last run."""
     refresh_settings()
     if not enabled():
         return []
@@ -198,6 +201,8 @@ def claim_due_builds(db: Session) -> list[tuple[str, str]]:
     ).all()
     for slug in missing:
         touch(db, slug)
+    if settings.knowledge_memory_mode == 'llm':
+        _touch_spaces_with_new_access(db)
 
     now = _now()
     stale = KnowledgeMemory.building_since < now - timedelta(seconds=_build_stale_seconds())
@@ -260,49 +265,113 @@ def fetch_llm_config(endpoint: str = 'default') -> LlmConfig | None:
 
 LLM_NONE_MESSAGE = 'Kein LLM-Zugang für diesen Wissensbereich freigegeben, extraktiv aufgebaut.'
 LLM_UNREACHABLE_MESSAGE = 'LLM-Zugang des Wissensbereichs nicht abrufbar, extraktiv aufgebaut.'
+# Spaces per request: their slugs travel in the query string.
+_ACCESS_BATCH = 200
+
+
+def _space_access(slugs: list[str]) -> dict[str, dict] | None:
+    """Weave-Ingest's answer per knowledge space, None without a clear one."""
+    base_url = settings.chat_config_base_url.rstrip('/')
+    token = settings.weave_ingest_api_token
+    if not base_url or not token:
+        return None
+    try:
+        response = httpx.get(
+            f'{base_url}/api/v1/internal/llm-access', headers={'Authorization': f'Bearer {token}'}, timeout=5,
+            params={'collections': slugs},
+        )
+        if response.status_code != 200:
+            return None
+        return {item['collection']: item for item in response.json().get('items') or []}
+    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        logger.warning('knowledge memory: LLM access of knowledge spaces unavailable', exc_info=True)
+        return None
+
+
+def _access_mode(item: dict | None) -> tuple[str, LlmConfig | None]:
+    """(mode, own config) of one space's answer; `unavailable` when it is unusable."""
+    mode = item.get('mode') if item is not None else 'none'
+    if mode == 'global':
+        return 'global', None
+    if mode != 'own':
+        return 'none', None
+    if not item.get('base_url') or not item.get('model'):
+        return 'unavailable', None
+    temperature = item.get('temperature')
+    timeout = item.get('timeout_seconds')
+    try:
+        return 'own', LlmConfig(
+            base_url=str(item['base_url']), model=str(item['model']), api_key=str(item.get('api_key') or ''),
+            temperature=float(temperature) if temperature is not None else None,
+            timeout_seconds=float(timeout) if timeout is not None else None,
+            public_only=item.get('allow_private') is not True,
+        )
+    except (ValueError, TypeError):
+        return 'unavailable', None
 
 
 def fetch_space_llm(slug: str) -> tuple[str, LlmConfig | None]:
     """The LLM of one knowledge space as (mode, config): own, global, none or
     unavailable. Anything but a clear answer is `unavailable`; the global
     provider is only used when the space is approved for it."""
-    base_url = settings.chat_config_base_url.rstrip('/')
-    token = settings.weave_ingest_api_token
-    if not base_url or not token:
+    access = _space_access([slug])
+    if access is None:
         return 'unavailable', None
-    try:
-        response = httpx.get(
-            f'{base_url}/api/v1/internal/llm-access', headers={'Authorization': f'Bearer {token}'}, timeout=5,
-            params={'collections': slug},
+    mode, config = _access_mode(access.get(slug))
+    return mode, fetch_llm_config(settings.memory_llm_endpoint) if mode == 'global' else config
+
+
+def _touch_spaces_with_new_access(db: Session) -> None:
+    """Mark the spaces whose last run was extractive only for lack of LLM
+    access and which have one now: nothing else tells this service about an
+    approval or a new own access. The run they get replaces `last_error`, so
+    a model that then fails is not retried from here."""
+    slugs = db.scalars(
+        select(KnowledgeMemory.collection_slug).where(
+            KnowledgeMemory.kind == KIND_COLLECTION,
+            KnowledgeMemory.last_error.in_((LLM_NONE_MESSAGE, LLM_UNREACHABLE_MESSAGE)),
+            KnowledgeMemory.dirty_since.is_(None), KnowledgeMemory.building_since.is_(None),
         )
-        if response.status_code != 200:
-            return 'unavailable', None
-        item = next((i for i in response.json().get('items') or [] if i.get('collection') == slug), None)
-        if item is None:
-            return 'none', None
-        mode = item.get('mode')
-        if mode == 'global':
-            return 'global', fetch_llm_config(settings.memory_llm_endpoint)
-        if mode == 'own':
-            if not item.get('base_url') or not item.get('model'):
-                return 'unavailable', None
-            temperature = item.get('temperature')
-            timeout = item.get('timeout_seconds')
-            return 'own', LlmConfig(
-                base_url=str(item['base_url']), model=str(item['model']), api_key=str(item.get('api_key') or ''),
-                temperature=float(temperature) if temperature is not None else None,
-                timeout_seconds=float(timeout) if timeout is not None else None,
-                public_only=item.get('allow_private') is not True,
-            )
-        return 'none', None
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
-        logger.warning('knowledge memory: LLM access of %s unavailable; building extractively', slug, exc_info=True)
-        return 'unavailable', None
+    ).all()
+    db.commit()  # no transaction held open across the requests
+    for start in range(0, len(slugs), _ACCESS_BATCH):
+        batch = slugs[start:start + _ACCESS_BATCH]
+        access = _space_access(batch)
+        if access is None:
+            return
+        for slug in batch:
+            if _access_mode(access.get(slug))[0] in ('own', 'global'):
+                touch(db, slug)
 
 
 def _chat_completions_url(base_url: str) -> str:
     normalized = base_url.rstrip('/')
     return f'{normalized}/chat/completions' if normalized.endswith('/v1') else f'{normalized}/v1/chat/completions'
+
+
+class _PublicOnlyAsyncTransport(httpx.AsyncHTTPTransport):
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        pin_public_address(request)
+        return await super().handle_async_request(request)
+
+
+def _post(url: str, *, json: dict, headers: dict, timeout: float, public_only: bool = False) -> httpx.Response:
+    """httpx.post with an end: `timeout` bounds the whole call and the answer
+    has a size limit. httpx limits each single read only, so an endpoint that
+    trickles its answer would hold the build until its hard limit kills it."""
+    async def run() -> httpx.Response:
+        async with asyncio.timeout(timeout):
+            transport = _PublicOnlyAsyncTransport() if public_only else None
+            async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
+                async with client.stream('POST', url, json=json, headers=headers) as response:
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body += chunk
+                        if len(body) > _MAX_ANSWER_BYTES:
+                            raise ValueError('model answer is too large')
+                    return httpx.Response(response.status_code, content=bytes(body), request=response.request)
+
+    return asyncio.run(run())
 
 
 def _llm_json(llm: LlmConfig, system: str, user: str) -> dict:
@@ -317,11 +386,9 @@ def _llm_json(llm: LlmConfig, system: str, user: str) -> dict:
     timeout = settings.memory_llm_timeout_seconds
     if llm.timeout_seconds is not None:
         timeout = min(timeout, llm.timeout_seconds)
-    if llm.public_only:
-        with httpx.Client(transport=PublicOnlyTransport()) as client:
-            response = client.post(_chat_completions_url(llm.base_url), json=payload, headers=headers, timeout=timeout)
-    else:
-        response = httpx.post(_chat_completions_url(llm.base_url), json=payload, headers=headers, timeout=timeout)
+    response = _post(
+        _chat_completions_url(llm.base_url), json=payload, headers=headers, timeout=timeout, public_only=llm.public_only,
+    )
     response.raise_for_status()
     content = response.json()['choices'][0]['message']['content']
     start, end = content.find('{'), content.rfind('}')

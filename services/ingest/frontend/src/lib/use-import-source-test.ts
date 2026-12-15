@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { ApiError, apiJson } from '@/lib/api';
 import { sourceKind, TEST_COOLDOWN_FALLBACK_MS, type ImportSource, type ImportSourceTestResponse } from '@/lib/imports';
+import { backendText } from '@/i18n/backend';
 import type { MessageKey, MessageVars } from '@/i18n/messages';
 
 export type ImportSourceTestOutcome =
@@ -26,14 +27,14 @@ export function canReleasePrivateTarget(source: Pick<ImportSource, 'kind'>): boo
  * redirects to another internal host or port; an admin can release this
  * connection or allowlist the host; everyone else has to ask the
  * administration (a release on another user's connection does not exist).
- * Any other failure keeps the backend detail.
+ * Any other result keeps the backend detail, in the UI language.
  */
 export function testFailureDetail(
   result: ImportSourceTestResponse,
   { isAdmin, source }: { isAdmin: boolean; source: Pick<ImportSource, 'kind' | 'allow_private_target'> },
   t: Translate,
 ): string | null {
-  if (result.code !== 'private_target_blocked') return result.detail;
+  if (result.code !== 'private_target_blocked') return result.detail && backendText(result.detail);
   // Operator wording (allowlist, redirects) is for admins only.
   if (!isAdmin) return t('portal.connections.privateTarget.blockedUser');
   if (source.allow_private_target) return t('portal.connections.privateTarget.blockedReleased');

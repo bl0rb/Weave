@@ -17,11 +17,13 @@ export interface AnswerSpace {
 /**
  * The knowledge spaces an answer draws on, in order of first appearance —
  * the same order (and so the same colours) as Weave-API's
- * `knowledge_spaces` answer metadata (app/services/notices.py).
+ * `knowledge_spaces` answer metadata (app/services/notices.py). An `uncited`
+ * source was searched, not used: it names no space.
  */
 export function answerSpaces(sources: Source[] | null | undefined): AnswerSpace[] {
   const spaces = new Map<string | null, AnswerSpace>();
   for (const source of sources ?? []) {
+    if (source.uncited) continue;
     const key = source.collection ?? null;
     let space = spaces.get(key);
     if (!space) {
@@ -33,6 +35,11 @@ export function answerSpaces(sources: Source[] | null | undefined): AnswerSpace[
     if (!space.notice && notice) space.notice = notice;
   }
   return [...spaces.values()];
+}
+
+/** The distinct notices of an answer's sources, uncited ones included (Weave-API's `notices`). */
+export function answerNotices(sources: Source[] | null | undefined): string[] {
+  return [...new Set((sources ?? []).map((source) => source.notice?.trim()).filter((notice): notice is string => !!notice))];
 }
 
 /** The colour slot of a source's knowledge space within `spaces`. */

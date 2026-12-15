@@ -519,6 +519,24 @@ describe('ReviewTasks', () => {
     for (const name of ['Übernehmen', 'Erledigt', 'Verwerfen']) expect(within(detailPanel()).queryByRole('button', { name })).toBeNull();
   });
 
+  it('translates only the titles and notes the backend wrote', async () => {
+    document.documentElement.lang = 'en';
+    try {
+      tasks = [
+        task({ title: 'Unerwarteter Fehler', status: 'done', resolution_note: 'nicht gefunden' }),
+        task({ id: 'gap-2', title: 'Unbeantwortete Frage', status: 'dismissed', resolution_note: 'zurückgezogen' }),
+        { ...reviewDueTask, title: 'Prüfung fällig: „Anhang 3“', status: 'done', resolution_note: 'Neue Version freigegeben' },
+      ];
+      render(<ReviewTasks />);
+      await openTask('Unerwarteter Fehler');
+      expect(within(detailPanel()).getByText('nicht gefunden')).toBeTruthy();
+      await openTask('Unanswered question');
+      expect(await within(detailPanel()).findByText('withdrawn')).toBeTruthy();
+      await openTask('Review due: “Anhang 3”');
+      expect(await within(detailPanel()).findByText('New version released')).toBeTruthy();
+    } finally { document.documentElement.lang = ''; }
+  });
+
   it('explains an empty inbox, and an empty filter result differently', async () => {
     tasks = [];
     render(<ReviewTasks />);

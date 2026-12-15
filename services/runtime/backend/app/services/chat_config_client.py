@@ -212,6 +212,9 @@ class SpaceLlmAccess:
         return space.mode if space is not None else 'none'
 
 
+_SPACE_LLM_BATCH = 200
+
+
 def fetch_space_llm(collections: list[str]) -> SpaceLlmAccess | None:
     """The LLM access of these spaces, fresh per turn. ``None`` in standalone
     mode (no owners, no approvals, no restriction). Any failure raises: an
@@ -222,33 +225,35 @@ def fetch_space_llm(collections: list[str]) -> SpaceLlmAccess | None:
         return None
     if not base_url or not token:
         raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.')
-    if not collections:
-        return SpaceLlmAccess(spaces={})
-    try:
-        response = httpx.get(
-            f'{base_url}/api/v1/internal/llm-access',
-            headers={'Authorization': f'Bearer {token}'},
-            params={'collections': collections},
-            timeout=settings.chat_config_timeout_seconds,
-        )
-    except httpx.HTTPError as exc:
-        raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.') from exc
-    if response.status_code != 200:
-        raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.')
-    try:
-        body = response.json()
-        spaces = {}
-        for item in body['items']:
-            mode = item['mode']
-            if mode not in ('own', 'global', 'none') or (mode == 'own' and not (item['base_url'] and item['model'])):
-                raise ValueError
-            spaces[str(item['collection'])] = SpaceLlm(mode=mode) if mode != 'own' else SpaceLlm(
-                mode=mode, base_url=str(item['base_url']), model=str(item['model']), api_key=str(item.get('api_key') or ''),
-                timeout_seconds=float(item.get('timeout_seconds') or 60.0),
-                temperature=float(item['temperature']) if item.get('temperature') is not None else None,
-                allow_private=item.get('allow_private') is True,
+    spaces: dict[str, SpaceLlm] = {}
+    memory_mode: str | None = None
+    # In parts: the route limits the number of slugs, httpx the URL's length.
+    for start in range(0, len(collections), _SPACE_LLM_BATCH):
+        try:
+            response = httpx.get(
+                f'{base_url}/api/v1/internal/llm-access',
+                headers={'Authorization': f'Bearer {token}'},
+                params={'collections': collections[start:start + _SPACE_LLM_BATCH]},
+                timeout=settings.chat_config_timeout_seconds,
             )
-        memory_mode = body.get('knowledge_memory_mode')
-    except (ValueError, TypeError, KeyError, AttributeError) as exc:
-        raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche haben ungültige Daten geliefert.') from exc
-    return SpaceLlmAccess(spaces=spaces, knowledge_memory_mode=memory_mode if isinstance(memory_mode, str) else None)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.') from exc
+        if response.status_code != 200:
+            raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.')
+        try:
+            body = response.json()
+            for item in body['items']:
+                mode = item['mode']
+                if mode not in ('own', 'global', 'none') or (mode == 'own' and not (item['base_url'] and item['model'])):
+                    raise ValueError
+                spaces[str(item['collection'])] = SpaceLlm(mode=mode) if mode != 'own' else SpaceLlm(
+                    mode=mode, base_url=str(item['base_url']), model=str(item['model']), api_key=str(item.get('api_key') or ''),
+                    timeout_seconds=float(item.get('timeout_seconds') or 60.0),
+                    temperature=float(item['temperature']) if item.get('temperature') is not None else None,
+                    allow_private=item.get('allow_private') is True,
+                )
+            if isinstance(body.get('knowledge_memory_mode'), str):
+                memory_mode = body['knowledge_memory_mode']
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche haben ungültige Daten geliefert.') from exc
+    return SpaceLlmAccess(spaces=spaces, knowledge_memory_mode=memory_mode)

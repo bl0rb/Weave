@@ -7,8 +7,8 @@ from datetime import datetime, timezone
 import pytest
 from sqlalchemy import delete, select
 
-from app.models.models import BenchmarkRun, Collection, CollectionGrant, CollectionRole, ImportRunStatus, Job, JobArtifact, JobStatus, Tag, User, user_teams
-from app.services import reingest
+from app.models.models import BenchmarkRun, ChatProviderConfig, Collection, CollectionGrant, CollectionLlmAccess, CollectionRole, ImportRunStatus, Job, JobArtifact, JobStatus, Tag, User, user_teams
+from app.services import reingest, transcript_refine
 from app.services.collection_access import collection_role
 from app.services.security import rate_limiter
 from tests.conftest import create_test_user, login_as
@@ -712,3 +712,44 @@ def test_cancel_variant_needs_control_and_an_all_cancelled_run_ends(dispatched):
     assert body['status'] == 'failed'
     assert all(variant['cancelled'] for variant in body['variants'])
     assert body['sections'] == []  # terminal: no "still processing"
+
+
+def test_a_variant_uses_the_llm_access_of_the_documents_space(dispatched):
+    user, collection, job, client = _document('bench-llm')
+    _set_job(job.id, processing_info={
+        **job.processing_info,
+        'settings': {'collection_id': collection.id, 'mode': 'single', 'transcript_instructions': 'Kürze Namen.'},
+    })
+    run = _start(client, job.id, _preview(client, job.id)['markdown_sha256']).json()
+    variant_id = _variants(run['id'])[0].id
+
+    def refinement(db):
+        variant = db.get(Job, variant_id)
+        return transcript_refine.load_refinement(
+            db, variant.processing_info['settings']['transcript_instructions'], variant,
+        )
+
+    with _db() as db:
+        db.merge(ChatProviderConfig(id='default', name='Zentral', enabled=True, base_url='https://global.example', model='g'))
+        db.commit()
+        try:
+            with pytest.raises(RuntimeError, match='LLM-Zugang'):  # the space has no access
+                refinement(db)
+            access = CollectionLlmAccess(
+                collection_id=collection.id, enabled=True, base_url='https://own.example', model='o',
+            )
+            db.add(access)
+            db.commit()
+            assert refinement(db).base_url == 'https://own.example'
+            access.enabled, access.global_status = False, 'approved'
+            db.commit()
+            assert refinement(db).base_url == 'https://global.example'
+
+            db.get(BenchmarkRun, run['id']).source_job_id = None  # the space cannot be told any more
+            db.commit()
+            with pytest.raises(RuntimeError, match='LLM-Zugang'):
+                refinement(db)
+        finally:
+            db.execute(delete(CollectionLlmAccess))
+            db.delete(db.get(ChatProviderConfig, 'default'))
+            db.commit()

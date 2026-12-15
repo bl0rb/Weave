@@ -555,6 +555,51 @@ def _chat_completions_url(base_url: str) -> str:
     return f'{normalized}/chat/completions' if normalized.endswith('/v1') else f'{normalized}/v1/chat/completions'
 
 
+# httpx limits each single read only: an endpoint that trickles or never ends
+# its answer would hold a turn's thread, or fill the memory.
+_OWNER_STREAM_SECONDS = 600.0
+_OWNER_MAX_BYTES = 8 * 1024 * 1024
+
+
+class _BoundedStream(httpx.SyncByteStream):
+    def __init__(self, inner: httpx.SyncByteStream, deadline: float) -> None:
+        self._inner = inner
+        self._deadline = deadline
+
+    def __iter__(self) -> Iterator[bytes]:
+        size = 0
+        for chunk in self._inner:
+            size += len(chunk)
+            if size > _OWNER_MAX_BYTES:
+                raise httpx.ReadError('the answer is too large')
+            if time.monotonic() > self._deadline:
+                raise httpx.ReadTimeout('the answer took too long')
+            yield chunk
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _OwnerEndpointTransport(PublicOnlyTransport):
+    """For an address a knowledge space's owner entered: public only, and the
+    answer has an end (`seconds`) and a size limit."""
+
+    def __init__(self, seconds: float) -> None:
+        super().__init__()
+        self._seconds = seconds
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        deadline = time.monotonic() + self._seconds
+        # Uncompressed, or the size limit would not bound what is unpacked.
+        request.headers['Accept-Encoding'] = 'identity'
+        response = super().handle_request(request)
+        if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
+            response.close()
+            raise httpx.DecodingError('compressed answer refused')
+        response.stream = _BoundedStream(response.stream, deadline)
+        return response
+
+
 class OpenAICompatibleLLM:
     """LLMProvider for any OpenAI-compatible `/v1/chat/completions`
     endpoint.
@@ -607,7 +652,7 @@ class OpenAICompatibleLLM:
     def _post(self, url: str, headers: dict[str, str], payload: dict) -> httpx.Response:
         if not self._public_only:
             return httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
-        with httpx.Client(transport=PublicOnlyTransport(), timeout=self._timeout) as client:
+        with httpx.Client(transport=_OwnerEndpointTransport(self._timeout), timeout=self._timeout) as client:
             return client.post(url, headers=headers, json=payload)
 
     @contextmanager
@@ -616,7 +661,8 @@ class OpenAICompatibleLLM:
             with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
                 yield response
             return
-        with httpx.Client(transport=PublicOnlyTransport(), timeout=self._timeout) as client:
+        transport = _OwnerEndpointTransport(max(self._timeout, _OWNER_STREAM_SECONDS))
+        with httpx.Client(transport=transport, timeout=self._timeout) as client:
             with client.stream('POST', url, headers=headers, json=payload) as response:
                 yield response
 

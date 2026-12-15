@@ -340,6 +340,10 @@ Durchgesetzt wird der Zugang von Runtime und Knowledge: Bis sie aktualisiert sin
 sie weiter für jeden Bereich den globalen. Beide verbinden sich mit den Adressen der
 Besitzer selbst; wer eigene Egress-Regeln betreibt, muss diese Ziele auf 443 freigeben.
 
+Eine Genehmigung umfasst höchstens 2000 Bereiche je Anfrage. Das Wissensgedächtnis baut
+Bereiche ohne Zugang extraktiv auf und holt Zusammenfassungen und Wissenskarten von selbst
+nach, sobald der Bereich einen Zugang hat; ein manueller Neuaufbau ist nicht nötig.
+
 ## 4. Pflichtwerte
 
 Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
@@ -2902,6 +2906,8 @@ sind ebenfalls ungültig. Betroffen sind:
 - Zugangsdaten der Import-Quellen (z. B. Confluence),
 - API-Schlüssel der VL-Verbindungen (Vision-Modelle),
 - der API-Schlüssel des zentralen Chat-Providers,
+- die API-Schlüssel der eigenen LLM-Zugänge der Wissensbereiche (bis dahin
+  sieht kein LLM diese Bereiche; jeder Besitzer trägt seinen neu ein),
 - die API-Schlüssel für Embedding und Reranker in der zentralen
   Such-Konfiguration,
 - die Auth-Tokens der verwalteten n8n-Bots,
@@ -4108,7 +4114,7 @@ dessen Zugriffslog (es enthält keine Dauer):
 kubectl -n <namespace> logs -l app.kubernetes.io/instance=<release>,app.kubernetes.io/component=ingest-backend \
     --since=24h --tail=-1 --max-log-requests=20 \
   | awk '/ HTTP\/1\.[01]" [0-9][0-9][0-9]/ && !/"GET \/api\/v1\/(health|ready)[ ?]/ {
-           n++; if ($0 ~ /"GET \/api\/v1\/internal\/(bots|chat-provider|glossary)/) i++ }
+           n++; if ($0 ~ /"GET \/api\/v1\/internal\/(bots|chat-provider|glossary|llm-access)/) i++ }
          END {if (n) printf "intern: %d von %d (%.1f %%)\n", i, n, 100 * i / n}'
 ```
 

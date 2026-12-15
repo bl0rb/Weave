@@ -1446,7 +1446,7 @@ export const admin: Record<keyof typeof de, string> = {
   'llmAccess.title': 'LLM access of the knowledge spaces',
   'llmAccess.description': 'Which LLM may see the content of a knowledge space: the owner\'s own access, the global access once you approve it, or none.',
   'llmAccess.loading': 'Loading LLM access …',
-  'llmAccess.withoutAccessNotice': '{count} knowledge space has no LLM access and is not answered in the chat.|{count} knowledge spaces have no LLM access and are not answered in the chat. After the update no existing space is approved.',
+  'llmAccess.withoutAccessNotice': '{count} knowledge space has no LLM access and is not answered in the chat.|{count} knowledge spaces have no LLM access and are not answered in the chat.',
   'llmAccess.filter': 'Show',
   'llmAccess.filter.all': 'All',
   'llmAccess.filter.requested': 'Open requests',

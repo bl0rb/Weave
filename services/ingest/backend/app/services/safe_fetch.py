@@ -80,6 +80,7 @@ _METADATA_NETWORKS = (
 # per-operation timeouts are capped at 300 s); interactive callers pass a
 # smaller `total_timeout`.
 DEFAULT_TOTAL_TIMEOUT_SECONDS = 300.0
+DEFAULT_MAX_REDIRECTS = 5
 
 
 class SafeFetchError(Exception):
@@ -473,7 +474,7 @@ def safe_fetch(
     body: bytes | None = None,
     timeout: float = 5.0,
     total_timeout: float = DEFAULT_TOTAL_TIMEOUT_SECONDS,
-    max_redirects: int = 5,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
     max_bytes: int = 2 * 1024 * 1024,
     allowed_private_hosts: frozenset[str] | None = None,
     extra_sensitive_headers: frozenset[str] = frozenset(),

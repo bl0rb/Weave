@@ -1,18 +1,22 @@
 """LLM access per knowledge space (ADR 0011): app/api/llm_access.py and app/services/llm_access.py."""
 
+import json
 import uuid
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import delete
+from sqlalchemy import delete, event
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.orm import Session
 
+from app.api import llm_access as llm_access_api
 from app.core.config import settings
 from app.main import app
 from app.models.models import (
-    ChatProviderConfig, Collection, CollectionGrant, CollectionLlmAccess, CollectionRole, UserRole,
+    ChatProviderConfig, Collection, CollectionGrant, CollectionLlmAccess, CollectionRole, Job, UserRole,
 )
 from app.services import chat_provider as chat_provider_service
-from app.services import llm_access, security
+from app.services import contradiction_check, document_analysis, llm_access, security, transcript_refine
 from app.services import safe_fetch as safe_fetch_module
 from conftest import TestingSessionLocal, create_test_user, login_as
 
@@ -123,7 +127,7 @@ def test_own_access_wins_and_its_key_is_only_shown_to_services(monkeypatch):
     assert saved.json()['effective'] == 'own'
     assert saved.json()['own'] == {
         'configured': True, 'enabled': True, 'base_url': 'https://llm.example.com/v1', 'model': 'space-model',
-        'has_api_key': True, 'timeout_seconds': 60.0, 'temperature': None,
+        'has_api_key': True, 'timeout_seconds': 60.0, 'temperature': None, 'problem': None,
     }
     assert 'sk-space' not in saved.text
     with TestingSessionLocal() as db:
@@ -153,13 +157,25 @@ def test_the_key_stays_with_its_address():
 def test_an_unreadable_key_never_falls_back_to_the_global_llm(monkeypatch):
     owner = _user('owner')
     space_id, slug = _space(owner)
-    login_as(owner.username).put(_url(space_id), json=OWN)
+    client = login_as(owner.username)
+    client.put(_url(space_id), json=OWN)
     with TestingSessionLocal() as db:
         row = db.get(CollectionLlmAccess, space_id)
         row.api_key_encrypted, row.global_status = 'broken', 'approved'
         db.commit()
         assert llm_access.target_for(db, space_id) is None
     assert _internal(monkeypatch, slug)[0]['mode'] == 'none'
+
+    # The owner and the admins see the same, with the reason.
+    problem = 'Gespeicherter API-Key kann nicht entschlüsselt werden'
+    shown = client.get(_url(space_id)).json()
+    assert (shown['effective'], shown['own']['problem']) == ('none', problem)
+    listed = login_as(_user('admin', UserRole.ADMIN).username).get(ADMIN_URL).json()['items']
+    assert next(item for item in listed if item['slug'] == slug)['effective'] == 'none'
+    assert client.post(f'{_url(space_id)}/test').json()['detail'] == problem
+
+    repaired = client.put(_url(space_id), json=OWN).json()
+    assert (repaired['effective'], repaired['own']['problem']) == ('own', None)
 
 
 def test_own_addresses_need_https_unless_allowlisted(monkeypatch):
@@ -171,6 +187,35 @@ def test_own_addresses_need_https_unless_allowlisted(monkeypatch):
     monkeypatch.setattr(settings, 'chat_llm_private_host_allowlist', ['ollama.internal:11434'])
     assert client.put(_url(space_id), json=internal).status_code == 200
     assert _internal(monkeypatch, slug)[0]['allow_private'] is True
+    # No longer allowlisted: nothing may be sent over plain http.
+    monkeypatch.setattr(settings, 'chat_llm_private_host_allowlist', [])
+    assert _internal(monkeypatch, slug)[0]['mode'] == 'none'
+    assert client.get(_url(space_id)).json()['own']['problem'] == 'Ein eigener LLM-Zugang braucht eine https-Adresse'
+
+
+def test_an_allowlisted_ipv6_host_is_matched(monkeypatch):
+    monkeypatch.setattr(settings, 'chat_llm_private_host_allowlist', ['[fd00::1]:8443'])
+    assert llm_access.is_private_allowlisted('https://[fd00::1]:8443/v1') is True
+    assert llm_access.normalize_own_base_url('http://[FD00::1]:8443') == 'http://[FD00::1]:8443'
+    assert llm_access.is_private_allowlisted('https://[fd00::1]/v1') is False
+
+
+@pytest.mark.parametrize('base_url', [
+    'https://llm.example.com:99999/v1', 'https://llm.example.com:abc', 'https://llm.example.com:0',
+    'https://llm.example.com:', 'http://h:abc', 'https://[::1',
+])
+def test_an_unusable_address_is_refused_and_a_stored_one_only_affects_its_own_space(monkeypatch, base_url):
+    owner = _user('owner')
+    broken_id, broken = _space(owner)
+    healthy_id, healthy = _space(owner)
+    client = login_as(owner.username)
+    refused = client.put(_url(broken_id), json={**OWN, 'base_url': base_url})
+    assert (refused.status_code, refused.json()['detail']) == (422, 'Endpoint-Adresse ist ungültig')
+    client.put(_url(healthy_id), json=OWN)
+    with TestingSessionLocal() as db:
+        db.add(CollectionLlmAccess(collection_id=broken_id, enabled=True, base_url=base_url, model='m'))
+        db.commit()
+    assert [item['mode'] for item in _internal(monkeypatch, healthy, broken)] == ['own', 'none']
 
 
 def test_only_owners_and_admins_manage_the_access_and_only_admins_decide():
@@ -203,14 +248,109 @@ def test_the_connection_test_uses_the_space_endpoint(monkeypatch):
     calls = []
 
     def fake(url, **kwargs):
-        calls.append((url, kwargs['headers']['Authorization']))
+        calls.append((url, kwargs['headers']['Authorization'], kwargs['max_redirects']))
         return safe_fetch_module.SafeFetchResponse(
             status_code=200, headers={}, body=b'{"choices":[{"message":{"content":"OK"}}]}', final_url=url,
         )
 
     monkeypatch.setattr(chat_provider_service.safe_fetch_module, 'safe_fetch', fake)
     assert client.post(f'{_url(space_id)}/test').json()['ok'] is True
-    assert calls == [('https://llm.example.com/v1/chat/completions', 'Bearer sk-space')]
+    assert calls == [('https://llm.example.com/v1/chat/completions', 'Bearer sk-space', 0)]
+
+
+def test_an_own_endpoint_cannot_redirect_content_elsewhere(monkeypatch):
+    owner = _user('owner')
+    space_id, _ = _space(owner)
+    client = login_as(owner.username)
+    client.put(_url(space_id), json=OWN)
+    requested = []
+
+    def redirect(url, **kwargs):
+        requested.append(url)
+        location = 'http://other.example/collect'
+        return 307, {'Location': location}, b'', location
+
+    monkeypatch.setattr(safe_fetch_module, '_single_request', redirect)
+    assert client.post(f'{_url(space_id)}/test').json()['ok'] is False
+    with TestingSessionLocal() as db:
+        with pytest.raises(document_analysis.AnalysisFailed):
+            document_analysis.analyze_document(
+                db, collection_id=space_id, quality={}, findings=[], markdown='Vertraulich', locale='de',
+            )
+        with pytest.raises(contradiction_check.CheckFailed):
+            contradiction_check.check_contradiction(db, collection_id=space_id, pairs=[{}], titles=('A', 'B'))
+        refinement = transcript_refine.load_refinement(
+            db, 'kürzen', Job(processing_info={'settings': {'collection_id': space_id}}),
+        )
+        with pytest.raises(RuntimeError):
+            transcript_refine.refine_transcript('**Max** [00:00:00]: Hallo.', refinement)
+    assert requested == ['https://llm.example.com/v1/chat/completions'] * 4
+
+
+def test_a_redirect_without_a_target_is_no_answer(monkeypatch):
+    answer = json.dumps({'choices': [{'message': {'content': 'OK'}}]}).encode()
+    monkeypatch.setattr(safe_fetch_module, '_single_request', lambda url, **kwargs: (302, {}, answer, None))
+    result = chat_provider_service.test_connection(
+        base_url='https://llm.example.com', model='m', api_key='', timeout_seconds=5, max_redirects=0,
+    )
+    assert (result['ok'], result['detail']) == (False, 'Endpoint antwortet mit HTTP 302')
+
+
+def test_a_decision_takes_as_many_spaces_as_the_internal_route():
+    client = login_as(_user('admin', UserRole.ADMIN).username)
+    ids = [f'space-{index}' for index in range(2001)]
+    # 404: accepted as a request, the spaces just do not exist.
+    assert client.post(f'{ADMIN_URL}/decision', json={'collection_ids': ids[:2000], 'approved': True}).status_code == 404
+    assert client.post(f'{ADMIN_URL}/decision', json={'collection_ids': ids, 'approved': True}).status_code == 422
+
+
+def test_every_change_locks_the_space_before_it_reads_the_access_row():
+    owner, admin = _user('owner'), _user('admin', UserRole.ADMIN)
+    space_id, _ = _space(owner)
+    as_owner, as_admin = login_as(owner.username), login_as(admin.username)
+    statements: list[str] = []
+
+    def record(state):
+        if state.is_select:
+            statements.append(str(state.statement.compile(dialect=postgresql.dialect())))
+
+    changes = [
+        lambda: as_owner.put(_url(space_id), json=OWN),
+        lambda: as_owner.delete(_url(space_id)),
+        lambda: as_owner.post(f'{_url(space_id)}/global-request', json={}),
+        lambda: as_owner.delete(f'{_url(space_id)}/global-request'),
+        lambda: as_admin.post(f'{ADMIN_URL}/decision', json={'collection_ids': [space_id], 'approved': True}),
+    ]
+    event.listen(Session, 'do_orm_execute', record)
+    try:
+        for change in changes:
+            statements.clear()
+            assert change().status_code == 200
+            lock = next(i for i, sql in enumerate(statements) if 'FROM collections' in sql and 'FOR UPDATE' in sql)
+            read = next(i for i, sql in enumerate(statements) if 'FROM collection_llm_access' in sql)
+            assert lock < read
+    finally:
+        event.remove(Session, 'do_orm_execute', record)
+
+
+def test_a_first_row_inserted_meanwhile_is_taken_over():
+    space_id, _ = _space(_user('owner'))
+    other_id, _ = _space(_user('owner'))
+    with TestingSessionLocal() as db:
+        read = db.scalars
+
+        def read_then_lose_the_race(query):
+            rows = read(query).all()
+            db.scalars = read
+            with TestingSessionLocal() as other:
+                other.add(CollectionLlmAccess(collection_id=space_id, global_status='requested'))
+                other.commit()
+            return rows
+
+        db.scalars = read_then_lose_the_race
+        rows = llm_access_api._rows(db, [space_id, other_id])
+        db.commit()
+    assert rows[space_id].global_status == 'requested' and set(rows) == {space_id, other_id}
 
 
 def test_target_for_follows_the_space():

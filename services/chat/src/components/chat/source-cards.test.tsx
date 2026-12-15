@@ -72,6 +72,24 @@ describe('SourceCards', () => {
     expect(screen.getAllByText('aws-eks-faq.md')).toHaveLength(1);
   });
 
+  it('marks the uncited sources among cited ones and counts only the cited', () => {
+    const image = (name: string) => `/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/${name}.png`;
+    const { container } = render(
+      <SourceCards
+        sources={[
+          makeSource({ ref: 1, images: [image('a')] }),
+          makeSource({ document_id: 'tier', original_filename: 'Tier.pdf', chunk_id: 1, collection: 'tier', uncited: true, images: [image('b')] }),
+          makeSource({ document_id: 'tier', original_filename: 'Tier.pdf', chunk_id: 2, collection: 'tier', uncited: true }),
+        ]}
+      />
+    );
+    expect(container.querySelectorAll('img')).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Belege (1)' }));
+    expect(screen.getAllByText('Tier.pdf')).toHaveLength(1);
+    const cards = [...container.querySelectorAll('.source-card')];
+    expect(cards.map((card) => card.textContent?.includes('Durchsucht, nicht zitiert'))).toEqual([false, true]);
+  });
+
   it('leaves no empty strip behind when every image fails to load', () => {
     const imageUrl = '/api/v1/portal/releases/3f2a9c1e-7b4d-4e8a-9c2f-1a2b3c4d5e6f/artifacts/diagram.png';
     const { container } = render(<SourceCards sources={[makeSource({ ref: 1, images: [imageUrl] })]} />);

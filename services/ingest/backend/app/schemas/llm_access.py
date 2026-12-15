@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 LlmAccessMode = Literal['own', 'global', 'none']
 GlobalStatus = Literal['none', 'requested', 'approved', 'denied', 'revoked']
 _NOTE_MAX = 1000
+# Spaces one request may name, in a decision as on the internal route.
+MAX_SPACES = 2000
 
 
 class OwnLlmAccess(BaseModel):
@@ -18,6 +20,9 @@ class OwnLlmAccess(BaseModel):
     has_api_key: bool
     timeout_seconds: float
     temperature: float | None
+    # Why the stored access cannot be used (key unreadable, address no longer
+    # allowed); `effective` is then 'none' while it is enabled.
+    problem: str | None = None
 
 
 class SpaceLlmAccess(BaseModel):
@@ -72,7 +77,7 @@ class GlobalAccessRequest(BaseModel):
 class GlobalAccessDecision(BaseModel):
     model_config = ConfigDict(extra='forbid')
 
-    collection_ids: list[str] = Field(min_length=1, max_length=500)
+    collection_ids: list[str] = Field(min_length=1, max_length=MAX_SPACES)
     approved: bool
     note: str | None = Field(default=None, max_length=_NOTE_MAX)
 

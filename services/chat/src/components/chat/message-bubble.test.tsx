@@ -544,6 +544,22 @@ describe('MessageBubble evidence badge', () => {
     expect(screen.getByText('Nur intern')).toBeTruthy();
   });
 
+  it('leaves out the space of a section that cites none of its sources, but keeps its notice', () => {
+    render(
+      <MessageBubble
+        message={answer([
+          { ...source, ref: 1 },
+          { ...source, document_id: 'tier', collection: 'tierversicherung', uncited: true, notice: 'Nur intern' },
+        ])}
+      />
+    );
+    expect(screen.getByText('Belegt durch 1 Quelle')).toBeTruthy();
+    const spaces = screen.getByTestId('answer-spaces').textContent;
+    expect(spaces).toContain('claude-wissen');
+    expect(spaces).not.toContain('tierversicherung');
+    expect(screen.getByText('Nur intern')).toBeTruthy();
+  });
+
   it('still reads as backed by its sources when the answer cites them', () => {
     render(<MessageBubble message={answer([{ ...source, ref: 1 }])} />);
     expect(screen.getByText('Belegt durch 1 Quelle')).toBeTruthy();
