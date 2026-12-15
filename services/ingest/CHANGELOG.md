@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.40] - 2026-12-15
+
 ### Fixed
 - **German and English no longer mix in the portal and the chat:** stored titles (review tasks),
   version summaries, import and job messages, error details and request validation are shown in the
