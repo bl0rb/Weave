@@ -235,11 +235,12 @@ LangGraph orchestrator-worker pipeline that fans research out, merges the
 results, and re-researches gaps within budget — with progress events streamed
 to the chat while it runs (`services/runtime/README.md`). n8n-backed bots
 stream incrementally instead of blocking for the whole turn, with a keepalive
-so an hour-long turn stays connected. Weave-Tools now accepts a third kind of
-caller besides a signed-in user and an n8n delegation: a **technical
-identity** — a standalone, administered credential for an external MCP client
-or REST integration, with explicitly granted collections, a one-time
-`wti_...` token, rotation, revocation and an audit log
+so an hour-long turn stays connected. Besides a signed-in user and an n8n
+delegation there is a third kind of caller: a **technical identity** — a
+standalone, administered credential for an external integration, with
+explicitly granted scopes (search, chat, documents), collections and bots, a
+one-time `wti_...` token, rotation, revocation and an audit log. It works at
+Weave-Tools (MCP and REST), Weave-API and the document routes of Weave-Ingest
 ([contracts/technical-identities.md](contracts/technical-identities.md)).
 Weave-Ingest exports and imports every user, knowledge space, connection and
 file into one passphrase-encrypted archive for disaster recovery
@@ -391,14 +392,14 @@ PostgreSQL and Redis have no host port either and sit only on the internal
 | Weave-API | Retrieval | Resolve readable collections and forward search requests (`POST /api/v1/search`), always restricted to the caller's readable collections | `RETRIEVAL_API_TOKEN` |
 | Weave-API | Ingest | Redeem the single-use login handoff code (ADR-0006) | `HANDOFF_SECRET` |
 | Weave-API | Retrieval | Load a cited passage with its neighbouring chunks for the "open at passage" view, within the caller's read rights | `RETRIEVAL_API_TOKEN` |
-| Weave-API | Ingest | Forward anonymous quality signals (answer feedback, unanswered questions) and fetch released document images | `INGEST_SERVICE_TOKEN` (= `WEAVE_API_INGEST_TOKEN`, Ingest: `API_INGEST_TOKEN`) |
+| Weave-API | Ingest | Forward anonymous quality signals (answer feedback, unanswered questions), fetch released document images and resolve technical identities | `INGEST_SERVICE_TOKEN` (= `WEAVE_API_INGEST_TOKEN`, Ingest: `API_INGEST_TOKEN`) |
 | Runtime | Retrieval | Hybrid search, collection scope, memory | `RETRIEVAL_API_TOKEN` (= `WEAVE_RUNTIME_RETRIEVAL_TOKEN`, Retrieval: `RUNTIME_RETRIEVAL_TOKEN`) |
 | Runtime | Ingest | Fresh chat-provider snapshot and the managed n8n bots (ADR-0007) | `CHAT_CONFIG_SERVICE_TOKEN` |
 | Ingest | Runtime | List the YAML bots for the bot administration (`/internal/bot-configs` only) | `INGEST_RUNTIME_TOKEN` (= `WEAVE_INGEST_RUNTIME_TOKEN`) |
 | Ingest | Knowledge | Reindex, inventory, statistics, knowledge-memory status and rebuild (`/api/v1/internal/...`) | `Authorization: Bearer` `KNOWLEDGE_ADMIN_TOKEN` (= `WEAVE_KNOWLEDGE_ADMIN_TOKEN`) |
 | Retrieval | Ingest | Effective retrieval settings (`/internal/retrieval-provider` only) | `INGEST_API_TOKEN` (= `WEAVE_RETRIEVAL_INGEST_TOKEN`, Ingest: `RETRIEVAL_INGEST_TOKEN`) |
 | Runtime | n8n | Delegate a whole turn | `X-Weave-Signature` (HMAC over the exact body) and a target that must match `N8N_ALLOWED_BASE_URLS` |
-| Tools | Retrieval | Search on the caller's behalf (`/search`, `/collections`) | `RETRIEVAL_API_TOKEN` (= `WEAVE_TOOLS_RETRIEVAL_TOKEN`, Retrieval: `TOOLS_RETRIEVAL_TOKEN`) |
+| Tools | Retrieval | Search on the caller's behalf (`/search`, `/collections`, `/collections/lookup`) | `RETRIEVAL_API_TOKEN` (= `WEAVE_TOOLS_RETRIEVAL_TOKEN`, Retrieval: `TOOLS_RETRIEVAL_TOKEN`) |
 | Tools | Weave-API | Resolve who owns a personal token | `INTROSPECTION_SERVICE_TOKEN` |
 | Tools | Ingest | Resolve a technical identity or an MCP OAuth access token to a user and scope | `TOOLS_INTROSPECTION_TOKEN` |
 | Ingest | Knowledge | `document.released` (the only regular indexing trigger), `collection.updated`, indexing status | HMAC-SHA256 over the raw body, `X-Weave-Ingest-Signature` (the key is never sent as a header or bearer) |

@@ -88,6 +88,63 @@ def test_list_collections_never_returns_no_collection_sentinel_as_a_row():
     assert [c.slug for c in result] == ['handbuch']
 
 
+_RESTRICTED_TECHNICAL_SCOPE = Scope(
+    kind='technical', user_id='ident-1', username='n8n-integration', team=None, allowed_collections=['handbuch', 'faq'],
+)
+
+
+def _retrieval_with_restricted_spaces(*slugs):
+    """Weave-Retrieval holding `slugs` as restricted spaces without any team
+    or person grant: GET /collections names none of them to a caller without
+    a team, POST /collections/lookup names exactly the ones asked for."""
+    requests = []
+
+    def get(url, **kwargs):
+        requests.append(('GET', url, kwargs))
+        return fake_response(200, [])
+
+    def post(url, **kwargs):
+        requests.append(('POST', url, kwargs))
+        return fake_response(200, [
+            {'slug': slug, 'name': slug.capitalize(), 'description': None, 'public': False, 'chat_only': False}
+            for slug in kwargs['json']['slugs'] if slug in slugs
+        ])
+
+    return patch('app.services.tools.httpx.get', side_effect=get), patch('app.services.tools.httpx.post', side_effect=post), requests
+
+
+def test_list_collections_names_the_restricted_spaces_of_a_technical_identity():
+    # Seen on 16 December: a technical identity has neither team nor person
+    # grant, so asking for "readable" spaces names only public ones -- search
+    # in the granted restricted space worked while its listing was empty.
+    get, post, requests = _retrieval_with_restricted_spaces('handbuch', 'faq', 'geheim')
+    with get, post:
+        result = list_collections_for_scope(_RESTRICTED_TECHNICAL_SCOPE)
+
+    assert [c.slug for c in result] == ['handbuch', 'faq']
+    assert [(method, url, kwargs['json']) for method, url, kwargs in requests] == [
+        ('POST', 'http://weave-retrieval.test/api/v1/collections/lookup', {'slugs': ['handbuch', 'faq']}),
+    ]
+    assert requests[0][2]['headers']['Authorization'] == 'Bearer test-retrieval-api-token'
+
+
+def test_list_collections_of_a_technical_identity_drops_rows_outside_its_grant():
+    answer = fake_response(200, [
+        {'slug': 'handbuch', 'name': 'Handbuch', 'description': None, 'public': False},
+        {'slug': 'geheim', 'name': 'Geheim', 'description': None, 'public': False},
+    ])
+    with patch('app.services.tools.httpx.post', return_value=answer):
+        assert [c.slug for c in list_collections_for_scope(_RESTRICTED_TECHNICAL_SCOPE)] == ['handbuch']
+
+
+def test_list_collections_of_a_technical_identity_without_a_grant_is_empty_without_a_call():
+    scope = Scope(kind='technical', user_id='ident-1', username='x', team=None, allowed_collections=[])
+    with patch('app.services.tools.httpx.get') as mock_get, patch('app.services.tools.httpx.post') as mock_post:
+        assert list_collections_for_scope(scope) == []
+    mock_get.assert_not_called()
+    mock_post.assert_not_called()
+
+
 # --- search_for_scope: out-of-scope collection --------------------------------
 
 
@@ -302,7 +359,8 @@ def test_search_success_is_audited_with_result_count(caplog):
 def test_list_collections_is_audited(caplog):
     retrieval_resp = fake_response(200, [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None}])
     with caplog.at_level(logging.INFO, logger='app.services.tools'):
-        with patch('app.services.tools.httpx.get', return_value=retrieval_resp):
+        # A technical identity's spaces are looked up by slug (POST).
+        with patch('app.services.tools.httpx.post', return_value=retrieval_resp):
             list_collections_for_scope(_TECHNICAL_SCOPE)
     [record] = [r for r in caplog.records if 'tools call' in r.getMessage()]
     assert 'tool=list_collections' in record.getMessage()

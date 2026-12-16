@@ -6,6 +6,7 @@ auth endpoint module.
 """
 
 import hmac
+import logging
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
@@ -14,12 +15,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.technical_audit import start_technical_call
 from app.database.session import get_db
 from app.models.models import ApiToken
 from app.models.models import Session as SessionModel
 from app.models.models import User, UserRole
+from app.services import technical_identity
 from app.services.collection_access import has_explicit_grant, mark_api_token_request
 from app.services.security import hash_session_token
+
+logger = logging.getLogger(__name__)
 
 
 def https_deployment() -> bool:
@@ -120,13 +125,82 @@ def _authenticate_api_token(db: Session, raw_token: str) -> User:
     return user
 
 
+# The only routes a technical identity (`wti_` token) may call, by method and
+# route template, with the scopes of which ANY one suffices. Everything else
+# answers 403 -- a new route is closed to it until somebody adds it here.
+# Releasing, editing, deleting and (re)starting stay with people: that is the
+# review workflow. Spaces and jobs are narrowed to the identity's grant by
+# app/services/collection_access.py, like any other caller's.
+_READ = frozenset({'documents:read'})
+_WRITE = frozenset({'documents:write'})
+_READ_OR_WRITE = _READ | _WRITE
+TECHNICAL_IDENTITY_ROUTES: dict[tuple[str, str], frozenset[str]] = {
+    # An upload needs the space's id and its job's progress.
+    ('GET', '/api/v1/collections'): _READ_OR_WRITE,
+    ('GET', '/api/v1/collections/{collection_id}'): _READ_OR_WRITE,
+    ('GET', '/api/v1/jobs/{job_id}'): _READ_OR_WRITE,
+    ('GET', '/api/v1/portal/indexing-status'): _READ_OR_WRITE,
+    ('GET', '/api/v1/jobs'): _READ,
+    ('GET', '/api/v1/jobs/{job_id}/versions'): _READ,
+    ('GET', '/api/v1/jobs/{job_id}/download'): _READ,
+    ('GET', '/api/v1/jobs/{job_id}/preview'): _READ,
+    ('GET', '/api/v1/portal/documents'): _READ,
+    ('GET', '/api/v1/portal/documents/{job_id}'): _READ,
+    ('GET', '/api/v1/portal/releases/{release_id}/download'): _READ,
+    ('GET', '/api/v1/portal/releases/{release_id}/artifacts/{filename}'): _READ,
+    ('POST', '/api/v1/collections/{collection_id}/upload'): _WRITE,
+    ('POST', '/api/v1/portal/documents/{job_id}/reindex'): _WRITE,
+    ('POST', '/api/v1/portal/collections/{collection_id}/reindex'): _WRITE,
+}
+
+
+def _authenticate_technical_identity(request: Request, db: Session, raw_token: str) -> User:
+    """A `wti_` token on the document APIs: the same verification as the
+    introspection endpoint, then the route allowlist above. Returns a
+    transient User without a row in `users` (app/services/
+    technical_identity.py). An identity that requires a client certificate
+    is refused, since nothing in front of this service verifies one.
+
+    Denials are only logged, not written to technical_identity_audit: a
+    client that keeps retrying a revoked token must not fill that table."""
+    # The template, never the raw path. Missing (no match) = not listed.
+    template = getattr(request.scope.get('route'), 'path', None)
+    identity = technical_identity.find_by_token(db, raw_token)
+    if identity is None:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+    reasons = technical_identity.denial_reasons(identity, token_presented=True)
+    if reasons is not None:
+        logger.warning(
+            'technical identity %s denied on the document api: %s',
+            identity.id, ', '.join(reason for reason, failed in reasons.items() if failed),
+        )
+        start_technical_call(request, caller=identity.id, template=template, collections=[])
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+
+    technical_identity.touch_last_used(db, identity)
+    user = technical_identity.transient_user(db, identity)
+    grant = technical_identity.technical_grant(user)
+    required = TECHNICAL_IDENTITY_ROUTES.get((request.method, template))
+    start_technical_call(
+        request, caller=grant.identity_id, template=template, collections=sorted(grant.collections)
+    )
+    if required is None or required.isdisjoint(grant.scopes):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail='not available for technical identities' if required is None else 'scope not granted',
+        )
+    return user
+
+
 def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     """Bearer token -> cookie/session lookup, in that order.
 
     An `Authorization: Bearer <token>` header, when present, is
     authenticated against api_tokens and the cookie path is skipped
     entirely -- a caller presenting a bearer credential never falls back to
-    (or is confused with) a browser session. Absent that header, this is the
+    (or is confused with) a browser session. A `wti_` token is a technical
+    identity and reaches only the routes in TECHNICAL_IDENTITY_ROUTES.
+    Absent that header, this is the
     original cookie -> session lookup, with sliding-expiry touch and lazy
     expiry deletion. Raises 401 if there's no session, it's expired, or the
     user behind it has been deactivated -- never distinguishes which for the
@@ -135,6 +209,8 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     auth_header = request.headers.get('authorization') or ''
     scheme, _, bearer_token = auth_header.partition(' ')
     if scheme.lower() == 'bearer' and bearer_token.strip():
+        if bearer_token.strip().startswith(technical_identity.TOKEN_PREFIX):
+            return _authenticate_technical_identity(request, db, bearer_token.strip())
         return _authenticate_api_token(db, bearer_token.strip())
 
     token = request.cookies.get(session_cookie_name())
@@ -197,6 +273,7 @@ _SERVICE_TOKENS = {
     'knowledge': 'knowledge_ingest_api_token',  # KNOWLEDGE_INGEST_API_TOKEN
     'api': 'api_ingest_token',  # API_INGEST_TOKEN
     'retrieval': 'retrieval_ingest_token',  # RETRIEVAL_INGEST_TOKEN
+    'tools': 'tools_introspection_token',  # TOOLS_INTROSPECTION_TOKEN
 }
 
 

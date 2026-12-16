@@ -10,7 +10,7 @@ app/schemas/search.py did for that service's `/api/v1/search` route.
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.answer_images import release_artifact_path
 
@@ -57,6 +57,25 @@ class ChatUser(BaseModel):
     # readable. Default False (fail closed): the OpenAI-compatible API and
     # any other caller never see them.
     chat_channel: bool = False
+    # 'technical': a technical identity (contracts/technical-identities.md),
+    # an external system an admin gave exactly the bots in `allowed_bots` and
+    # the knowledge spaces in `allowed_collections`. Those two lists are its
+    # only rights; for a person ('user', the default) both are ignored.
+    # `id` is then the identity's id, `username` its name.
+    kind: Literal['user', 'technical'] = 'user'
+    allowed_collections: list[str] = Field(default_factory=list, max_length=1_000)
+    allowed_bots: list[str] = Field(default_factory=list, max_length=1_000)
+
+    @model_validator(mode='after')
+    def _technical_has_no_personal_rights(self) -> 'ChatUser':
+        # Dropped here rather than checked at every use: no team, person
+        # grant, admin right or "Nur im Chat" access may ever add to a
+        # technical identity's grant, whatever the caller sent. `teams=[]`
+        # (not None) means "no team", so nothing falls back to a bot's teams.
+        if self.kind == 'technical':
+            self.team, self.teams, self.subject = None, [], None
+            self.is_admin = self.chat_channel = False
+        return self
 
     @property
     def effective_teams(self) -> list[str]:

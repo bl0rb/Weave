@@ -408,3 +408,53 @@ def test_search_query_of_exactly_2000_chars_is_accepted():
     with patch('app.services.tools.httpx.post', return_value=fake_response(200, {'results': []})):
         resp = client.post('/api/v1/tools/search', json={'query': 'x' * 2000}, headers=_auth_headers(token))
     assert resp.status_code == 200
+
+
+# --- technical identities ------------------------------------------------------
+
+
+def test_technical_identity_without_the_search_scope_is_403_not_401():
+    identity = {
+        'active': True, 'identity_id': 'ident-1', 'name': 'cognigy', 'allowed_collections': ['handbuch'],
+        'allowed_bots': ['b'], 'scopes': ['chat'],
+    }
+    headers = _auth_headers('wti_chat-only-identity-000000000000000000')
+    with patch('httpx.post', return_value=fake_response(200, identity)) as post, patch('httpx.get') as get:
+        for _ in range(2):  # the second answer comes from the cache
+            for response in (
+                client.get('/api/v1/tools/collections', headers=headers),
+                client.post('/api/v1/tools/search', json={'query': 'q'}, headers=headers),
+            ):
+                assert (response.status_code, response.json()) == (403, {'detail': 'scope not granted'})
+    post.assert_called_once()
+    get.assert_not_called()
+
+
+def test_technical_delegation_token_lists_and_searches_only_its_spaces(monkeypatch):
+    from app.services import scope as scope_module
+    from tests.conftest import REAL_CURRENTLY_DELEGATED_COLLECTIONS
+
+    monkeypatch.setattr(scope_module, '_currently_delegated_collections', REAL_CURRENTLY_DELEGATED_COLLECTIONS)
+    token = scope_module.issue_delegation_token(
+        user_id='ident-1', username='cognigy', team=None, collections=['handbuch', '__none__'], bot_id='b',
+        kind='technical',
+    )
+    searches = []
+
+    def post(url, json, **_kwargs):
+        if url.endswith('/api/v1/collections/lookup'):
+            return fake_response(200, [{'slug': slug, 'name': slug.capitalize()} for slug in json['slugs']])
+        searches.append(json)
+        return fake_response(200, {'results': []})
+
+    with patch('httpx.post', side_effect=post), patch('httpx.get') as get:
+        listed = client.get('/api/v1/tools/collections', headers=_auth_headers(token))
+        client.post('/api/v1/tools/search', json={'query': 'q'}, headers=_auth_headers(token))
+        outside = client.post(
+            '/api/v1/tools/search', json={'query': 'q', 'collection': '__none__'}, headers=_auth_headers(token),
+        )
+    get.assert_not_called()
+    assert listed.json() == [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None}]
+    assert outside.json()['results'] == []
+    # No team filter, so the sentinel must not be in scope: nothing would gate it.
+    assert [(body['allowed_collections'], body['allowed_teams']) for body in searches] == [(['handbuch'], None)]

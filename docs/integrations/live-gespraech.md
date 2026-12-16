@@ -35,8 +35,8 @@ Volltextsuche, Fusion, Reranking (`services/tools/app/services/tools.py`).
 - **Token ohne Person:** eine technische Identität (`wti_…`), angelegt unter
   *Administration › Technische Identitäten* in Weave-Ingest. Sie sieht genau die
   Wissensbereiche, die ihr dort ausdrücklich freigegeben werden — also nur die
-  für den Kundenservice bestimmten. Weave-API (`/v1/…`) akzeptiert `wti_`-Tokens
-  nicht; sie gelten nur für Weave-Tools.
+  für den Kundenservice bestimmten. Dafür genügt der Scope `search` (Vorgabe);
+  für Weg B braucht sie zusätzlich `chat` und den Bot.
 - **Header:** REST braucht `Authorization: Bearer wti_…` **und**
   `X-Tools-Service-Token: <TOOLS_API_TOKEN>` (außer bei
   `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false`). MCP (`/mcp`) braucht nur den
@@ -107,7 +107,8 @@ die eigene Oberfläche.
 
 ## Weg B: fertige Antwort von einem Weave-Bot
 
-`POST /v1/chat` an Weave-API mit einem persönlichen API-Token liefert eine
+`POST /v1/chat` an Weave-API mit dem Token einer technischen Identität (Scope
+`chat`, Bot zugeordnet) oder einem persönlichen API-Token liefert eine
 ausformulierte Antwort samt Quellen. Weave übernimmt Prompt, Zitate und
 „keine Quellen, keine Antwort“: Findet der Bot nichts Belegtes, ist `sources`
 leer und `answer` enthält den `guard.no_context_reply` des Bots.
@@ -119,15 +120,16 @@ leer und `answer` enthält den `guard.no_context_reply` des Bots.
 - **Langsamer:** Jede Frage wartet auf eine LLM-Antwort (Sekunden), mit
   Query-Rewrite auf zwei. Die erste Antwort einer Konversation erzeugt
   zusätzlich deren Titel per LLM, noch innerhalb derselben Anfrage.
-- **Rate-Limit:** 30 Anfragen pro Minute und Person (`RATE_LIMIT_PER_MINUTE`),
-  über alle Replikate und alle `/v1/…`-Routen geteilt. Teilen sich viele
-  Agentinnen ein Token, teilen sie sich auch dieses Budget — besser ein Token
-  pro Agentin oder das Limit anheben. Bei Überschreitung `429` mit
-  `Retry-After`.
+- **Rate-Limit:** 30 Anfragen pro Minute und Person bzw. technischer
+  Identität (`RATE_LIMIT_PER_MINUTE`), über alle Replikate und alle
+  `/v1/…`-Routen geteilt. Teilen sich viele Agentinnen ein Token, teilen sie
+  sich auch dieses Budget — besser ein Token pro Agentin oder das Limit
+  anheben. Bei Überschreitung `429` mit `Retry-After`.
 - **Rechte:** Der Bot antwortet nur aus Wissensbereichen, die dem Bot
-  zugeordnet **und** für die Person des Tokens lesbar sind.
+  zugeordnet **und** für die Person bzw. technische Identität des Tokens
+  freigegeben sind.
 - **Speicherung:** `/v1/chat` speichert die Konversation (Fragen, Antworten,
-  Quellen) unter der Person des Tokens. Nach dem Gespräch mit
+  Quellen) unter der Person bzw. Identität des Tokens. Nach dem Gespräch mit
   `DELETE /v1/conversations/{id}` löschen, wenn das nicht gewollt ist.
   Unbeantwortete Fragen gehen außerdem anonym als Wissenslücke in die
   *Prüfaufgaben* der Wissensverantwortlichen (abschaltbar mit
@@ -145,7 +147,7 @@ import time
 import requests
 
 API_URL = os.environ["WEAVE_API_URL"]              # z. B. https://weave.example.com
-API_TOKEN = os.environ["WEAVE_API_TOKEN"]          # persönliches API-Token
+API_TOKEN = os.environ["WEAVE_API_TOKEN"]          # technische Identität (wti_…) oder persönliches API-Token
 BOT_ID = os.environ.get("WEAVE_BOT_ID", "kundenservice")
 
 class CallSession:
@@ -199,8 +201,8 @@ Am Ende des Gesprächs `call.close()` aufrufen.
 | Ergebnis | Passagen mit Quellen | ausformulierte Antwort mit Quellen |
 | LLM in Weave | nein | ja (Antwort, ggf. Rewrite, Titel) |
 | Antwortzeit | Suche + Reranking | zusätzlich LLM, Sekunden |
-| Token | technische Identität `wti_…` | persönliches API-Token |
-| Rate-Limit | keins in Weave-Tools | 30/min pro Person (Default) |
+| Token | technische Identität `wti_…` (Scope `search`) | technische Identität `wti_…` (Scope `chat`, Bot zugeordnet) oder persönliches API-Token |
+| Rate-Limit | keins in Weave-Tools | 30/min pro Person bzw. technischer Identität (Default) |
 | Anschlussfragen | selbst umformulieren | `retrieval.query_rewrite: true` am Bot |
 | Gespeichert in Weave | nichts | Konversation, bis sie gelöscht wird |
 | „Keine Antwort“ erkennen | `scores.rerank` unter Schwelle (Reranker nötig) | `sources` leer |

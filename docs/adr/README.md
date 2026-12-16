@@ -17,6 +17,7 @@ Dieses Verzeichnis enthält die Architektur-Entscheidungen der Weave-Plattform. 
 | [0009](0009-wissensgedaechtnis.md) | Wissensgedächtnis: Zusammenfassungen pro Dokument und Wissensbereich | angenommen | 2026-10-18 |
 | [0010](0010-s3-vectors-index.md) | Amazon S3 Vectors als optionaler Vektorindex neben pgvector | angenommen | 2026-11-17 |
 | [0011](0011-llm-zugang-je-wissensbereich.md) | LLM-Zugang je Wissensbereich | angenommen | 2026-12-15 |
+| [0012](0012-technische-identitaeten-als-principal.md) | Technische Identitäten als eigener Principal | angenommen | 2026-12-16 |
 
 ## Format
 
@@ -63,3 +64,6 @@ Optional und standardmäßig aus (`VECTOR_BACKEND=pgvector`). Mit `s3vectors` sp
 
 ### 0011: LLM-Zugang je Wissensbereich
 Nicht mehr der Bot allein entscheidet, welches LLM Inhalte sieht: Jeder Wissensbereich nutzt seinen eigenen, vom Besitzer hinterlegten Zugang oder – nach widerrufbarer Genehmigung durch einen Admin – den globalen. Ohne beides sieht kein LLM seine Inhalte; nach dem Update ist kein Bereich genehmigt. Trifft eine Frage Bereiche mit verschiedenen Zugängen, schreibt jedes LLM einen eigenen Abschnitt nur aus seinen Bereichen.
+
+### 0012: Technische Identitäten als eigener Principal
+Integrationen nutzen Suche, Chat und Dokument-APIs mit ihrem `wti_`-Token, begrenzt auf Scopes, Wissensbereiche und Bots, die ein Admin vergibt. Im Gateway ist eine Identität eine `users`-Zeile mit `kind='technical'` und der Identitäts-ID als Schlüssel; Weave-Ingest legt bewusst keinen Benutzer an. Das bestehende Token API → Ingest öffnet zusätzlich die Introspektion, ein neues Geheimnis gibt es nicht. Gespräche werden nicht automatisch gelöscht, wie bei Menschen.

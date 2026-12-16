@@ -45,6 +45,11 @@ def run_create_user(*, username: str, team: str | None) -> int:
             print(f'error: user {username!r} already exists', file=sys.stderr)
             return 1
 
+        if username.startswith('technical:'):
+            # Reserved for the rows of technical identities (app/core/auth.py).
+            print("error: usernames starting with 'technical:' are reserved", file=sys.stderr)
+            return 1
+
         user = User(username=username, team=team)
         db.add(user)
         db.commit()
@@ -66,6 +71,9 @@ def run_create_token(*, username: str, expires_days: int | None) -> int:
         user = db.scalar(select(User).where(User.username == username))
         if user is None:
             print(f'error: user {username!r} not found', file=sys.stderr)
+            return 1
+        if user.kind != 'user':
+            print(f'error: {username!r} is a technical identity; Weave-Ingest issues its token', file=sys.stderr)
             return 1
 
         raw_token = _issue_token(db, user, label=f'cli:{username}', expires_days=expires_days)

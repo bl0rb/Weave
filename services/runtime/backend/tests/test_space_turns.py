@@ -663,3 +663,65 @@ def test_the_evaluation_judge_sees_only_approved_spaces(world):
     assert answer_eval._judge_may_see(response, [_chunk('allgemein')])
     assert not answer_eval._judge_may_see(response, [_chunk('tier')])
     assert not answer_eval._judge_may_see(chat_service.handle_chat(_ask(collections=['tier'])), [])
+
+
+# --- a technical identity (contracts/technical-identities.md) ------------------------
+
+
+@pytest.fixture
+def technical(world, monkeypatch):
+    """`world` as a technical identity sees it: its spaces come from the
+    lookup by slug, and the bot would also search documents without one."""
+    world.bot = world.bot.model_copy(update={
+        'retrieval': world.bot.retrieval.model_copy(update={'include_uncollected': True}),
+    })
+    world.hits = ['tier', 'recht', 'allgemein', 'gesperrt']
+    rows = {space.slug: space for space in retrieval_client.list_collections()}
+
+    def never(*_args, **_kwargs):
+        raise AssertionError('a technical identity has no team or person grant to list spaces by')
+
+    monkeypatch.setattr(retrieval_client, 'list_collections', never)
+    monkeypatch.setattr(retrieval_client, 'lookup_collections', lambda slugs: [rows[slug] for slug in slugs if slug in rows])
+
+    def ask(*grant: str, stream: bool = False):
+        request = _ask(user={'kind': 'technical', 'id': 'ident-1', 'allowed_bots': ['b'], 'allowed_collections': list(grant)})
+        if not stream:
+            return chat_service.handle_chat(request)
+        return list(chat_service.handle_chat_stream(request))
+
+    return SimpleNamespace(world=world, ask=ask)
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_sections_of_a_technical_identity_cover_only_its_spaces(technical, stream):
+    """The LLM access per space (ADR 0011) applies as for a person, inside
+    the grant: 'recht' is not granted, 'gesperrt' has no LLM."""
+    technical.ask('tier', 'allgemein', 'gesperrt', stream=stream)
+    searched = {slug for scope in technical.world.searches for slug in scope}
+    assert searched == {'tier', 'allgemein'}
+    seen = _seen(technical.world)
+    assert set(seen) == {'https://tier.example', 'https://global.example'}
+    for url, own in (('https://tier.example', 'tier'), ('https://global.example', 'allgemein')):
+        assert TEXTS[own] in seen[url]
+        assert all(text not in seen[url] for slug, text in TEXTS.items() if slug != own)
+    assert all('Recht' not in text for text in seen.values())
+
+
+def test_sections_count_no_documents_without_a_space_for_a_technical_identity(technical):
+    """One space with its own LLM is one scope. Were documents without a
+    space in scope, the shared LLM would be asked about them as well."""
+    [scope] = space_turns.plan(_ask(
+        user={'kind': 'technical', 'allowed_bots': ['b'], 'allowed_collections': ['tier']},
+    ))
+    assert scope.own is not None and [space.slug for space in scope.readable] == ['tier']
+    assert technical.world.searches == []
+    assert technical.ask('tier').sources[0].collection == 'tier'
+    assert technical.world.searches == [['tier']]
+
+
+def test_a_bot_that_is_not_granted_is_denied_before_anything_is_looked_up(technical):
+    request = _ask(user={'kind': 'technical', 'allowed_bots': ['another'], 'allowed_collections': ['tier']})
+    with pytest.raises(chat_service.BotPermissionDenied):
+        chat_service.handle_chat(request)
+    assert technical.world.searches == technical.world.calls == []

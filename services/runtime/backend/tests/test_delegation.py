@@ -124,6 +124,45 @@ def test_username_is_used_as_is_when_propagated():
     assert _decode_payload(token)['username'] == 'J. Schmidt'
 
 
+# --- fixed vectors: the bytes Weave-Tools verifies --------------------------------
+
+# The same two tokens as in Weave-Tools' tests/test_scope.py, which accepts
+# them. HUMAN_TOKEN was minted before technical identities existed: a human's
+# token must not change by a byte. Key and time as below.
+_VECTOR_KEY = 'fixed-vector-delegation-secret-0001'
+_VECTOR_TIME = 1_800_000_000
+HUMAN_TOKEN = (
+    'eyJhdWQiOiJ3ZWF2ZS10b29scyIsImJvdCI6ImxlZ2FsLWFnZW50IiwiY29sbGVjdGlvbnMiOlsidmVydHJhZWdlIiwiX19ub25l'
+    'X18iXSwiZXhwIjoxODAwMDAwMzAwLCJpYXQiOjE4MDAwMDAwMDAsImlzcyI6IndlYXZlLXJ1bnRpbWUiLCJzdWIiOiJ1LTQyIiwi'
+    'c3ViamVjdCI6ImluZ2VzdC03IiwidGVhbSI6InRlYW0tMSIsInRlYW1zIjpbInRlYW0tMSIsInRlYW0tMiJdLCJ0eXAiOiJkZWxl'
+    'Z2F0aW9uIiwidXNlcm5hbWUiOiJqLnNjaG1pZHQiLCJ2IjoyfQ.Vpnybitlh_Cou9C2oYRoh1xpPdSH481p27XNdcR9Y3I'
+)
+TECHNICAL_TOKEN = (
+    'eyJhdWQiOiJ3ZWF2ZS10b29scyIsImJvdCI6ImxlZ2FsLWFnZW50IiwiY29sbGVjdGlvbnMiOlsidmVydHJhZWdlIl0sImV4cCI6'
+    'MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJpc3MiOiJ3ZWF2ZS1ydW50aW1lIiwia2luZCI6InRlY2huaWNhbCIsInN1YiI6'
+    'ImlkZW50LTEiLCJzdWJqZWN0IjpudWxsLCJ0ZWFtIjpudWxsLCJ0ZWFtcyI6W10sInR5cCI6ImRlbGVnYXRpb24iLCJ1c2VybmFt'
+    'ZSI6ImNvZ25pZ3kiLCJ2IjoyfQ.J4GAhmvxzaxrs_JLecbWL_jwFIldiFcaXRNWFkqmEfE'
+)
+
+
+def test_minted_tokens_match_the_vectors_weave_tools_verifies(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_delegation_secret', _VECTOR_KEY)
+    monkeypatch.setattr('app.services.delegation.time.time', lambda: _VECTOR_TIME)
+    human = {'id': 'u-42', 'username': 'j.schmidt', 'team': 'team-1', 'teams': ['team-1', 'team-2'], 'subject': 'ingest-7'}
+    assert mint_delegation_token(ChatUser(**human), ['vertraege', '__none__'], 'legal-agent') == HUMAN_TOKEN
+    # The new fields mean nothing for a person, so they leave no trace either.
+    assert mint_delegation_token(
+        ChatUser(**human, kind='user', allowed_bots=['b'], allowed_collections=['c']), ['vertraege', '__none__'], 'legal-agent',
+    ) == HUMAN_TOKEN
+    identity = {'kind': 'technical', 'id': 'ident-1', 'username': 'cognigy'}
+    assert mint_delegation_token(ChatUser(**identity), ['vertraege'], 'legal-agent') == TECHNICAL_TOKEN
+    # Weave-Tools rejects `kind` next to a team or person claim; a caller
+    # that sends them anyway still gets a valid token without them.
+    assert mint_delegation_token(
+        ChatUser(**identity, team='t', teams=['t'], subject='ingest-7'), ['vertraege'], 'legal-agent',
+    ) == TECHNICAL_TOKEN
+
+
 # --- iat / exp --------------------------------------------------------------
 
 

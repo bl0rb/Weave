@@ -21,6 +21,7 @@ from app.api.search import router as search_router
 from app.api.sources import router as sources_router
 from app.core.config import insecure_secret_key_reason, settings
 from app.core.db import get_db
+from app.core.technical_audit import TechnicalAuditMiddleware
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 
@@ -109,6 +110,7 @@ def api_docs_urls(enabled: bool) -> dict[str, str | None]:
 
 app = FastAPI(title=settings.app_name, **api_docs_urls(settings.api_docs_enabled))
 app.add_middleware(BodySizeLimitMiddleware)
+app.add_middleware(TechnicalAuditMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 if settings.oidc_issuer and settings.oidc_client_id and settings.ingest_login_url and settings.ingest_api_url:
     # app/api/auth.py's oidc_enabled(): the Ingest handoff wins (ADR 0006).

@@ -1,11 +1,14 @@
 """GET /v1/me -- the authenticated caller's own profile (`username` + UI
 `locale`). PUT /v1/me/locale -- change the locale preference.
 GET/POST/DELETE /v1/me/tokens -- self-service personal API tokens.
+
+A technical identity (`wti_...`) may only call GET /v1/me, which then answers
+with its rights.
 """
 
 import uuid
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -13,6 +16,7 @@ from app.core.auth import issue_api_token
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
+from app.core.technical_audit import note_technical_call
 from app.models.models import ApiToken, User
 from app.schemas.me import (
     ApiTokenCreateRequest,
@@ -22,14 +26,23 @@ from app.schemas.me import (
     LocaleResponse,
     LocaleUpdateRequest,
     MeResponse,
+    TechnicalMeResponse,
 )
 from app.services.ingest_identity import IngestIdentityError, ingest_subject, update_identity_locale
+from app.services.technical_identity import TOKEN_PREFIX as TECHNICAL_TOKEN_PREFIX
 
 router = APIRouter(prefix='/v1', tags=['me'])
 
 
-@router.get('/me', response_model=MeResponse)
-def get_me(user: User = Depends(enforce_rate_limit)) -> MeResponse:
+@router.get('/me', response_model=MeResponse | TechnicalMeResponse)
+def get_me(request: Request, user: User = Depends(enforce_rate_limit)) -> MeResponse | TechnicalMeResponse:
+    grant = user.technical
+    if grant is not None:
+        note_technical_call(request, collections=grant.allowed_collections)
+        return TechnicalMeResponse(
+            username=grant.name, name=grant.name, kind='technical', scopes=list(grant.scopes),
+            allowed_collections=list(grant.allowed_collections), allowed_bots=list(grant.allowed_bots),
+        )
     return MeResponse(
         username=user.username, locale=user.locale, chat_url=settings.chat_public_url.rstrip('/') or None,
         api_tokens_enabled=settings.self_service_api_tokens_enabled,
@@ -69,7 +82,13 @@ def _require_session(authorization: str | None = Header(default=None)) -> None:
     """Token management needs a signed-in session: a stolen bearer token
     must not mint its own replacements or revoke its owner's other tokens
     (same rule as Weave-Ingest's own token endpoints). And it must be
-    switched on at all (SELF_SERVICE_API_TOKENS_ENABLED)."""
+    switched on at all (SELF_SERVICE_API_TOKENS_ENABLED).
+
+    A technical identity is left to `enforce_rate_limit`, which refuses these
+    routes to it in any case: answered here, the call would be neither
+    authenticated nor counted nor audited."""
+    if authorization and authorization.startswith(f'Bearer {TECHNICAL_TOKEN_PREFIX}'):
+        return
     if not settings.self_service_api_tokens_enabled:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='Self-service API tokens are disabled')
     if authorization and authorization.lower().startswith('bearer '):

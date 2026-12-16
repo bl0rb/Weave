@@ -45,9 +45,10 @@ import time
 import uuid
 from collections.abc import Iterator
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 
+from app.core.auth import authorize_technical_bot
 from app.core.config import settings
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import User
@@ -66,7 +67,7 @@ from app.schemas.openai import (
 )
 from app.services import runtime_client
 from app.services.notices import answer_metadata
-from app.services.runtime_client import RuntimeClientError, list_bots
+from app.services.runtime_client import RuntimeClientError, granted_bots, list_bots
 
 router = APIRouter(prefix='/v1', tags=['openai-compat'])
 
@@ -195,8 +196,10 @@ def _stream_openai_chunks(*, chunk_id: str, created: int, model: str, events: It
 @router.post('/chat/completions', response_model=None)
 def chat_completions(
     body: OpenAIChatCompletionRequest,
+    request: Request,
     user: User = Depends(enforce_rate_limit),
 ) -> OpenAIChatCompletionResponse | StreamingResponse:
+    authorize_technical_bot(request, user, body.model)
     try:
         message, history = _split_messages(body.messages)
     except ValueError as exc:
@@ -278,7 +281,7 @@ def list_models(user: User = Depends(enforce_rate_limit)) -> OpenAIModelList:
     """
     try:
         # Only the bots this caller may chat with (ADR 0008).
-        bots = list_bots(runtime_client.runtime_user(user))
+        bots = granted_bots(user, list_bots(runtime_client.runtime_user(user)))
     except RuntimeClientError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 

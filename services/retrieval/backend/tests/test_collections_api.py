@@ -9,7 +9,15 @@ isolation).
 import pytest
 
 from app.models.models import Collection, Document, DocumentStatus
-from tests.conftest import AUTH_HEADERS, TestingSessionLocal, client, make_collection, make_document
+from tests.conftest import (
+    AUTH_HEADERS,
+    RUNTIME_HEADERS,
+    TOOLS_HEADERS,
+    TestingSessionLocal,
+    client,
+    make_collection,
+    make_document,
+)
 
 
 def _seed(*collections: Collection) -> None:
@@ -312,3 +320,73 @@ def test_collections_leave_chat_only_spaces_out_unless_asked():
         assert {c['slug'] for c in resp.json()} == {'public-internal'}
     finally:
         _cleanup()
+
+
+# --- lookup by slug (technical identities) -----------------------------------------
+
+
+def _lookup(slugs, headers=AUTH_HEADERS):
+    return client.post('/api/v1/collections/lookup', json={'slugs': slugs}, headers=headers)
+
+
+def test_lookup_returns_exactly_the_named_spaces_whoever_may_read_them():
+    """No team or person grant names a technical identity, so GET
+    /collections can never list its restricted spaces; the lookup answers by
+    slug. It must not add the public space nobody asked for either."""
+    _seed(
+        make_collection(slug='public-docs', name='Public Docs', description='Alles.'),
+        make_collection(slug='eng-docs', name='Eng Docs', visibility='restricted', read_teams=['Engineering']),
+        make_collection(slug='board', name='Board', visibility='restricted'),
+    )
+    try:
+        resp = _lookup(['board', 'public-docs', 'board', 'no-such-space', '__none__'])
+        assert resp.status_code == 200
+        assert resp.json() == [
+            {'slug': 'board', 'name': 'Board', 'description': None, 'public': False, 'chat_only': False},
+            {'slug': 'public-docs', 'name': 'Public Docs', 'description': 'Alles.', 'public': True, 'chat_only': False},
+        ]
+        assert client.get('/api/v1/collections', headers=AUTH_HEADERS).json() == [resp.json()[1]]
+    finally:
+        _cleanup()
+
+
+def test_lookup_of_nothing_is_nothing_never_public():
+    _seed(make_collection(slug='public-docs', name='Public Docs'))
+    try:
+        resp = _lookup([])
+        assert (resp.status_code, resp.json()) == (200, [])
+        # A missing or null list is an error, not "no filter".
+        for body in ({}, {'slugs': None}, {'slugs': 'public-docs'}):
+            assert client.post('/api/v1/collections/lookup', json=body, headers=AUTH_HEADERS).status_code == 422
+    finally:
+        _cleanup()
+
+
+def test_lookup_leaves_out_chat_only_and_stale_spaces():
+    _seed(
+        make_collection(slug='fresh', name='Fresh', visibility='restricted'),
+        make_collection(slug='chat', name='Chat', visibility='restricted', chat_only=True),
+        make_collection(slug='stale', name='Stale', visibility='restricted', synced_at=_stale_at()),
+    )
+    try:
+        assert [c['slug'] for c in _lookup(['stale', 'chat', 'fresh']).json()] == ['fresh']
+        # There is no way to ask for them, unlike GET's include_chat_only.
+        resp = client.post(
+            '/api/v1/collections/lookup', params={'include_chat_only': 'true'},
+            json={'slugs': ['chat'], 'include_chat_only': True}, headers=AUTH_HEADERS,
+        )
+        assert resp.json() == []
+    finally:
+        _cleanup()
+
+
+def test_lookup_takes_up_to_1000_slugs():
+    assert _lookup([f's{index}' for index in range(1000)]).status_code == 200
+    assert _lookup([f's{index}' for index in range(1001)]).status_code == 422
+
+
+def test_lookup_is_for_the_three_calling_services_only():
+    for headers in (AUTH_HEADERS, RUNTIME_HEADERS, TOOLS_HEADERS):
+        assert _lookup([], headers).status_code == 200
+    assert _lookup([], {}).status_code == 401
+    assert _lookup([], {'Authorization': 'Bearer wrong-token'}).status_code == 401

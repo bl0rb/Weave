@@ -1,8 +1,8 @@
 """GET /api/v1/collections -- the Collections read-authority endpoint.
 
 Behind `require_caller` (see app/core/auth.py), exactly like
-POST /api/v1/search (app/api/search.py): /collections for Weave-API,
-Weave-Runtime and Weave-Tools, /releases/{id}/collection for Weave-API only -- this is a service-to-service
+POST /api/v1/search (app/api/search.py): /collections and
+/collections/lookup for Weave-API, Weave-Runtime and Weave-Tools, /releases/{id}/collection for Weave-API only -- this is a service-to-service
 surface, never called directly by an end user. The actual "which
 collections may this team read" logic lives in app/services/collections.py;
 this module is just the HTTP shell around it, same split as search.py's own
@@ -23,8 +23,9 @@ from sqlalchemy.orm import Session
 
 from app.core.auth import require_caller
 from app.core.db import get_db
-from app.schemas.collections import CollectionOut, ReleaseCollectionOut
-from app.services.collections import mirror_is_stale, readable_collections, release_document
+from app.models.models import Collection
+from app.schemas.collections import CollectionLookupRequest, CollectionOut, ReleaseCollectionOut
+from app.services.collections import lookup_collections, mirror_is_stale, readable_collections, release_document
 
 logger = logging.getLogger(__name__)
 
@@ -69,12 +70,26 @@ def list_collections(
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Collection registry mirror is stale'
         )
-    return [
-        CollectionOut(
-            slug=c.slug, name=c.name, description=c.description, public=c.visibility == 'public', chat_only=c.chat_only
-        )
-        for c in collections
-    ]
+    return [_collection_out(collection) for collection in collections]
+
+
+@router.post(
+    '/collections/lookup', response_model=list[CollectionOut],
+    dependencies=[Depends(require_caller('api', 'runtime', 'tools'))],
+)
+def lookup_collections_endpoint(request: CollectionLookupRequest, db: Session = Depends(get_db)) -> list[CollectionOut]:
+    """The named spaces as GET /collections would list them, whoever may read
+    them: for a caller whose grant IS a list of slugs (a technical identity).
+    POST with a body, so an empty list cannot turn into "no filter" on the
+    way and a long one fits. See lookup_collections() for what is left out."""
+    return [_collection_out(collection) for collection in lookup_collections(db, request.slugs)]
+
+
+def _collection_out(collection: Collection) -> CollectionOut:
+    return CollectionOut(
+        slug=collection.slug, name=collection.name, description=collection.description,
+        public=collection.visibility == 'public', chat_only=collection.chat_only,
+    )
 
 
 @router.get(

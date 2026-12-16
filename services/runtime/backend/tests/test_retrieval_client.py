@@ -20,6 +20,7 @@ from app.services.retrieval_client import (
     RetrievedChunk,
     RetrievedChunkScores,
     list_collections,
+    lookup_collections,
     search,
 )
 
@@ -428,6 +429,46 @@ def test_list_collections_malformed_item_raises_retrieval_unavailable():
     with patch('app.services.retrieval_client.httpx.get', return_value=_FakeResponse(200, [{'slug': 'vertraege'}])):
         with pytest.raises(RetrievalUnavailable):
             list_collections('legal')
+
+
+# --- lookup_collections (technical identities) --------------------------------------
+
+
+def test_lookup_collections_posts_the_slugs_and_keeps_only_those(monkeypatch):
+    monkeypatch.setattr(settings, 'retrieval_base_url', 'http://weave-retrieval.test/')
+    monkeypatch.setattr(settings, 'retrieval_api_token', 'runtime-token')
+    rows = [
+        {'slug': slug, 'name': slug.capitalize(), 'description': None, 'public': False, 'chat_only': False}
+        for slug in ('handbuch', 'nicht-gefragt')
+    ]
+    with patch('app.services.retrieval_client.httpx.post', return_value=_FakeResponse(200, rows)) as post:
+        assert lookup_collections(['handbuch', 'geloescht']) == [
+            Collection(slug='handbuch', name='Handbuch', description=None, public=False),
+        ]
+    assert post.call_args.args == ('http://weave-retrieval.test/api/v1/collections/lookup',)
+    assert post.call_args.kwargs['json'] == {'slugs': ['handbuch', 'geloescht']}
+    assert post.call_args.kwargs['headers']['Authorization'] == 'Bearer runtime-token'
+
+
+def test_lookup_collections_without_slugs_makes_no_call():
+    with patch('app.services.retrieval_client.httpx.post') as post:
+        assert lookup_collections([]) == []
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize(('upstream', 'error'), [
+    ({'side_effect': httpx.ConnectError('refused')}, RetrievalUnavailable),
+    ({'return_value': _FakeResponse(503, {'detail': 'down'})}, RetrievalUnavailable),
+    ({'return_value': _FakeResponse(200, {'slug': 'x'})}, RetrievalUnavailable),
+    ({'return_value': _FakeResponse(200, [{'slug': 'x'}])}, RetrievalUnavailable),
+    # A Weave-Retrieval from before this endpoint: an error, never "no filter".
+    ({'return_value': _FakeResponse(405, {'detail': 'Method Not Allowed'})}, RetrievalError),
+])
+def test_lookup_collections_classifies_failures_like_list_collections(upstream, error):
+    with patch('app.services.retrieval_client.httpx.post', **upstream):
+        with pytest.raises(error):
+            lookup_collections(['handbuch'])
+
 
 
 def test_memory_with_chunks_gets_its_own_longer_timeout(monkeypatch):

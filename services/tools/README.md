@@ -242,7 +242,9 @@ Seiten den HMAC über byte-identische Eingaben berechnen. Die Payload trägt gen
 `v` (immer `2`, Vertrag v3), `typ` (`delegation`), `iss` (`weave-runtime`), `aud`
 (`weave-tools`), `sub`, `username`, `team`, `teams` (Weave-Ingest-Team-IDs, nie
 Teamnamen), `subject` (Weave-Ingest-ID der Person), `collections`, `bot`, `iat` und `exp`; jedes Feld ist Pflicht, ein
-weiteres Feld macht das Token ungültig. Das Token *ist* der Scope:
+weiteres Feld macht das Token ungültig. Einzige Ausnahme ist `kind: "technical"`, wenn eine technische Identität mit
+einem n8n-Bot chattet: dann müssen `team`, `teams` und `subject` leer sein, die `collections` werden per Slug geprüft
+(siehe unten) und der Scope hat `kind='technical'`. Das Token *ist* der Scope:
 alles Nötige steht in der signierten Payload. Nur `collections` wird bei jedem
 Aufruf gegen Weave-Retrievals Registry (mit `teams` und `subject`) geprüft und
 dabei höchstens eingeengt – eine entzogene Freigabe wirkt so sofort, nicht erst
@@ -301,7 +303,11 @@ den Aufrufer aber trotzdem als dieselbe generische Meldung
 eigenständige Integration oder ein externer KI-Agent von Weave-Ingests
 Admin-Oberfläche erhalten hat (`services/ingest/backend/app/api/
 technical_identities.py`) — nie ein Nutzerkonto, sondern ein administrierter
-Berechtigungsnachweis mit explizit gewährten Collections (Default: keine).
+Berechtigungsnachweis mit explizit gewährten Collections (Default: keine) und
+Scopes. Dieser Dienst verlangt den Scope `search` (Default jeder Identität);
+ohne ihn antwortet REST mit `403`; MCP antwortet mit `403` (`insufficient_scope`)
+nur bei eingerichtetem MCP-OAuth, sonst mit einem Werkzeugfehler
+(`isError: true`, `scope not granted`).
 Aufgelöst über `POST {INGEST_BASE_URL}/api/v1/internal/technical-identities/
 introspect` (mit `TOOLS_INTROSPECTION_TOKEN`, ein von `INTROSPECTION_
 SERVICE_TOKEN` getrenntes Secret, da anderer Upstream und anderer
@@ -316,8 +322,10 @@ Begründung und Abgrenzung stehen ausführlich im Docstring von
 `_resolve_technical_scope` (`app/services/scope.py`) — Personal- und
 Delegations-Token bleiben von dieser Ausnahme unberührt.
 
-`scope.kind == 'technical'` ist wie `'delegated'`/`'personal'` reine
-Observability; die Durchsetzung läuft durch dieselbe generische
+`list_collections` holt Name und Beschreibung für `kind='technical'` gezielt
+für die freigegebenen Slugs (`POST /api/v1/collections/lookup` bei
+Weave-Retrieval): eine Abfrage nach Team oder Person fände nur öffentliche
+Bereiche. Die Durchsetzung läuft durch dieselbe generische
 `allowed_collections`-Schnittmenge wie jeder andere Aufrufer (Abschnitt "Der
 Scope kommt immer aus der Identität" oben) — MCP und REST gewinnen technische
 Identitäten dadurch automatisch, ohne eine Zeile in `app/mcp_server.py` oder
@@ -338,7 +346,7 @@ Repository-Root, und `python scripts/weave_config.py render` schreibt
 | `INTROSPECTION_SERVICE_TOKEN` | leer | Was dieser Dienst dem Introspection-Endpunkt von Weave-API vorweist |
 | `WEAVE_API_TIMEOUT_SECONDS` | `10` | Timeout für diesen Aufruf |
 | `RETRIEVAL_BASE_URL` | `http://localhost:8002` | Weave-Retrieval, für Collections und Suche |
-| `RETRIEVAL_API_TOKEN` | leer | Tools' eigener statischer Bearer gegenüber Weave-Retrieval (dort `TOOLS_RETRIEVAL_TOKEN`, nur `/search` und `/collections`; Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
+| `RETRIEVAL_API_TOKEN` | leer | Tools' eigener statischer Bearer gegenüber Weave-Retrieval (dort `TOOLS_RETRIEVAL_TOKEN`, nur `/search`, `/collections` und `/collections/lookup`; Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
 | `RETRIEVAL_TIMEOUT_SECONDS` | `10` | Timeout für diese Aufrufe |
 | `WEAVE_DELEGATION_SECRET` | leer | Symmetrisches HMAC-Secret, in Weave-Runtime und hier identisch. Nicht gesetzt heißt `503` bei jeder Delegations-Token-Prüfung. |
 | `DELEGATION_TOKEN_TTL_SECONDS` | `300` | Höchstlaufzeit eines Delegations-Tokens (`exp - iat`), gleich wie bei Weave-Runtime; 1–300 |

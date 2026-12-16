@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Technical identities can chat and work with documents (ADR 0012):** a `wti_…` token is no longer
+  limited to Weave-Tools. Administration → Betrieb → Technische Identitäten grants each identity
+  scopes (`search`, `chat`, `documents:read`, `documents:write`) and bots next to its knowledge spaces.
+  With `search` and `chat` it uses `/v1` on Weave-API (search, spaces, bots, chat, the
+  OpenAI-compatible endpoints, its own conversations and feedback), with `documents:*` a fixed list of
+  Weave-Ingest routes (read documents, releases and job status; upload and re-index). It reaches only
+  its granted spaces and bots, not even public ones beyond them, and never admin, user or token
+  routes, releasing, editing or deleting. Its uploads name it as the uploader, need `profile_id` and go
+  through the same review. Every change of scopes and bots is audited, every call logged. A bot that a
+  live identity names cannot be deleted. Connections that require a client certificate stay limited to
+  the MCP server. **Existing identities keep exactly `search`.** Migration
+  `0081_technical_identity_scopes`; the introspection (contract version 2,
+  `contracts/technical-identities.md`) adds `scopes` and `allowed_bots` and also accepts Weave-API's
+  existing `API_INGEST_TOKEN`, so there is no new secret. Upgrade order: `docs/betrieb.md` §3.6.
+
+### Fixed
+- **`list_collections` was empty for technical identities** whose spaces are all restricted, although
+  `search` found documents there: Weave-Tools asked for the spaces by team and person, and an identity
+  has neither. It now looks up exactly the granted spaces (Weave-Retrieval
+  `POST /api/v1/collections/lookup`).
+
 ## [0.7.40] - 2026-12-15
 
 ### Fixed

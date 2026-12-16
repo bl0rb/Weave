@@ -74,7 +74,8 @@
 #     weave-ingest-backend (verifier of POST /api/v1/internal/technical-
 #     identities/introspect). A distinct secret from
 #     INTROSPECTION_SERVICE_TOKEN above -- different upstream, different
-#     identity store.
+#     identity store. weave-api asks the same route with its own
+#     API_INGEST_TOKEN (below), not with this one.
 #     If they differ, or weave-ingest-backend doesn't have it set: it
 #     answers 401/503 to Weave-Tools' call, so every technical-identity-
 #     authenticated MCP/REST call into Weave-Tools fails the same way
@@ -441,7 +442,8 @@ services:
       KNOWLEDGE_INGEST_API_TOKEN: ${KNOWLEDGE_INGEST_API_TOKEN:?KNOWLEDGE_INGEST_API_TOKEN is required}
       # Technische Identitaeten: gates POST /api/v1/internal/
       # technical-identities/introspect -- the SAME shared value documented
-      # in the file header, verified by weave-tools-backend below.
+      # in the file header, verified by weave-tools-backend below. The route
+      # also takes weave-api's API_INGEST_TOKEN above.
       TOOLS_INTROSPECTION_TOKEN: ${TOOLS_INTROSPECTION_TOKEN:?TOOLS_INTROSPECTION_TOKEN is required}
       RUNTIME_BOTS_BASE_URL: ${RUNTIME_BOTS_BASE_URL:-http://weave-runtime:8000}
       MCP_OAUTH_PROVIDER_SLUG: ${MCP_OAUTH_PROVIDER_SLUG:-}
@@ -1248,10 +1250,15 @@ services:
       INGEST_HANDOFF_SECRET: ${INGEST_HANDOFF_SECRET:-}
       # This gateway's OWN bearer towards Weave-Ingest (API_INGEST_TOKEN
       # there): GET /api/v1/portal/releases/{id}/artifacts/{filename}
-      # (source images in Weave-Chat, app/api/portal_artifacts.py) and POST
-      # /api/v1/quality/signals -- nothing else, in particular not the
-      # registry or the release download weave-knowledge reads.
+      # (source images in Weave-Chat, app/api/portal_artifacts.py), POST
+      # /api/v1/quality/signals and POST /api/v1/internal/technical-
+      # identities/introspect ('wti_...' tokens at /v1) -- nothing else, in
+      # particular not the registry or the release download weave-knowledge
+      # reads.
       INGEST_SERVICE_TOKEN: ${INGEST_SERVICE_TOKEN:?INGEST_SERVICE_TOKEN is required}
+      # How long this gateway keeps a resolved 'wti_...' token (0-60 s);
+      # Weave-Tools reads the same line for its own cache.
+      TECHNICAL_IDENTITY_CACHE_SECONDS: ${TECHNICAL_IDENTITY_CACHE_SECONDS:-45}
     depends_on:
       postgres:
         condition: service_healthy

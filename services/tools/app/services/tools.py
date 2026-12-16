@@ -31,7 +31,7 @@ from app.schemas.tools import (
     SearchToolResponse,
     SearchTraceOut,
 )
-from app.services.scope import Scope
+from app.services.scope import Scope, lookup_collections
 
 logger = logging.getLogger(__name__)
 
@@ -57,25 +57,7 @@ def _audit(*, scope: Scope, tool: str, collection: str | None, result_count: int
     )
 
 
-def list_collections_for_scope(scope: Scope) -> list[CollectionOut]:
-    """The collections THIS caller (`scope`) may read -- name, slug,
-    description. Never a fremde one.
-
-    Fetches every collection readable by `scope.team` from Weave-Retrieval
-    (GET /api/v1/collections?team=...) purely for its name/description
-    metadata, then keeps only the rows whose slug is also in
-    `scope.allowed_collections` -- that intersection, not Weave-Retrieval's
-    response, is what actually enforces the boundary: `scope.allowed_
-    collections` is already the caller's own fully-resolved scope (see
-    scope.py), so for a Personal-Token caller this is a no-op filter over
-    an identical set, and for a Delegations-Token caller (whose embedded
-    `collections` list can be a narrower loan than everything the
-    delegating human could otherwise read) it is a real restriction.
-    NO_COLLECTION_SENTINEL ("__none__", see scope.py's module docstring),
-    when present in `scope.allowed_collections`, never matches a real
-    collection's slug and is simply absent from this listing -- it has no
-    name/description to show, only a meaning for search_for_scope below.
-    """
+def _readable_rows(scope: Scope) -> list[dict]:
     params: dict[str, object] = {'teams': scope.teams} if scope.teams is not None else ({'team': scope.team} if scope.team is not None else {})
     if scope.subject is not None:
         # Person grants (`read_users`) -- without it, a space granted to
@@ -92,11 +74,38 @@ def list_collections_for_scope(scope: Scope) -> list[CollectionOut]:
         timeout=settings.retrieval_timeout_seconds,
     )
     response.raise_for_status()
+    return response.json()
+
+
+def list_collections_for_scope(scope: Scope) -> list[CollectionOut]:
+    """The collections THIS caller (`scope`) may read -- name, slug,
+    description. Never a fremde one.
+
+    Fetches every collection readable by `scope.team` from Weave-Retrieval
+    (GET /api/v1/collections?team=...) purely for its name/description
+    metadata -- a technical identity has no team or person id to ask with, so
+    its own granted slugs are looked up instead -- then keeps only the rows
+    whose slug is also in `scope.allowed_collections` -- that intersection, not Weave-Retrieval's
+    response, is what actually enforces the boundary: `scope.allowed_
+    collections` is already the caller's own fully-resolved scope (see
+    scope.py), so for a Personal-Token caller this is a no-op filter over
+    an identical set, and for a Delegations-Token caller (whose embedded
+    `collections` list can be a narrower loan than everything the
+    delegating human could otherwise read) it is a real restriction.
+    NO_COLLECTION_SENTINEL ("__none__", see scope.py's module docstring),
+    when present in `scope.allowed_collections`, never matches a real
+    collection's slug and is simply absent from this listing -- it has no
+    name/description to show, only a meaning for search_for_scope below.
+    """
+    if scope.kind == 'technical':
+        rows = lookup_collections(scope.allowed_collections)
+    else:
+        rows = _readable_rows(scope)
 
     allowed = set(scope.allowed_collections)
     out = [
         CollectionOut(slug=row['slug'], name=row['name'], description=row.get('description'))
-        for row in response.json()
+        for row in rows
         if row['slug'] in allowed
     ]
     _audit(scope=scope, tool='list_collections', collection=None, result_count=len(out), denied=False)

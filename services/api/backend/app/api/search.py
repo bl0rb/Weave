@@ -8,12 +8,17 @@ for `user.effective_teams`, and `collection` can only narrow that set. A
 `collection` outside it returns an empty result -- no error, no hint that it
 exists. "Nur im Chat" spaces are never part of it (no `include_chat_only`):
 their content is answered in the chat only.
+
+For a technical identity (`wti_...`) the granted spaces ARE the scope: they
+are not looked up by team, and no team filter applies (`allowed_teams=None`,
+as in Weave-Tools' search).
 """
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import ValidationError
 
 from app.core.ratelimit import enforce_rate_limit
+from app.core.technical_audit import note_technical_call
 from app.models.models import User
 from app.schemas.search import (
     SearchHit,
@@ -58,14 +63,23 @@ def _parse_trace(raw: object) -> SearchTrace | None:
 
 
 @router.post('/search', response_model=SearchResponse)
-def post_search(payload: SearchRequest, user: User = Depends(enforce_rate_limit)) -> SearchResponse:
-    teams = user.effective_teams
+def post_search(
+    payload: SearchRequest, request: Request, user: User = Depends(enforce_rate_limit)
+) -> SearchResponse:
+    grant = user.technical
+    teams = user.effective_teams if grant is None else None
     try:
-        readable = [
-            entry['slug']
-            for entry in list_collections(team=teams, user=ingest_subject(user.oidc_subject))
-            if isinstance(entry, dict) and isinstance(entry.get('slug'), str)
-        ]
+        if grant is not None:
+            readable = [
+                slug for slug in grant.allowed_collections if payload.collection is None or slug == payload.collection
+            ]
+            note_technical_call(request, collections=readable)
+        else:
+            readable = [
+                entry['slug']
+                for entry in list_collections(team=teams, user=ingest_subject(user.oidc_subject))
+                if isinstance(entry, dict) and isinstance(entry.get('slug'), str)
+            ]
         if payload.collection is not None:
             if payload.collection not in readable:
                 return SearchResponse(query=payload.query, results=[])

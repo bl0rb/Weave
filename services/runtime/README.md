@@ -100,7 +100,7 @@ Jede Route unter `/internal/*` verlangt `Authorization: Bearer <RUNTIME_API_TOKE
 - `POST /internal/chat/stream` — derselbe Chat-Turn, als `text/event-stream` statt einer einzelnen JSON-Antwort: `trace` (einmal, vor dem ersten Textstück) → `delta` (mehrfach) → `sources` + `done`, oder statt der letzten beiden ein abschließendes `error`, falls die Generierung mittendrin fehlschlägt. Volle Ereignis-/Fehlerdefinition im selben Vertrag, Abschnitt "Streaming".
 
   1. `load_bot(bot_id)` — unbekannt → `404`.
-  2. Permissions: Bot nicht öffentlich und weder Team (`permissions.teams`) noch Person (`permissions.users` gegen `user.subject`) freigegeben, und `user.is_admin` nicht gesetzt → `403`.
+  2. Permissions: Bot nicht öffentlich und weder Team (`permissions.teams`) noch Person (`permissions.users` gegen `user.subject`) freigegeben, und `user.is_admin` nicht gesetzt → `403`. Für eine technische Identität (`user.kind == 'technical'`) zählt stattdessen nur `user.allowed_bots`; ihre Wissensbereiche kommen aus `user.allowed_collections`, Dokumente ohne Wissensbereich sieht sie nie.
   3. Intent-Routing (`ROUTER_MODE=rules|llm`, siehe `backend/app/services/router.py`) über `conversational`, `knowledge`, `document`, `action`, `complex`.
   4. Je nach Intent:
      - `conversational`: LLM mit `system_prompt` + `history` + `message`, keine Quellen.

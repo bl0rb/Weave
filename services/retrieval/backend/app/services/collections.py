@@ -109,6 +109,33 @@ def readable_collections(
     ]
 
 
+def lookup_collections(db: Session, slugs: list[str]) -> list[Collection]:
+    """The `Collection` rows of exactly the named `slugs`, in request order,
+    each once. For a caller whose grant is a list of slugs rather than a team
+    or a person (technical identities, contracts/technical-identities.md):
+    `readable_collections()` cannot answer for them, since no ACL of a
+    restricted space names them. The grant itself is decided by the caller --
+    this only says which of the spaces exist and may be used right now, so
+    `visibility`, `read_teams` and `read_users` play no role.
+
+    Two rules of `readable_collections()` still hold, both fail closed: a row
+    whose mirror is older than `MIRROR_MAX_AGE` is left out, and so is every
+    "Nur im Chat" space -- such a caller is never the Weave chat, so unlike
+    there this is not an option. No slugs name no rows; a slug that is no
+    space (NO_COLLECTION_SENTINEL included) is simply missing."""
+    if not slugs:
+        return []
+    fresh_since = datetime.now(timezone.utc) - MIRROR_MAX_AGE
+    rows = db.execute(
+        select(Collection).options(undefer(Collection.chat_only)).where(Collection.slug.in_(slugs))
+    ).scalars()
+    usable = {
+        collection.slug: collection for collection in rows
+        if _aware_utc(collection.synced_at) >= fresh_since and not collection.chat_only
+    }
+    return [usable[slug] for slug in dict.fromkeys(slugs) if slug in usable]
+
+
 def mirror_is_stale(db: Session) -> bool:
     """True when the permission mirror as a whole has gone stale: rows exist
     and the OLDEST `synced_at` is older than `MIRROR_MAX_AGE`. One

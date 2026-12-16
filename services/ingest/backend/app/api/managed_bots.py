@@ -19,7 +19,8 @@ from app.api.http_utils import _content_disposition
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import (
-    BotGrant, BotRole, BotTombstone, ChatProviderConfig, Collection, ManagedBot, Team, User, UserRole,
+    BotGrant, BotRole, BotTombstone, ChatProviderConfig, Collection, ManagedBot, Team, TechnicalIdentity, User,
+    UserRole,
 )
 from app.schemas.bot_document import BotDocument
 from app.schemas.managed_bots import (
@@ -622,7 +623,17 @@ def delete_managed_bot(
         # suppress them across roster refreshes.
         if bot_id not in {item.id for item in _runtime_bots()}:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Bot nicht gefunden.')
-    else:
+    # Same rule as delete_collection: a bot created later under this id
+    # must not inherit the chat access of an active technical identity.
+    granted_bots = db.scalars(
+        select(TechnicalIdentity.allowed_bots).where(TechnicalIdentity.revoked_at.is_(None))
+    ).all()
+    if any(bot_id in (bots or []) for bots in granted_bots):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='Der Bot ist noch einer technischen Identität zugeordnet. Bitte entferne zuerst diese Zuordnung.',
+        )
+    if row is not None:
         db.delete(row)
     tombstone = db.get(BotTombstone, bot_id)
     if tombstone is None:

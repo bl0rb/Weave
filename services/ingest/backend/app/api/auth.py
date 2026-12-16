@@ -2151,7 +2151,12 @@ def admin_claim_ownerless_jobs(payload: ClaimOwnerlessRequest, db: Session = Dep
     target_user = db.get(User, payload.owner_id)
     if target_user is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='User not found')
-    result = db.execute(update(Job).where(Job.owner_id.is_(None)).values(owner_id=payload.owner_id))
+    # A technical identity's upload has no owner_id either, but is not ownerless.
+    result = db.execute(
+        update(Job)
+        .where(Job.owner_id.is_(None), Job.technical_identity_id.is_(None))
+        .values(owner_id=payload.owner_id)
+    )
     db.commit()
     return ClaimOwnerlessResponse(claimed=result.rowcount or 0)
 

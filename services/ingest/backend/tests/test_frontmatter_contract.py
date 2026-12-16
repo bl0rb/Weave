@@ -589,7 +589,7 @@ def test_import_attachment_mode_is_written_and_released_as_import(monkeypatch):
     job = SimpleNamespace(
         result_markdown='---\nsource: anhang.pdf\nmode: import_attachment\nengine: paddleocr\n---\n\nText\n',
         id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
-        import_run_id=None, mail_message_id=None, created_at=None, owner_id=None,
+        import_run_id=None, mail_message_id=None, created_at=None, owner_id=None, technical_identity_id=None,
     )
     collection = SimpleNamespace(slug='handbuch', name='Handbuch')
     _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
@@ -616,7 +616,7 @@ def test_release_stamps_the_owners_team_id_not_its_name():
     job = SimpleNamespace(
         result_markdown='---\nsource: a.pdf\nengine: paddleocr\nteam: Rechtsabteilung\n---\n\nText\n',
         id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
-        import_run_id=None, mail_message_id=None, created_at=None, owner_id='owner-1',
+        import_run_id=None, mail_message_id=None, created_at=None, owner_id='owner-1', technical_identity_id=None,
     )
     collection = SimpleNamespace(slug='handbuch', name='Handbuch')
     _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)

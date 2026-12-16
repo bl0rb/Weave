@@ -9,7 +9,7 @@ import asyncio
 import base64
 import json
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import quote
 
 import pytest
@@ -177,9 +177,22 @@ def _call_list_collections(app, headers: dict, peer=PROXY):
     return asyncio.run(run())
 
 
+def _upstreams(identity: dict):
+    """Ingest's introspection answering `identity`, and Retrieval's lookup of
+    its spaces. Returns the patch and the introspection calls alone."""
+    introspect = Mock(return_value=fake_response(200, identity))
+
+    def post(url, **kwargs):
+        if url.endswith('/api/v1/collections/lookup'):
+            return fake_response(200, COLLECTIONS)
+        return introspect(url, **kwargs)
+
+    return patch('httpx.post', side_effect=post), introspect
+
+
 def test_mtls_only_connection_works_over_mcp_without_a_token():
-    with patch('app.services.scope.httpx.post', return_value=fake_response(200, MTLS_ACTIVE)) as introspect, \
-         patch('app.services.tools.httpx.get', return_value=fake_response(200, COLLECTIONS)):
+    upstreams, introspect = _upstreams(MTLS_ACTIVE)
+    with upstreams:
         result = _call_list_collections(_mcp_app(), {'ssl-client-cert': quote(PEM, safe='')})
     assert result.is_error is False
     assert result.structured_content == {'result': [{'slug': 'handbuch', 'name': 'Handbuch', 'description': None}]}
@@ -196,8 +209,8 @@ def test_certificate_from_an_untrusted_peer_never_reaches_ingest():
 def test_bearer_mtls_sends_token_and_fingerprint_together():
     token = 'wti_' + 'a' * 43
     active = {**MTLS_ACTIVE, 'auth_mode': 'bearer_mtls'}
-    with patch('app.services.scope.httpx.post', return_value=fake_response(200, active)) as introspect, \
-         patch('app.services.tools.httpx.get', return_value=fake_response(200, COLLECTIONS)):
+    upstreams, introspect = _upstreams(active)
+    with upstreams:
         result = _call_list_collections(
             _mcp_app(), {'ssl-client-cert': quote(PEM, safe=''), 'authorization': f'Bearer {token}'},
         )
@@ -209,8 +222,8 @@ def test_certificate_only_call_passes_the_oauth_challenge(monkeypatch):
     monkeypatch.setattr(settings, 'mcp_oauth_issuer', 'https://idp.example.com/realms/weave')
     monkeypatch.setattr(settings, 'mcp_oauth_resource_url', 'https://weave.example.com/mcp')
     app = _mcp_app()
-    with patch('app.services.scope.httpx.post', return_value=fake_response(200, MTLS_ACTIVE)) as introspect, \
-         patch('app.services.tools.httpx.get', return_value=fake_response(200, COLLECTIONS)):
+    upstreams, introspect = _upstreams(MTLS_ACTIVE)
+    with upstreams:
         result = _call_list_collections(app, {'ssl-client-cert': quote(PEM, safe='')})
     assert result.is_error is False
     assert introspect.call_args.kwargs['json'] == {'client_cert_fingerprint': FINGERPRINT}

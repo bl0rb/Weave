@@ -39,6 +39,12 @@ never implemented in this repo) to be able to recompute the same MAC.
      "bot": <bot id, str | null>, "iat": <int, unix seconds>,
      "exp": <int, unix seconds>}
 
+One optional key, `"kind": "technical"`, marks a token lent on behalf of a
+technical identity (contracts/technical-identities.md) instead of a human:
+`sub` is its id, `team`/`subject` are null and `teams` is empty, and
+Weave-Tools re-checks `collections` by slug. A human's token never carries
+the key, so its bytes are unchanged.
+
 This module only ever MINTS a token -- it is Weave-Runtime's half of the
 contract; VERIFYING one (signature check via `hmac.compare_digest`, then
 the exact key set, `v == 2`, `typ`/`iss`/`aud`, `iat <= now + 60`,
@@ -157,6 +163,9 @@ def mint_delegation_token(
         'iat': issued_at,
         'exp': issued_at + (ttl_seconds if ttl_seconds is not None else settings.delegation_token_ttl_seconds),
     }
+    if user.kind == 'technical':
+        # team/teams/subject above are already empty: ChatUser drops them.
+        payload['kind'] = 'technical'
 
     payload_b64 = _b64url_encode(_canonical_json_bytes(payload))
     signature = hmac.new(

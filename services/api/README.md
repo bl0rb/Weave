@@ -16,7 +16,7 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - PUT/DELETE `/v1/messages/{message_id}/feedback`: Rückmeldung zu einer Antwort (Hilfreich/Falsch/Veraltet); wird anonym als Qualitätssignal an Weave-Ingest weitergereicht (Prüfaufgaben für Wissensverantwortliche, `QUALITY_SIGNALS_ENABLED`, Default `true`)
 - GET `/v1/branding`, GET `/v1/branding/assets/{kind}`: das Erscheinungsbild der Instanz (Farben, Logo, Lade-Animation) aus Weave-Ingest, öffentlich und nur lesend, für den Chat und die Desktop-App
 - POST `/internal/tokens/introspect`: service-zu-service Token-Introspection für andere Weave-Dienste (z. B. einen künftigen MCP-Dienst)
-- OIDC + API-Token Authentifizierung (nach Weave-Ingest-Muster)
+- OIDC + API-Token Authentifizierung (nach Weave-Ingest-Muster), dazu technische Identitäten (`wti_…`) für Integrationen ohne Person
 - Rate-Limiting pro User
 - Konversations-State-Verwaltung (Users, Bots, Conversations, Messages)
 - Session-Handling und Audit-Logging
@@ -70,6 +70,7 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - GET `/v1/collections`: JSON-Array `[{ slug, name, description, public }, ...]` — Weave-Retrievals eigenes `CollectionOut`, unverändert durchgereicht
 - POST `/v1/search`: `{ query, results: [{ rank, text, scores: { vector, fulltext, rrf, rerank }, source: { document, document_id, chunk_id, page, collection, source_url, heading_path, document_version, page_start, page_end, chunk_index, title, language, document_type, tags, source_kind, uploaded_at, fetched_at, legal_status } }], trace? }` (siehe `docs/api-referenz.md`)
 - GET `/v1/me`: `{ username, locale, chat_url, api_tokens_enabled }` — `api_tokens_enabled` spiegelt `SELF_SERVICE_API_TOKENS_ENABLED` (Default `false`: GET/POST/DELETE `/v1/me/tokens` antworten `403`, der Chat blendet „API-Zugang“ aus); `chat_url` ist `CHAT_PUBLIC_URL` (Herkunft des Web-Chats, ohne abschließenden `/`) oder `null`, wenn nicht gesetzt; die Desktop-App verlinkt damit Unterhaltungen (`<chat_url>/?conversation=<id>`)
+  Mit einer technischen Identität stattdessen `{ username, name, kind: "technical", scopes, allowed_collections, allowed_bots }`
 - PUT `/v1/me/locale`: `{ locale }` bei Erfolg; `422` bei ungültigem Wert; `503` (Wert bleibt lokal unverändert), wenn der Aufrufer über Weave-Ingest authentifiziert ist und Weave-Ingest nicht erreichbar/konfiguriert ist
 - POST `/internal/tokens/introspect`: `{ active: true, user_id, username, team, is_admin }` bei gültigem Token, sonst `{ active: false }` (immer HTTP 200)
 - GET `/v1/auth/oidc/login`: `302` zum Provider, setzt ein kurzlebiges signiertes State-Cookie
@@ -82,7 +83,7 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 **Abhängigkeiten:**
 - Weave-Runtime: Message-Verarbeitung
 - Weave-Retrieval: Collections-Lese-Autorität (GET `/v1/collections`)
-- Weave-Ingest: Erscheinungsbild (öffentliches GET `/api/v1/branding` und `/api/v1/branding/assets/{kind}`, ohne Token, über `INGEST_API_URL`)
+- Weave-Ingest: Erscheinungsbild (öffentliches GET `/api/v1/branding` und `/api/v1/branding/assets/{kind}`, ohne Token, über `INGEST_API_URL`); mit `INGEST_SERVICE_TOKEN` Release-Bilder, Qualitätssignale und die Introspektion technischer Identitäten
 - PostgreSQL: Konversations-Persistierung
 - OIDC-Provider (optional, siehe unten) oder Personal-API-Token
 - Weave Chat (`services/chat`) oder ein optionaler OpenAI-kompatibler Client
@@ -169,6 +170,25 @@ Team-Anteil der Regel gilt, siehe `contracts/internal-chat.md`). Es
 gibt noch kein `--admin`-Flag -- ein `is_admin`
 gesetzter Nutzer (siehe `POST /internal/tokens/introspect` unten) muss
 aktuell direkt in der Datenbank markiert werden.
+
+### Technische Identitäten
+
+Ein Bearer mit dem Präfix `wti_` gehört zu keiner Person: Weave-API fragt
+Weave-Ingest (`POST /api/v1/internal/technical-identities/introspect`, mit
+`INGEST_API_URL` und `INGEST_SERVICE_TOKEN`), was ein Admin ihm erlaubt hat
+(`app/services/technical_identity.py`). Das Ergebnis gilt
+`TECHNICAL_IDENTITY_CACHE_SECONDS` (Default 45, 0–60); ein Widerruf wirkt also
+spätestens danach. Antwortet Weave-Ingest nicht, ist die Antwort `503`
+`Identity authority unavailable`, nie ein stiller Zugriff.
+
+In `users` entsteht beim ersten Aufruf eine Zeile mit `kind='technical'` und
+der Identitäts-ID als Schlüssel; Rate-Limit, Konversationen und Feedback hängen
+daran. Anmelden oder API-Tokens bekommen kann sie nicht. Welche Route welchen
+Scope braucht, steht in `TECHNICAL_ROUTE_SCOPES` (`app/core/auth.py`): **eine
+neue Route ist für technische Identitäten gesperrt, bis sie dort steht.** Jede
+Anfrage schreibt eine Log-Zeile `gateway call: kind=technical …`
+(`app/core/technical_audit.py`). Vertrag samt Routentabelle und Fehlern:
+`contracts/technical-identities.md`, Begründung: ADR-0012.
 
 ### OIDC-Anmeldung einrichten
 

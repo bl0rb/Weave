@@ -1,4 +1,4 @@
-"""Schemas for TechnicalIdentity admin CRUD and the Weave-Tools-facing
+"""Schemas for TechnicalIdentity admin CRUD and the service-facing
 internal introspection endpoint (app/api/technical_identities.py). Mirrors
 the ApiToken* split in app/schemas/auth.py: exactly one response ever
 carries the raw token value, and only at creation/rotation time.
@@ -16,6 +16,11 @@ from app.schemas.jobs import MAX_LIST_ITEMS
 # TechnicalIdentity.auth_mode.
 AuthMode = Literal['bearer', 'mtls', 'bearer_mtls']
 
+# What an identity may use: search and space list (MCP, REST, Weave-API),
+# chat with `allowed_bots`, and this service's document APIs. Everything else
+# -- administration, users, tokens -- is never open to an identity.
+IdentityScope = Literal['search', 'chat', 'documents:read', 'documents:write']
+
 
 class TechnicalIdentityCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=100)
@@ -23,6 +28,10 @@ class TechnicalIdentityCreateRequest(BaseModel):
     # Collection slugs to grant. Omitted/empty = no knowledge access at all
     # (Step 5: new integrations get NO access until collections are granted).
     allowed_collections: list[str] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
+    # Bot ids (managed or Runtime YAML) the identity may chat with.
+    allowed_bots: list[str] = Field(default_factory=list, max_length=MAX_LIST_ITEMS)
+    # An empty list is allowed and grants nothing.
+    scopes: list[IdentityScope] = Field(default_factory=lambda: ['search'], max_length=MAX_LIST_ITEMS)
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
     # Optional, so existing clients keep creating bearer connections. The
     # mTLS modes require client_certificate_id (a stored certificate).
@@ -34,6 +43,8 @@ class TechnicalIdentityUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     description: str | None = Field(default=None, max_length=2000)
     allowed_collections: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    allowed_bots: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    scopes: list[IdentityScope] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     enabled: bool | None = None
     expires_in_days: int | None = Field(default=None, ge=1, le=3650)
     # Explicit flag so "clear the expiry" (None) is distinguishable from
@@ -53,6 +64,8 @@ class TechnicalIdentityResponse(BaseModel):
     name: str
     description: str | None
     allowed_collections: list[str]
+    allowed_bots: list[str]
+    scopes: list[IdentityScope]
     enabled: bool
     token_prefix: str
     created_at: datetime
@@ -90,7 +103,7 @@ class TechnicalIdentityAuditListResponse(BaseModel):
     items: list[TechnicalIdentityAuditEntry]
 
 
-# --- internal: Weave-Tools' own introspection call --------------------------
+# --- internal: the introspection call of Weave-Tools and Weave-API -----------
 
 class TechnicalIdentityIntrospectionRequest(BaseModel):
     """At least one of both. `client_cert_fingerprint` is the lowercase hex
@@ -118,6 +131,9 @@ class TechnicalIdentityIntrospectionResponse(BaseModel):
     identity_id: str | None = None
     name: str | None = None
     allowed_collections: list[str] | None = None
+    # Contract version 2; an older consumer ignores both.
+    allowed_bots: list[str] | None = None
+    scopes: list[IdentityScope] | None = None
     expires_at: datetime | None = None
     # What the identity requires; lets Weave-Tools double-check that the
     # credentials it presented match (defence in depth).

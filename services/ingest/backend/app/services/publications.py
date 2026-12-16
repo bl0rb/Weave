@@ -12,6 +12,7 @@ import yaml
 
 from app.core.config import settings
 from app.models.models import Collection, Job, User
+from app.services.technical_identity import identity_names
 from app.services.webhooks import build_document_processed_payload
 
 
@@ -238,7 +239,12 @@ def canonical_snapshot(db, job: Job, collection: Collection) -> tuple[str, str, 
         else:
             frontmatter.pop('team', None)
     else:
-        frontmatter.pop('uploaded_by', None)
+        # A technical identity's upload carries its name, and never a team.
+        identity_name = identity_names(db, [job.technical_identity_id]).get(job.technical_identity_id)
+        if identity_name:
+            frontmatter['uploaded_by'] = identity_name
+        else:
+            frontmatter.pop('uploaded_by', None)
         frontmatter.pop('team', None)
 
     check_frontmatter_contract(frontmatter)

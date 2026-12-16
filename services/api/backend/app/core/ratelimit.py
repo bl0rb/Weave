@@ -39,7 +39,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from app.core import db as db_module
-from app.core.auth import get_credential_user, refresh_credential_user
+from app.core.auth import authorize_technical_route, get_credential_user, refresh_credential_user
 from app.core.config import settings
 from app.core.db import get_db
 from app.models.models import RateLimitWindow, User
@@ -193,18 +193,26 @@ def enforce_exchange_rate_limit(request: Request) -> None:
     rate_limiter.check(f'exchange:{_login_client(request)}')
 
 
+def enforce_unknown_technical_token_limit(request: Request) -> None:
+    """Budget per client IP for `wti_` tokens that still have to be checked at
+    Weave-Ingest for the first time (app/services/technical_identity.py)."""
+    rate_limiter.check(f'technical:{_login_client(request)}')
+
+
 def enforce_rate_limit(
-    user: User = Depends(get_credential_user), db: Session = Depends(get_db)
+    request: Request, user: User = Depends(get_credential_user), db: Session = Depends(get_db)
 ) -> User:
     """FastAPI dependency combining authentication with per-user rate
-    limiting, in three steps:
+    limiting, in four steps:
 
     1. `get_credential_user` (app/core/auth.py) resolves the credential to
        its User with every local check applied -- an unauthenticated,
        expired or disabled caller is rejected here and never burns budget
        it has no user to charge.
     2. The shared `rate_limiter` charges that user id.
-    3. Only then `refresh_credential_user` runs the Weave-Ingest identity
+    3. `authorize_technical_route` refuses a technical identity on a route
+       its scopes do not cover. After the charge, so refused calls count too.
+    4. Only then `refresh_credential_user` runs the Weave-Ingest identity
        refresh (an outbound HTTP call per request) and rejects an account
        Ingest no longer knows. Before this order, a throttled caller still
        triggered that call on every rejected request, so the limit did not
@@ -217,4 +225,5 @@ def enforce_rate_limit(
     app/api/chat.py).
     """
     rate_limiter.check(str(user.id))
+    authorize_technical_route(request, user)
     return refresh_credential_user(db, user)

@@ -42,7 +42,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from app.core.auth import authenticated_by_session
+from app.core.auth import authenticated_by_session, authorize_technical_bot
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageRole, User
@@ -108,6 +108,7 @@ def chat(
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
 ) -> ChatResponse:
+    authorize_technical_bot(request, user, body.bot_id, body.collections)
     try:
         conversation = conversations_service.get_or_create_conversation(
             db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id,
@@ -351,6 +352,7 @@ def chat_stream(
     just assigned, needed to continue that same conversation on its next
     turn.
     """
+    authorize_technical_bot(request, user, body.bot_id, body.collections)
     try:
         conversation = conversations_service.get_or_create_conversation(
             db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id,

@@ -30,7 +30,8 @@ unauthenticated input to trust):
    external MCP agent's own long-lived credential, prefixed `wti_...`,
    administered by Weave-Ingest -- never minted here): resolved by asking
    Weave-Ingest's own introspection endpoint which collections that
-   identity was explicitly granted. See `_resolve_technical_scope` below
+   identity was explicitly granted, and whether it holds the `search` scope
+   this service requires at all. See `_resolve_technical_scope` below
    for the one deliberate exception this path carves out of the "never
    cache" rule in the very next paragraph.
 
@@ -93,6 +94,12 @@ by one would fail verification by the other for no security reason at all.
 
 Every one of these keys is mandatory and no other key is accepted
 (DELEGATION_TOKEN_KEYS); `team`/`subject`/`bot` are present but may be null.
+
+One optional key exists besides them, `kind`, and its only accepted value is
+"technical": the chat turn was asked by a technical identity, not a human.
+`sub` is then the identity's id, and as it has neither teams nor a person id,
+`team` and `subject` must be null and `teams` empty. A human's token never
+carries the key.
 
 Both `sub`/`username`/`team`/`collections` here are the issuer's (Weave-
 Runtime's) own already-resolved answer to "what may this human read right
@@ -187,7 +194,16 @@ class ScopeError(Exception):
 
 
 class ScopeInsufficientScopeError(ScopeError):
-    """A valid OAuth token needs an additional delegated scope."""
+    """The credential is valid but lacks a scope this service needs: an OAuth
+    token without the delegated scope, or a technical identity without
+    `search`. Answered with 403, not 401 -- another token of the same kind
+    would not help the caller, an admin's grant would."""
+
+
+# The message for a technical identity without `search`, the same text
+# Weave-API's gateway answers. No oracle: only the holder of a valid token
+# ever sees it.
+_SCOPE_NOT_GRANTED_ERROR = 'scope not granted'
 
 
 # The one and only message every ScopeConfigurationError carries -- deliberately
@@ -250,9 +266,14 @@ class Scope:
       NO_COLLECTION_SENTINEL ("__none__"): Weave-Ingest only grants slugs of
       existing collections, so legacy uncollected documents (the only rows
       `allowed_teams` applies to) stay out of reach.
+      For the same reason list_collections_for_scope looks its spaces up by
+      slug: no team or person grant names a technical identity.
     - 'delegated': list_collections_for_scope asks Weave-Retrieval with
       `include_chat_only=true` (a chat turn's loan may carry "Nur im Chat"
       spaces); the listing is then still cut down to `allowed_collections`.
+
+    A Delegations-Token minted for a technical identity's chat turn resolves
+    to 'technical' as well (with `bot_id` set), so the same rules apply to it.
 
     A Delegations-Token still grants EXACTLY the delegating human's own
     rights, never a different or wider set, and a technical identity's
@@ -271,6 +292,10 @@ class Scope:
     # registry matches `read_users` (person grants, ADR 0008) against. `None`
     # = team/public grants only (fail closed), never a wildcard.
     subject: str | None = None
+    # What an admin granted a technical identity (its `scopes`); every other
+    # kind is only ever resolved for searching. Checked by `resolve_scope`,
+    # so a Scope without 'search' never reaches a tool.
+    scopes: tuple[str, ...] = ('search',)
 
     @property
     def effective_teams(self) -> list[str]:
@@ -340,6 +365,7 @@ def issue_delegation_token(
     ttl_seconds: int | None = None,
     teams: list[str] | None = None,
     subject: str | None = None,
+    kind: str | None = None,
 ) -> str:
     """Mint a Delegations-Token for `user_id`'s current, already-resolved
     scope. The production issuer of these tokens is Weave-Runtime, not this
@@ -352,6 +378,9 @@ def issue_delegation_token(
     `ttl_seconds` defaults to settings.delegation_token_ttl_seconds, read at
     CALL time (not as a mutable default argument) so a test that
     monkeypatches the setting is honoured.
+
+    `kind='technical'` marks a technical identity's loan; left out, the
+    payload has no `kind` key at all.
     """
     if ttl_seconds is None:
         ttl_seconds = settings.delegation_token_ttl_seconds
@@ -372,6 +401,8 @@ def issue_delegation_token(
         'iat': now,
         'exp': now + ttl_seconds,
     }
+    if kind is not None:
+        payload['kind'] = kind
     part1 = _b64url_encode(_canonical_json(payload))
     part2 = _b64url_encode(_sign(part1))
     return f'{part1}.{part2}'
@@ -408,7 +439,7 @@ def _verify_delegation_token(token: str) -> dict[str, Any]:
             raise ScopeError(_GENERIC_AUTH_ERROR)
 
         payload = json.loads(_b64url_decode(part1))
-        if not isinstance(payload, dict) or set(payload) != DELEGATION_TOKEN_KEYS:
+        if not isinstance(payload, dict) or set(payload) - {'kind'} != DELEGATION_TOKEN_KEYS:
             raise ScopeError(_GENERIC_AUTH_ERROR)
         if (
             not isinstance(payload['v'], int)
@@ -439,6 +470,13 @@ def _verify_delegation_token(token: str) -> dict[str, Any]:
         for nullable in ('team', 'subject', 'bot'):
             if payload[nullable] is not None and not isinstance(payload[nullable], str):
                 raise ScopeError(_GENERIC_AUTH_ERROR)
+        # Present at all means a technical identity, which has no teams and
+        # no person id: a token claiming both is no token Runtime mints.
+        if 'kind' in payload and (
+            payload['kind'] != 'technical'
+            or payload['team'] is not None or payload['teams'] or payload['subject'] is not None
+        ):
+            raise ScopeError(_GENERIC_AUTH_ERROR)
 
         return payload
     except ScopeError:
@@ -465,7 +503,17 @@ def _currently_delegated_collections(payload: dict[str, Any]) -> list[str]:
     "Freigabe entziehen ... wirkt sofort") instead of after the TTL.
     NO_COLLECTION_SENTINEL is no registry row and is carried through --
     Weave-Retrieval gates those legacy documents by `allowed_teams`.
+
+    A technical identity's token names its grant itself (there is no team or
+    person to ask for): what is checked is that each space still exists, is
+    not "Nur im Chat" and has a fresh mirror. The sentinel is dropped --
+    `allowed_teams` does not apply to this kind (see Scope), so nothing would
+    gate those documents.
     """
+    if payload.get('kind') == 'technical':
+        granted = [slug for slug in payload['collections'] if slug != _NO_COLLECTION_SENTINEL]
+        usable = {row['slug'] for row in lookup_collections(granted)}
+        return [slug for slug in granted if slug in usable]
     readable = set(
         _fetch_readable_collection_slugs(payload['teams'], user=payload['subject'], include_chat_only=True)
     )
@@ -480,6 +528,16 @@ def _resolve_delegated_scope(token: str) -> Scope:
         # Fail closed, same generic error as every other scope failure.
         logger.exception('collections re-check against Weave-Retrieval failed')
         raise ScopeError(_GENERIC_AUTH_ERROR) from None
+    if payload.get('kind') == 'technical':
+        return Scope(
+            kind='technical',
+            user_id=payload['sub'],
+            username=payload['username'],
+            team=None,
+            teams=None,
+            allowed_collections=allowed_collections,
+            bot_id=payload['bot'],
+        )
     return Scope(
         kind='delegated',
         user_id=payload['sub'],
@@ -526,6 +584,26 @@ def _fetch_readable_collection_slugs(
         headers={'Authorization': f'Bearer {settings.retrieval_api_token}'},
         timeout=settings.retrieval_timeout_seconds,
     )
+    return [item['slug'] for item in _collection_rows(response)]
+
+
+def lookup_collections(slugs: list[str]) -> list[dict[str, Any]]:
+    """POST {RETRIEVAL_BASE_URL}/api/v1/collections/lookup: the rows of
+    exactly the named spaces, for a technical identity, whose grant is that
+    list of slugs. No slugs, no call. Weave-Retrieval never answers with a
+    "Nur im Chat" space or one whose registry mirror is stale."""
+    if not slugs:
+        return []
+    response = httpx.post(
+        f'{settings.retrieval_base_url}/api/v1/collections/lookup',
+        json={'slugs': slugs},
+        headers={'Authorization': f'Bearer {settings.retrieval_api_token}'},
+        timeout=settings.retrieval_timeout_seconds,
+    )
+    return _collection_rows(response)
+
+
+def _collection_rows(response: httpx.Response) -> list[dict[str, Any]]:
     response.raise_for_status()
     # A malformed answer is an upstream failure like an unreachable one
     #Every caller's `except httpx.HTTPError` handles it, never
@@ -538,7 +616,7 @@ def _fetch_readable_collection_slugs(
         isinstance(item, dict) and isinstance(item.get('slug'), str) for item in body
     ):
         raise httpx.DecodingError('collections response has an unexpected shape')
-    return [item['slug'] for item in body]
+    return body
 
 
 def _resolve_personal_scope(token: str) -> Scope:
@@ -739,6 +817,19 @@ def _expected_auth_modes(token: str | None, fingerprint: str | None) -> frozense
     return frozenset({'bearer', 'bearer_mtls'})
 
 
+def _require_search(scope: Scope) -> Scope:
+    """Refuse a technical identity without the `search` scope. Runs on every
+    call, also for a cached answer, and writes the audit line the tool itself
+    can no longer write (see app/services/tools.py's `_audit`)."""
+    if 'search' not in scope.scopes:
+        logger.info(
+            'tools call: kind=%s caller=%s tool=%s collection=%s result_count=%s denied=%s',
+            scope.kind, scope.user_id, '*', '*', None, True,
+        )
+        raise ScopeInsufficientScopeError(_SCOPE_NOT_GRANTED_ERROR)
+    return scope
+
+
 def _resolve_technical_scope(token: str | None, fingerprint: str | None = None) -> Scope:
     """Introspect a `wti_...` Technical-Identity-Token against Weave-Ingest
     (app/api/technical_identities.py there), with a short in-process TTL
@@ -790,7 +881,7 @@ def _resolve_technical_scope(token: str | None, fingerprint: str | None = None) 
         cached_scope = cached[1]
         if cached_scope is None:
             raise ScopeError(_GENERIC_AUTH_ERROR)
-        return cached_scope
+        return _require_search(cached_scope)
 
     def _cache_and_return(scope: Scope | None) -> Scope | None:
         _store_technical_scope(
@@ -827,8 +918,12 @@ def _resolve_technical_scope(token: str | None, fingerprint: str | None = None) 
         raise ScopeError(_GENERIC_AUTH_ERROR)
 
     collections = data.get('allowed_collections')
-    if not isinstance(collections, list) or not all(isinstance(slug, str) for slug in collections):
-        raise ScopeError(_GENERIC_AUTH_ERROR)
+    # An Ingest from before contract version 2 sends neither `scopes` nor
+    # `allowed_bots`; every identity it knows may search and nothing else.
+    scopes = data.get('scopes', ['search'])
+    for value in (collections, scopes, data.get('allowed_bots', [])):
+        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+            raise ScopeError(_GENERIC_AUTH_ERROR)
     identity_id, name = data.get('identity_id'), data.get('name')
     if not isinstance(identity_id, str) or not identity_id or (name is not None and not isinstance(name, str)):
         raise ScopeError(_GENERIC_AUTH_ERROR)
@@ -843,9 +938,10 @@ def _resolve_technical_scope(token: str | None, fingerprint: str | None = None) 
         team=None,
         teams=None,
         allowed_collections=list(collections),
+        scopes=tuple(scopes),
     )
     _cache_and_return(scope)
-    return scope
+    return _require_search(scope)
 
 
 def _resolve_oauth_scope(token: str) -> Scope:

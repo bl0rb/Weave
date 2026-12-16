@@ -73,7 +73,7 @@ token = b64url(json(payload)) + "." + b64url(hmac_sha256(secret, b64url(json(pay
 
 `b64url` = URL-safe Base64 OHNE Padding. `json(payload)` = `json.dumps(payload, sort_keys=True, separators=(',', ':'))` — deterministisch, damit ein Verifizierer dieselben Bytes exakt rekonstruieren kann.
 
-**`payload`** (jedes Feld immer vorhanden):
+**`payload`** (jedes Feld immer vorhanden, einzige Ausnahme ist `kind`):
 
 | Feld | Typ | Bedeutung |
 |---|---|---|
@@ -90,13 +90,14 @@ token = b64url(json(payload)) + "." + b64url(hmac_sha256(secret, b64url(json(pay
 | `bot` | `string \| null` | `BotConfig.id` — bei jedem heutigen Aufrufer (`_run_n8n_turn`) immer gesetzt. |
 | `iat` | `int` | Ausstellungszeitpunkt, Unix-Sekunden. |
 | `exp` | `int` | Hoechstens `iat + DELEGATION_TOKEN_TTL_SECONDS` (Default 300, erlaubt 1–300, bei Runtime und Tools gleich); ein blockierender Aufruf kuerzt auf `timeout_seconds + 10`. |
+| `kind` | `string`, optional | Nur bei einer technischen Identitaet, einziger erlaubter Wert `"technical"` (seit 2026-12-16). Bei Menschen fehlt der Schluessel ganz, ihr Token bleibt Byte fuer Byte wie zuvor. Dann gilt zwingend `team: null`, `teams: []`, `subject: null`; `sub` ist die Identitaets-ID, `collections` enthaelt nie `"__none__"`. |
 
 **Ausstellung (Weave-Runtime, `mint_delegation_token`):** `WEAVE_DELEGATION_SECRET` nicht konfiguriert → **harter Fehler** (`DelegationConfigError`), kein unsigniertes Token, kein Fallback. `collections` kommt unveraendert von `resolve_collection_scope` — diese Funktion selbst trifft KEINE eigene Zugriffsentscheidung, sie signiert nur, was ihr Aufrufer bereits aufgeloest hat (siehe `contracts/internal-chat.md`s Collections-Abschnitt fuer die volle `resolve_collection_scope`-Logik, hier unveraendert wiederverwendet).
 
 **Pruefung (Weave-Tools, der Verifizierer in `services/tools`):**
 
 1. Signatur pruefen mit `hmac.compare_digest` (konstante Zeit) — Schluessel: dasselbe `WEAVE_DELEGATION_SECRET`.
-2. Genau die Felder der Tabelle oben, keines fehlt, keines mehr; Typen wie angegeben. `v == 2`, `typ == "delegation"`, `iss == "weave-runtime"`, `aud == "weave-tools"`.
+2. Genau die Felder der Tabelle oben, keines fehlt, keines mehr (`kind` darf fehlen; ist es da, muss es `"technical"` sein und `team`/`teams`/`subject` leer); Typen wie angegeben. `v == 2`, `typ == "delegation"`, `iss == "weave-runtime"`, `aud == "weave-tools"`.
 3. `iat` und `exp` ganze Zahlen; `iat <= jetzt + 60`, `exp > jetzt` (ohne Toleranz), `0 < exp - iat <= DELEGATION_TOKEN_TTL_SECONDS`.
 4. Bei IRGENDEINEM Fehler in 1-3: EIN generischer Fehler zurueckgeben. Niemals unterscheiden, WORAN es lag (falsche Signatur vs. abgelaufen vs. falsche Version) — das wuerde einem Angreifer verraten, welcher Teil eines gefaelschten/manipulierten Tokens als naechstes zu reparieren waere.
 5. Der derart verifizierte `payload.collections` (plus `payload.team`, falls fuer eine feinere Pruefung noetig) ist der GESAMTE erlaubte Umfang fuer diesen Aufruf, vor der Suche noch durch den Live-Abgleich der Collections eingeschraenkt (siehe unten) — jede Collection, die ein MCP-Tool-Argument oder ein REST-Body-Feld zusaetzlich nennt, ist wie in der Grundregel oben nur eine Einschraenkung DAVON, nie eine Erweiterung.
@@ -112,6 +113,11 @@ auf die Collections eingeschraenkt, die diese `teams` und dieses `subject` laut 
 entzogener Wissensbereich wirkt damit beim naechsten Tool-Aufruf, nicht erst nach Ablauf; erweitern kann der Abgleich
 den Umfang nie. Ist Weave-Retrieval nicht erreichbar, scheitert der Aufruf mit dem generischen Fehler (fail closed).
 Der Standard-TTL beträgt 300 Sekunden.
+
+**Technische Identitaeten (`kind: "technical"`)** haben weder Teams noch Person. Weave-Tools gleicht `payload.collections`
+deshalb gegen `POST /api/v1/collections/lookup` ab: geloeschte und „Nur im Chat"-Bereiche fallen weg, ebenso `"__none__"`.
+Ob die Identitaet inzwischen widerrufen wurde, prueft dieser Schritt nicht; ein bereits ausgestelltes Token wirkt noch
+hoechstens bis `exp` (300 s), neue stellt Weave-Runtime ihr nach Ablauf des Gateway-Caches nicht mehr aus.
 
 ## Wie der n8n-Flow Weave-Tools damit aufruft (REST vs. MCP)
 
@@ -232,6 +238,7 @@ Dieselbe Disziplin wie `contracts/internal-chat.md`: additiv (ein neues optional
 
 ## Änderungsprotokoll
 
+- **v3, additiv (2026-12-16):** Optionaler Payload-Schluessel `kind: "technical"` im Delegations-Token, wenn eine technische Identitaet (`contracts/technical-identities.md`) mit einem n8n-Bot chattet. Tokens fuer Menschen sind unveraendert, n8n-Flows reichen das Token weiter wie bisher und brauchen keine Aenderung. Ein aelteres Weave-Tools lehnt ein Token mit `kind` ab (unbekanntes Feld, fail closed) — Weave-Tools vor Weave-Runtime ausrollen.
 - **v3, Werte-Umstellung (2026-12-07, harter Schnitt):** `user.team`/`teams` im Webhook-Body und `team`/`teams` im Delegations-Token tragen die stabile Weave-Ingest-Team-ID (`teams.id`) statt des Teamnamens. Kein neues Feld, keine Formatversion. Ein Flow, der Teamnamen vergleicht, muss auf IDs umgestellt werden (IDs: Weave-Ingest `GET /api/v1/directory/teams`). Bestehende Delegationstokens laufen nach hoechstens `DELEGATION_TOKEN_TTL_SECONDS` ab.
 - **v3 (Schluesseltrennung, harter Schnitt ohne Legacy-Modus; Ausrollen nur nach `docs/betrieb.md` 9.0 und den Live-Abnahmen):** breaking. **Teil 1 (umgesetzt):** getrennte Schluessel — `X-Weave-Signature` mit `WEAVE_N8N_WEBHOOK_SECRET`, Delegations-Token weiter mit `WEAVE_DELEGATION_SECRET` (neuer Wert, nur Runtime und Tools); beide Schluessel beim Upgrade von Hand neu erzeugt und ersetzt (harter Schnitt, `docs/betrieb.md` 9.0); n8n-Flows muessen den neuen Webhook-Schluessel verwenden und `WEAVE_DELEGATION_SECRET` entfernen. **Teil 2 (umgesetzt):** Replay-Schutz — `X-Weave-Signature: v3=…` ueber Version, Zeitstempel, Event-ID, Bot-ID und rohen Body, Fenster ±60 s, verpflichtende atomare Event-ID-Reservierung in einem von allen n8n-Workern geteilten Speicher (Referenzflow mit Redis `INCR`); ersetzt die Signatur ueber den reinen Body vollstaendig, sie wird nirgends mehr angenommen. Token-Haertung — Format `v: 2` mit Pflichtfeldern `typ`/`iss`/`aud`/`iat`, exakter Feldsatz, `exp - iat <= DELEGATION_TOKEN_TTL_SECONDS` (1–300 s, Runtime und Tools gleich), `iat` hoechstens 60 s in der Zukunft; Token `v: 1` und Tokens ohne `teams` werden abgelehnt.
 - **v2 (2026-09-18):** n8n-eigenes inkrementelles Antworten (`bot.n8n.streaming: true`, `run_flow_stream`) — additiv im Request (`stream: true`-Feld, erweiterter `Accept`-Header), aber ein neues Antwortformat auf der n8n-Seite (SSE, JSON-Lines/NDJSON, oder weiterhin `application/json`), deshalb Versionserhoehung statt rein additiver Aenderung. Abschnitt "Streaming" komplett neu gefasst: die drei Content-Type-Faelle, Pufferung fuer `require_sources`-Bots, Leerlauf- statt Gesamt-Timeout-Semantik, Fehlerabbildung auf ein terminales `error`-Frame statt eines Vor-Stream-HTTP-Fehlers. Siehe `contracts/internal-chat.md` fuer die Keepalive-Kommentarzeilen, die waehrend eines laufenden n8n-Aufrufs die SSE-Verbindung offen halten.

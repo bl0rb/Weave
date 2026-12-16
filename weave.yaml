@@ -110,9 +110,12 @@ shared:
     comment: >
       API -> Ingest. Api receives it as INGEST_SERVICE_TOKEN, to fetch
       released document images on a chat user's behalf (GET
-      /api/v1/portal/releases/{id}/artifacts/{filename}) and to forward
-      quality signals (POST /api/v1/quality/signals). Opens neither the
-      collection registry, nor the release download, nor contradictions.
+      /api/v1/portal/releases/{id}/artifacts/{filename}), to forward
+      quality signals (POST /api/v1/quality/signals) and to resolve a
+      technical identity's 'wti_...' token (POST
+      /api/v1/internal/technical-identities/introspect). Drift: every
+      'wti_...' call to /v1 answers 503. Opens neither the collection
+      registry, nor the release download, nor contradictions.
 
   WEAVE_RETRIEVAL_INGEST_TOKEN:
     secret: true
@@ -1522,7 +1525,20 @@ services:
           used to redeem the handoff code. May be an internal service name
           no browser could resolve -- which is exactly why it is separate
           from INGEST_LOGIN_URL above. Federated login counts as enabled
-          only when BOTH are non-empty.
+          only when BOTH are non-empty. Technical identities ('wti_...')
+          are resolved there too, with or without federated login; empty
+          means every such call answers 503.
+      TECHNICAL_IDENTITY_CACHE_SECONDS:
+        secret: false
+        value: 45
+        type: int
+        required: false
+        comment: >
+          How long this gateway keeps the resolved rights of a 'wti_...'
+          token (0-60; contracts/technical-identities.md). A revoked or
+          edited technical identity can remain effective for up to this long
+          afterwards. Same variable as tools', its own cache: compose reads
+          ONE line for both, so keep the two values equal here.
       API_PORT:
         secret: false
         value: 8004
@@ -1656,7 +1672,8 @@ services:
           cache a scope" rule -- see that module's own docstring and
           settings.technical_identity_cache_seconds. 30-60s is the
           documented range; a revoked/edited technical identity can remain
-          effective for up to this long afterwards.
+          effective for up to this long afterwards. api declares the same
+          variable for its own cache.
       INGEST_TIMEOUT_SECONDS:
         secret: false
         value: 10

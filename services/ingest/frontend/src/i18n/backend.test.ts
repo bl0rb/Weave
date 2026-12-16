@@ -12,6 +12,12 @@ describe('backendText', () => {
     expect(backendText('Möglicher Widerspruch: „a.pdf“ ↔ „b.pdf“', 'de')).toBe('Möglicher Widerspruch: „a.pdf“ ↔ „b.pdf“');
   });
 
+  it('translates the bot grants of technical identities', () => {
+    expect(backendText('Unbekannte Bots: alpha, beta', 'en')).toBe('Unknown bots: alpha, beta');
+    expect(backendText('Die Bot-Liste von Weave-Runtime ist nicht erreichbar; neue Bots können gerade nicht zugewiesen werden.', 'en')).toBe('The bot list of Weave-Runtime is unreachable; new bots cannot be assigned at the moment.');
+    expect(backendText('Der Bot ist noch einer technischen Identität zugeordnet. Bitte entferne zuerst diese Zuordnung.', 'en')).toBe('The bot is still assigned to a technical identity. Please remove that assignment first.');
+  });
+
   it('translates English details into German, with their values and causes', () => {
     expect(backendText('Job not found', 'de')).toBe('Auftrag nicht gefunden');
     expect(backendText("Unknown profile 'vl:x'", 'de')).toContain('vl:x');

@@ -177,7 +177,23 @@ def runtime_user(user, *, chat_channel: bool = False) -> dict:
     only from the chat's own routes (POST /v1/chat, /v1/chat/stream) and
     only for a browser session, never an API token: it lets that turn read
     "Nur im Chat" spaces, which the OpenAI-compatible API and every other
-    route never may."""
+    route never may.
+
+    A technical identity is described by its grant instead: no team, no
+    person, never an admin, never the chat channel (ADR 0008's checks then
+    run against `allowed_bots`/`allowed_collections` there)."""
+    grant = user.technical
+    if grant is not None:
+        return {
+            'id': str(user.id),
+            'kind': 'technical',
+            'username': grant.name,
+            'team': None,
+            'teams': [],
+            'is_admin': False,
+            'allowed_collections': list(grant.allowed_collections),
+            'allowed_bots': list(grant.allowed_bots),
+        }
     payload = {'id': str(user.id), 'team': user.team, 'teams': user.effective_teams, 'is_admin': user.is_admin}
     if chat_channel:
         payload['chat_channel'] = True
@@ -195,6 +211,26 @@ def list_bots(user: dict | None = None) -> list:
     if user is None:
         return _get('/internal/bots')
     return _post('/internal/bots/visible', user)
+
+
+def granted_bots(user, bots: list) -> list:
+    """`bots` cut down to a technical identity's grant -- the only thing that
+    makes a bot available to it, not even a public one comes on its own.
+    Weave-Runtime applies the same rule; unchanged for a person. An outside
+    system also does not learn which teams use a bot or which other spaces it
+    searches."""
+    grant = user.technical
+    if grant is None:
+        return bots
+    return [
+        {
+            **bot,
+            **({'teams': []} if 'teams' in bot else {}),
+            **({'collections': [slug for slug in bot['collections'] or [] if slug in grant.allowed_collections]}
+               if 'collections' in bot else {}),
+        }
+        for bot in bots if bot.get('id') in grant.allowed_bots
+    ]
 
 
 def get_bot(bot_id: str) -> dict:

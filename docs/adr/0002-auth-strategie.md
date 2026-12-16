@@ -40,8 +40,9 @@ bedingte Risikoakzeptanz eingetragen)
   `secrets.token_urlsafe(32)` ohne Präfix. Nicht signiert: geprüft wird per
   Datenbank-Lookup von `sha256(token)` im ausstellenden Dienst.
 - **Ablaufdatum:** optional (`expires_at`), sonst unbegrenzt bis zum Widerruf
-- **Technische Identitäten** (`wti_…`) für Integrationen über Weave-Tools:
-  `contracts/technical-identities.md`.
+- **Technische Identitäten** (`wti_…`) für Integrationen ohne Person, an
+  Weave-Tools, Weave-API und den Dokument-APIs von Weave-Ingest:
+  `contracts/technical-identities.md`, ADR-0012.
 
 ### Für Service-zu-Service: statische Bearer-Tokens je Aufrufer
 

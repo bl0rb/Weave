@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, type FormEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Library, LockKeyhole, Plus, RefreshCw, ShieldOff } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Library, LockKeyhole, Plus, RefreshCw, ShieldCheck, ShieldOff } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
@@ -19,6 +19,7 @@ import {
   inputClass,
   useAdminList,
 } from './admin-shared';
+import type { ManagedBot } from './bots-tab';
 import { CLIENT_CERTIFICATES_PATH, shortFingerprint, type ClientCertificate } from './client-certificates-tab';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey, MessageVars } from '@/i18n/messages';
@@ -28,6 +29,9 @@ type TechnicalIdentity = {
   name: string;
   description: string | null;
   allowed_collections: string[];
+  // Optional: an Ingest before migration 0081 does not send them (= search only, no bots).
+  scopes?: Scope[];
+  allowed_bots?: string[];
   enabled: boolean;
   token_prefix: string;
   created_at: string;
@@ -44,6 +48,14 @@ type TechnicalIdentity = {
 
 export type AuthMode = 'bearer' | 'mtls' | 'bearer_mtls';
 const AUTH_MODES: AuthMode[] = ['bearer', 'mtls', 'bearer_mtls'];
+
+type Scope = 'search' | 'chat' | 'documents:read' | 'documents:write';
+const SCOPES: Scope[] = ['search', 'chat', 'documents:read', 'documents:write'];
+const DEFAULT_SCOPES: Scope[] = ['search'];
+
+type BotOption = Pick<ManagedBot, 'id'> & { name?: string };
+/** The bot list is only needed to grant bots, so its state stays out of the tab's own loading and error state. */
+type BotList = { items: BotOption[]; loading: boolean; error: string | null };
 
 type TechnicalIdentityCreateResponse = TechnicalIdentity & { token: string };
 
@@ -69,8 +81,11 @@ export function TechnicalIdentitiesTab() {
   const identities = useAdminList<TechnicalIdentity>(BASE_PATH);
   const spaces = useAdminList<KnowledgeSpace>('/api/v1/collections');
   const certificates = useAdminList<ClientCertificate>(CLIENT_CERTIFICATES_PATH);
+  // Includes Runtime's YAML bots. May fail or take long without blocking the tab.
+  const bots = useAdminList<ManagedBot>('/api/v1/auth/admin/bots');
   const [creating, setCreating] = useState(false);
   const [editingSpaces, setEditingSpaces] = useState<TechnicalIdentity | null>(null);
+  const [editingPermissions, setEditingPermissions] = useState<TechnicalIdentity | null>(null);
   const [editingAuth, setEditingAuth] = useState<TechnicalIdentity | null>(null);
   const [revoking, setRevoking] = useState<TechnicalIdentity | null>(null);
   const [rotating, setRotating] = useState<TechnicalIdentity | null>(null);
@@ -119,6 +134,9 @@ export function TechnicalIdentitiesTab() {
         {identities.items.map(item => {
           const status = statusOf(item, t);
           const isExpanded = expanded === item.id;
+          const scopes = item.scopes ?? DEFAULT_SCOPES;
+          const allowedBots = item.allowed_bots ?? [];
+          const botNames = allowedBots.map(id => bots.items.find(bot => bot.id === id)?.name ?? id).join(', ');
           return <li key={item.id} className="py-4">
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div className="min-w-0 flex-1">
@@ -132,6 +150,9 @@ export function TechnicalIdentitiesTab() {
                 {item.description && <p className="mt-1 text-sm text-slate-600">{item.description}</p>}
                 <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-xs text-slate-500">
                   <span>{t('admin.identities.knowledgeSpaces', { list: item.allowed_collections.length ? item.allowed_collections.join(', ') : t('admin.identities.none') })}</span>
+                  <span>{t('admin.identities.scopesInfo', { list: scopes.length ? scopes.map(scope => t(`admin.identities.scope.${scope}`)).join(', ') : t('admin.identities.none') })}</span>
+                  {scopes.includes('chat') ? <span>{t('admin.identities.botsInfo', { list: botNames || t('admin.identities.none') })}</span>
+                    : botNames && <span>{t('admin.identities.botsInfoInactive', { list: botNames })}</span>}
                   <span>{t('admin.identities.lastUsed', { date: fmtDate(item.last_used_at) })}</span>
                   {item.expires_at && <span>{t('admin.identities.expiresAt', { date: fmtDate(item.expires_at) })}</span>}
                   {item.client_certificate && <span>{t('admin.identities.certificateInfo', { name: item.client_certificate.name })}</span>}
@@ -139,6 +160,7 @@ export function TechnicalIdentitiesTab() {
               </div>
               <div className="flex flex-wrap gap-1">
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setEditingSpaces(item)} aria-label={t('admin.identities.spacesEditAria', { name: item.name })}><Library size={15} />{t('admin.identities.knowledgeSpacesLegend')}</Button>}
+                {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setEditingPermissions(item)} aria-label={t('admin.identities.permissionsEditAria', { name: item.name })}><ShieldCheck size={15} />{t('admin.identities.permissionsEdit')}</Button>}
                 <Button variant="ghost" size="sm" onClick={() => setEditingAuth(item)} aria-label={t('admin.identities.authEditAria', { name: item.name })}><LockKeyhole size={15} />{t('admin.identities.authEdit')}</Button>
                 <Button variant="ghost" size="sm" onClick={() => setRotating(item)} aria-label={t('admin.identities.rotateAria', { name: item.name })}><RefreshCw size={15} />{t('admin.identities.rotate')}</Button>
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setRevoking(item)} aria-label={t('admin.identities.revokeAria', { name: item.name })}><ShieldOff size={15} />{t('admin.identities.revoke')}</Button>}
@@ -155,6 +177,7 @@ export function TechnicalIdentitiesTab() {
 
     {creating && <CreateDialog
       spaces={spaces.items}
+      bots={bots}
       certificates={certificates.items}
       onClose={() => setCreating(false)}
       onCreated={async created => {
@@ -171,6 +194,17 @@ export function TechnicalIdentitiesTab() {
       onSaved={async () => {
         setEditingSpaces(null);
         setNotice(t('admin.identities.spacesSavedNotice'));
+        await identities.reload();
+      }}
+    />}
+
+    {editingPermissions && <PermissionsDialog
+      identity={editingPermissions}
+      bots={bots}
+      onClose={() => setEditingPermissions(null)}
+      onSaved={async () => {
+        setEditingPermissions(null);
+        setNotice(t('admin.identities.permissionsSavedNotice'));
         await identities.reload();
       }}
     />}
@@ -261,8 +295,66 @@ function SpacesField({ spaces, selected, onChange }: {
   </fieldset>;
 }
 
-function CreateDialog({ spaces, certificates, onClose, onCreated }: {
+/** The gateway and Weave-Ingest see no client certificate, so they reject identities that need one. */
+function BearerOnlyNotice({ authMode, scopes }: { authMode: AuthMode; scopes: Scope[] }) {
+  const { t } = useI18n();
+  if (authMode === 'bearer' || !scopes.some(scope => scope !== 'search')) return null;
+  return <p role="status" className="text-sm text-amber-700">{t('admin.identities.bearerOnlyScopes')}</p>;
+}
+
+/** What an identity may do. Shared by the create dialog and PermissionsDialog. */
+function ScopesField({ selected, onChange }: { selected: Scope[]; onChange: (scopes: Scope[]) => void }) {
+  const { t } = useI18n();
+  const toggle = (scope: Scope) => onChange(selected.includes(scope) ? selected.filter(item => item !== scope) : [...selected, scope]);
+  return <fieldset>
+    <legend className="text-sm font-medium text-slate-700">{t('admin.identities.scopesLegend')}</legend>
+    <p className="mt-1 text-xs text-slate-400">{t('admin.identities.scopesHint')}</p>
+    <div className="mt-2 space-y-3 rounded-xl border border-slate-200 p-3">
+      {SCOPES.map(scope => <div key={scope}>
+        <label className="flex items-center gap-2 text-sm text-slate-700">
+          <input type="checkbox" checked={selected.includes(scope)} aria-describedby={`identity-scope-${scope}-hint`} onChange={() => toggle(scope)} />{t(`admin.identities.scope.${scope}`)}
+        </label>
+        <p id={`identity-scope-${scope}-hint`} className="mt-1 pl-5 text-xs text-[var(--muted)]">{t(`admin.identities.scopeHint.${scope}`)}</p>
+      </div>)}
+    </div>
+  </fieldset>;
+}
+
+/**
+ * The bots an identity may chat with. Shared by the create dialog and
+ * PermissionsDialog. Stays editable without the chat scope: a bot cannot be
+ * deleted while an identity names it, so the grant must remain removable.
+ */
+function BotsField({ bots, granted = [], chat, selected, onChange }: {
+  bots: BotList;
+  /** Bots already granted: one missing from the list (deleted, or the list is unavailable) stays visible. */
+  granted?: string[];
+  chat: boolean;
+  selected: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const { t } = useI18n();
+  const toggle = (id: string) => onChange(selected.includes(id) ? selected.filter(item => item !== id) : [...selected, id]);
+  const missing = granted.filter(id => !bots.items.some(bot => bot.id === id));
+  const options: BotOption[] = [...bots.items, ...missing.map(id => ({ id }))];
+  return <fieldset>
+    <legend className="text-sm font-medium text-slate-700">{t('admin.identities.botsLegend')}</legend>
+    <p className="mt-1 text-xs text-slate-400">{t('admin.identities.botsHint')}</p>
+    {!chat ? <p role="status" className="mt-2 text-sm text-amber-700">{t('admin.identities.botsNeedChat')}</p>
+      : !selected.length && <p role="status" className="mt-2 text-sm text-amber-700">{t('admin.identities.botsNoneSelected')}</p>}
+    {bots.error && <p role="alert" className="mt-2 text-sm text-amber-700">{t('admin.identities.botsUnavailable', { error: bots.error })}</p>}
+    {bots.loading && <p className="mt-2 text-sm text-[var(--muted)]">{t('admin.identities.botsLoading')}</p>}
+    {options.length ? <div className="mt-2 grid max-h-36 gap-2 overflow-y-auto rounded-xl border border-slate-200 p-3 sm:grid-cols-2">
+      {options.map(bot => <label key={bot.id} className="flex items-center gap-2 text-sm text-slate-700">
+        <input type="checkbox" checked={selected.includes(bot.id)} onChange={() => toggle(bot.id)} />{bot.name ? `${bot.name} (${bot.id})` : bot.id}
+      </label>)}
+    </div> : !bots.loading && !bots.error && <p className="mt-2 text-sm text-amber-700">{t('admin.identities.noBotsAvailable')}</p>}
+  </fieldset>;
+}
+
+function CreateDialog({ spaces, bots, certificates, onClose, onCreated }: {
   spaces: KnowledgeSpace[];
+  bots: BotList;
   certificates: ClientCertificate[];
   onClose: () => void;
   onCreated: (created: TechnicalIdentityCreateResponse) => Promise<void>;
@@ -271,6 +363,8 @@ function CreateDialog({ spaces, certificates, onClose, onCreated }: {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [collections, setCollections] = useState<string[]>([]);
+  const [scopes, setScopes] = useState(DEFAULT_SCOPES);
+  const [allowedBots, setAllowedBots] = useState<string[]>([]);
   const [expiresInDays, setExpiresInDays] = useState('');
   const [authMode, setAuthMode] = useState<AuthMode>('bearer');
   const [certificateId, setCertificateId] = useState('');
@@ -290,6 +384,8 @@ function CreateDialog({ spaces, certificates, onClose, onCreated }: {
           name,
           description: description || null,
           allowed_collections: collections,
+          scopes,
+          allowed_bots: allowedBots,
           expires_in_days: expiresInDays.trim() ? Number(expiresInDays) : null,
           auth_mode: authMode,
           client_certificate_id: authMode === 'bearer' ? null : certificateId,
@@ -306,7 +402,10 @@ function CreateDialog({ spaces, certificates, onClose, onCreated }: {
       <Field label={t('admin.identities.descriptionLabel')}><textarea className={inputClass} rows={2} value={description} onChange={event => setDescription(event.target.value)} /></Field>
       <Field label={t('admin.identities.expiryLabel')} hint={t('admin.identities.expiryHint')}><input className={inputClass} type="number" min={1} max={3650} value={expiresInDays} onChange={event => setExpiresInDays(event.target.value)} placeholder={t('admin.identities.expiryPlaceholder')} /></Field>
       <AuthFields mode={authMode} certificateId={certificateId} certificates={certificates} onModeChange={setAuthMode} onCertificateChange={setCertificateId} />
+      <ScopesField selected={scopes} onChange={setScopes} />
+      <BearerOnlyNotice authMode={authMode} scopes={scopes} />
       <SpacesField spaces={spaces} selected={collections} onChange={setCollections} />
+      <BotsField bots={bots} chat={scopes.includes('chat')} selected={allowedBots} onChange={setAllowedBots} />
       <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
         <Button type="submit" disabled={!canSave}>{saving ? t('admin.identities.creating') : t('admin.identities.save')}</Button>
@@ -356,6 +455,47 @@ function SpacesDialog({ identity, spaces, onClose, onSaved }: {
   </Modal>;
 }
 
+function PermissionsDialog({ identity, bots, onClose, onSaved }: {
+  identity: TechnicalIdentity;
+  bots: BotList;
+  onClose: () => void;
+  onSaved: () => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const granted = identity.allowed_bots ?? [];
+  const [scopes, setScopes] = useState(identity.scopes ?? DEFAULT_SCOPES);
+  const [allowedBots, setAllowedBots] = useState(granted);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(event: FormEvent) {
+    event.preventDefault();
+    if (saving) return;
+    setSaving(true); setError(null);
+    try {
+      await apiJson<TechnicalIdentity>(`${BASE_PATH}/${encodeURIComponent(identity.id)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scopes, allowed_bots: allowedBots }),
+      });
+      await onSaved();
+    } catch (err) { setError(errorMessage(err)); setSaving(false); }
+  }
+
+  return <Modal title={t('admin.identities.permissionsModalTitle', { name: identity.name })} onClose={onClose}>
+    <ErrorNotice message={error} />
+    <form className="space-y-5" onSubmit={save}>
+      <ScopesField selected={scopes} onChange={setScopes} />
+      <BearerOnlyNotice authMode={identity.auth_mode ?? 'bearer'} scopes={scopes} />
+      <BotsField bots={bots} granted={granted} chat={scopes.includes('chat')} selected={allowedBots} onChange={setAllowedBots} />
+      <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
+        <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
+        <Button type="submit" disabled={saving}>{saving ? t('admin.identities.authSaving') : t('admin.identities.authSave')}</Button>
+      </div>
+    </form>
+  </Modal>;
+}
+
 function AuthDialog({ identity, certificates, onClose, onSaved }: {
   identity: TechnicalIdentity;
   certificates: ClientCertificate[];
@@ -390,6 +530,7 @@ function AuthDialog({ identity, certificates, onClose, onSaved }: {
     <ErrorNotice message={error} />
     <form className="space-y-5" onSubmit={save}>
       <AuthFields mode={authMode} certificateId={certificateId} certificates={certificates} onModeChange={setAuthMode} onCertificateChange={setCertificateId} />
+      <BearerOnlyNotice authMode={authMode} scopes={identity.scopes ?? DEFAULT_SCOPES} />
       <div className="flex flex-wrap justify-end gap-2 border-t border-slate-100 pt-4">
         <Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button>
         <Button type="submit" disabled={!canSave}>{saving ? t('admin.identities.authSaving') : t('admin.identities.authSave')}</Button>

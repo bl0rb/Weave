@@ -52,6 +52,15 @@ def test_list_collections_tool_without_authorization_raises_tool_error():
         asyncio.run(list_collections(ctx=_ctx(None)))
 
 
+def test_technical_identity_without_the_search_scope_is_told_so():
+    """Without MCP OAuth no middleware answers 403; the tool call then
+    carries the reason instead of "invalid or expired token"."""
+    identity = {'active': True, 'identity_id': 'i', 'name': 'n', 'allowed_collections': ['handbuch'], 'scopes': []}
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, identity)):
+        with pytest.raises(ToolError, match='^scope not granted$'):
+            asyncio.run(list_collections(ctx=_ctx('wti_no-scope-identity-00000000000000000000')))
+
+
 def test_search_tool_intersects_collection_and_maps_result():
     token = make_delegation_token(collections=['handbuch'])
     retrieval_resp = fake_response(

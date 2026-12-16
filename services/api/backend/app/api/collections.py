@@ -9,22 +9,30 @@ enforce_rate_limit).
 (app/models/models.py) -- there is no request parameter a caller could use
 to ask for a DIFFERENT team's readable collections; this route answers
 "what can I read", never "what can team X read".
+
+A technical identity (`wti_...`) has no team: it gets the metadata of exactly
+the spaces an admin granted it.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.core.auth import authenticated_by_session
 from app.core.ratelimit import enforce_rate_limit
+from app.core.technical_audit import note_technical_call
 from app.models.models import User
 from app.services.ingest_identity import ingest_subject
-from app.services.retrieval_client import RetrievalClientError, list_collections
+from app.services.retrieval_client import RetrievalClientError, list_collections, lookup_collections
 
 router = APIRouter(prefix='/v1', tags=['collections'])
 
 
 @router.get('/collections')
 def get_collections(request: Request, user: User = Depends(enforce_rate_limit)) -> list:
+    grant = user.technical
     try:
+        if grant is not None:
+            note_technical_call(request, collections=grant.allowed_collections)
+            return lookup_collections(grant.allowed_collections)
         # The chat's own space picker: lists "Nur im Chat" spaces too (names
         # only), but only for the browser session -- never for an API token.
         return list_collections(
