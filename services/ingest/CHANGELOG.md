@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.41] - 2026-12-16
+
 ### Added
 - **Technical identities can chat and work with documents (ADR 0012):** a `wti_…` token is no longer
   limited to Weave-Tools. Administration → Betrieb → Technische Identitäten grants each identity
