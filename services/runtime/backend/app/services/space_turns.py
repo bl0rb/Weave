@@ -66,8 +66,7 @@ def plan(request: ChatRequest) -> list[TurnScope]:
     """The scopes this question needs, the shared one first. Raises what the
     turn itself would raise before its first event (bot lookup, permissions,
     Retrieval or the control plane unavailable)."""
-    bot = load_bot(request.bot_id)
-    chat_service._check_permissions(bot, request.user)
+    bot = chat_service.bot_for_caller(load_bot(request.bot_id), request.user)
     if bot.model.provider == 'n8n':
         return [_n8n_scope(request)]
     if not bot.retrieval.enabled:

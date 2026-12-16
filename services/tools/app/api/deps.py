@@ -11,7 +11,13 @@ import logging
 from fastapi import Header, HTTPException, status
 
 from app.core.config import settings
-from app.services.scope import Scope, ScopeConfigurationError, ScopeError, resolve_scope
+from app.services.scope import (
+    Scope,
+    ScopeConfigurationError,
+    ScopeError,
+    ScopeInsufficientScopeError,
+    resolve_scope,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +67,15 @@ def get_scope(authorization: str | None = Header(default=None)) -> Scope:
     never the 401 a genuinely invalid/expired caller credential gets. A 401
     here would read, to the caller, like their own token is wrong -- masking
     what is actually this deployment's own misconfiguration.
+
+    ScopeInsufficientScopeError is a 403 for the same reason, as on the MCP
+    surface (app/mcp_auth.py): the credential itself is fine.
     """
     try:
         return resolve_scope(authorization)
     except ScopeConfigurationError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from None
+    except ScopeInsufficientScopeError:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='scope not granted') from None
     except ScopeError as exc:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from None

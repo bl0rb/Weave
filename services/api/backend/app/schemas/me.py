@@ -18,6 +18,19 @@ class MeResponse(BaseModel):
     api_tokens_enabled: bool = False
 
 
+class TechnicalMeResponse(BaseModel):
+    """What GET /v1/me tells a technical identity (`wti_...` token): its
+    rights instead of a person's preferences. `username` repeats the name,
+    because existing clients check for that field."""
+
+    username: str
+    name: str
+    kind: Literal['technical']
+    scopes: list[str]
+    allowed_collections: list[str]
+    allowed_bots: list[str]
+
+
 class LocaleUpdateRequest(BaseModel):
     locale: Literal['de', 'en'] | None
 

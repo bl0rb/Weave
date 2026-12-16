@@ -68,6 +68,7 @@ from app.api.routes import knowledge_router as knowledge_registry_router
 from app.api.vl_connections import router as vl_connections_router
 from app.api.webhook_routes import router as webhook_router
 from app.core.config import settings
+from app.core.technical_audit import TechnicalAuditMiddleware
 from app.database.session import SessionLocal, get_db
 from app.schemas.jobs import HealthResponse
 from app.services import benchmark_test_runs
@@ -216,6 +217,7 @@ app.add_middleware(
 )
 # Outermost, so CORS preflights and 413s carry the headers too.
 app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(TechnicalAuditMiddleware)
 
 
 @app.on_event('startup')

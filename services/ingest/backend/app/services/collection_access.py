@@ -5,6 +5,10 @@ the role owner, member or reader. Admins may do everything, and
 `visibility=public` makes every user a reader. For a team grant each person
 gets the lower of the grant's role and their own team role; with several
 grants the highest wins.
+
+A technical identity (app/services/technical_identity.py) is outside this
+model: no grant, team or `visibility=public` counts for it, only the spaces
+an admin assigned to it.
 """
 
 from sqlalchemy import and_, or_, select
@@ -20,6 +24,7 @@ from app.models.models import (
     UserRole,
     user_teams,
 )
+from app.services.technical_identity import technical_grant
 
 _RANK = {CollectionRole.READER: 1, CollectionRole.MEMBER: 2, CollectionRole.OWNER: 3}
 
@@ -52,6 +57,8 @@ def user_team_roles(db: Session, user: User) -> dict[str, CollectionRole]:
     own ``user_teams`` row keeps the old implicit ``member`` role, an
     explicit row (especially ``reader``) always wins.
     """
+    if technical_grant(user) is not None:
+        return {}
     team_ids = set(user.team_ids)
     if not team_ids:
         return {}
@@ -80,6 +87,12 @@ def collection_role(
     """The caller's effective role on ``collection``; None means no access.
     Pass ``team_roles`` when evaluating many collections for one user;
     ``include_public=False`` counts grants only, not `visibility=public`."""
+    technical = technical_grant(user)
+    if technical is not None:
+        # Assigned or nothing, public spaces included. Whether it may also
+        # write is its scope's matter: deps.TECHNICAL_IDENTITY_ROUTES.
+        assigned = collection.slug in technical.collections and not collection.chat_only
+        return CollectionRole.MEMBER if assigned else None
     if user.role == UserRole.ADMIN:
         return CollectionRole.OWNER
     # "Nur im Chat": an API token (an integration, possibly an external
@@ -108,6 +121,9 @@ def collection_role(
 def member_collection_filter(db: Session, user: User):
     """SQL predicate for every collection where a non-admin ``user`` is at
     least a member (may upload and operate documents)."""
+    technical = technical_grant(user)
+    if technical is not None:
+        return and_(Collection.slug.in_(technical.collections), Collection.chat_only.is_(False))
     member_team_ids = [
         team_id for team_id, role in user_team_roles(db, user).items() if role == CollectionRole.MEMBER
     ]
@@ -143,6 +159,9 @@ def has_explicit_grant(db: Session, user: User) -> bool:
     `visibility=public` alone does not count -- this is the "may use the
     portal and the chat at all" gate (deps.require_knowledge_access, and
     Weave-API's own check against the registry mirror of these grants)."""
+    technical = technical_grant(user)
+    if technical is not None:
+        return bool(technical.collections)
     if user.role == UserRole.ADMIN:
         return True
     condition = CollectionGrant.user_id == user.id

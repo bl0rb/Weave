@@ -831,6 +831,7 @@ def _new_version(db, job: Job) -> Job:
             'source_uploaded_at': _info(job).get('source_uploaded_at') or job.created_at.isoformat(),
         },
         owner_id=job.owner_id,
+        technical_identity_id=job.technical_identity_id,
         import_run_id=job.import_run_id,
         mail_message_id=job.mail_message_id,
         content_sha256=job.content_sha256,

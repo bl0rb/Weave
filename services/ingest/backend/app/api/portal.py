@@ -12,7 +12,7 @@ from statistics import median
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import PlainTextResponse, Response, StreamingResponse
-from sqlalchemy import and_, case, func, or_, select, update
+from sqlalchemy import and_, case, false, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import flag_modified
@@ -30,6 +30,7 @@ from app.api.routes import (
     _content_disposition,
     _is_import_page_job,
     _job_folder_path,
+    _load_job_owners,
     _require_visible,
     _require_visible_collection,
     _safe_filename_stem,
@@ -97,6 +98,7 @@ from app.services.publications import (
     rewrite_release_image_urls,
 )
 from app.services.security import enforce_rate_limit
+from app.services.technical_identity import technical_grant
 from app.workers import publication_tasks
 
 logger = logging.getLogger(__name__)
@@ -277,6 +279,8 @@ def _apply_document_filters(query, *, user: User, q: str | None, source: str | N
 
 
 def _job_is_controlled(db, job: Job, collection: Collection, user: User) -> bool:
+    if technical_grant(user) is not None:
+        return _can_manage_collection(db, collection, user)
     return user.role == UserRole.ADMIN or job.owner_id == user.id or _can_manage_collection(db, collection, user)
 
 
@@ -423,7 +427,7 @@ def _profile_id(job: Job) -> str | None:
 def _can_reprocess_light(
     db, job: Job, collection: Collection, user: User, release: DocumentRelease | None
 ) -> bool:
-    if release is not None or job.password_hash:
+    if release is not None or job.password_hash or technical_grant(user) is not None:
         return False
     if job.status not in (JobStatus.FINISHED, JobStatus.FAILED):
         return False
@@ -438,8 +442,10 @@ _SUPERSEDED_RELEASE = 'A newer version of this document has been released; this 
 
 def _can_release_version(db, job: Job, collection: Collection, user: User) -> bool:
     """can_release as shown to the user: the release preconditions and the
-    lineage head -- an older version is never released."""
-    return _can_release_light(db, job, collection, user) and not _newer_version_exists(db, job)
+    lineage head -- an older version is never released. Never for a
+    technical identity: releasing, editing and reprocessing stay with people
+    (deps.TECHNICAL_IDENTITY_ROUTES), and its answers say so."""
+    return technical_grant(user) is None and _can_release_light(db, job, collection, user) and not _newer_version_exists(db, job)
 
 
 def _newer_version_exists(db, job: Job) -> bool:
@@ -451,6 +457,8 @@ def _can_edit(db, job: Job, collection: Collection, user: User) -> bool:
     preconditions as a release apply -- and only on the newest version: an
     edit of an older one would fork the version chain."""
     if not publication_configured() or job.status != JobStatus.FINISHED or job.password_hash:
+        return False
+    if technical_grant(user) is not None:
         return False
     if not _markdown_from_job(job) or db.get(KnowledgeWithdrawal, job.id) is not None:
         return False
@@ -480,6 +488,7 @@ def _new_edit_version(db, job: Job) -> Job:
         status=JobStatus.FINISHED,
         processing_info=info,
         owner_id=job.owner_id,
+        technical_identity_id=job.technical_identity_id,
         import_run_id=job.import_run_id,
         mail_message_id=job.mail_message_id,
         content_sha256=job.content_sha256,
@@ -526,7 +535,7 @@ def _item(
     uploaded_by: str | None = None,
 ) -> PortalDocumentItem:
     grade, recommendation = _quality(job)
-    return PortalDocumentItem(
+    item = PortalDocumentItem(
         id=job.id,
         original_filename=job.original_filename,
         status=job.status.value if hasattr(job.status, 'value') else str(job.status),
@@ -541,6 +550,13 @@ def _item(
         review_decision=_review_decision(job),
         error_message=_failure_reason(job),
     )
+    if technical_grant(user) is not None:
+        # An outside system learns no names (the uploader: _load_job_owners).
+        if item.release is not None:
+            item.release.released_by = None
+        if item.source is not None:
+            item.source.edited_by = None
+    return item
 
 
 # The list shows the reason in a table cell; the full text stays on /jobs/{id}.
@@ -695,10 +711,13 @@ def list_portal_documents(
     quality_grade_expr = Job.processing_info['execution']['quality_gate']['grade'].as_string()
     quality_recommendation_expr = Job.processing_info['execution']['quality_gate']['recommendation'].as_string()
     review_decision_expr = Job.processing_info['portal_review']['decision'].as_string()
-    control_expr = True if user.role == UserRole.ADMIN else or_(
-        Job.owner_id == user.id,
-        _collection_control_job_filter(db, user),
-    )
+    if technical_grant(user) is not None:
+        control_expr = false()  # see _can_release_version
+    else:
+        control_expr = True if user.role == UserRole.ADMIN else or_(
+            Job.owner_id == user.id,
+            _collection_control_job_filter(db, user),
+        )
     can_release_expr = and_(
         ~select(KnowledgeWithdrawal.job_id).where(KnowledgeWithdrawal.job_id == Job.id).exists(),
         ~document_freshness.newer_version_exists(),
@@ -789,17 +808,17 @@ def list_portal_documents(
     total = int(db.scalar(count_query) or 0)
     rows = db.execute(query.offset(offset).limit(limit)).all()
 
-    # Batch-resolve release owners, Confluence page states and mail
-    # metadata for this page of rows in three IN(...) queries -- mirrors
-    # `_load_job_owners` in routes.py -- rather than one lookup per row.
+    # Batch-resolve uploaders, release owners, Confluence page states and
+    # mail metadata for this page of rows in IN(...) queries rather than one
+    # lookup per row.
     jobs = [row[0] for row in rows]
     releases = [row[2] for row in rows if row[2] is not None]
     owner_ids = {release.owner_id for release in releases if release.owner_id}
-    owner_ids |= {job.owner_id for job in jobs if job.owner_id}
     owner_usernames = {
         owner_id: username
         for owner_id, username in db.execute(select(User.id, User.username).where(User.id.in_(owner_ids))).all()
     } if owner_ids else {}
+    uploaders = _load_job_owners(db, jobs, user)
 
     import_job_ids = [job.id for job in jobs if job.import_run_id]
     page_states_by_job = {
@@ -829,7 +848,7 @@ def list_portal_documents(
                 released_by=owner_usernames.get(row[2].owner_id) if row[2] is not None else None,
                 page_state=page_states_by_job.get(row[0].id),
                 mail=mail_by_id.get(row[0].mail_message_id),
-                uploaded_by=owner_usernames.get(row[0].owner_id) if row[0].owner_id else None,
+                uploaded_by=uploaders[row[0].id].username if row[0].id in uploaders else None,
             )
             for row in rows
         ],
@@ -920,11 +939,13 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         ).first()
         mail = tuple(mail_row) if mail_row is not None else None
     quality, quality_missing_reason = _quality_detail(job)
-    uploader = db.get(User, job.owner_id) if job.owner_id else None
+    uploader = _load_job_owners(db, [job], user).get(job.id)
     uploaded_by = uploader.username if uploader is not None else None
     can_edit = _can_edit(db, job, collection, user)
     review_info = document_freshness.review_info(db, job)
     review = PortalDocumentReview(**review_info) if review_info is not None else None
+    if review is not None and technical_grant(user) is not None:
+        review.last_reviewed_by = None
     if release is not None:
         return PortalDocumentDetail(
             **_item(
@@ -1683,7 +1704,9 @@ def reindex_portal_document(job_id: str, db=Depends(get_db), user: User = Depend
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Document has not been released yet')
     if document_freshness.has_newer_release(db, job):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_SUPERSEDED_RELEASE)
-    released_by = db.get(User, release.owner_id).username if release.owner_id else None
+    released_by = (
+        db.get(User, release.owner_id).username if release.owner_id and technical_grant(user) is None else None
+    )
     release.status = 'pending'
     release.error_message = None
     release.next_attempt_at = datetime.now(timezone.utc)

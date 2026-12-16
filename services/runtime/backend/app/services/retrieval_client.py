@@ -388,16 +388,41 @@ def list_collections(
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
 
+    return _parse_collections(response, f'GET {url}')
+
+
+def lookup_collections(slugs: list[str]) -> list[Collection]:
+    """POST `{settings.retrieval_base_url}/api/v1/collections/lookup`: the
+    named spaces that exist, for a technical identity -- its grant IS a list
+    of slugs, no team or person grant names it, so `list_collections()` could
+    only ever answer with public spaces. No slugs, no call. Weave-Retrieval
+    leaves out "Nur im Chat" spaces and stale registry rows; a row nobody
+    asked for is dropped here. Same errors as `list_collections()`."""
+    if not slugs:
+        return []
+    url = f'{settings.retrieval_base_url.rstrip("/")}/api/v1/collections/lookup'
+    headers = {'Authorization': f'Bearer {settings.retrieval_api_token}', 'Content-Type': 'application/json'}
+    try:
+        response = httpx.post(url, headers=headers, json={'slugs': slugs}, timeout=settings.retrieval_timeout_seconds)
+    except httpx.HTTPError as exc:
+        raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
+    asked = set(slugs)
+    return [collection for collection in _parse_collections(response, f'POST {url}') if collection.slug in asked]
+
+
+def _parse_collections(response: httpx.Response, request: str) -> list[Collection]:
+    """`response` to `request` ("GET <url>", for messages) as Collections,
+    with the error classification of `list_collections()`."""
     if response.status_code >= 500:
         raise RetrievalUnavailable(
-            f'Weave-Retrieval returned HTTP {response.status_code} for GET {url}',
+            f'Weave-Retrieval returned HTTP {response.status_code} for {request}',
             status_code=response.status_code,
         )
 
     if response.status_code >= 400:
         detail = _error_detail(response)
         raise RetrievalError(
-            f'Weave-Retrieval returned HTTP {response.status_code} for GET {url}: {detail}',
+            f'Weave-Retrieval returned HTTP {response.status_code} for {request}: {detail}',
             status_code=response.status_code,
             detail=detail,
         )
@@ -405,15 +430,15 @@ def list_collections(
     try:
         data = response.json()
     except ValueError as exc:
-        raise RetrievalUnavailable(f'Weave-Retrieval returned a non-JSON response for GET {url}') from exc
+        raise RetrievalUnavailable(f'Weave-Retrieval returned a non-JSON response for {request}') from exc
 
     if not isinstance(data, list):
-        raise RetrievalUnavailable(f'Weave-Retrieval response is not a list for GET {url}')
+        raise RetrievalUnavailable(f'Weave-Retrieval response is not a list for {request}')
 
     try:
         return [_parse_collection(item) for item in data]
     except (KeyError, TypeError) as exc:
-        raise RetrievalUnavailable(f'Weave-Retrieval returned a malformed collection for GET {url}: {exc}') from exc
+        raise RetrievalUnavailable(f'Weave-Retrieval returned a malformed collection for {request}: {exc}') from exc
 
 
 def memory(

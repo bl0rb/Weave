@@ -1,7 +1,9 @@
 """Technical identities ("Technische Identitaeten, MCP und
 REST"): admin CRUD for standalone-integration credentials, and the internal
-introspection endpoint Weave-Tools calls to resolve one of these tokens
-into a Scope (see that service's app/services/scope.py). Follows the same
+introspection endpoint Weave-Tools and Weave-API call to resolve one of
+these tokens (see Weave-Tools' app/services/scope.py). The verification
+itself lives in app/services/technical_identity.py, shared with this
+service's own document APIs. Follows the same
 three-router split as app/api/chat_provider.py / app/api/managed_bots.py:
 `router_admin` (require_admin + origin_guard, at the router level) and
 `router_internal` (this module's own static service-token gate, mirroring
@@ -24,10 +26,19 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import aware_utc, origin_guard, require_admin, require_session_admin
+from app.api.deps import aware_utc, origin_guard, require_admin, require_service_caller, require_session_admin
+from app.api.managed_bots import _runtime_configs
 from app.core.config import settings
 from app.database.session import get_db
-from app.models.models import ClientCertificate, Collection, TechnicalIdentity, TechnicalIdentityAudit, User
+from app.models.models import (
+    BotTombstone,
+    ClientCertificate,
+    Collection,
+    ManagedBot,
+    TechnicalIdentity,
+    TechnicalIdentityAudit,
+    User,
+)
 from app.schemas.client_certificates import ClientCertificateSummary
 from app.schemas.technical_identities import (
     TechnicalIdentityAuditListResponse,
@@ -40,6 +51,13 @@ from app.schemas.technical_identities import (
     TechnicalIdentityUpdateRequest,
 )
 from app.services.security import enforce_rate_limit, hash_session_token
+from app.services.technical_identity import (
+    TOKEN_PREFIX,
+    denial_reasons,
+    find_by_token,
+    readable_collections,
+    touch_last_used,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,23 +70,11 @@ router_admin = APIRouter(
 )
 router_internal = APIRouter(prefix='/api/v1/internal/technical-identities', tags=['technical-identities-internal'])
 
-# Raw token shape: 'wti_' + 32 bytes of urlsafe randomness. Weave-Tools'
-# own scope.py (_TECHNICAL_IDENTITY_PREFIX, see contracts/technical-
-# identities.md) dispatches purely on this exact prefix to tell a
-# technical-identity token apart from a Personal-Token (an opaque string
-# from Weave-API) or a Delegations-Token (always contains exactly one
-# '.') -- same "dispatch by shape, never by a client-declared type field"
-# discipline as scope.py's own module docstring.
-_TOKEN_PREFIX = 'wti_'
 _TOKEN_PREFIX_LEN = 9
-
-# Introspection touches last_used_at at most this often -- identical bound
-# and reasoning to API_TOKEN_TOUCH_THRESHOLD in app/api/deps.py.
-_LAST_USED_TOUCH_THRESHOLD = timedelta(seconds=60)
 
 
 def _generate_token() -> str:
-    return f'{_TOKEN_PREFIX}{secrets.token_urlsafe(32)}'
+    return f'{TOKEN_PREFIX}{secrets.token_urlsafe(32)}'
 
 
 def _audit(db: Session, *, identity_id: str | None, event: str, actor: str | None, details: dict | None = None) -> None:
@@ -81,6 +87,8 @@ def _response(identity: TechnicalIdentity) -> TechnicalIdentityResponse:
         name=identity.name,
         description=identity.description,
         allowed_collections=list(identity.allowed_collections or []),
+        allowed_bots=list(identity.allowed_bots or []),
+        scopes=list(identity.scopes or []),
         enabled=identity.enabled,
         token_prefix=identity.token_prefix,
         created_at=identity.created_at,
@@ -115,6 +123,31 @@ def _validate_collections(collections: list[str], db: Session) -> None:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=f'Unbekannte Wissensbereiche: {", ".join(unknown)}',
+        )
+
+
+def _validate_bots(bot_ids: list[str], db: Session) -> None:
+    """Same reason as `_validate_collections`, for bots: managed ones plus
+    Runtime's own YAML roster, without deleted (tombstoned) ids. While the
+    roster is unavailable an id that is not a managed bot cannot be checked,
+    and nothing is ever granted unchecked."""
+    if not bot_ids:
+        return
+    tombstoned = set(db.scalars(select(BotTombstone.id).where(BotTombstone.id.in_(bot_ids))).all())
+    known = set(db.scalars(select(ManagedBot.id).where(ManagedBot.id.in_(bot_ids))).all()) - tombstoned
+    missing = set(bot_ids) - known
+    if missing - tombstoned:
+        roster = _runtime_configs()
+        if roster is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail='Die Bot-Liste von Weave-Runtime ist nicht erreichbar; neue Bots können gerade nicht zugewiesen werden.',
+            )
+        missing -= {str(config.get('id')) for config in roster} - tombstoned
+    if missing:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f'Unbekannte Bots: {", ".join(sorted(missing))}',
         )
 
 
@@ -181,6 +214,7 @@ def create_technical_identity(
 ) -> TechnicalIdentityCreateResponse:
     enforce_rate_limit(request)
     _validate_collections(payload.allowed_collections, db)
+    _validate_bots(payload.allowed_bots, db)
     certificate = _certificate_for_mode(
         db, identity_id=None, auth_mode=payload.auth_mode, certificate_id=payload.client_certificate_id,
     )
@@ -189,6 +223,8 @@ def create_technical_identity(
         name=payload.name.strip(),
         description=(payload.description or '').strip() or None,
         allowed_collections=list(dict.fromkeys(payload.allowed_collections)),
+        allowed_bots=list(dict.fromkeys(payload.allowed_bots)),
+        scopes=list(dict.fromkeys(payload.scopes)),
         token_hash=hash_session_token(raw_token),
         token_prefix=raw_token[:_TOKEN_PREFIX_LEN],
         expires_at=_expires_at_from_days(payload.expires_in_days),
@@ -200,6 +236,7 @@ def create_technical_identity(
     db.flush()
     _audit(db, identity_id=identity.id, event='created', actor=user.username, details={
         'name': identity.name, 'auth_mode': identity.auth_mode, 'client_certificate_id': identity.client_certificate_id,
+        'scopes': identity.scopes, 'allowed_bots': identity.allowed_bots,
     })
     db.commit()
     return TechnicalIdentityCreateResponse(**_response(identity).model_dump(), token=raw_token)
@@ -229,6 +266,20 @@ def update_technical_identity(
         if new_collections != list(identity.allowed_collections or []):
             identity.allowed_collections = new_collections
             changed['allowed_collections'] = new_collections
+    if payload.allowed_bots is not None:
+        # Only newly granted bots are checked: an unrelated edit (or a
+        # narrowing) must work while Runtime's roster is unavailable.
+        current_bots = list(identity.allowed_bots or [])
+        new_bots = list(dict.fromkeys(payload.allowed_bots))
+        _validate_bots([bot_id for bot_id in new_bots if bot_id not in current_bots], db)
+        if new_bots != current_bots:
+            identity.allowed_bots = new_bots
+            changed['allowed_bots'] = new_bots
+    if payload.scopes is not None:
+        new_scopes = list(dict.fromkeys(payload.scopes))
+        if new_scopes != list(identity.scopes or []):
+            identity.scopes = new_scopes
+            changed['scopes'] = new_scopes
     if payload.enabled is not None and payload.enabled != identity.enabled:
         identity.enabled = payload.enabled
         changed['enabled'] = identity.enabled
@@ -311,11 +362,11 @@ def list_technical_identity_audit(
     ])
 
 
-# --- internal: Weave-Tools' introspection call ------------------------------
+# --- internal: the introspection call of Weave-Tools and Weave-API -----------
 
 def _require_tools_introspection_token(request: Request) -> None:
-    """Mirrors chat_provider.py's `_require_runtime_token` exactly: a
-    static, shared Bearer secret gating who may call this endpoint at all
+    """Weave-Tools only (app/api/mcp_oauth.py): a static, shared Bearer
+    secret gating who may call this endpoint at all
     -- deliberately NOT the technical identity's own token (unlike the
     Weave-API-authority pattern this endpoint otherwise mirrors), because
     the caller here is always Weave-Tools itself, resolving SOMEONE ELSE's
@@ -332,7 +383,9 @@ def _require_tools_introspection_token(request: Request) -> None:
 @router_internal.post(
     '/introspect',
     response_model=TechnicalIdentityIntrospectionResponse,
-    dependencies=[Depends(_require_tools_introspection_token)],
+    # TOOLS_INTROSPECTION_TOKEN or API_INGEST_TOKEN: each caller keeps its one
+    # token for Weave-Ingest.
+    dependencies=[Depends(require_service_caller('tools', 'api'))],
 )
 def introspect_technical_identity(
     payload: TechnicalIdentityIntrospectionRequest, db: Session = Depends(get_db),
@@ -349,17 +402,12 @@ def introspect_technical_identity(
     mTLS (auth_mode, migration 0075). `client_cert_fingerprint` comes from
     Weave-Tools, which computed it from the certificate its edge proxy
     verified. With a token, the token identifies the connection and its
-    mode decides: 'bearer' ignores any fingerprint (existing connections
-    behave exactly as before), 'bearer_mtls' also requires the fingerprint
-    of its selected certificate, 'mtls' rejects the token (it must not
-    stand in for the certificate). Without a token, the fingerprint
-    identifies the one live 'mtls' connection selecting that certificate.
-    In every mode with a certificate, the certificate must be inside its
-    validity window. Every denial is the same `{"active": false}`."""
+    mode decides (technical_identity.denial_reasons). Without a token, the
+    fingerprint identifies the one live 'mtls' connection selecting that
+    certificate. Every denial is the same `{"active": false}`."""
     fingerprint = payload.client_cert_fingerprint
     if payload.token is not None:
-        token_hash = hash_session_token(payload.token)
-        identity = db.scalar(select(TechnicalIdentity).where(TechnicalIdentity.token_hash == token_hash))
+        identity = find_by_token(db, payload.token)
     else:
         candidates = db.scalars(
             select(TechnicalIdentity)
@@ -380,44 +428,20 @@ def introspect_technical_identity(
     if identity is None:
         return TechnicalIdentityIntrospectionResponse(active=False)
 
-    now = datetime.now(timezone.utc)
-    expired = identity.expires_at is not None and aware_utc(identity.expires_at) <= now
-    inactive = identity.revoked_at is not None or not identity.enabled or expired
-    details = {'revoked': identity.revoked_at is not None, 'disabled': not identity.enabled, 'expired': expired}
-    if identity.auth_mode != 'bearer':
-        certificate = identity.client_certificate
-        details['auth_mode_mismatch'] = identity.auth_mode == 'mtls' and payload.token is not None
-        details['certificate_mismatch'] = (
-            certificate is None or fingerprint is None or not hmac.compare_digest(certificate.fingerprint_sha256, fingerprint)
-        )
-        details['certificate_expired'] = certificate is not None and not (
-            aware_utc(certificate.not_before) <= now < aware_utc(certificate.not_after)
-        )
-        inactive = inactive or any(
-            details[key] for key in ('auth_mode_mismatch', 'certificate_mismatch', 'certificate_expired')
-        )
-    if inactive:
+    details = denial_reasons(identity, token_presented=payload.token is not None, fingerprint=fingerprint)
+    if details is not None:
         _audit(db, identity_id=identity.id, event='introspected_denied', actor=None, details=details)
         db.commit()
         return TechnicalIdentityIntrospectionResponse(active=False)
 
-    if identity.last_used_at is None or now - aware_utc(identity.last_used_at) > _LAST_USED_TOUCH_THRESHOLD:
-        identity.last_used_at = now
-        db.commit()
-
-    # A technical identity is always an external caller (MCP/REST), so a
-    # "Nur im Chat" space is never part of its scope -- even when an admin
-    # assigned it, or flagged the space only after the assignment.
-    granted = list(identity.allowed_collections or [])
-    chat_only = set(db.scalars(
-        select(Collection.slug).where(Collection.slug.in_(granted), Collection.chat_only.is_(True))
-    ).all()) if granted else set()
-
+    touch_last_used(db, identity)
     return TechnicalIdentityIntrospectionResponse(
         active=True,
         identity_id=identity.id,
         name=identity.name,
-        allowed_collections=[slug for slug in granted if slug not in chat_only],
+        allowed_collections=readable_collections(db, identity),
+        allowed_bots=list(identity.allowed_bots or []),
+        scopes=list(identity.scopes or []),
         expires_at=identity.expires_at,
         auth_mode=identity.auth_mode,
     )

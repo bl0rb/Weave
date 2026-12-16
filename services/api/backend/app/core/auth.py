@@ -1,6 +1,8 @@
 """End-user authentication for this gateway: EITHER `Authorization: Bearer
 <token>` -> sha256 -> ApiToken lookup, OR a session cookie (set by a
-successful OIDC login, app/api/auth.py) -> sha256 -> Session lookup -- both
+successful OIDC login, app/api/auth.py) -> sha256 -> Session lookup, OR
+`Authorization: Bearer wti_...`, a technical identity introspected at
+Weave-Ingest (app/services/technical_identity.py) -- all of them
 resolve to the exact same `current_user` dependency, and app/core/ratelimit.py's
 `enforce_rate_limit` applies identically regardless of which one a given
 request used (it only ever sees the resolved `User`, never which credential
@@ -21,19 +23,29 @@ import hashlib
 import hmac
 import logging
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.security import hash_session_token
+from app.core.technical_audit import note_technical_call, route_key, start_technical_call
 from app.models.models import ApiToken, User
 from app.models.models import Session as SessionModel
 from app.services.ingest_identity import IngestIdentityError, fetch_identity, ingest_subject
 from app.services.retrieval_client import RetrievalClientError, has_explicit_collection_access
+from app.services.technical_identity import TOKEN_PREFIX as TECHNICAL_TOKEN_PREFIX
+from app.services.technical_identity import (
+    TechnicalGrant,
+    TechnicalIdentityRejected,
+    TechnicalIdentityUnavailable,
+    resolve_technical_identity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +206,9 @@ def resolve_api_token(db: Session, raw_token: str, *, refresh: bool = True) -> U
         return None
 
     user = db.get(User, token.user_id)
-    if user is None or user.disabled:
+    # A technical identity authenticates with its `wti_` token only, so that
+    # Weave-Ingest alone decides about its rights and its revocation.
+    if user is None or user.disabled or user.kind != 'user':
         return None
 
     if token.last_used_at is None or now - _aware_utc(token.last_used_at) > _LAST_USED_TOUCH_THRESHOLD:
@@ -241,7 +255,7 @@ def _authenticate_session_cookie(request: Request, db: Session) -> User:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Session expired')
 
     user = db.get(User, session.user_id)
-    if user is None or user.disabled:
+    if user is None or user.disabled or user.kind != 'user':
         db.delete(session)
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
@@ -260,6 +274,109 @@ def authenticated_by_session(request: Request) -> bool:
     provider) and never reads them, not even through POST /v1/chat."""
     authorization = request.headers.get('authorization')
     return not (authorization and authorization.startswith(_BEARER_PREFIX))
+
+
+# What a technical identity may call, and the scope each route needs (None:
+# any identity). Everything not listed here is refused, so a new route stays
+# closed to integrations until someone decides otherwise.
+TECHNICAL_ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
+    ('GET', '/v1/me'): None,
+    ('GET', '/v1/collections'): 'search',
+    ('POST', '/v1/search'): 'search',
+    ('GET', '/v1/bots'): 'chat',
+    ('GET', '/v1/bots/{bot_id}'): 'chat',
+    ('GET', '/v1/models'): 'chat',
+    ('POST', '/v1/chat'): 'chat',
+    ('POST', '/v1/chat/stream'): 'chat',
+    ('POST', '/v1/chat/completions'): 'chat',
+    ('GET', '/v1/conversations'): 'chat',
+    ('DELETE', '/v1/conversations'): 'chat',
+    ('GET', '/v1/conversations/{conversation_id}'): 'chat',
+    ('DELETE', '/v1/conversations/{conversation_id}'): 'chat',
+    ('PUT', '/v1/messages/{message_id}/feedback'): 'chat',
+    ('DELETE', '/v1/messages/{message_id}/feedback'): 'chat',
+}
+
+
+def _technical_user(db: Session, grant: TechnicalGrant) -> User:
+    """The `users` row that rate limit, conversations and feedback of this
+    technical identity hang on, created on its first call, with `grant`
+    attached for this request."""
+    not_authenticated = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+    user_id = uuid.UUID(grant.identity_id)
+    user = db.get(User, user_id)
+    if user is None:
+        user = User(id=user_id, username=f'technical:{grant.identity_id}', kind='technical')
+        db.add(user)
+        try:
+            db.commit()
+        except IntegrityError:
+            # A parallel first call created the row: use that one.
+            db.rollback()
+            user = db.get(User, user_id)
+            if user is None:
+                logger.error('the username for technical identity %s is taken by another account', grant.identity_id)
+                raise not_authenticated from None
+    # `disabled` is this gateway's own kill switch (app/cli.py disable-user).
+    if user.kind != 'technical' or user.disabled:
+        raise not_authenticated
+    user.technical = grant
+    return user
+
+
+def _authenticate_technical_identity(request: Request, db: Session, raw_token: str) -> User:
+    # ratelimit.py imports this module.
+    from app.core.ratelimit import enforce_unknown_technical_token_limit
+
+    try:
+        grant = resolve_technical_identity(raw_token, lambda: enforce_unknown_technical_token_limit(request))
+    except TechnicalIdentityRejected:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated') from None
+    except TechnicalIdentityUnavailable:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Identity authority unavailable'
+        ) from None
+    user = _technical_user(db, grant)
+    start_technical_call(request, caller=grant.identity_id)
+    return user
+
+
+def authorize_technical_route(request: Request, user: User) -> None:
+    """403 for a technical identity on a route outside
+    `TECHNICAL_ROUTE_SCOPES` or without the scope it needs. A person passes:
+    their rights are checked by `refresh_credential_user` and the routes."""
+    if user.kind == 'user':
+        return
+    if user.technical is None:
+        # Never loaded through its own token: there are no rights to check.
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+    key = route_key(request)
+    if key not in TECHNICAL_ROUTE_SCOPES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail='not available for technical identities'
+        )
+    required = TECHNICAL_ROUTE_SCOPES[key]
+    if required is not None and required not in user.technical.scopes:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='scope not granted')
+
+
+def authorize_technical_bot(
+    request: Request, user: User, bot_id: str, collections: list[str] | None = None
+) -> None:
+    """403 for a technical identity whose grant does not name `bot_id`. Chat
+    routes call this before anything is stored. `collections` is the turn's
+    own filter; the turn can reach at most the granted ones among them (only
+    recorded here, Weave-Runtime enforces it)."""
+    grant = user.technical
+    if grant is None:
+        return
+    note_technical_call(
+        request,
+        bot=bot_id,
+        collections=[slug for slug in grant.allowed_collections if collections is None or slug in collections],
+    )
+    if bot_id not in grant.allowed_bots:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='bot not available')
 
 
 def get_credential_user(
@@ -290,9 +407,15 @@ def get_credential_user(
     `_authenticate_session_cookie` instead of raising here directly, so a
     browser request with no `Authorization` header at all still gets a
     chance to authenticate via its session cookie.
+
+    A bearer token starting with `wti_` is a technical identity and only
+    ever checked as one. The user returned for it carries its grant in
+    `technical`; `authorize_technical_route` must run before it is used.
     """
     if authorization and authorization.startswith(_BEARER_PREFIX):
         raw_token = authorization[len(_BEARER_PREFIX):]
+        if raw_token.startswith(TECHNICAL_TOKEN_PREFIX):
+            return _authenticate_technical_identity(request, db, raw_token)
         user = resolve_api_token(db, raw_token, refresh=False)
         if user is None:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
@@ -307,7 +430,13 @@ def refresh_credential_user(db: Session, user: User) -> User:
     there takes effect immediately) and reject an account Weave-Ingest no
     longer knows -- or a direct-OIDC account next to the Ingest handoff --
     with the same generic 401; then reject a non-admin without any
-    knowledge-space grant with 403 (`has_knowledge_access`)."""
+    knowledge-space grant with 403 (`has_knowledge_access`). Nothing to do
+    for a technical identity: its rights came with the introspection, and
+    one without any space may still call what its scopes allow."""
+    if user.kind != 'user':
+        if user.technical is None:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+        return user
     refreshed = _refresh_ingest_identity(db, user)
     if refreshed is None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
@@ -321,16 +450,18 @@ def refresh_credential_user(db: Session, user: User) -> User:
 
 
 def get_current_user(
+    request: Request,
     user: User = Depends(get_credential_user),
     db: Session = Depends(get_db),
 ) -> User:
     """FastAPI dependency: resolve and return the fully authenticated User
     for a valid Bearer token OR a valid session cookie --
     `get_credential_user` (see there for the credential order) followed by
-    `refresh_credential_user`. Rate-limited routes use
+    `authorize_technical_route` and `refresh_credential_user`. Rate-limited routes use
     app/core/ratelimit.py's `enforce_rate_limit` instead, which runs the
-    same two steps with the limit check between them.
+    same steps with the limit check after the first.
     """
+    authorize_technical_route(request, user)
     return refresh_credential_user(db, user)
 
 

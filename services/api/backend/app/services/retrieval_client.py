@@ -20,6 +20,7 @@ enough; app/api/collections.py maps every instance of it to 502.
 """
 
 import logging
+from collections.abc import Sequence
 
 import httpx
 
@@ -119,6 +120,34 @@ def list_collections(
         raise RetrievalClientError('Weave-Retrieval returned a non-JSON response for GET /api/v1/collections') from exc
 
 
+def lookup_collections(slugs: Sequence[str]) -> list:
+    """POST /api/v1/collections/lookup -- the metadata of exactly these
+    spaces, whoever may read them (same entries as `list_collections`). For a
+    technical identity, whose grant IS the list of slugs: it has no team or
+    person Weave-Retrieval could resolve. "Nur im Chat" spaces never come
+    back. No slugs means no spaces, without a call."""
+    if not slugs:
+        return []
+    try:
+        with _client() as client:
+            response = client.post('/api/v1/collections/lookup', json={'slugs': list(slugs)})
+    except httpx.RequestError as exc:
+        raise _unreachable(exc, description='POST /api/v1/collections/lookup') from exc
+
+    if response.status_code >= 400:
+        raise RetrievalClientError(
+            f'Weave-Retrieval returned HTTP {response.status_code} for POST /api/v1/collections/lookup'
+        )
+    try:
+        collections = response.json()
+    except ValueError:
+        collections = None
+    if not isinstance(collections, list):
+        raise RetrievalClientError('Weave-Retrieval returned an invalid response for POST /api/v1/collections/lookup')
+    # Whatever came back, never more than was asked for.
+    return [entry for entry in collections if isinstance(entry, dict) and entry.get('slug') in slugs]
+
+
 def has_explicit_collection_access(*, team: str | list[str] | None, user: str | None) -> bool:
     """Whether at least one knowledge space grants the caller access
     explicitly -- a person grant on `user` or a team grant on one of `team`.
@@ -155,14 +184,16 @@ def search(
     *,
     query: str,
     allowed_collections: list[str],
-    allowed_teams: list[str],
+    allowed_teams: list[str] | None,
     top_k: int | None,
     final_k: int | None = None,
 ) -> dict:
     """POST /api/v1/search -- hybrid search restricted to exactly
     `allowed_collections` (never `None` from here: that is Weave-Retrieval's
     "no restriction" sentinel for trusted service callers) and, for legacy
-    documents without a collection, `allowed_teams`. Returns that service's
+    documents without a collection, `allowed_teams` (None for a technical
+    identity: no team filter, its collections never include the sentinel for
+    those documents). Returns that service's
     response body verbatim (`results` list plus optional `trace` dict)."""
     body: dict[str, object] = {
         'query': query,

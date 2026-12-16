@@ -19,6 +19,7 @@ from app.services.scope import (
     Scope,
     ScopeConfigurationError,
     ScopeError,
+    ScopeInsufficientScopeError,
     issue_delegation_token,
     resolve_scope,
     warn_if_delegation_secret_unconfigured,
@@ -422,6 +423,92 @@ def test_delegated_scope_recheck_failure_fails_closed(monkeypatch):
     assert str(excinfo.value) == _GENERIC_AUTH_ERROR
 
 
+# --- Delegations-Token of a technical identity ------------------------------------
+
+# The same two tokens as in Weave-Runtime's tests/test_delegation.py, which
+# mints them: both services must agree on every byte. Key and time as below.
+_VECTOR_KEY = 'fixed-vector-delegation-secret-0001'
+_VECTOR_TIME = 1_800_000_000
+HUMAN_TOKEN = (
+    'eyJhdWQiOiJ3ZWF2ZS10b29scyIsImJvdCI6ImxlZ2FsLWFnZW50IiwiY29sbGVjdGlvbnMiOlsidmVydHJhZWdlIiwiX19ub25l'
+    'X18iXSwiZXhwIjoxODAwMDAwMzAwLCJpYXQiOjE4MDAwMDAwMDAsImlzcyI6IndlYXZlLXJ1bnRpbWUiLCJzdWIiOiJ1LTQyIiwi'
+    'c3ViamVjdCI6ImluZ2VzdC03IiwidGVhbSI6InRlYW0tMSIsInRlYW1zIjpbInRlYW0tMSIsInRlYW0tMiJdLCJ0eXAiOiJkZWxl'
+    'Z2F0aW9uIiwidXNlcm5hbWUiOiJqLnNjaG1pZHQiLCJ2IjoyfQ.Vpnybitlh_Cou9C2oYRoh1xpPdSH481p27XNdcR9Y3I'
+)
+TECHNICAL_TOKEN = (
+    'eyJhdWQiOiJ3ZWF2ZS10b29scyIsImJvdCI6ImxlZ2FsLWFnZW50IiwiY29sbGVjdGlvbnMiOlsidmVydHJhZWdlIl0sImV4cCI6'
+    'MTgwMDAwMDMwMCwiaWF0IjoxODAwMDAwMDAwLCJpc3MiOiJ3ZWF2ZS1ydW50aW1lIiwia2luZCI6InRlY2huaWNhbCIsInN1YiI6'
+    'ImlkZW50LTEiLCJzdWJqZWN0IjpudWxsLCJ0ZWFtIjpudWxsLCJ0ZWFtcyI6W10sInR5cCI6ImRlbGVnYXRpb24iLCJ1c2VybmFt'
+    'ZSI6ImNvZ25pZ3kiLCJ2IjoyfQ.J4GAhmvxzaxrs_JLecbWL_jwFIldiFcaXRNWFkqmEfE'
+)
+
+
+def test_tokens_minted_by_weave_runtime_are_accepted_and_reproduced(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_delegation_secret', _VECTOR_KEY)
+    monkeypatch.setattr(scope_module.time, 'time', lambda: _VECTOR_TIME)
+    assert issue_delegation_token(
+        user_id='u-42', username='j.schmidt', team='team-1', teams=['team-1', 'team-2'], subject='ingest-7',
+        collections=['vertraege', '__none__'], bot_id='legal-agent',
+    ) == HUMAN_TOKEN
+    assert issue_delegation_token(
+        user_id='ident-1', username='cognigy', team=None, collections=['vertraege'], bot_id='legal-agent',
+        kind='technical',
+    ) == TECHNICAL_TOKEN
+    assert resolve_scope(f'Bearer {HUMAN_TOKEN}') == Scope(
+        kind='delegated', user_id='u-42', username='j.schmidt', team='team-1', teams=['team-1', 'team-2'],
+        subject='ingest-7', allowed_collections=['vertraege', '__none__'], bot_id='legal-agent',
+    )
+    assert resolve_scope(f'Bearer {TECHNICAL_TOKEN}') == Scope(
+        kind='technical', user_id='ident-1', username='cognigy', team=None, teams=None,
+        allowed_collections=['vertraege'], bot_id='legal-agent',
+    )
+
+
+def _technical_token(*collections: str) -> str:
+    return issue_delegation_token(
+        user_id='ident-1', username='cognigy', team=None, collections=list(collections), bot_id='b', kind='technical',
+    )
+
+
+def test_technical_delegation_is_rechecked_by_slug_and_never_carries_the_sentinel(monkeypatch):
+    """No team or person grant names a technical identity, so its loan is
+    checked against the spaces that exist. Documents without a space have no
+    gate for this kind (`allowed_teams=None`), so the sentinel goes."""
+    monkeypatch.setattr(scope_module, '_currently_delegated_collections', REAL_CURRENTLY_DELEGATED_COLLECTIONS)
+    # 'geloescht' is gone; 'geheim' was never part of the loan.
+    answer = fake_response(200, [{'slug': 'geheim', 'name': 'G'}, {'slug': 'handbuch', 'name': 'H'}])
+    with patch('app.services.scope.httpx.post', return_value=answer) as post, \
+         patch('app.services.scope.httpx.get') as get:
+        scope = resolve_scope(f"Bearer {_technical_token('handbuch', '__none__', 'geloescht')}")
+
+    assert scope.kind == 'technical'
+    assert scope.allowed_collections == ['handbuch']
+    get.assert_not_called()
+    assert post.call_args.args[0] == 'http://weave-retrieval.test/api/v1/collections/lookup'
+    assert post.call_args.kwargs['json'] == {'slugs': ['handbuch', 'geloescht']}
+
+
+def test_technical_delegation_with_nothing_to_read_asks_nobody(monkeypatch):
+    monkeypatch.setattr(scope_module, '_currently_delegated_collections', REAL_CURRENTLY_DELEGATED_COLLECTIONS)
+    with patch('app.services.scope.httpx.post') as post, patch('app.services.scope.httpx.get') as get:
+        assert resolve_scope(f"Bearer {_technical_token('__none__')}").allowed_collections == []
+    post.assert_not_called()
+    get.assert_not_called()
+
+
+@pytest.mark.parametrize('upstream', [
+    {'side_effect': httpx.ConnectError('boom')},
+    {'return_value': fake_response(503, {}, method='POST')},
+    {'return_value': fake_response(200, {'not': 'a list'}, method='POST')},
+])
+def test_technical_delegation_recheck_failure_fails_closed(monkeypatch, upstream):
+    monkeypatch.setattr(scope_module, '_currently_delegated_collections', REAL_CURRENTLY_DELEGATED_COLLECTIONS)
+    with patch('app.services.scope.httpx.post', **upstream):
+        with pytest.raises(ScopeError) as excinfo:
+            resolve_scope(f"Bearer {_technical_token('handbuch')}")
+    assert str(excinfo.value) == _GENERIC_AUTH_ERROR
+
+
 def test_delegation_token_with_non_string_subject_is_rejected():
     part1 = tamper_payload(make_delegation_token(), subject=42).split('.')[0]
     resigned = f'{part1}.{scope_module._b64url_encode(scope_module._sign(part1))}'
@@ -524,6 +611,52 @@ def test_valid_technical_identity_token_resolves_scope_via_ingest():
     assert args[0] == 'http://weave-ingest.test/api/v1/internal/technical-identities/introspect'
     assert kwargs['headers']['Authorization'] == 'Bearer test-tools-introspection-token'
     assert kwargs['json'] == {'token': 'wti_some-technical-identity-token-00'}
+
+
+def _introspected(**fields):
+    return fake_response(200, {
+        'active': True, 'identity_id': 'ident-1', 'name': 'cognigy', 'allowed_collections': ['handbuch'], **fields,
+    })
+
+
+def test_technical_identity_needs_the_search_scope_on_every_call(caplog):
+    """Without `search` the token is fine but not for this service: a 403
+    kind of error, and the same one again when the answer is cached."""
+    token = 'wti_chat-only-identity-000000000000000000'
+    with caplog.at_level(logging.INFO), patch(
+        'app.services.scope.httpx.post', return_value=_introspected(scopes=['chat', 'documents:read'], allowed_bots=['b']),
+    ) as post:
+        for _ in range(2):
+            with pytest.raises(ScopeInsufficientScopeError) as excinfo:
+                resolve_scope(f'Bearer {token}')
+            assert str(excinfo.value) == 'scope not granted'
+    post.assert_called_once()
+    audited = [r.getMessage() for r in caplog.records if 'tools call' in r.getMessage()]
+    assert len(audited) == 2 and all('kind=technical caller=ident-1' in line and 'denied=True' in line for line in audited)
+    assert token not in caplog.text
+
+
+@pytest.mark.parametrize('fields', [
+    {},  # an Ingest from before contract version 2
+    {'scopes': ['search'], 'allowed_bots': []},
+    {'scopes': ['chat', 'search', 'some-later-scope'], 'allowed_bots': ['b']},
+])
+def test_technical_identity_with_search_resolves(fields):
+    with patch('app.services.scope.httpx.post', return_value=_introspected(**fields)):
+        scope = resolve_scope('Bearer wti_search-identity-0000000000000000000')
+    assert (scope.kind, scope.allowed_collections) == ('technical', ['handbuch'])
+
+
+@pytest.mark.parametrize('fields', [
+    {'scopes': None}, {'scopes': 'search'}, {'scopes': ['search', 1]}, {'scopes': {'search': True}},
+    {'allowed_bots': None}, {'allowed_bots': 'b'}, {'allowed_bots': [None]},
+])
+def test_malformed_scopes_or_bots_are_a_generic_auth_error(fields):
+    with patch('app.services.scope.httpx.post', return_value=_introspected(**fields)):
+        with pytest.raises(ScopeError) as excinfo:
+            resolve_scope('Bearer wti_malformed-identity-00000000000000000')
+    assert not isinstance(excinfo.value, ScopeInsufficientScopeError)
+    assert str(excinfo.value) == _GENERIC_AUTH_ERROR
 
 
 def test_technical_identity_token_never_falls_through_to_personal_path():

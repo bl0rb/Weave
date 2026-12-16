@@ -34,6 +34,7 @@ from app.services.paddle_service import (
     get_runtime_capability,
     is_paddle_available,
 )
+from app.services.technical_identity import identity_names
 # Module-object import (security.decrypt_vl_api_key) rather than a
 # from-import: matches import_tasks.py's late-binding convention for
 # security.decrypt_import_credential, keeping the helper monkeypatchable in
@@ -1296,6 +1297,8 @@ def process_job(
             if owner is not None:
                 owner_username = owner.username
                 owner_team_id = owner.team_id
+        else:
+            owner_username = identity_names(db, [job.technical_identity_id]).get(job.technical_identity_id)
 
         # Collection identity (see app/api/routes.py's upload_document_to_
         # collection/start_collection_processing, which stamp both into

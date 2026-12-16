@@ -226,6 +226,7 @@ export const backendMessages: readonly (readonly [de: string, en: string])[] = [
   ['Ein verwalteter Bot mit der ID {1} existiert bereits.', 'A managed bot with the ID {1} already exists.'],
   ['Ein Konfigurationsbot mit der ID {1} existiert bereits in Weave-Runtime.', 'A configuration bot with the ID {1} already exists in Weave-Runtime.'],
   ['Ein Bot mit der ID {1} wurde gelöscht; Überschreiben stellt ihn wieder her.', 'A bot with the ID {1} was deleted; overwriting restores it.'],
+  ['Der Bot ist noch einer technischen Identität zugeordnet. Bitte entferne zuerst diese Zuordnung.', 'The bot is still assigned to a technical identity. Please remove that assignment first.'],
   // api/mcp_oauth.py
   ['Die MCP-Audience muss sich vom Portal-Client unterscheiden', 'MCP audience must differ from the portal client'],
   ['Identitätsanbieter nicht verfügbar', 'identity provider unavailable'],
@@ -371,6 +372,8 @@ export const backendMessages: readonly (readonly [de: string, en: string])[] = [
   ['Unbekanntes Client-Zertifikat.', 'Unknown client certificate.'],
   ['Das Client-Zertifikat ist abgelaufen.', 'The client certificate has expired.'],
   ['Technische Identität nicht gefunden', 'Technical identity not found'],
+  ['Unbekannte Bots: {1}', 'Unknown bots: {1}'],
+  ['Die Bot-Liste von Weave-Runtime ist nicht erreichbar; neue Bots können gerade nicht zugewiesen werden.', 'The bot list of Weave-Runtime is unreachable; new bots cannot be assigned at the moment.'],
   ['Dieses Zertifikat nutzt bereits eine andere Anbindung mit reinem mTLS.', 'This certificate is already used by another connection with pure mTLS.'],
   // api/webhook_routes.py
   ['Zugestellt', 'Delivered'],

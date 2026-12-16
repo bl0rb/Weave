@@ -17126,6 +17126,14 @@
       },
       "TechnicalIdentityCreateRequest": {
         "properties": {
+          "allowed_bots": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "title": "Allowed Bots",
+            "type": "array"
+          },
           "allowed_collections": {
             "items": {
               "type": "string"
@@ -17186,6 +17194,20 @@
             "minLength": 1,
             "title": "Name",
             "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "enum": [
+                "search",
+                "chat",
+                "documents:read",
+                "documents:write"
+              ],
+              "type": "string"
+            },
+            "maxItems": 1000,
+            "title": "Scopes",
+            "type": "array"
           }
         },
         "required": [
@@ -17197,6 +17219,13 @@
       "TechnicalIdentityCreateResponse": {
         "description": "The only response that ever carries the raw token -- issued once, at\ncreation or rotation time (see create_technical_identity /\nrotate_technical_identity).",
         "properties": {
+          "allowed_bots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Bots",
+            "type": "array"
+          },
           "allowed_collections": {
             "items": {
               "type": "string"
@@ -17310,6 +17339,19 @@
             ],
             "title": "Revoked At"
           },
+          "scopes": {
+            "items": {
+              "enum": [
+                "search",
+                "chat",
+                "documents:read",
+                "documents:write"
+              ],
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
           "token": {
             "title": "Token",
             "type": "string"
@@ -17329,6 +17371,8 @@
           "name",
           "description",
           "allowed_collections",
+          "allowed_bots",
+          "scopes",
           "enabled",
           "token_prefix",
           "created_at",
@@ -17379,6 +17423,20 @@
           "active": {
             "title": "Active",
             "type": "boolean"
+          },
+          "allowed_bots": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Bots"
           },
           "allowed_collections": {
             "anyOf": [
@@ -17443,6 +17501,26 @@
               }
             ],
             "title": "Name"
+          },
+          "scopes": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "search",
+                    "chat",
+                    "documents:read",
+                    "documents:write"
+                  ],
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scopes"
           }
         },
         "required": [
@@ -17470,6 +17548,13 @@
       "TechnicalIdentityResponse": {
         "description": "Admin-facing view -- token_prefix only, never the raw token.",
         "properties": {
+          "allowed_bots": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowed Bots",
+            "type": "array"
+          },
           "allowed_collections": {
             "items": {
               "type": "string"
@@ -17583,6 +17668,19 @@
             ],
             "title": "Revoked At"
           },
+          "scopes": {
+            "items": {
+              "enum": [
+                "search",
+                "chat",
+                "documents:read",
+                "documents:write"
+              ],
+              "type": "string"
+            },
+            "title": "Scopes",
+            "type": "array"
+          },
           "token_prefix": {
             "title": "Token Prefix",
             "type": "string"
@@ -17598,6 +17696,8 @@
           "name",
           "description",
           "allowed_collections",
+          "allowed_bots",
+          "scopes",
           "enabled",
           "token_prefix",
           "created_at",
@@ -17612,6 +17712,21 @@
       },
       "TechnicalIdentityUpdateRequest": {
         "properties": {
+          "allowed_bots": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed Bots"
+          },
           "allowed_collections": {
             "anyOf": [
               {
@@ -17708,6 +17823,27 @@
               }
             ],
             "title": "Name"
+          },
+          "scopes": {
+            "anyOf": [
+              {
+                "items": {
+                  "enum": [
+                    "search",
+                    "chat",
+                    "documents:read",
+                    "documents:write"
+                  ],
+                  "type": "string"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Scopes"
           }
         },
         "title": "TechnicalIdentityUpdateRequest",
@@ -25975,7 +26111,7 @@
     },
     "/api/v1/internal/technical-identities/introspect": {
       "post": {
-        "description": "Non-enumerating, mirrors Weave-API's own POST /internal/tokens/\nintrospect: unknown/disabled/revoked/expired token all collapse into\nthe exact same `{\"active\": false}`, HTTP 200 -- see the response\nschema's own docstring. A denied lookup (found but inactive) is\naudited; an unknown token is not (there is no identity_id to attach\nthe audit row to, and auditing \"someone probed a token that never\nexisted\" would need its own, un-keyed audit shape this table doesn't\nhave).\n\nmTLS (auth_mode, migration 0075). `client_cert_fingerprint` comes from\nWeave-Tools, which computed it from the certificate its edge proxy\nverified. With a token, the token identifies the connection and its\nmode decides: 'bearer' ignores any fingerprint (existing connections\nbehave exactly as before), 'bearer_mtls' also requires the fingerprint\nof its selected certificate, 'mtls' rejects the token (it must not\nstand in for the certificate). Without a token, the fingerprint\nidentifies the one live 'mtls' connection selecting that certificate.\nIn every mode with a certificate, the certificate must be inside its\nvalidity window. Every denial is the same `{\"active\": false}`.",
+        "description": "Non-enumerating, mirrors Weave-API's own POST /internal/tokens/\nintrospect: unknown/disabled/revoked/expired token all collapse into\nthe exact same `{\"active\": false}`, HTTP 200 -- see the response\nschema's own docstring. A denied lookup (found but inactive) is\naudited; an unknown token is not (there is no identity_id to attach\nthe audit row to, and auditing \"someone probed a token that never\nexisted\" would need its own, un-keyed audit shape this table doesn't\nhave).\n\nmTLS (auth_mode, migration 0075). `client_cert_fingerprint` comes from\nWeave-Tools, which computed it from the certificate its edge proxy\nverified. With a token, the token identifies the connection and its\nmode decides (technical_identity.denial_reasons). Without a token, the\nfingerprint identifies the one live 'mtls' connection selecting that\ncertificate. Every denial is the same `{\"active\": false}`.",
         "operationId": "introspect_technical_identity_api_v1_internal_technical_identities_introspect_post",
         "requestBody": {
           "content": {

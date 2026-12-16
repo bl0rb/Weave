@@ -290,3 +290,58 @@ def test_migration_revision_ids_fit_alembic_version_column():
     cfg = _alembic_config()
     too_long = [rev.revision for rev in ScriptDirectory.from_config(cfg).walk_revisions() if len(rev.revision) > 32]
     assert not too_long, f'revision ids exceed alembic_version VARCHAR(32): {too_long}'
+
+
+def test_0011_technical_principals_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch):
+    """Verifies 0011_technical_principals (users.kind): every existing row is
+    a person, and a technical identity's row survives a downgrade and a new
+    upgrade as one."""
+    import uuid
+
+    from sqlalchemy import text
+
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_technical.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    engine = create_engine(db_url, future=True)
+    person, impostor, identity = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    def insert(user_id, username, **extra):
+        values = {'id': user_id.hex, 'username': username, **extra}
+        columns = ', '.join(values)
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    f'INSERT INTO users ({columns}, disabled, is_admin, created_at) '
+                    f"VALUES ({', '.join(':' + c for c in values)}, 0, 0, '2026-01-01')"
+                ),
+                values,
+            )
+
+    def kinds():
+        with engine.connect() as connection:
+            return dict(connection.execute(text('SELECT id, kind FROM users')).all())
+
+    command.upgrade(cfg, '0010_chat_channel_identity')
+    insert(person, 'alice')
+    insert(impostor, 'technical:nobody')
+
+    command.upgrade(cfg, 'head')
+    column = {c['name']: c for c in inspect(engine).get_columns('users')}['kind']
+    assert column['nullable'] is False
+    assert kinds() == {person.hex: 'user', impostor.hex: 'user'}
+    insert(identity, f'technical:{identity}', kind='technical')
+
+    command.downgrade(cfg, '0010_chat_channel_identity')
+    assert 'kind' not in {c['name'] for c in inspect(engine).get_columns('users')}
+
+    command.upgrade(cfg, 'head')
+    assert kinds() == {person.hex: 'user', impostor.hex: 'user', identity.hex: 'technical'}
+
+
+def test_chain_can_be_exported_as_sql(monkeypatch, capsys):
+    """`alembic upgrade head --sql`, for operators who hand the SQL to a DBA:
+    no migration may depend on reading rows."""
+    monkeypatch.setattr(settings, 'database_url', 'postgresql+psycopg://weave:weave@localhost/weave_api')
+    command.upgrade(_alembic_config(), 'head', sql=True)
+    assert 'ALTER TABLE users ADD COLUMN kind' in capsys.readouterr().out

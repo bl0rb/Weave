@@ -722,6 +722,8 @@ def test_client_certificates_restore_and_pre_mtls_identities_stay_bearer(monkeyp
         assert (legacy.auth_mode, legacy.client_certificate_id) == ('bearer', None)
         mtls = target_db.get(TechnicalIdentity, 'ti-mtls')
         assert (mtls.auth_mode, mtls.client_certificate_id) == ('bearer_mtls', 'cert-1')
+        # Migration 0081: a pre-scopes identity keeps search and gains nothing.
+        assert (legacy.scopes, legacy.allowed_bots) == (['search'], [])
         assert target_db.get(ClientCertificate, 'cert-1').fingerprint_sha256 == 'a' * 64
     finally:
         target_db.close()

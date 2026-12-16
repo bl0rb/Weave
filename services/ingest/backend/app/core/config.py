@@ -159,7 +159,8 @@ class Settings(BaseSettings):
     # /quality/contradictions, /internal/{chat-provider, retrieval-provider,
     # knowledge-memory}.
     knowledge_ingest_api_token: str = ''
-    # Weave-API: release artifacts and POST /quality/signals.
+    # Weave-API: release artifacts, POST /quality/signals and
+    # /internal/technical-identities/introspect.
     api_ingest_token: str = ''
     # Weave-Retrieval: /internal/retrieval-provider only.
     retrieval_ingest_token: str = ''

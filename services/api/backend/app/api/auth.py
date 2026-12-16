@@ -1159,7 +1159,7 @@ def exchange_session_code(payload: SessionExchangeRequest, request: Request, db:
 
     record = db.scalar(select(SessionExchangeCode).where(SessionExchangeCode.code_hash == code_hash))
     user = db.get(User, record.user_id) if record is not None else None
-    if user is None or user.disabled:
+    if user is None or user.disabled or user.kind != 'user':
         # The code is already burned (used_at set above) regardless, so
         # this branch -- account deleted/disabled in the few seconds
         # between the callback minting it and it being redeemed -- can

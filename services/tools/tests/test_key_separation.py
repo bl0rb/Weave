@@ -233,6 +233,15 @@ _INVALID_CLAIMS = {
     'far-future exp': lambda: current_delegation_payload(exp=4102444800),
     'exp before iat': lambda: current_delegation_payload(iat=int(time.time()) + 50, exp=int(time.time()) + 10),
     'unexpected claim': lambda: current_delegation_payload(scope='admin'),
+    # `kind` is optional, but only ever "technical", and never next to a
+    # team or person claim.
+    'other kind': lambda: current_delegation_payload(kind='user'),
+    'null kind': lambda: current_delegation_payload(kind=None),
+    'non-string kind': lambda: current_delegation_payload(kind=['technical']),
+    'technical with a team': lambda: current_delegation_payload(kind='technical', team='support'),
+    'technical with teams': lambda: current_delegation_payload(kind='technical', teams=['support']),
+    'technical with a person': lambda: current_delegation_payload(kind='technical', subject='ingest-7'),
+    'kind instead of a mandatory claim': lambda: {**_without('bot'), 'kind': 'technical'},
 }
 
 

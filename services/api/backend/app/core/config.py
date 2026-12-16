@@ -264,12 +264,18 @@ class Settings(BaseSettings):
     # unauthenticated attempt.
     ingest_handoff_secret: str = ''
     # This service's own bearer towards Weave-Ingest (API_INGEST_TOKEN
-    # there). Opens exactly two Ingest routes: release artifacts --
+    # there). Opens exactly three Ingest routes: release artifacts --
     # /v1/portal/releases/{id}/artifacts/{filename} fetches release image
     # bytes on a chat user's behalf without exposing this token to the
-    # browser -- and POST /api/v1/quality/signals. Not the registry, not
-    # the release download, not Weave-Knowledge's token.
+    # browser --, POST /api/v1/quality/signals and the introspection of
+    # technical identities (app/services/technical_identity.py). Not the
+    # registry, not the release download, not Weave-Knowledge's token.
     ingest_service_token: str = ''
+    # How long an introspected technical identity (`wti_...`) is trusted
+    # before Weave-Ingest is asked again -- also how long a revocation or a
+    # removed right may take to act here. Same name, default and bounds as in
+    # Weave-Tools; 0 asks on every request.
+    technical_identity_cache_seconds: int = Field(default=45, ge=0, le=60)
 
     # --- Quality signals to Weave-Ingest (app/services/quality_signals.py):
     # a chat user's answer feedback (PUT /v1/messages/{id}/feedback,

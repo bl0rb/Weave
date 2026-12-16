@@ -2275,3 +2275,42 @@ def test_0080_collection_llm_access_starts_without_any_approval(tmp_path, monkey
     command.downgrade(cfg, '0079_worker_log_job_id')
     assert 'collection_llm_access' not in inspect(engine).get_table_names()
     engine.dispose()
+
+
+def test_0081_technical_identity_scopes_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "technical_identity_scopes.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0080_collection_llm_access')
+    job_indexes = {index['name'] for index in inspect(engine).get_indexes('jobs')}
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO technical_identities (id, name, token_hash, token_prefix) VALUES ('t1', 'Agent', 'hash-1', 'wti_abcde')"
+        ))
+    command.upgrade(cfg, '0081_technical_identity_scopes')
+    inspector = inspect(engine)
+    columns = {column['name']: column for column in inspector.get_columns('technical_identities')}
+    assert columns['allowed_bots']['nullable'] is False and columns['scopes']['nullable'] is False
+    assert ('technical_identity_id', 'technical_identities', 'SET NULL') in _foreign_keys(inspector, 'jobs')
+    # The batch rebuild keeps every index of the jobs table.
+    assert {index['name'] for index in inspector.get_indexes('jobs')} == job_indexes | {'ix_jobs_technical_identity_id'}
+    with engine.begin() as conn:
+        # An existing identity keeps search and gains nothing.
+        assert conn.execute(text("SELECT allowed_bots, scopes FROM technical_identities")).one() == ('[]', '["search"]')
+        conn.execute(text("UPDATE technical_identities SET scopes = '[\"chat\"]'"))
+    # The previous release would let it search.
+    with pytest.raises(RuntimeError, match='search'):
+        command.downgrade(cfg, '0080_collection_llm_access')
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE technical_identities SET scopes = '[\"chat\", \"search\"]'"))
+    command.downgrade(cfg, '0080_collection_llm_access')
+    inspector = inspect(engine)
+    assert {'allowed_bots', 'scopes'}.isdisjoint(c['name'] for c in inspector.get_columns('technical_identities'))
+    assert 'technical_identity_id' not in {c['name'] for c in inspector.get_columns('jobs')}
+    assert {index['name'] for index in inspector.get_indexes('jobs')} == job_indexes
+    command.upgrade(cfg, 'head')
+    assert 'scopes' in {c['name'] for c in inspect(engine).get_columns('technical_identities')}
+    engine.dispose()

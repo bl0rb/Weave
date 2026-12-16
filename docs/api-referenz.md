@@ -60,11 +60,35 @@ Die Swagger UI dient vor allem als vollständige, stets aktuelle Routen- und Sch
 
 ## Authentifizierung
 
+### Technische Identitäten: ein Token für alle drei Dienste
+
+Eine **technische Identität** (`wti_…`) ist das Zugangsrecht einer Integration (Dialogsystem, n8n, Fachanwendung), unabhängig von einer Person. Eine Administration legt sie in Weave-Ingest an und gibt ihr Scopes, Wissensbereiche und Bots; das Token wird nur einmal angezeigt. Es gibt keine Selbstbedienung, Integratoren bekommen es von ihrem Weave-Betreiber. Überall genügt derselbe Header:
+
+```
+Authorization: Bearer wti_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+| Scope | Dienst | Endpunkte |
+|---|---|---|
+| `search` (Vorgabe) | Weave-Tools | MCP `search`, `list_collections`; REST `/api/v1/tools/*` |
+| | Weave-API | `GET /v1/collections`, `POST /v1/search` |
+| `chat` | Weave-API | `GET /v1/bots`, `GET /v1/bots/{bot_id}`, `GET /v1/models`; `POST /v1/chat`, `/v1/chat/stream`, `/v1/chat/completions`; `GET`/`DELETE /v1/conversations` und `/v1/conversations/{id}`; `PUT`/`DELETE /v1/messages/{id}/feedback` |
+| `documents:read` oder `documents:write` | Weave-Ingest | `GET /api/v1/collections`, `/api/v1/collections/{id}`, `/api/v1/jobs/{id}`, `/api/v1/portal/indexing-status` |
+| `documents:read` | Weave-Ingest | `GET /api/v1/jobs`, `/api/v1/jobs/{id}/versions`, `…/download`, `…/preview`; `GET /api/v1/portal/documents`, `/api/v1/portal/documents/{job_id}`; `GET /api/v1/portal/releases/{release_id}/download` und `…/artifacts/{filename}` |
+| `documents:write` | Weave-Ingest | `POST /api/v1/collections/{id}/upload`; `POST /api/v1/portal/documents/{job_id}/reindex`, `/api/v1/portal/collections/{id}/reindex` |
+
+`GET /v1/me` geht ohne Scope und zeigt die eigenen Rechte. Alles andere antwortet `403`, insbesondere Token- und Benutzerverwaltung, das Freigeben, Ändern und Löschen von Dokumenten und `/v1/sources/passage`.
+
+- **Wissensbereiche:** nur die zugeordneten, sonst nichts — auch keine öffentlichen. Bereiche „Nur im Chat“ bleiben immer gesperrt, Dokumente ohne Wissensbereich ebenso.
+- **Bots:** nur die zugeordneten, auch wenn ein anderer Bot für alle Personen freigegeben ist.
+- **Widerruf:** wirkt in Weave-Ingest sofort, in Weave-API und Weave-Tools nach spätestens `TECHNICAL_IDENTITY_CACHE_SECONDS` (Vorgabe 45 Sekunden).
+- **Client-Zertifikate:** Anbindungen mit mTLS gelten nur am MCP-Server; Weave-API, Weave-Ingest und die REST-Oberfläche von Weave-Tools antworten ihnen `401`.
+
 ### Weave-API (Chat-Gateway)
 
-Zwei Zugangswege, die beide zur selben `Authorization`-Prüfung führen:
+Drei Zugangswege, die alle zur selben Prüfung führen — neben den beiden folgenden die [technische Identität](#technische-identitäten-ein-token-für-alle-drei-dienste), empfohlen für Integrationen ohne Person:
 
-1. **Personal-API-Token (für Maschinen/Skripte, empfohlen für Integrationen).** Jede angemeldete Person erstellt ihre Tokens selbst: in Weave-Chat über **API-Zugang** im Menü unten links, oder per API mit `POST /v1/me/tokens` (siehe unten) — sofern der Betreiber das mit `api.SELF_SERVICE_API_TOKENS_ENABLED: true` freigeschaltet hat (Default: aus). Ein Token hat genau die Rechte seiner Person. Betreiber können zusätzlich per Verwaltungs-CLI Tokens ausstellen (`python -m app.cli create-token --username alice [--expires-days 30]`).
+1. **Personal-API-Token (für Skripte und Werkzeuge einer Person).** Jede angemeldete Person erstellt ihre Tokens selbst: in Weave-Chat über **API-Zugang** im Menü unten links, oder per API mit `POST /v1/me/tokens` (siehe unten) — sofern der Betreiber das mit `api.SELF_SERVICE_API_TOKENS_ENABLED: true` freigeschaltet hat (Default: aus). Ein Token hat genau die Rechte seiner Person. Betreiber können zusätzlich per Verwaltungs-CLI Tokens ausstellen (`python -m app.cli create-token --username alice [--expires-days 30]`).
 
    Das rohe Token wird genau einmal angezeigt (nur `sha256(token)` wird gespeichert) und muss danach in jedem Request im Header mitgeschickt werden:
 
@@ -72,15 +96,17 @@ Zwei Zugangswege, die beide zur selben `Authorization`-Prüfung führen:
    Authorization: Bearer <token>
    ```
 
-2. **Browser-Session (für Menschen in einer eigenen Chat-Oberfläche).** Nur nutzbar, wenn der Betreiber OIDC konfiguriert hat (`GET /v1/auth/oidc/login` → Provider-Login → `GET /v1/auth/oidc/callback` setzt ein httpOnly-Session-Cookie `weave_api_session`). Für eine eigene, auf einer anderen Domain laufende UI gibt es einen Cross-Origin-Übergabemechanismus (`return_to` + `POST /v1/auth/session/exchange`). Für serverseitige Integrationen ist der Personal-API-Token-Weg der richtige.
+2. **Browser-Session (für Menschen in einer eigenen Chat-Oberfläche).** Nur nutzbar, wenn der Betreiber OIDC konfiguriert hat (`GET /v1/auth/oidc/login` → Provider-Login → `GET /v1/auth/oidc/callback` setzt ein httpOnly-Session-Cookie `weave_api_session`). Für eine eigene, auf einer anderen Domain laufende UI gibt es einen Cross-Origin-Übergabemechanismus (`return_to` + `POST /v1/auth/session/exchange`). Für serverseitige Integrationen ist ein Bearer-Token der richtige Weg.
 
 > **Zugriff nur mit Freigabe:** Personen ohne Admin-Rolle brauchen mindestens eine **explizite** Freigabe (persönlich oder über eine Gruppe, beliebige Rolle) auf einen Wissensbereich. Ein öffentlicher Wissensbereich allein reicht nicht. Ohne Freigabe antwortet jede angemeldete Route mit `403` und `{"detail": "No knowledge space access"}` — für die Browser-Session ebenso wie für ein Personal-API-Token. Auch Weave-Tools/MCP behandelt ein solches Token als ungültig. Die Prüfung läuft bei jeder Anfrage: Eine neu erteilte Freigabe wirkt, sobald Weave-Retrieval sie übernommen hat. Im Portal (Weave-Ingest) gilt dieselbe Regel für die Browser-Session und für persönliche `pd_`-Tokens; ohne Freigabe lässt sich dort auch kein `pd_`-Token erzeugen und kein eigener Wissensbereich anlegen.
 
 > **Wichtig:** Ein Bearer-Token hat auf jeder Route Vorrang vor einem Session-Cookie. Fehlt der `Authorization`-Header oder ist er nicht `Bearer …`-förmig, wird stattdessen das Session-Cookie geprüft.
 
+> **Technische Identitäten** fallen nicht unter diese Regel: ihre Rechte sind allein die zugeordneten Scopes, Wissensbereiche und Bots. Ohne Wissensbereich antworten Suche und Liste leer statt mit `403`.
+
 ### Weave-Ingest
 
-Auch hier zwei Zugangswege, beide über denselben `Authorization`-Header bzw. ein Session-Cookie (`weave_ingest_session`) geprüft:
+Auch hier zwei Zugangswege für Personen, beide über denselben `Authorization`-Header bzw. ein Session-Cookie (`weave_ingest_session`) geprüft; für Integrationen zusätzlich die [technische Identität](#technische-identitäten-ein-token-für-alle-drei-dienste) mit den Scopes `documents:*`:
 
 1. **Anmelden:** `POST /api/v1/auth/login` mit `{ "identifier": "<Benutzername oder E-Mail>", "password": "…" }` (oder ein konfigurierter SSO/OIDC-Anbieter, `GET /api/v1/auth/oidc/{slug}/authorize`). Erfolgreiche Anmeldung setzt das Session-Cookie.
 2. **Persönliches API-Token erzeugen** (nur mit einer Browser-Session möglich, siehe unten): `POST /api/v1/auth/tokens`. Das Token beginnt mit `pd_` und wird ebenfalls nur einmal in der Antwort ausgegeben. Für alle weiteren Aufrufe:
@@ -110,9 +136,7 @@ Für `Authorization` akzeptiert Weave-Tools drei Arten von Tokens, rein an ihrer
 |---|---|---|
 | Persönliches Weave-API-Token | Weave-API-CLI (`app.cli create-token`) | ein undurchsichtiger String ohne Punkt |
 | Delegations-Token | von Weave-Runtime kurzlebig ausgestellt, wenn ein Bot/Agentenfluss im Auftrag einer Person handelt | enthält genau einen Punkt (`payload.signatur`) |
-| Technische Identität | von einer Administration in Weave-Ingest angelegt (`/api/v1/auth/admin/technical-identities`, nicht Teil dieser Integrator-Referenz) | beginnt mit `wti_` |
-
-> **Hinweis:** Eine technische Identität ist ein eigenständiges, langlebiges Zugangsrecht für eine Integration oder einen externen MCP-Client, unabhängig von einer Person. Ein Administrator legt sie in Weave-Ingest an und ordnet ihr direkt die lesbaren Wissensbereiche zu; das Token wird — wie bei den persönlichen Tokens — nur einmal angezeigt. Integratoren erhalten dieses Token von ihrem Weave-Betreiber, es gibt keine Selbstbedienung dafür.
+| Technische Identität | von einer Administration in Weave-Ingest angelegt (`/api/v1/auth/admin/technical-identities`, nicht Teil dieser Integrator-Referenz), Scope `search` nötig | beginnt mit `wti_` |
 
 > **Wichtig:** Egal welche Token-Art: Ein `collection`-Parameter bei `search` engt die Suche nur **innerhalb** der bereits zustehenden Rechte ein. Eine Collection außerhalb der eigenen Rechte liefert ein leeres Ergebnis — nie einen Fehler und nie einen Hinweis darauf, dass sie existiert.
 
@@ -152,6 +176,19 @@ print(resp.json())
 
 ```json
 { "username": "alice", "locale": "de", "chat_url": "https://chat.example.com", "api_tokens_enabled": false }
+```
+
+Mit einer technischen Identität liefert derselbe Endpunkt stattdessen deren Rechte — der schnellste Test, ob ein `wti_`-Token richtig eingerichtet ist:
+
+```json
+{
+  "username": "cognigy-prod",
+  "name": "cognigy-prod",
+  "kind": "technical",
+  "scopes": ["search", "chat"],
+  "allowed_collections": ["vertragsvorlagen"],
+  "allowed_bots": ["legal-support"]
+}
 ```
 
 #### `PUT /v1/me/locale`
@@ -242,6 +279,8 @@ curl -s https://weave.example.com/v1/bots/legal-support \
 ### Wissensbereiche
 
 #### `GET /v1/collections`
+
+Mit einer technischen Identität: genau die ihr zugeordneten Wissensbereiche, soweit es sie gibt.
 
 Die Wissensbereiche, die der Aufrufer über seine Team-Zugehörigkeit und ggf. persönliche Freigaben lesen darf. Kein Body, keine Parameter — die Team-Zugehörigkeit kommt ausschließlich aus dem eigenen Zugangsdaten des Aufrufers, nie aus einem Query-Parameter.
 
@@ -446,6 +485,8 @@ curl -s -X DELETE https://weave.example.com/v1/conversations/3fa85f64-5717-4562-
   -H "Authorization: Bearer $WEAVE_TOKEN"
 ```
 
+> **Technische Identitäten** sehen nur ihre eigenen Konversationen. Wird ihnen der Bot einer Konversation entzogen, lässt sie sich nicht fortsetzen (`403`), aber weiter lesen und löschen. Weave löscht Konversationen nicht von selbst, auch nicht nach einer Frist: eine Integration, die keine Verläufe aufbewahren soll, nutzt das zustandslose `POST /v1/chat/completions` oder löscht sie selbst.
+
 > **Hinweis:** Eine fremde `conversation_id` liefert immer `404`, nie `403` — so lässt sich nicht per Statuscode unterscheiden, ob eine ID gar nicht existiert oder nur einer anderen Person gehört.
 
 ### OpenAI-kompatibler Zugang
@@ -533,6 +574,20 @@ with requests.post(
         if raw_line and raw_line.startswith("data: ") and raw_line != "data: [DONE]":
             print(json.loads(raw_line[len("data: "):]))
 ```
+
+**Mit einer technischen Identität.** Voraussetzung: Scope `chat`, der Bot in `allowed_bots` und mindestens ein Wissensbereich, den auch der Bot nutzt. Jeder OpenAI-kompatible Client funktioniert mit `wti_…` als API-Schlüssel und `https://weave.example.com/v1` als Basis-URL:
+
+```bash
+curl -s -X POST https://weave.example.com/v1/chat/completions \
+  -H "Authorization: Bearer $WEAVE_WTI_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{
+        "model": "legal-support",
+        "messages": [{"role": "user", "content": "Wie lange ist die Kündigungsfrist?"}]
+      }'
+```
+
+Die Antwort stützt sich nur auf Wissensbereiche, die der Bot **und** die Identität nutzen dürfen. Ein anderer Bot ergibt `403 {"detail": "bot not available"}`, ein fehlender Scope `403 {"detail": "scope not granted"}`. Wer die Quellen als JSON braucht, nimmt `POST /v1/chat`.
 
 > **Hinweis:** Dieser Endpunkt ist bewusst zustandslos — anders als `POST /v1/chat` gibt es kein `conversation_id`-Feld und nichts wird serverseitig gespeichert. Der Client muss bei jedem Aufruf die komplette bisherige `messages`-Liste erneut mitschicken. Ein `collections`-Filter wie bei `POST /v1/chat` steht hier nicht zur Verfügung (kein Feld in der OpenAI-Anfrageform); wer das braucht, nutzt `POST /v1/chat`.
 
@@ -709,7 +764,7 @@ Jeder Treffer enthält neben `text` seinen `rank` (1-basierte Position nach Rera
 
 ## Weave-Ingest — Wissensbereiche verwalten & Dokumente einspielen
 
-Alle Endpunkte hier verlangen entweder eine Browser-Session (Cookie) oder ein persönliches API-Token (`Authorization: Bearer pd_…`), siehe „Authentifizierung“ oben.
+Alle Endpunkte hier verlangen entweder eine Browser-Session (Cookie) oder ein persönliches API-Token (`Authorization: Bearer pd_…`), siehe „Authentifizierung“ oben. Eine technische Identität (`wti_…`) erreicht nur die Routen aus der Scope-Tabelle dort, jeweils innerhalb ihrer Wissensbereiche; Antworten zu Wissensbereichen nennen ihr keine Personen oder Gruppen.
 
 ### Persönliche API-Tokens
 
@@ -880,7 +935,20 @@ curl -s -X PUT https://ingest.example.com/api/v1/collections/coll_7a1c.../glossa
 
 #### `POST /api/v1/collections/{id}/upload`
 
-`multipart/form-data`-Upload einer einzelnen Datei in einen Wissensbereich. Erfordert mindestens die Rolle `member`.
+`multipart/form-data`-Upload einer einzelnen Datei in einen Wissensbereich. Erfordert mindestens die Rolle `member` oder eine technische Identität mit Scope `documents:write` für diesen Bereich.
+
+Mit dem optionalen Feld `profile_id` startet die Verarbeitung sofort mit diesem Profil; ohne das Feld wird nur hochgeladen und später über `…/start` gestartet. Eine technische Identität muss `profile_id` mitschicken (sonst `422 "profile_id is required for technical identities"`), weil sie `…/start` nicht aufrufen darf:
+
+```bash
+curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../upload \
+  -H "Authorization: Bearer $WEAVE_WTI_TOKEN" \
+  -F "file=@Vertragsvorlage.pdf" \
+  -F "profile_id=ppocrv6_tiny"
+```
+
+Welche Profile eine Installation anbietet, nennt `GET /api/v1/paddle/capabilities` (mit Browser-Session oder `pd_`-Token, nicht mit `wti_`); die Administration gibt der Integration die passende ID mit. Ein unbekanntes Profil ergibt `422`.
+
+Als Urheber erscheint dann die Identität. Das Dokument durchläuft denselben Prüf- und Freigabe-Workflow wie jedes andere; freigeben kann es nur eine Person.
 
 ```bash
 curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../upload \
@@ -920,13 +988,13 @@ Startet die Verarbeitung aller hochgeladenen, noch nicht gestarteten Dokumente e
 curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../start \
   -H "Authorization: Bearer $INGEST_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"profile_id": "standard"}'
+  -d '{"profile_id": "ppocrv6_tiny"}'
 ```
 
 **Antwort**
 
 ```json
-{ "collection_id": "coll_7a1c…", "profile_id": "standard", "started_jobs": 3 }
+{ "collection_id": "coll_7a1c…", "profile_id": "ppocrv6_tiny", "started_jobs": 3 }
 ```
 
 > **Hinweis:** Ohne mindestens ein hochgeladenes Dokument antwortet dieser Endpunkt mit `409 "No files uploaded to collection"`.
@@ -1071,19 +1139,19 @@ Alle drei Dienste folgen demselben Grundmuster: Standard-HTTP-Statuscodes, Fehle
 |---|---|---|
 | `400` | Ungültige Anfrage | z. B. abgelaufener/bereits verwendeter Übergabe-Code bei der Weave-API-Anmeldung |
 | `401` | Nicht authentifiziert | fehlender/ungültiger/abgelaufener Token oder Session; die genaue Ursache wird nie verraten |
-| `403` | Kein Zugriff | z. B. Bot nicht freigegeben, oder Token-Verwaltung per Bearer-Token versucht (Weave-Ingest) |
+| `403` | Kein Zugriff | z. B. Bot nicht freigegeben, oder Token-Verwaltung per Bearer-Token versucht (Weave-Ingest). Technische Identität: `scope not granted` (Scope fehlt), `not available for technical identities` (Endpunkt gesperrt), `bot not available` (Bot nicht zugeordnet) |
 | `404` | Nicht gefunden | gilt auch für „gehört jemand anderem“ — bewusst ununterscheidbar von „existiert nicht“ |
 | `409` | Konflikt | z. B. Slug bereits vergeben, Wissensbereich nicht leer, Dokument bereits freigegeben |
 | `422` | Validierungsfehler | fehlendes Pflichtfeld, falsches Format (z. B. `description` leer, `slug` mit Großbuchstaben) |
 | `429` | Rate-Limit erreicht | siehe unten |
 | `502` | Vorgelagerter Dienst nicht erreichbar/fehlerhaft | Weave-API, wenn Weave-Runtime nicht antwortet |
-| `503` | Dienst (bewusst) nicht verfügbar | z. B. fehlend konfiguriertes Service-Secret, oder Weave-Ingest als Identitätsquelle nicht erreichbar |
+| `503` | Dienst (bewusst) nicht verfügbar | z. B. fehlend konfiguriertes Service-Secret, oder Weave-Ingest als Identitätsquelle nicht erreichbar (`wti_`-Token an Weave-API: `Identity authority unavailable`, später erneut versuchen) |
 
 ### Rate-Limits
 
 | Dienst | Limit (Default) | Fenster | Schlüssel | Antwort bei Überschreitung |
 |---|---|---|---|---|
-| Weave-API | 30 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster (an der Uhrzeit ausgerichtet), gezählt in der Datenbank von Weave-API (alle Instanzen teilen sich das Limit, ebenso alle `/v1/*`-Routen) | pro angemeldetem Nutzer | `429` mit Header `Retry-After: <Sekunden>` |
+| Weave-API | 30 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster (an der Uhrzeit ausgerichtet), gezählt in der Datenbank von Weave-API (alle Instanzen teilen sich das Limit, ebenso alle `/v1/*`-Routen) | pro angemeldetem Nutzer bzw. pro technischer Identität | `429` mit Header `Retry-After: <Sekunden>` |
 | Weave-Ingest | 60 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster, über Redis (mehrere Instanzen teilen sich das Limit) | pro Client (i. d. R. IP) | `429 "Rate limit exceeded"` |
 | Weave-Tools | kein eigenes Rate-Limit | — | — | — (Begrenzung liegt beim `X-Tools-Service-Token`-Ausgeber bzw. den vorgelagerten Diensten) |
 

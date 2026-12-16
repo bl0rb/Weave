@@ -67,6 +67,19 @@ def test_rejected_access_tokens_return_oauth_http_errors(identity, status, error
     assert f'error="{error}"' in response.headers['www-authenticate']
 
 
+def test_technical_identity_without_the_search_scope_is_403_insufficient_scope():
+    identity = {
+        'active': True, 'identity_id': 'ident-1', 'name': 'cognigy', 'allowed_collections': ['handbuch'],
+        'allowed_bots': [], 'scopes': ['chat'],
+    }
+    with patch('app.services.scope.httpx.post', return_value=fake_response(200, identity)) as introspect:
+        for _ in range(2):  # the second answer comes from the cache
+            response = request('POST', '/mcp', headers={'Authorization': 'Bearer wti_chat-only-identity-000000000000000000'})
+            assert response.status_code == 403
+            assert 'error="insufficient_scope"' in response.headers['www-authenticate']
+    introspect.assert_called_once()
+
+
 def test_introspection_failure_does_not_masquerade_as_login_failure():
     with patch('app.services.scope.httpx.post', return_value=fake_response(503, {})):
         response = request('POST', '/mcp', headers={'Authorization': f'Bearer {JWT_TOKEN}'})

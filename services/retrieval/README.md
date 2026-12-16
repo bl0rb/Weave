@@ -84,7 +84,9 @@ Benötigte IAM-Rechte für Weave-Retrieval: `s3vectors:QueryVectors` und `s3vect
 
 ## API
 
-`POST /api/v1/search` verlangt `Authorization: Bearer <token>` mit dem Token des Aufrufers: `RETRIEVAL_API_TOKEN` (Weave-API), `RUNTIME_RETRIEVAL_TOKEN` (Runtime) oder `TOOLS_RETRIEVAL_TOKEN` (Tools). `/collections` nimmt dieselben drei an, `/memory` nur Runtimes, `/passage` und `/releases/{id}/collection` nur Weave-APIs (`contracts/technical-identities.md`). `GET /health` ist unauthentifiziert und prüft per `SELECT 1`, ob die konfigurierte Datenbank erreichbar ist.
+`POST /api/v1/search` verlangt `Authorization: Bearer <token>` mit dem Token des Aufrufers: `RETRIEVAL_API_TOKEN` (Weave-API), `RUNTIME_RETRIEVAL_TOKEN` (Runtime) oder `TOOLS_RETRIEVAL_TOKEN` (Tools). `/collections` und `/collections/lookup` nehmen dieselben drei an, `/memory` nur Runtimes, `/passage` und `/releases/{id}/collection` nur Weave-APIs (`contracts/technical-identities.md`). `GET /health` ist unauthentifiziert und prüft per `SELECT 1`, ob die konfigurierte Datenbank erreichbar ist.
+
+`POST /api/v1/collections/lookup` mit `{"slugs": [...]}` (höchstens 1000) liefert genau die genannten Bereiche in derselben Form wie `GET /api/v1/collections`, unabhängig von deren Freigaben — für technische Identitäten, deren Berechtigung selbst eine Slug-Liste ist. Nie enthalten: „Nur im Chat“-Bereiche, veraltete Spiegel-Einträge, unbekannte Slugs; eine leere Liste ergibt `[]`.
 
 **Request** (`filters`, `allowed_teams`, `allowed_collections`, `top_k`, `final_k` sind alle optional — siehe `app/schemas/search.py:SearchRequest`). Alle Teamangaben (`allowed_teams`, `filters.team`, `teams`/`team`-Parameter, `read_teams`, `documents.team`) sind Weave-Ingest-Team-IDs (`teams.id`), nie Teamnamen:
 

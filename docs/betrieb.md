@@ -344,6 +344,32 @@ Eine Genehmigung umfasst höchstens 2000 Bereiche je Anfrage. Das Wissensgedäch
 Bereiche ohne Zugang extraktiv auf und holt Zusammenfassungen und Wissenskarten von selbst
 nach, sobald der Bereich einen Zugang hat; ein manueller Neuaufbau ist nicht nötig.
 
+### 3.6 Upgrade-Hinweis: technische Identitäten für Chat und Dokumente
+
+Technische Identitäten (`wti_…`) gelten jetzt auch an Weave-API (Suche, Chat) und an
+Dokument-APIs von Weave-Ingest, begrenzt durch Scopes, Wissensbereiche und Bots
+(`contracts/technical-identities.md`, ADR-0012). Migration `0081_technical_identity_scopes`
+gibt jeder bestehenden Identität nur den Scope `search`: Für sie ändert sich an Weave-Tools
+nichts, die Suche am Gateway kommt hinzu, Chat und Dokumente bleiben gesperrt, bis ein Admin sie freigibt.
+
+- **Reihenfolge:** zuerst Weave-Ingest und Weave-Retrieval, dann Weave-Tools und
+  Weave-Runtime, zuletzt Weave-API. Scopes ohne `search` oder mit `chat` erst vergeben,
+  wenn alle Dienste aktuell sind: ein älteres Weave-Tools kennt Scopes nicht und lässt
+  jede aktive Identität suchen.
+- **Kein neues Geheimnis.** Weave-API fragt Ingest mit seinem bestehenden Token
+  (`WEAVE_API_INGEST_TOKEN`). Neu ist nur die Vorgabe `api.TECHNICAL_IDENTITY_CACHE_SECONDS`
+  (45 s, 0–60); Compose liest dafür dieselbe Zeile wie Weave-Tools.
+- **Erreichbarkeit.** Upload und Dokumentabruf laufen gegen Weave-Ingest selbst. Im
+  Cluster braucht eine externe Integration dafür `ingress.ingestBackend`, für Suche und
+  Chat `ingress.api`.
+- **Zurückrollen von Ingest** (Downgrade auf `0080`) bricht ab, solange eine Identität
+  keinen Scope `search` hat, weil das alte Release ihn ihr sonst gäbe.
+- **Kontrolle:** `GET /v1/me` mit dem `wti_`-Token zeigt die wirksamen Rechte. Jeder Aufruf
+  steht im Log, in Weave-API als `gateway call: kind=technical …`, in Weave-Ingest als
+  `document api call: kind=technical …`, in Weave-Tools als `tools call: kind=technical …`.
+- **Gespräche** einer Identität bleiben gespeichert, bis sie sie löscht; eine automatische
+  Löschfrist gibt es in Weave-API auch für Personen nicht.
+
 ## 4. Pflichtwerte
 
 Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
@@ -356,7 +382,7 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Knowledge | `WEAVE_INGEST_BASE_URL` | Woher Markdown und Registry geholt werden |
 | Ingest | `KNOWLEDGE_INGEST_API_TOKEN` | Token von Knowledge: Registry, freigegebene Snapshots, Widerspruchsmeldungen, interne Steuerungsebene (Quelle `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
 | Knowledge | `WEAVE_INGEST_API_TOKEN` | Derselbe Wert wie Ingests `KNOWLEDGE_INGEST_API_TOKEN` |
-| Ingest | `API_INGEST_TOKEN` | Token von Weave-API: nur Release-Bilder und Qualitätssignale (Quelle `WEAVE_API_INGEST_TOKEN`) |
+| Ingest | `API_INGEST_TOKEN` | Token von Weave-API: nur Release-Bilder, Qualitätssignale und die Introspektion technischer Identitäten (Quelle `WEAVE_API_INGEST_TOKEN`) |
 | API | `INGEST_SERVICE_TOKEN` | Derselbe Wert wie Ingests `API_INGEST_TOKEN` |
 | Ingest | `RETRIEVAL_INGEST_TOKEN` | Token von Retrieval: nur `/internal/retrieval-provider` (Quelle `WEAVE_RETRIEVAL_INGEST_TOKEN`) |
 | Retrieval | `INGEST_API_TOKEN` | Derselbe Wert wie Ingests `RETRIEVAL_INGEST_TOKEN` |
@@ -364,8 +390,8 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Knowledge | `WEAVE_INGEST_WEBHOOK_SECRET` | Prüft eingehende Events per HMAC. Ohne Wert: `503` — dieser Endpunkt schreibt in den Index. Nie als Header oder Bearer verwendet |
 | Knowledge *(sobald die Lese-API genutzt wird)* | `KNOWLEDGE_API_TOKEN` | Service-Auth für `/documents` und `/collections`. Ohne Wert: `503`; Indizierung, Webhook und `/health` laufen weiter |
 | Retrieval | `RETRIEVAL_API_TOKEN` | Token von Weave-API (alle Routen). Eine Route, für die kein Aufrufer-Token gesetzt ist, antwortet `503` |
-| Retrieval | `RUNTIME_RETRIEVAL_TOKEN` | Token von Runtime: `/search`, `/collections`, `/memory` (Quelle `WEAVE_RUNTIME_RETRIEVAL_TOKEN`) |
-| Retrieval | `TOOLS_RETRIEVAL_TOKEN` | Token von Tools: `/search`, `/collections` (Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
+| Retrieval | `RUNTIME_RETRIEVAL_TOKEN` | Token von Runtime: `/search`, `/collections`, `/collections/lookup`, `/memory` (Quelle `WEAVE_RUNTIME_RETRIEVAL_TOKEN`) |
+| Retrieval | `TOOLS_RETRIEVAL_TOKEN` | Token von Tools: `/search`, `/collections`, `/collections/lookup` (Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
 | Runtime | `RUNTIME_API_TOKEN` | Nimmt nur Aufrufe des Gateways an, nicht auf `/internal/bot-configs` |
 | Ingest + Runtime | `INGEST_RUNTIME_TOKEN` | Token von Ingest: nur `GET /internal/bot-configs` (Quelle `WEAVE_INGEST_RUNTIME_TOKEN`) |
 | Runtime | `RETRIEVAL_API_TOKEN` | Runtimes eigenes Token gegenüber Retrieval (Quelle `WEAVE_RUNTIME_RETRIEVAL_TOKEN`) |
@@ -377,7 +403,7 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Tools | `TOOLS_API_TOKEN` | Service-Auth der REST-Oberfläche |
 | Tools | `WEAVE_DELEGATION_SECRET` | Prüft Delegations-Token. Ohne Wert: `503` |
 | Tools | `INTROSPECTION_SERVICE_TOKEN` | Fragt Weave-API, wem ein Token gehört |
-| Ingest + Tools | `TOOLS_INTROSPECTION_TOKEN` | Schützt Ingests Introspektion technischer Identitäten (`wti_…`-Token). Ein geteilter Wert: Ingest prüft, Tools weist vor |
+| Ingest + Tools | `TOOLS_INTROSPECTION_TOKEN` | Schützt Ingests Introspektion technischer Identitäten (`wti_…`-Token). Ein geteilter Wert: Ingest prüft, Tools weist vor (Weave-API fragt dieselbe Route mit `API_INGEST_TOKEN`) |
 | Tools | `RETRIEVAL_API_TOKEN` | Sucht im Auftrag des Aufrufers — Tools' eigenes Token (Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
 | Weave-Embeddings *(sobald genutzt)* | `EMBEDDINGS_API_TOKEN` | Ohne Wert: `503` auf jeden `/v1/embeddings`-Aufruf, der Dienst selbst startet trotzdem |
 | Weave-Reranker *(sobald genutzt)* | `RERANKER_API_TOKEN` | Ohne Wert: `503` auf jeden `/rerank`-Aufruf, der Dienst selbst startet trotzdem |
@@ -393,7 +419,7 @@ Fehlerquelle beim Aufsetzen, und die Symptome zeigen selten auf die Ursache.
 |---|---|---|
 | `WEAVE_DELEGATION_SECRET` | Runtime (stellt aus), Tools (prüft) | Jeder n8n- und MCP-Aufruf scheitert. Fehlt er ganz, verweigern beide Seiten hart statt unsigniert zu arbeiten |
 | `INTROSPECTION_SERVICE_TOKEN` | API (prüft), Tools (weist vor) | MCP kann niemanden identifizieren, jede Anfrage wird abgewiesen |
-| `TOOLS_INTROSPECTION_TOKEN` | Ingest (prüft), Tools (weist vor) | Technische Identitäten werden nicht aufgelöst — jede Integration mit `wti_…`-Token bekommt 401 |
+| `TOOLS_INTROSPECTION_TOKEN` | Ingest (prüft), Tools (weist vor) | Weave-Tools löst technische Identitäten nicht auf — jede Integration mit `wti_…`-Token bekommt dort 401 |
 | `RETRIEVAL_API_TOKEN` | Retrieval (prüft), API | Retrieval antwortet 401, die API meldet 502 — sieht aus wie ein Ausfall |
 | `WEAVE_RUNTIME_RETRIEVAL_TOKEN` | Retrieval (`RUNTIME_RETRIEVAL_TOKEN`, prüft), Runtime (`RETRIEVAL_API_TOKEN`) | Chat-Antworten ohne Wissen, Runtime meldet Retrieval als nicht erreichbar |
 | `WEAVE_TOOLS_RETRIEVAL_TOKEN` | Retrieval (`TOOLS_RETRIEVAL_TOKEN`, prüft), Tools REST und MCP (`RETRIEVAL_API_TOKEN`) | Jede Tools-Suche scheitert mit 502 |
@@ -401,7 +427,7 @@ Fehlerquelle beim Aufsetzen, und die Symptome zeigen selten auf die Ursache.
 | `WEAVE_INGEST_RUNTIME_TOKEN` | Runtime (prüft), Ingest (weist vor), beide `INGEST_RUNTIME_TOKEN` | Die Bot-Verwaltung zeigt nur die in Ingest gepflegten Bots |
 | `CHAT_CONFIG_SERVICE_TOKEN` | Ingest (prüft), Runtime (weist vor) | Direkte Chats scheitern mit 503/502 |
 | `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | Ingest (`KNOWLEDGE_INGEST_API_TOKEN`, prüft), Knowledge und Knowledge-Worker (`WEAVE_INGEST_API_TOKEN`) | Keine Indizierung neuer Freigaben, Registry-Abgleich und Steuerungsebene stehen |
-| `WEAVE_API_INGEST_TOKEN` | Ingest (`API_INGEST_TOKEN`, prüft), API (`INGEST_SERVICE_TOKEN`) | Quellbilder im Chat fehlen, Qualitätssignale bleiben im Postausgang |
+| `WEAVE_API_INGEST_TOKEN` | Ingest (`API_INGEST_TOKEN`, prüft), API (`INGEST_SERVICE_TOKEN`) | Quellbilder im Chat fehlen, Qualitätssignale bleiben im Postausgang, jeder Aufruf mit `wti_…`-Token an Weave-API endet in 503 |
 | `WEAVE_RETRIEVAL_INGEST_TOKEN` | Ingest (`RETRIEVAL_INGEST_TOKEN`, prüft), Retrieval (`INGEST_API_TOKEN`) | Retrieval sucht mit den Umgebungs-Vorgaben statt der Admin-Einstellungen |
 | `WEAVE_KNOWLEDGE_ADMIN_TOKEN` | Knowledge (prüft), Ingest (weist vor), beide `KNOWLEDGE_ADMIN_TOKEN` | Reindex, Statistik, Wissensgedächtnis-Kennzahlen und Verwaisten-Bereinigung in der Ingest-Administration antworten 503 |
 | `WEAVE_INGEST_WEBHOOK_SECRET` | Ingest (Webhook-Verbindung), Knowledge | Events werden mit 401 abgewiesen — Dokumente erscheinen nie im Index. Nur HMAC-Schlüssel, nie Bearer |
@@ -1555,7 +1581,8 @@ auch für den Access-Token; Entra: Gruppen-Claim im Access-Token der
 MCP-App-Registrierung), sonst gilt er als inaktiv — mit Warnung im Auth-Log,
 die den Grund nennt (Claim fehlt oder kein Mitglied). **Technische
 Identitäten** (`wti_…`) sind davon unberührt: Sie gehören zu keinem Konto
-und keinem IdP, ihre Rechte sind allein die eingetragenen Wissensräume.
+und keinem IdP, ihre Rechte sind allein die eingetragenen Scopes,
+Wissensräume und Bots.
 Ebenso unberührt bleibt die lokale Anmeldung mit Passwort.
 
 **Admin-Gruppe** und **Bot-Admin-Gruppe** leiten die Rolle ab:
@@ -2386,7 +2413,9 @@ nicht hochladen; die Liste markiert ablaufende (30 Tage) und abgelaufene.
 Ein Zertifikat, das noch eine Anbindung auswählt, lässt sich nicht löschen.
 Widerrufen heißt: Anbindung auf ein neues Zertifikat umstellen oder
 widerrufen — CRL/OCSP prüft Weave nicht. Wie bei Bearer wirkt eine Änderung
-nach spätestens `TECHNICAL_IDENTITY_CACHE_SECONDS`.
+nach spätestens `TECHNICAL_IDENTITY_CACHE_SECONDS`. Nur der MCP-Server sieht
+Client-Zertifikate: Anbindungen mit mTLS oder Bearer + mTLS bekommen an
+Weave-API, Weave-Ingest und der REST-Oberfläche von Weave-Tools `401`.
 
 **Wo TLS endet.** Weave-Tools spricht selbst nur HTTP. Ein Rand-Proxy (Helm:
 ingress-nginx; Compose: der eigene Proxy des Betriebs) fordert beim

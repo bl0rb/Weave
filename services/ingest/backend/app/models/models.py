@@ -292,6 +292,15 @@ class Job(Base):
     owner_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey('users.id', ondelete='SET NULL'), nullable=True, index=True
     )
+    # Set instead of owner_id on documents a technical identity uploaded
+    # (migration 0081): it has no `users` row, so it must never be written
+    # into a users FK. Such a job is not "ownerless".
+    technical_identity_id: Mapped[str | None] = mapped_column(
+        String(36),
+        ForeignKey('technical_identities.id', ondelete='SET NULL', name='fk_jobs_technical_identity_id'),
+        nullable=True,
+        index=True,
+    )
     # Set on jobs created by a Confluence import (one Job per imported page,
     # plus attachment-OCR children); the run outlives worker restarts, the
     # jobs outlive the run (SET NULL on run delete).
@@ -2135,6 +2144,14 @@ class TechnicalIdentity(Base):
     # enforced generically by Weave-Tools' scope intersection -- nothing
     # here needs to re-check that.
     allowed_collections: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    # Bots this identity may chat with (managed or Runtime YAML ids) and the
+    # APIs it may use (schemas.technical_identities.IdentityScope), both
+    # migration 0081. The defaults are what an identity could do before:
+    # search only.
+    allowed_bots: Mapped[list[str]] = mapped_column(JSON, default=list, server_default='[]', nullable=False)
+    scopes: Mapped[list[str]] = mapped_column(
+        JSON, default=lambda: ['search'], server_default='["search"]', nullable=False
+    )
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default='1', nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     token_prefix: Mapped[str] = mapped_column(String(12), nullable=False)

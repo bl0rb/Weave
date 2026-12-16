@@ -12,7 +12,7 @@ from urllib.parse import unquote
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile, status
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from redis import Redis
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import and_, false, func, or_, select, text
 from sqlalchemy.orm import Session, aliased, defer, selectinload
 
 from app.api.deps import get_current_user, require_admin, require_knowledge_registry_reader
@@ -107,6 +107,7 @@ from app.services.markdown_edit import record_markdown_version
 from app.services.security import DUMMY_PASSWORD_HASH, enforce_rate_limit, hash_password, verify_password
 from app.services import job_attempts, object_store, transcript_refine
 from app.services.storage import inspect_upload
+from app.services.technical_identity import identity_names, technical_grant
 from app.workers import publication_tasks
 from app.workers.celery_app import celery_app
 from app.workers.tasks import active_running_job_ids, enqueue_process_job, lost_running_job_filter, process_job, redispatch_job
@@ -156,14 +157,17 @@ def _parse_tags(raw_tags: str) -> list[str]:
     return tags
 
 
-def _job_to_response(job: Job, owner: JobOwner | None = None) -> JobResponse:
+def _job_to_response(job: Job, user: User, owner: JobOwner | None = None) -> JobResponse:
     return JobResponse(
         id=job.id,
         original_filename=job.original_filename,
         status=job.status,
         tags=[tag.name for tag in job.tags],
         error_message=job.error_message,
-        processing_info=job.processing_info,
+        # Holds quotes from the document (quality findings, the cached
+        # analysis) and names of people. A technical identity gets the status
+        # here; content only through the routes that need `documents:read`.
+        processing_info=job.processing_info if technical_grant(user) is None else None,
         content_sha256=job.content_sha256,
         document_version=job.document_version,
         previous_job_id=job.previous_job_id,
@@ -174,17 +178,26 @@ def _job_to_response(job: Job, owner: JobOwner | None = None) -> JobResponse:
     )
 
 
-def _load_job_owners(db: Session, jobs: list[Job]) -> dict[str, JobOwner]:
-    """Batch-resolve `Job.owner_id` -> `JobOwner` for a set of jobs in one
-    query (distinct owner_ids), mirroring the dict-lookup technique in
-    get_job_versions below -- avoids one User query per job row. Legacy
-    jobs (owner_id IS NULL) are simply absent from the result."""
+def _load_job_owners(db: Session, jobs: list[Job], user: User) -> dict[str, JobOwner]:
+    """Batch-resolve who uploaded each of a set of jobs, keyed by job id, in
+    one query per kind of uploader instead of one per job row: the owner,
+    or the technical identity of a job that has none. Legacy jobs (neither
+    set) are simply absent from the result. A technical identity is told
+    only about its own uploads, never who the others are from."""
+    technical = technical_grant(user)
+    if technical is not None:
+        own = JobOwner(id=technical.identity_id, username=technical.name)
+        return {job.id: own for job in jobs if job.technical_identity_id == technical.identity_id}
     owner_ids = {job.owner_id for job in jobs if job.owner_id}
-    if not owner_ids:
-        return {}
-    return {
-        owner_id: JobOwner(id=owner_id, username=username)
+    names = {
+        owner_id: username
         for owner_id, username in db.execute(select(User.id, User.username).where(User.id.in_(owner_ids))).all()
+    } if owner_ids else {}
+    names |= identity_names(db, (job.technical_identity_id for job in jobs if not job.owner_id))
+    uploaders = {job.id: job.owner_id or job.technical_identity_id for job in jobs}
+    return {
+        job_id: JobOwner(id=uploader_id, username=names[uploader_id])
+        for job_id, uploader_id in uploaders.items() if uploader_id in names
     }
 
 
@@ -228,6 +241,9 @@ def _visible_job_filter(user: User, db: Session | None = None):
     """
     if user.role == UserRole.ADMIN:
         return None
+    if technical_grant(user) is not None:
+        # Its spaces and nothing else; it owns no job outside of them.
+        return false() if db is None else _collection_control_job_filter(db, user)
     conditions = [Job.owner_id == user.id]
     if user.team_ids:
         teammate_ids = select(User.id).where(User.team_id.in_(user.team_ids))
@@ -265,7 +281,7 @@ def _owner_visible(db: Session, owner_id: str | None, user: User) -> bool:
     """
     if user.role == UserRole.ADMIN:
         return True
-    if owner_id is None:
+    if owner_id is None or technical_grant(user) is not None:
         return False
     if owner_id == user.id:
         return True
@@ -513,22 +529,26 @@ def _collection_to_response(
     team_roles: dict[str, CollectionRole] | None = None,
 ) -> CollectionResponse:
     role = collection_role(db, collection, user, team_roles=team_roles)
+    # A technical identity is an outside system: it learns nothing about the
+    # people and teams behind a space, and may upload only with that scope.
+    technical = technical_grant(user)
     return CollectionResponse(
         collection_id=collection.id,
         can_manage=role_at_least(role, CollectionRole.OWNER),
-        can_upload=role_at_least(role, CollectionRole.MEMBER),
+        can_upload=role_at_least(role, CollectionRole.MEMBER)
+        and (technical is None or 'documents:write' in technical.scopes),
         role=role,
         slug=collection.slug,
         name=collection.name,
         description=collection.description,
         visibility=collection.visibility,
-        grants=_grant_responses(collection, role),
+        grants=_grant_responses(collection, role) if technical is None else [],
         created_by=JobOwner(id=collection.created_by.id, username=collection.created_by.username)
-        if collection.created_by else None,
+        if collection.created_by and technical is None else None,
         responsible_team=CollectionTeamRef(id=collection.responsible_team.id, name=collection.responsible_team.name)
-        if collection.responsible_team else None,
-        email=collection.email,
-        department=collection.department,
+        if collection.responsible_team and technical is None else None,
+        email=collection.email if technical is None else '',
+        department=collection.department if technical is None else '',
         folder=collection.folder,
         subfolder=collection.subfolder,
         job_ids=job_ids or [],
@@ -990,6 +1010,7 @@ def create_job_from_upload(
             db, upload.file, sha256=upload.sha256, size_bytes=upload.size_bytes, content_type=file.content_type
         ).id
 
+    technical = technical_grant(user)
     job = Job(
         id=file_id,
         original_filename=filename,
@@ -999,7 +1020,9 @@ def create_job_from_upload(
         upload_size_bytes=upload.size_bytes,
         status=JobStatus.PENDING,
         password_hash=password_hash,
-        owner_id=user.id,
+        # A technical identity has no `users` row to reference.
+        owner_id=user.id if technical is None else None,
+        technical_identity_id=technical.identity_id if technical is not None else None,
         content_sha256=content_sha256,
         document_version=(predecessor.document_version + 1) if predecessor else 1,
         previous_job_id=predecessor.id if predecessor else None,
@@ -1297,7 +1320,13 @@ def get_collection(collection_id: str, db: Session = Depends(get_db), user: User
     if collection is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     _require_visible_collection(db, collection, user)
-    return _collection_to_response(db, collection, user, job_ids=_collection_job_ids(db, collection.id, user))
+    # An identity that only uploads follows its own jobs; walking through
+    # everybody's is reading.
+    technical = technical_grant(user)
+    may_list = technical is None or 'documents:read' in technical.scopes
+    return _collection_to_response(
+        db, collection, user, job_ids=_collection_job_ids(db, collection.id, user) if may_list else [],
+    )
 
 
 @router.patch('/collections/{collection_id}', response_model=CollectionResponse)
@@ -1591,6 +1620,11 @@ def upload_document_to_collection(
     _require_visible_collection(db, collection, user)
     _require_collection_control(db, collection, user)
     start_profile_id = profile_id.strip() or None
+    if start_profile_id is None and technical_grant(user) is not None:
+        # It cannot call /start, so the document would wait forever.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='profile_id is required for technical identities'
+        )
     profile_settings: dict = {}
     if start_profile_id is not None:
         known_profile_ids = {
@@ -1837,8 +1871,7 @@ def get_job(job_id: str, db: Session = Depends(get_db), user: User = Depends(get
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Job not found')
     _require_visible(db, job, user)
-    owner = _load_job_owners(db, [job]).get(job.owner_id) if job.owner_id else None
-    return _job_to_response(job, owner=owner)
+    return _job_to_response(job, user, owner=_load_job_owners(db, [job], user).get(job.id))
 
 
 def _document_chain(db: Session, job: Job) -> list[Job]:
@@ -1870,12 +1903,7 @@ def get_job_versions(
     # version exists at all.
     max_version = max((member.document_version for member in visible_chain), default=job.document_version)
 
-    owner_ids = {member.owner_id for member in visible_chain if member.owner_id}
-    usernames: dict[str, str] = {}
-    if owner_ids:
-        for owner_id, username in db.execute(select(User.id, User.username).where(User.id.in_(owner_ids))).all():
-            usernames[owner_id] = username
-
+    owners = _load_job_owners(db, visible_chain, user)
     ordered = sorted(visible_chain, key=lambda member: member.document_version, reverse=True)
     return JobVersionsResponse(
         items=[
@@ -1885,7 +1913,7 @@ def get_job_versions(
                 content_sha256=member.content_sha256,
                 status=member.status,
                 created_at=member.created_at,
-                uploaded_by=usernames.get(member.owner_id) if member.owner_id else None,
+                uploaded_by=owners[member.id].username if member.id in owners else None,
                 is_current=member.document_version == max_version,
             )
             for member in ordered
@@ -1908,8 +1936,8 @@ def list_jobs(
     jobs = _job_query(
         db, user, q=q, tag=tag, from_date=from_date, to_date=to_date, status_filter=status_filter, limit=limit, offset=offset
     )
-    owners = _load_job_owners(db, jobs)
-    items = [_job_to_response(job, owner=owners.get(job.owner_id)) for job in jobs]
+    owners = _load_job_owners(db, jobs, user)
+    items = [_job_to_response(job, user, owner=owners.get(job.id)) for job in jobs]
 
     # UI normalization: if any RUNNING job still heartbeats, show RUNNING
     # entries without a fresh heartbeat as pending to avoid stale RUNNING noise.
@@ -1937,8 +1965,8 @@ def search_documents(
     jobs = _job_query(
         db, user, q=q, tag=tag, from_date=from_date, to_date=to_date, status_filter=status_filter, limit=limit, offset=offset
     )
-    owners = _load_job_owners(db, jobs)
-    items = [_job_to_response(job, owner=owners.get(job.owner_id)) for job in jobs]
+    owners = _load_job_owners(db, jobs, user)
+    items = [_job_to_response(job, user, owner=owners.get(job.id)) for job in jobs]
 
     active_job_ids = _active_process_job_ids(db)
     if active_job_ids:
@@ -2431,6 +2459,8 @@ def export_job_json(
             if owner.team_id:
                 team = db.get(Team, owner.team_id)
                 owner_team = team.name if team is not None else None
+    else:
+        owner_username = identity_names(db, [job.technical_identity_id]).get(job.technical_identity_id)
 
     stem = Path(job.original_filename).stem.strip() or job.id
     filename = f'{stem}-{job.id}.json'

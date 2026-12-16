@@ -90,7 +90,7 @@ printf '%s' "$BODY" | curl -sS https://<n8n>/webhook/weave-rag-openai -H 'Conten
 | Ziel | Token als `Authorization: Bearer …` | Ergebnis |
 |---|---|---|
 | Weave-Tools REST `/api/v1/tools/search` (bei `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false`) oder MCP `/mcp` | `wti_…` einer technischen Identität (Ingest-Admin → *Technische Identitäten*, Collections explizit freigeben) | Rohe RAG-Treffer zur Weiterverarbeitung mit eigenem LLM |
-| Weave-API `/v1/chat/completions` (OpenAI-kompatibel, `model` = Bot-ID) | persönliches API-Token | Fertige Bot-Antwort von Weave |
+| Weave-API `/v1/chat/completions` (OpenAI-kompatibel, `model` = Bot-ID) | `wti_…` einer technischen Identität mit Scope `chat` und zugeordnetem Bot, oder persönliches API-Token | Fertige Bot-Antwort von Weave |
 
 Für eigenständige n8n-Flows ohne Weave-Runtime (z. B. Zeitplan) ersetzt ein
 `wti_`-Token als *Bearer Auth*-Credential am Such-Node das Delegations-Token;

@@ -68,6 +68,14 @@ class User(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     username: Mapped[str] = mapped_column(String(255), nullable=False, unique=True)
+    # 'user' = a person; 'technical' = the stand-in row of a Weave-Ingest
+    # technical identity, whose id it shares (app/core/auth.py's
+    # `_technical_user`). The latter never has a credential in this database.
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default='user', server_default='user')
+    # Not a column: what the technical identity behind THIS request may do (a
+    # TechnicalGrant), set by authentication on the request's own instance.
+    # Always None for a person.
+    technical = None
     team: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     teams: Mapped[list[str] | None] = mapped_column(JSON, nullable=True)
 

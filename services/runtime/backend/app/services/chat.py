@@ -402,7 +402,16 @@ def _check_permissions(bot: BotConfig, user: ChatUser) -> None:
     Otherwise the caller needs one of the granted teams, a personal grant
     (their Weave-Ingest id, `user.subject`) or admin rights. A missing team
     or subject never matches anything.
+
+    For a technical identity the admin's list is the only criterion: a
+    public bot it does not name is denied, a restricted one it names is not.
     """
+    if user.kind == 'technical':
+        if bot.id in user.allowed_bots:
+            return
+        raise BotPermissionDenied(
+            f'bot {bot.id!r} is not granted to technical identity {user.id!r}', bot_id=bot.id, user_team=None,
+        )
     permissions = bot.permissions
     if permissions.is_public or user.is_admin:
         return
@@ -416,6 +425,21 @@ def _check_permissions(bot: BotConfig, user: ChatUser) -> None:
         bot_id=bot.id,
         user_team=user.team,
     )
+
+
+def bot_for_caller(bot: BotConfig, user: ChatUser) -> BotConfig:
+    """`bot` as this caller may use it -- what every turn must work with
+    instead of `load_bot`'s own result. Raises BotPermissionDenied.
+
+    A technical identity is granted named knowledge spaces; a document
+    without one is in none of them. Turning `include_uncollected` off here
+    keeps NO_COLLECTION_SENTINEL out of everything derived from the bot: the
+    rights scope, each subagent's scope, the knowledge overview, the spaces
+    an answer may retell and the scope signed into a delegation token."""
+    _check_permissions(bot, user)
+    if user.kind != 'technical':
+        return bot
+    return bot.model_copy(update={'retrieval': bot.retrieval.model_copy(update={'include_uncollected': False})})
 
 
 def _allowed_teams(bot: BotConfig, user: ChatUser) -> list[str] | None:
@@ -475,7 +499,12 @@ def space_llm_shared(slugs: list[str]) -> list[str]:
 def _readable_collections(user: ChatUser) -> list[retrieval_client.Collection]:
     """Every Collection `user` may read, per Weave-Retrieval (the one
     `list_collections()` call a turn makes -- see `_prepare_context`).
-    "Nur im Chat" spaces only for a turn from the Weave chat itself."""
+    "Nur im Chat" spaces only for a turn from the Weave chat itself.
+
+    A technical identity may read exactly the spaces it was granted, as far
+    as they exist -- never a public space beyond them."""
+    if user.kind == 'technical':
+        return retrieval_client.lookup_collections(user.allowed_collections)
     return retrieval_client.list_collections(
         user.teams if user.teams is not None else user.team, user=user.subject, include_chat_only=user.chat_channel
     )
@@ -2275,8 +2304,7 @@ def _prepare_context(
     from app.services import bot_graph  # the graph imports this module's helpers; see bot_graph.py
 
     total_start = scope.started or time.perf_counter()
-    bot = load_bot(request.bot_id)
-    _check_permissions(bot, request.user)
+    bot = bot_for_caller(load_bot(request.bot_id), request.user)
 
     # One `list_collections()` call per turn, for two uses: the knowledge
     # overview the bot answers "what do you know about?" from (folded into

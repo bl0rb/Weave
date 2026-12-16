@@ -1,7 +1,10 @@
-"""Response shapes for GET /api/v1/collections and GET
-/api/v1/releases/{release_id}/collection (app/api/collections.py)."""
+"""Request/response shapes for GET /api/v1/collections, POST
+/api/v1/collections/lookup and GET /api/v1/releases/{release_id}/collection
+(app/api/collections.py)."""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from app.schemas.search import MAX_LIST_ITEMS
 
 
 class CollectionOut(BaseModel):
@@ -18,6 +21,12 @@ class CollectionOut(BaseModel):
     # "Nur im Chat": only ever `True` for a caller that asked with
     # `include_chat_only=true` -- everyone else never receives such a row.
     chat_only: bool = False
+
+
+class CollectionLookupRequest(BaseModel):
+    # Required on purpose: an empty list names no space at all, it is never
+    # "no filter".
+    slugs: list[str] = Field(max_length=MAX_LIST_ITEMS)
 
 
 class ReleaseCollectionOut(BaseModel):

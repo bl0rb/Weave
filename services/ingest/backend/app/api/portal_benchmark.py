@@ -330,6 +330,7 @@ def start_portal_benchmark(
             # Sent right after the commit below; the PENDING sweep re-sends a lost one.
             processing_info=job_attempts.with_lane(job_attempts.mark_queued({'settings': variant_settings}), True),
             owner_id=job.owner_id,
+            technical_identity_id=job.technical_identity_id,
             content_sha256=job.content_sha256,
             # Its own lineage (no previous_job_id/lineage_id): never part of
             # the document's version chain.
