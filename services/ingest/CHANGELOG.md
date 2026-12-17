@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.42] - 2026-12-17
+
 Upgrade order, locks and rollback: `docs/betrieb.md` §3.7. Weave-Knowledge and Weave-Ingest first, then
 Weave-Retrieval and Weave-Runtime, Weave-API last.
 
