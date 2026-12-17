@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -7,3 +9,9 @@ class HealthResponse(BaseModel):
     # when unset. Lets Weave-Ingest's admin system status spot components
     # left on another release.
     version: str | None = None
+
+
+class ProvidersHealth(BaseModel):
+    embeddings: Literal['ok', 'error']
+    # 'disabled': none is configured, results keep the fused order.
+    reranker: Literal['ok', 'error', 'disabled']

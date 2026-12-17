@@ -32,7 +32,7 @@ Weave-Knowledge ist die **Index-Pipeline** des Weave-Systems. Sie konsumiert fre
 ## Schnittstellen
 
 **Input:**
-- Signierter interner Event-Endpunkt für Weave-Ingest: `document.released` wird indexiert, `document.processed` nur mit `awaiting_release` quittiert; der dedizierte `collection.updated`-Hinweis löst einen vollständigen Registry-Abruf aus und enthält selbst keine ACL.
+- Signierter interner Event-Endpunkt für Weave-Ingest: `document.released` wird indexiert, `document.processed` nur mit `awaiting_release` quittiert; [`document.metadata`](../../contracts/events/document.metadata.md) ändert Einstufung und Prüftermine eines Dokuments ohne Index-Lauf (`404`: Dokument noch nicht bekannt, `503`: gerade von einem Index-Lauf gesperrt; Ingest wiederholt beides); der dedizierte `collection.updated`-Hinweis löst einen vollständigen Registry-Abruf aus und enthält selbst keine ACL.
 
 **Output:**
 - PostgreSQL + pgvector: Persistierte Embeddings mit Metadaten
@@ -86,6 +86,14 @@ cd backend
 
 `DATABASE_URL` (Env-Var oder `.env`) bestimmt das Ziel; ohne echte Postgres-
 Verbindung läuft `alembic upgrade head` gegen die konfigurierte SQLite-Datei.
+
+Zwei Migrationen brauchen im Betrieb Aufmerksamkeit (`docs/betrieb.md` §3.7):
+`0015_document_metadata` (Einstufung, Prüftermine, Gültigkeit; sperrt `documents`
+und wartet dafür auf laufende Index-Aufträge) und `0016_chunks_fts_languages`
+(Volltext-Indexe für Wortformen; läuft außerhalb der Migrationstransaktion und
+lässt Schreibzugriffe auf `chunks` warten). Die Gültigkeit liest
+`app/services/validity.py` aus den Frontmatter-Schlüsseln `valid_from` und
+`valid_until` (oder `valid_to`).
 
 ### Start (lokal, ohne Docker)
 

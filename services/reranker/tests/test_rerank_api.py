@@ -13,7 +13,9 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import httpx
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 import app.api.rerank as rerank_module
@@ -372,6 +374,52 @@ def test_expired_request_is_not_scored(monkeypatch, caplog):
         if not was_warm:
             reranker_model._ready.clear()
     assert scored == ['q2']
+
+
+def test_a_request_whose_caller_has_gone_is_not_scored(monkeypatch):
+    """Weave-Retrieval closes the connection when a search's `timeout_ms` is
+    over. Over a real server: the TestClient never disconnects."""
+    monkeypatch.setattr(settings, 'reranker_api_token', 'test-token')
+    monkeypatch.setattr(rerank_module, '_rerank_semaphore', None)
+    monkeypatch.setattr(reranker_model, 'load', reranker_model._ready.set)
+    scoring, release, scored = threading.Event(), threading.Event(), []
+
+    def score(query, documents):
+        scored.append(query)
+        scoring.set()
+        release.wait(timeout=5)
+        return [0.5 for _ in documents]
+
+    monkeypatch.setattr(reranker_model, 'score', score)
+    was_warm = reranker_model.warm
+    server = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=0, log_level='warning'))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5
+        while not server.started and time.monotonic() < deadline:
+            time.sleep(0.01)
+        url = f'http://127.0.0.1:{server.servers[0].sockets[0].getsockname()[1]}/rerank'
+
+        def rerank(query, timeout=5.0):
+            return httpx.post(url, json={'query': query, 'documents': ['a']}, headers=AUTH_HEADERS, timeout=timeout)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(rerank, 'first')
+            assert scoring.wait(timeout=5)
+            with pytest.raises(httpx.ReadTimeout):
+                rerank('gave up in the queue', timeout=0.2)
+            waiting = pool.submit(rerank, 'still waiting')
+            time.sleep(0.2)
+            release.set()
+            assert (first.result().status_code, waiting.result().status_code) == (200, 200)
+    finally:
+        release.set()
+        server.should_exit = True
+        thread.join(timeout=5)
+        if not was_warm:
+            reranker_model._ready.clear()
+    assert scored == ['first', 'still waiting']
 
 
 # --- per-request timing ----------------------------------------------

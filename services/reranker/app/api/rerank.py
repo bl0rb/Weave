@@ -8,7 +8,7 @@ import asyncio
 import logging
 import time
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from starlette.concurrency import run_in_threadpool
 
 from app.api.deps import require_service_token
@@ -68,7 +68,7 @@ def _busy() -> HTTPException:
 
 @router.post('/rerank', response_model=RerankResponse)
 async def rerank(
-    request: RerankRequest, response: Response, _: None = Depends(require_service_token),
+    request: RerankRequest, response: Response, http_request: Request, _: None = Depends(require_service_token),
 ) -> RerankResponse:
     arrived = time.monotonic()
     # Checked BEFORE touching the model at all -- a cross-encoder scores
@@ -120,6 +120,14 @@ async def rerank(
             logger.warning(
                 'rerank request got the slot %.0f ms after it arrived; not scored documents=%d queue_ms=%.1f',
                 (started - arrived) * 1000, len(request.documents), queue_ms,
+            )
+            raise _busy()
+        # A search with a short deadline (Weave-Retrieval's timeout_ms) closes the
+        # connection when it stops waiting. Scoring that has begun cannot be
+        # interrupted, but a request nobody waits for must not begin.
+        if await http_request.is_disconnected():
+            logger.info(
+                'rerank caller has gone; not scored documents=%d queue_ms=%.1f', len(request.documents), queue_ms,
             )
             raise _busy()
         scores = await run_in_threadpool(reranker_model.score, request.query, request.documents)

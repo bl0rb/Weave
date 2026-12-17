@@ -5,20 +5,29 @@ Weave-Runtime), so caching, the users row and the audit line are the real
 ones.
 """
 
+import ast
 import json
 import logging
+import re
 import threading
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from itertools import product
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Annotated, Literal
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.routing import iter_route_contexts
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session as OrmSession
 
 from app import cli
+from app.api.search import _with_identity_settings
 from app.core import auth, ratelimit
 from app.core.config import settings
 from app.core.db import SessionLocal
@@ -27,6 +36,7 @@ from app.core.security import generate_session_token, hash_exchange_code, hash_s
 from app.main import app
 from app.models.models import ApiToken, Conversation, Message, SessionExchangeCode, User
 from app.models.models import Session as SessionModel
+from app.schemas.search import IDENTITY_DEFAULT_FIELDS, IDENTITY_DEFAULT_FILTERS, SearchFilters, SearchRequest
 from app.services import retrieval_client, runtime_client, technical_identity
 from tests.conftest import auth_headers, client, hash_token, make_user_with_token
 
@@ -85,10 +95,10 @@ def ingest(monkeypatch, clock):
     real_client = technical_identity._client
 
     def client_with_fake_transport():
-        real = real_client()
-        return httpx.Client(
-            base_url=real.base_url, headers=real.headers, transport=httpx.MockTransport(fake.handle)
-        )
+        with real_client() as real:
+            return httpx.Client(
+                base_url=real.base_url, headers=real.headers, transport=httpx.MockTransport(fake.handle)
+            )
 
     monkeypatch.setattr(technical_identity, '_client', client_with_fake_transport)
     technical_identity.clear_caches()
@@ -107,6 +117,8 @@ def runtime(monkeypatch):
         if request.url.path == '/internal/bots/visible':
             # An over-generous answer: the gateway must still cut it down.
             return httpx.Response(200, json=[{'id': 'bot-a', 'name': 'A', 'teams': ['team-1'], 'collections': ['handbuch', 'geheim']}, {'id': 'public-bot', 'name': 'P'}])
+        if request.url.path == '/internal/search-query':
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"query": "Suchtext"}'))
         if request.url.path == '/internal/conversation-title':
             return httpx.Response(200, json={'title': 'Titel'})
         if request.url.path == '/internal/chat/stream':
@@ -130,9 +142,9 @@ def retrieval(monkeypatch):
         body = json.loads(request.content) if request.content else None
         calls.append((request.method, request.url.path, body))
         if request.url.path == '/api/v1/search':
-            return httpx.Response(
-                200, json={'results': [{'text': 't', 'document_id': 'd', 'chunk_id': 1, 'collection': 'handbuch'}]}
-            )
+            answer = {'results': [{'text': 't', 'document_id': 'd', 'chunk_id': 1, 'collection': 'handbuch'}]}
+            # Not read yet: with a `timeout_ms` the gateway reads the body itself.
+            return httpx.Response(200, stream=httpx.ByteStream(json.dumps(answer).encode()))
         spaces = ['handbuch', 'faq', 'geheim']
         return httpx.Response(
             200, json=[{'slug': s, 'name': s.title(), 'description': None, 'public': False} for s in spaces]
@@ -146,7 +158,10 @@ def retrieval(monkeypatch):
 
 
 def _audit_lines(caplog) -> list[str]:
-    return [r.getMessage() for r in caplog.records if r.name == 'app.core.technical_audit']
+    """Without the request id every line ends with."""
+    lines = [r.getMessage() for r in caplog.records if r.name == 'app.core.technical_audit']
+    assert all(re.search(r' request_id=[0-9a-f]{32}$', line) for line in lines)
+    return [line.rpartition(' request_id=')[0] for line in lines]
 
 
 # --- authentication -----------------------------------------------------------
@@ -167,6 +182,7 @@ def test_me_tells_a_technical_identity_its_rights(ingest):
     assert response.json() == {
         'username': 'cognigy', 'name': 'cognigy', 'kind': 'technical', 'scopes': ['search', 'chat'],
         'allowed_collections': ['handbuch', 'faq'], 'allowed_bots': ['bot-a'],
+        'search_defaults': {}, 'rate_limit_per_minute': settings.rate_limit_per_minute, 'log_search_questions': False,
     }
 
 
@@ -291,6 +307,119 @@ def test_no_free_introspection_slot_is_503(ingest, monkeypatch):
     assert client.get('/v1/me', headers=auth_headers(TOKEN)).status_code == 200
 
 
+def _in_parallel(count: int, token: str = TOKEN) -> list[int]:
+    """The status codes of `count` requests sent at the same time."""
+    with ThreadPoolExecutor(count) as executor:
+        return list(executor.map(lambda _: client.get('/v1/me', headers=auth_headers(token)).status_code, range(count)))
+
+
+@pytest.fixture
+def slow_answer(ingest, monkeypatch):
+    """Weave-Ingest is asked, but the question is held back until `release`."""
+    release = threading.Event()
+    asked = threading.Event()
+    real = technical_identity._introspect
+
+    def introspect(token):
+        asked.set()
+        assert release.wait(10)
+        return real(token)
+
+    monkeypatch.setattr(technical_identity, '_introspect', introspect)
+    monkeypatch.setattr(technical_identity, '_SHARED_ANSWER_WAIT_SECONDS', 10)
+    return SimpleNamespace(release=release, asked=asked)
+
+
+def _wait_for_shared(monkeypatch, release: threading.Event, waiting: int) -> None:
+    """Let the answer go once `waiting` requests wait for it."""
+    arrived = threading.Semaphore(0)
+
+    class Shared(Future):
+        def result(self, timeout=None):
+            arrived.release()
+            return super().result(timeout)
+
+    monkeypatch.setattr(technical_identity, 'Future', Shared)
+
+    def let_go():
+        for _ in range(waiting):
+            if not arrived.acquire(timeout=5):
+                break
+        release.set()
+
+    threading.Thread(target=let_go, daemon=True).start()
+
+
+@pytest.mark.parametrize(
+    ('answer', 'status'),
+    [(None, 200), (lambda _r: httpx.Response(503), 503), (lambda _r: httpx.Response(200, json={'active': False}), 401)],
+)
+def test_parallel_calls_with_an_expired_grant_ask_ingest_once(ingest, clock, monkeypatch, slow_answer, answer, status):
+    ingest.grant()
+    slow_answer.release.set()
+    assert client.get('/v1/me', headers=auth_headers(TOKEN)).status_code == 200
+    slow_answer.release.clear()
+    ingest.calls.clear()
+    clock.now += settings.technical_identity_cache_seconds + 1
+    ingest.override = answer
+    _wait_for_shared(monkeypatch, slow_answer.release, waiting=7)
+    assert _in_parallel(8) == [status] * 8
+    assert ingest.calls == [TOKEN]
+    assert technical_identity._running == {}
+
+
+def test_a_call_does_not_wait_long_for_the_introspection_of_another(ingest, monkeypatch, slow_answer):
+    ingest.grant()
+    monkeypatch.setattr(technical_identity, '_SHARED_ANSWER_WAIT_SECONDS', 0.01)
+    with ThreadPoolExecutor(1) as executor:
+        first = executor.submit(client.get, '/v1/me', headers=auth_headers(TOKEN))
+        assert slow_answer.asked.wait(5)
+        slow_answer.asked.clear()
+        second = threading.Thread(target=client.get, args=('/v1/me',), kwargs={'headers': auth_headers(TOKEN)})
+        second.start()
+        # It asks itself although the first question is still open.
+        assert slow_answer.asked.wait(5)
+        slow_answer.release.set()
+        second.join(5)
+        assert first.result(5).status_code == 200
+    assert ingest.calls == [TOKEN, TOKEN]
+
+
+def test_an_answer_another_call_got_meanwhile_replaces_a_free_slot(ingest, monkeypatch, slow_answer):
+    ingest.grant()
+    real = technical_identity._introspect
+
+    def no_slot(_token):
+        # The shared question is answered while this call waits for a slot.
+        slow_answer.release.set()
+        assert first.result(5).status_code == 200
+        raise technical_identity.TechnicalIdentityUnavailable
+
+    with ThreadPoolExecutor(1) as executor:
+        first = executor.submit(client.get, '/v1/me', headers=auth_headers(TOKEN))
+        assert slow_answer.asked.wait(5)
+        monkeypatch.setattr(technical_identity, '_SHARED_ANSWER_WAIT_SECONDS', 0.01)
+        monkeypatch.setattr(technical_identity, '_introspect', no_slot)
+        assert client.get('/v1/me', headers=auth_headers(TOKEN)).status_code == 200
+    monkeypatch.setattr(technical_identity, '_introspect', real)
+    assert ingest.calls == [TOKEN]
+
+
+def test_without_a_cache_no_answer_is_shared(ingest, monkeypatch, slow_answer):
+    """Otherwise a call after the revocation could get an answer from before it."""
+    monkeypatch.setattr(settings, 'technical_identity_cache_seconds', 0)
+    ingest.grant()
+    with ThreadPoolExecutor(2) as executor:
+        calls = []
+        for _ in range(2):
+            calls.append(executor.submit(client.get, '/v1/me', headers=auth_headers(TOKEN)))
+            assert slow_answer.asked.wait(5)  # the second one asks while the first is still open
+            slow_answer.asked.clear()
+        slow_answer.release.set()
+        assert [call.result(5).status_code for call in calls] == [200, 200]
+    assert ingest.calls == [TOKEN, TOKEN]
+
+
 def test_made_up_tokens_are_limited_per_client_before_ingest_is_asked(ingest, clock, monkeypatch):
     ingest.grant()
     monkeypatch.setattr(ratelimit, 'rate_limiter', FixedWindowRateLimiter(limit=3, clock=clock))
@@ -303,6 +432,44 @@ def test_made_up_tokens_are_limited_per_client_before_ingest_is_asked(ingest, cl
     clock.now += settings.technical_identity_cache_seconds + 0.1
     assert client.get('/v1/me', headers=auth_headers(TOKEN)).status_code == 200
     assert ingest.calls[-1] == TOKEN and len(ingest.calls) == 4
+
+
+def test_parallel_first_calls_are_charged_once(ingest, clock, monkeypatch, slow_answer):
+    """They arrive together after every start; the budget is shared by all replicas."""
+    ingest.grant(rate_limit_per_minute=600)
+    monkeypatch.setattr(ratelimit, 'rate_limiter', FixedWindowRateLimiter(limit=2, clock=clock))
+    _wait_for_shared(monkeypatch, slow_answer.release, waiting=7)
+    assert _in_parallel(8) == [200] * 8
+    assert ingest.calls == [TOKEN]
+    technical_identity.clear_caches()  # another replica, the same counters
+    assert client.get('/v1/me', headers=auth_headers(TOKEN)).status_code == 200
+
+
+def test_a_used_up_budget_is_not_shared_with_another_client(ingest):
+    """Two clients, one token not yet proven: the first one may not ask, the
+    second one, waiting for its answer, still may."""
+    ingest.grant()
+    charging, waiting = threading.Event(), threading.Event()
+
+    class Shared(Future):
+        def result(self, timeout=None):
+            waiting.set()
+            return super().result(10)
+
+    def used_up():
+        charging.set()
+        assert waiting.wait(5)
+        raise HTTPException(429)
+
+    with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(2) as executor:
+        patch.setattr(technical_identity, 'Future', Shared)
+        first = executor.submit(technical_identity.resolve_technical_identity, TOKEN, used_up)
+        assert charging.wait(5)
+        second = executor.submit(technical_identity.resolve_technical_identity, TOKEN, lambda: None)
+        assert second.result(5).name == 'cognigy'
+        with pytest.raises(HTTPException):
+            first.result(5)
+    assert technical_identity._running == {}
 
 
 @pytest.mark.parametrize('mode', ['mtls', 'bearer_mtls', 'something-new'])
@@ -330,8 +497,11 @@ def test_answer_of_an_older_ingest_means_search_only(ingest):
     ingest.grant()
     for field in ('scopes', 'allowed_bots', 'auth_mode'):
         del ingest.identities[TOKEN][field]
+    assert not {'search_defaults', 'rate_limit_per_minute', 'log_search_questions'} & ingest.identities[TOKEN].keys()
     body = client.get('/v1/me', headers=auth_headers(TOKEN)).json()
     assert (body['scopes'], body['allowed_bots']) == (['search'], [])
+    assert (body['search_defaults'], body['log_search_questions']) == ({}, False)
+    assert body['rate_limit_per_minute'] == settings.rate_limit_per_minute
     response = client.get('/v1/bots', headers=auth_headers(TOKEN))
     assert (response.status_code, response.json()) == (403, {'detail': 'scope not granted'})
 
@@ -550,7 +720,7 @@ def _fill(path: str) -> str:
     return (
         path.replace('{message_id}', '1').replace('{filename}', 'a.png').replace('{bot_id}', 'bot-a')
         .replace('{conversation_id}', str(uuid.uuid4())).replace('{token_id}', str(uuid.uuid4()))
-        .replace('{release_id}', str(uuid.uuid4()))
+        .replace('{release_id}', str(uuid.uuid4())).replace('{request_id}', uuid.uuid4().hex)
     )
 
 
@@ -561,7 +731,7 @@ def test_the_route_listing_behind_these_tests_is_complete():
     assert {
         ('PUT', '/v1/me/locale'), ('GET', '/v1/me/tokens'), ('POST', '/v1/me/tokens'),
         ('DELETE', '/v1/me/tokens/{token_id}'), ('GET', '/v1/sources/passage'),
-        ('GET', '/v1/portal/releases/{release_id}/artifacts/{filename}'),
+        ('GET', '/v1/portal/releases/{release_id}/artifacts/{filename}'), ('GET', '/v1/search/statistics'),
     } == authenticated - set(auth.TECHNICAL_ROUTE_SCOPES)
     public = [path for _, path, with_auth in routes if not with_auth and path.startswith('/v1')]
     assert public and all(path.startswith(_PUBLIC_V1_PREFIXES) for path in public), public
@@ -616,16 +786,17 @@ def test_token_routes_authenticate_a_technical_token_first(ingest):
 def test_order_is_authentication_then_rate_limit_then_scope(ingest, monkeypatch):
     monkeypatch.setattr(ratelimit, 'rate_limiter', FixedWindowRateLimiter(limit=2))
     ingest.grant(scopes=[])
-    codes = [client.get('/v1/bots', headers=auth_headers(TOKEN)).status_code for _ in range(3)]
+    responses = [client.get('/v1/bots', headers=auth_headers(TOKEN)) for _ in range(3)]
     # Refused calls are charged; the third never reaches the scope check.
-    assert codes == [403, 403, 429]
+    assert [response.status_code for response in responses] == [403, 403, 429]
+    assert [response.headers['X-RateLimit-Remaining'] for response in responses] == ['1', '0', '0']
     # An unknown token is refused before there is anybody to charge.
     assert client.get('/v1/bots', headers=auth_headers(OTHER_TOKEN)).status_code == 401
 
 
 def test_router_and_route_level_dependency_charge_once_by_identity_id(ingest, runtime, monkeypatch):
     charged = []
-    monkeypatch.setattr(ratelimit, 'rate_limiter', SimpleNamespace(check=charged.append, reset=lambda: None))
+    monkeypatch.setattr(ratelimit, 'rate_limiter', SimpleNamespace(check=lambda key, limit=None: charged.append(key), reset=lambda: None))
     identity_id = ingest.grant()
     # The first call also pays for checking a token nobody knew yet.
     assert client.get('/v1/me', headers=auth_headers(TOKEN)).status_code == 200
@@ -634,6 +805,321 @@ def test_router_and_route_level_dependency_charge_once_by_identity_id(ingest, ru
     # app/api/bots.py declares enforce_rate_limit on the router AND the route.
     assert client.get('/v1/bots', headers=auth_headers(TOKEN)).status_code == 200
     assert charged == [identity_id]
+
+
+def test_the_identitys_own_limit_holds_on_every_route_together(ingest, runtime, retrieval):
+    ingest.grant(rate_limit_per_minute=100)
+    seen = [
+        client.request(method, _fill(path), headers=auth_headers(TOKEN)).headers
+        for method, path in auth.TECHNICAL_ROUTE_SCOPES
+    ]
+    assert {headers['X-RateLimit-Limit'] for headers in seen} == {'100'}
+    assert [int(headers['X-RateLimit-Remaining']) for headers in seen] == list(range(99, 99 - len(seen), -1))
+
+
+@pytest.mark.parametrize(('own', 'limit'), [(1, 1), (3, 3), (None, 2)])
+def test_the_identitys_own_limit_replaces_the_general_one(ingest, monkeypatch, db_session, own, limit):
+    monkeypatch.setattr(ratelimit, 'rate_limiter', FixedWindowRateLimiter(limit=2))
+    ingest.grant(rate_limit_per_minute=own)
+    codes = [client.get('/v1/me', headers=auth_headers(TOKEN)).status_code for _ in range(limit + 1)]
+    assert codes == [200] * limit + [429]
+    # Nobody else's budget changes.
+    _, token = make_user_with_token(db_session)
+    assert client.get('/v1/me', headers=auth_headers(token)).headers['X-RateLimit-Limit'] == '2'
+
+
+@pytest.mark.parametrize('value', [0, -5, 1.5, '600', True, [600]])
+def test_an_unusable_own_limit_means_the_general_one(ingest, value):
+    ingest.grant(rate_limit_per_minute=value)
+    response = client.get('/v1/me', headers=auth_headers(TOKEN))
+    assert response.status_code == 200
+    assert response.headers['X-RateLimit-Limit'] == str(settings.rate_limit_per_minute)
+
+
+# --- search settings of an identity ---------------------------------------------
+
+
+def _sent_to_retrieval(retrieval, body: dict) -> dict:
+    """What Weave-Retrieval is asked for `body`, without what every search has."""
+    retrieval.clear()
+    response = client.post('/v1/search', json={'query': 'q', **body}, headers=auth_headers(TOKEN))
+    assert response.status_code == 200, response.text
+    ((_, _, sent),) = retrieval
+    for name in ('query', 'allowed_collections', 'allowed_teams', 'cache'):
+        del sent[name]
+    sent['filters'].pop('valid_at', None)
+    return {name: value for name, value in sent.items() if value != {}}
+
+
+ALL_DEFAULTS = {
+    'top_k': 30, 'final_k': 4, 'rerank': True, 'min_score': 0.4, 'mode': 'hybrid', 'semantic_weight': 0.7,
+    'dedupe': 'document', 'max_chars_per_hit': 400, 'snippet': True, 'timeout_ms': 5000,
+    'filters': {
+        'tags': ['a', 'b'], 'document_type': 'vorlage', 'language': 'de', 'source': 'handbuch.pdf',
+        'max_classification': 'internal',
+    },
+}
+
+
+def test_defaults_fill_in_what_a_search_does_not_send(ingest, retrieval):
+    ingest.grant(search_defaults=ALL_DEFAULTS)
+    sent = _sent_to_retrieval(retrieval, {})
+    assert 0 < sent.pop('timeout_ms') < 5000
+    assert sent == {
+        'top_k': 30, 'final_k': 4, 'min_score': 0.4, 'score_basis': 'rerank', 'semantic_weight': 0.7,
+        'dedupe': 'document', 'max_chars_per_hit': 400, 'snippet': True, 'filters': ALL_DEFAULTS['filters'],
+    }
+    ingest.grant(OTHER_TOKEN, search_defaults={'mode': 'lexical', 'rerank': False})
+    retrieval.clear()
+    client.post('/v1/search', json={'query': 'q'}, headers=auth_headers(OTHER_TOKEN))
+    assert (retrieval[0][2]['mode'], retrieval[0][2]['rerank']) == ('lexical', False)
+
+
+def test_every_value_a_search_sends_wins_over_the_default(ingest, retrieval):
+    ingest.grant(search_defaults=ALL_DEFAULTS)
+    # null, and the values this API has anyway, count as sent.
+    nulls = dict.fromkeys(
+        ('top_k', 'final_k', 'min_score', 'semantic_weight', 'max_chars_per_hit', 'timeout_ms', 'filters')
+    )
+    assert _sent_to_retrieval(retrieval, {**nulls, 'dedupe': 'none', 'snippet': False}) == {
+        'filters': {'max_classification': 'internal'},
+    }
+    body = {
+        'top_k': 9, 'final_k': 8, 'min_score': 0.1, 'semantic_weight': 0.2, 'dedupe': 'none', 'snippet': False,
+        'max_chars_per_hit': 60, 'timeout_ms': None, 'filters': None,
+    }
+    sent = _sent_to_retrieval(retrieval, body)
+    assert sent == {
+        'top_k': 9, 'final_k': 8, 'min_score': 0.1, 'score_basis': 'rerank', 'semantic_weight': 0.2,
+        'max_chars_per_hit': 60, 'filters': {'max_classification': 'internal'},
+    }
+
+
+@pytest.mark.parametrize(
+    ('defaults', 'body', 'sent'),
+    [
+        ({'mode': 'lexical'}, {'semantic_weight': 0.5}, {'semantic_weight': 0.5}),
+        ({'mode': 'lexical'}, {'semantic_weight': None}, {'mode': 'lexical'}),
+        ({'mode': 'lexical'}, {'mode': 'hybrid'}, {}),
+        ({'semantic_weight': 0.5}, {'mode': 'lexical'}, {'mode': 'lexical'}),
+        ({'top_k': 10, 'final_k': 5}, {'final_k': 20}, {'final_k': 20}),
+        ({'top_k': 10, 'final_k': 5}, {'top_k': 3}, {'top_k': 3}),
+        ({'top_k': 10, 'final_k': 5}, {'final_k': 10}, {'top_k': 10, 'final_k': 10}),
+        ({'rerank': False}, {'min_score': 0.3}, {'min_score': 0.3, 'score_basis': 'rerank'}),
+        ({'rerank': False}, {'min_score': 0.01, 'score_basis': 'rrf'},
+         {'rerank': False, 'min_score': 0.01, 'score_basis': 'rrf'}),
+        ({'min_score': 0.3}, {'rerank': False}, {'rerank': False}),
+        # Would drop every hit: RRF scores are tiny.
+        ({'min_score': 0.3}, {'score_basis': 'rrf'}, {}),
+        # Only another release or a restored backup could hold these together.
+        ({'min_score': 0.3, 'rerank': False}, {}, {'min_score': 0.3, 'score_basis': 'rerank'}),
+    ],
+)
+def test_a_default_that_does_not_fit_gives_way(ingest, retrieval, defaults, body, sent):
+    ingest.grant(search_defaults=defaults)
+    assert _sent_to_retrieval(retrieval, body) == sent
+
+
+def test_defaults_never_make_a_valid_search_invalid_and_are_dropped_only_for_that():
+    def choices(**values):
+        for combination in product(*([(name, value) for value in options] for name, options in values.items())):
+            yield {name: value for name, value in combination if value != '-'}
+
+    def is_valid(**values) -> bool:
+        try:
+            SearchRequest(query='q', **values)
+        except ValidationError:
+            return False
+        return True
+
+    groups = [
+        (choices(top_k=('-', 5, 20), final_k=('-', 3, 10, 30)),
+         choices(top_k=('-', None, 2, 10, 50), final_k=('-', None, 1, 10, 50))),
+        (choices(rerank=('-', True, False), min_score=('-', 0.5), mode=('-', 'hybrid', 'lexical'),
+                 semantic_weight=('-', 0.5)),
+         choices(rerank=('-', True, False), min_score=('-', None, 0.2), score_basis=('-', 'rerank', 'rrf'),
+                 mode=('-', 'hybrid', 'semantic'), semantic_weight=('-', None, 0.2))),
+    ]
+    checked = 0
+    for defaults, bodies in groups:
+        for stored, body in product(list(defaults), [body for body in bodies if is_valid(**body)]):
+            grant = technical_identity.TechnicalGrant('i', 'n', (), (), (), search_defaults=tuple(stored.items()))
+            result = _with_identity_settings(SearchRequest(query='q', **body), grant).model_dump(exclude={'query'})
+            assert is_valid(**result), (stored, body)
+            assert {name: result[name] for name in body} == body
+            for name, value in stored.items():
+                if name not in body and result[name] != value:
+                    without_meaning = name == 'min_score' and body.get('score_basis') == 'rrf'
+                    assert without_meaning or not is_valid(**{**result, name: value}), (stored, body, name)
+            checked += 1
+    assert checked > 1000
+
+
+@pytest.mark.parametrize(
+    ('body', 'changed'),
+    [
+        ({}, {}),
+        ({'filters': {}}, {}),
+        ({'filters': {'language': 'en'}}, {'language': 'en'}),
+        ({'filters': {'language': None, 'tags': None}}, {'language': None, 'tags': None}),
+        ({'filters': {'tags': []}}, {'tags': []}),
+        # The caller's other filters apply as well.
+        ({'filters': {'document_ids': ['d'], 'source': 'x.pdf'}}, {'document_ids': ['d'], 'source': 'x.pdf'}),
+        # null for all of them; the limit stays.
+        ({'filters': None}, dict.fromkeys(('tags', 'document_type', 'language', 'source'))),
+        # The limit does not come at the price of the other presets.
+        ({'filters': {'max_classification': 'public'}}, {'max_classification': 'public'}),
+        ({'filters': {'max_classification': None}}, {}),
+    ],
+)
+def test_each_preset_filter_gives_way_on_its_own(ingest, retrieval, body, changed):
+    for limit in ({'max_classification': 'internal'}, {}):
+        presets = {**ALL_DEFAULTS['filters'], **limit}
+        if not limit:
+            del presets['max_classification']
+        ingest.grant(search_defaults={'filters': presets})
+        technical_identity.clear_caches()
+        expected = {name: value for name, value in {**presets, **changed}.items() if value is not None}
+        assert _sent_to_retrieval(retrieval, body) == ({'filters': expected} if expected else {})
+
+
+def test_preset_filters_keep_the_callers_validity_day(ingest, retrieval):
+    ingest.grant(search_defaults={'filters': {'language': 'de'}})
+    today = {'valid_at': datetime.now(timezone.utc).date().isoformat()}
+    for body, valid_at in (
+        ({}, today), ({'filters': {'tags': ['x']}}, today), ({'filters': {'valid_at': None}}, {}),
+        ({'filters': {'valid_at': '2027-01-31'}}, {'valid_at': '2027-01-31'}),
+    ):
+        retrieval.clear()
+        client.post('/v1/search', json={'query': 'q', **body}, headers=auth_headers(TOKEN))
+        sent = retrieval[0][2]['filters']
+        assert {name: value for name, value in sent.items() if name == 'valid_at'} == valid_at
+        assert sent['language'] == 'de'
+
+
+@pytest.mark.parametrize(
+    ('limit', 'filters', 'effective'),
+    [
+        ('internal', '-', 'internal'),
+        ('internal', None, 'internal'),
+        ('internal', {'max_classification': None}, 'internal'),
+        ('internal', {'max_classification': 'public'}, 'public'),
+        ('internal', {'max_classification': 'confidential'}, 'internal'),
+        ('public', {'max_classification': 'internal'}, 'public'),
+        (None, {'max_classification': 'internal'}, 'internal'),
+        (None, '-', None),
+    ],
+)
+def test_of_two_classification_limits_the_stricter_one_holds(ingest, retrieval, limit, filters, effective):
+    ingest.grant(search_defaults={'filters': {'max_classification': limit}})
+    sent = _sent_to_retrieval(retrieval, {} if filters == '-' else {'filters': filters})
+    assert sent == ({'filters': {'max_classification': effective}} if effective else {})
+
+
+def test_the_limit_of_the_identity_leaves_the_other_filters_alone(ingest, retrieval):
+    ingest.grant(search_defaults={'filters': {'max_classification': 'public'}})
+    for filters, valid_at in (
+        ({'tags': ['x']}, datetime.now(timezone.utc).date().isoformat()),
+        ({'tags': ['x'], 'valid_at': None}, None),
+    ):
+        retrieval.clear()
+        body = client.post('/v1/search', json={'query': 'q', 'filters': filters}, headers=auth_headers(TOKEN)).json()
+        expected = {'tags': ['x'], 'max_classification': 'public', **({'valid_at': valid_at} if valid_at else {})}
+        assert retrieval[0][2]['filters'] == expected
+        # The fake, like an older Weave-Retrieval, answers with an unclassified
+        # (so internal) hit all the same.
+        assert body['results'] == []
+
+
+@pytest.mark.parametrize(
+    ('stored', 'defaults', 'limit'),
+    [
+        (None, {}, None),
+        ({}, {}, None),
+        ({'filters': None}, {}, None),
+        ({'filters': {}}, {}, None),
+        # From a later release: no effect here, but no obstacle either.
+        ({'final_k': 3, 'answer_style': 'short', 'filters': {'document_ids': ['x'], 'valid_at': '2026-01-01'}},
+         {'final_k': 3}, None),
+        # Each default stands for itself.
+        ({'final_k': 3, 'top_k': 500, 'mode': 'fuzzy', 'rerank': 'no', 'min_score': [], 'timeout_ms': '800',
+          'snippet': None}, {'final_k': 3}, None),
+        ({'filters': {'tags': 'x', 'language': 'de', 'source': 7, 'document_type': 'x' * 256}},
+         {'filters': {'language': 'de'}}, None),
+        ({'filters': {'tags': ['x', 1], 'document_type': 'faq', 'max_classification': 'secret'}},
+         {'filters': {'document_type': 'faq'}}, 'public'),
+        ({'filters': {'tags': [], 'language': '', 'source': None}}, {}, None),
+        # A limit that cannot be read is the strictest one, never none.
+        ('final_k', {}, 'public'),
+        ([], {}, 'public'),
+        ({'final_k': 3, 'filters': 'internal'}, {'final_k': 3}, 'public'),
+        ({'filters': {'max_classification': 'secret'}}, {}, 'public'),
+        ({'filters': {'max_classification': ['internal']}}, {}, 'public'),
+        ({'filters': {'max_classification': 2}}, {}, 'public'),
+    ],
+)
+def test_unusable_settings_break_no_search_and_loosen_nothing(ingest, retrieval, stored, defaults, limit):
+    ingest.grant(search_defaults=stored, log_search_questions='yes')
+    sent = _sent_to_retrieval(retrieval, {})
+    filters = {**defaults.get('filters', {}), **({'max_classification': limit} if limit else {})}
+    assert sent == {**defaults, **({'filters': filters} if filters else {})}
+    me = client.get('/v1/me', headers=auth_headers(TOKEN)).json()
+    assert me['search_defaults'] == sent
+    # Only a clear yes allows to store questions.
+    assert me['log_search_questions'] is False
+
+
+def test_me_shows_the_settings_that_apply(ingest):
+    ingest.grant(search_defaults=ALL_DEFAULTS, rate_limit_per_minute=600, log_search_questions=True)
+    body = client.get('/v1/me', headers=auth_headers(TOKEN)).json()
+    assert body['search_defaults'] == ALL_DEFAULTS
+    assert (body['rate_limit_per_minute'], body['log_search_questions']) == (600, True)
+
+
+def test_changed_settings_act_after_the_cache_ttl(ingest, clock, retrieval):
+    identity_id = ingest.grant(search_defaults={'final_k': 3})
+    assert _sent_to_retrieval(retrieval, {}) == {'final_k': 3}
+    ingest.grant(identity_id=identity_id, search_defaults={'final_k': 7})
+    assert _sent_to_retrieval(retrieval, {}) == {'final_k': 3}
+    clock.now += settings.technical_identity_cache_seconds + 1
+    assert _sent_to_retrieval(retrieval, {}) == {'final_k': 7}
+
+
+def test_weave_ingest_stores_exactly_the_defaults_this_gateway_uses():
+    """Weave-Ingest checks the defaults on write, this gateway again on read: a
+    field or a bound that only one of them knows would be saved and then ignored."""
+    source = Path(__file__).resolve().parents[4] / 'services/ingest/backend/app/schemas/technical_identities.py'
+    # Only the two classes and what they use: both services call their package `app`.
+    definitions = [
+        node for node in ast.parse(source.read_text(encoding='utf-8')).body
+        if getattr(node, 'name', None) in ('_sendable', 'SearchDefaultFilters', 'SearchDefaults')
+        or isinstance(node, ast.Assign) and node.targets[0].id == 'SearchText'
+    ]
+    namespace = {
+        'BaseModel': BaseModel, 'ConfigDict': ConfigDict, 'Field': Field, 'Literal': Literal,
+        'model_validator': model_validator, 'AfterValidator': AfterValidator, 'Annotated': Annotated,
+        '__name__': __name__,
+    }
+    exec(compile(ast.Module(definitions, type_ignores=[]), str(source), 'exec'), namespace)
+
+    def value_schema(model, name: str) -> dict:
+        """Type, bounds and enum of a field, without its default and null."""
+        schema = model.model_json_schema()['properties'][name]
+        (value,) = [entry for entry in schema.get('anyOf', [schema]) if entry != {'type': 'null'}]
+        return {key: entry for key, entry in value.items() if key not in ('default', 'title')}
+
+    ingest_defaults, ingest_filters = namespace['SearchDefaults'], namespace['SearchDefaultFilters']
+    assert set(ingest_defaults.model_fields) == {*IDENTITY_DEFAULT_FIELDS, 'filters'}
+    assert set(ingest_filters.model_fields) == {*IDENTITY_DEFAULT_FILTERS, 'max_classification'}
+    for name in IDENTITY_DEFAULT_FIELDS:
+        assert value_schema(ingest_defaults, name) == value_schema(SearchRequest, name), name
+    for name in ingest_filters.model_fields:
+        assert value_schema(ingest_filters, name) == value_schema(SearchFilters, name), name
+    # Not in the schema: text that cannot be sent, which would break every answer.
+    for name, text in product(IDENTITY_DEFAULT_FILTERS, ('a\x00', 'a\udfff')):
+        for model in (ingest_filters, SearchFilters):
+            with pytest.raises(ValidationError):
+                model(**{name: [text] if name == 'tags' else text})
 
 
 # --- search and collections ---------------------------------------------------
@@ -664,15 +1150,35 @@ def test_collections_is_502_when_retrieval_fails(ingest, monkeypatch, answer):
 
 
 @pytest.mark.parametrize(
-    ('extra', 'searched'), [({}, ['handbuch', 'faq']), ({'collection': 'faq'}, ['faq'])]
+    ('extra', 'searched'),
+    [
+        ({}, ['handbuch', 'faq']),
+        ({'collection': 'faq'}, ['faq']),
+        ({'collections': ['faq', 'geheim', '__none__']}, ['faq']),
+    ],
 )
 def test_search_uses_the_grant_without_teams_or_listing(ingest, retrieval, extra, searched):
     ingest.grant()
     response = client.post('/v1/search', json={'query': 'Urlaub', **extra}, headers=auth_headers(TOKEN))
     assert (response.status_code, len(response.json()['results'])) == (200, 1)
     assert retrieval == [
-        ('POST', '/api/v1/search', {'query': 'Urlaub', 'allowed_collections': searched, 'allowed_teams': None})
+        ('POST', '/api/v1/search', {
+            'query': 'Urlaub', 'allowed_collections': searched, 'allowed_teams': None, 'cache': True,
+            'filters': {'valid_at': datetime.now(timezone.utc).date().isoformat()},
+        })
     ]
+
+
+def test_query_rewrite_names_the_granted_spaces_and_keeps_to_the_preset_time(ingest, runtime, retrieval):
+    ingest.grant(search_defaults={'timeout_ms': 2000})
+    body = {'query': 'Urlaub', 'query_rewrite': True, 'language': 'de'}
+    response = client.post('/v1/search', json=body, headers=auth_headers(TOKEN))
+    assert (response.status_code, response.json()['query']) == (200, 'Urlaub')
+    ((path, asked),) = runtime
+    assert (path, asked['query'], asked['collections']) == ('/internal/search-query', 'Urlaub', ['handbuch', 'faq'])
+    assert 0 < asked['timeout_ms'] <= 950
+    ((_, _, sent),) = retrieval
+    assert (sent['query'], sent['allowed_collections'], sent['language']) == ('Suchtext', ['handbuch', 'faq'], 'de')
 
 
 @pytest.mark.parametrize(
@@ -682,6 +1188,17 @@ def test_search_outside_the_grant_is_empty_without_a_call(ingest, retrieval, gra
     ingest.grant(allowed_collections=granted)
     response = client.post('/v1/search', json={'query': 'q', 'collection': collection}, headers=auth_headers(TOKEN))
     assert (response.status_code, response.json()['results'], retrieval) == (200, [], [])
+
+
+def test_search_parameters_never_add_a_space(ingest, retrieval, caplog):
+    caplog.set_level(logging.INFO)
+    ingest.grant(allowed_collections=['handbuch'])
+    body = {'query': 'q', 'collections': ['geheim'], 'filters': {'tags': ['x']}, 'min_score': 0.3}
+    response = client.post('/v1/search', json=body, headers=auth_headers(TOKEN))
+    assert (response.status_code, response.json()['results'], retrieval) == (200, [], [])
+    # The audit line and the response name the same request.
+    (record,) = [r.getMessage() for r in caplog.records if r.name == 'app.core.technical_audit']
+    assert record.endswith(f"collections=[] status=200 request_id={response.headers['X-Request-Id']}")
 
 
 # --- bots and chat ------------------------------------------------------------

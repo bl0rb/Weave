@@ -43,6 +43,11 @@ def _one_of(table: str, column: str, allowed) -> CheckConstraint:
     return CheckConstraint(f'{column} IN ({values})', name=f'ck_{table}_{column}')
 
 
+# Who content may be told to, least strict first; 'public' means customers and
+# has nothing to do with `Collection.visibility`.
+CLASSIFICATIONS = ('public', 'internal', 'confidential')
+
+
 def _offloaded_text(column: str, object_column: str) -> property:
     """Python property for a large text column (generated markdown) that
     lives either inline in `column` or -- with object_storage_backend='s3'
@@ -120,7 +125,10 @@ def _assign_job_lineage(session, flush_context, instances) -> None:
     lineage for a new version (previous_job_id), its own id for a first
     version. Set once at insert and never derived again, so deleting an old
     version (previous_job_id -> NULL) does not change the identity of the
-    later ones. An explicit lineage_id (backup restore) is kept."""
+    later ones. An explicit lineage_id (backup restore) is kept.
+
+    A new version also takes over its predecessor's classification, so a
+    re-upload or sync never drops a document's exception."""
     pending = {obj.id: obj for obj in session.new if isinstance(obj, Job) and obj.id}
     for obj in list(session.new):
         if not isinstance(obj, Job) or obj.lineage_id:
@@ -128,6 +136,8 @@ def _assign_job_lineage(session, flush_context, instances) -> None:
         if not obj.id:
             obj.id = str(uuid.uuid4())
         obj.lineage_id = _lineage_of(session, pending, obj, set())
+        if obj.classification is None:
+            obj.classification = _inherited_classification(session, pending, obj)
 
 
 def _lineage_of(session, pending: dict, job: 'Job', seen: set) -> str:
@@ -148,6 +158,22 @@ def _lineage_of(session, pending: dict, job: 'Job', seen: set) -> str:
     if lineage is None:
         raise ValueError('predecessor job of a new version does not exist')
     return lineage
+
+
+def _inherited_classification(session, pending: dict, job: 'Job') -> str | None:
+    if not job.previous_job_id:
+        return None
+    previous = pending.get(job.previous_job_id)
+    if previous is not None:
+        return previous.classification or _inherited_classification(session, pending, previous)
+    with session.no_autoflush:
+        # The lock the foreign key takes on this row anyway, only before the
+        # read: a concurrent change of the whole lineage (set_classification)
+        # either is read here or waits and then finds the new version.
+        return session.execute(
+            select(Job.classification).where(Job.id == job.previous_job_id)
+            .with_for_update(read=True, key_share=True)
+        ).scalar_one_or_none()
 
 
 job_tags = Table(
@@ -237,7 +263,10 @@ class Job(Base):
     __tablename__ = 'jobs'
     # One row per version of a document: the lineage has exactly one
     # head, its highest document_version.
-    __table_args__ = (UniqueConstraint('lineage_id', 'document_version', name='uq_jobs_lineage_version'),)
+    __table_args__ = (
+        UniqueConstraint('lineage_id', 'document_version', name='uq_jobs_lineage_version'),
+        _one_of('jobs', 'classification', CLASSIFICATIONS),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     original_filename: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -351,6 +380,10 @@ class Job(Base):
     # and immutable. Sent to Knowledge as `lineage_id`; (lineage_id,
     # document_version) is unique, so the chain head is the highest version.
     lineage_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    # Exception to the space's `Collection.classification`, stricter or
+    # looser; NULL = the space's value. The same on every version of the
+    # lineage (document_freshness.set_classification, _assign_job_lineage).
+    classification: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # Periodic review ('Prüfung & Aktualität', migration 0063): when this
     # version is due for a content review and when/by whom it was last
     # reviewed. Set on release (frontmatter `review_due` or the space's
@@ -1093,7 +1126,10 @@ class Collection(Base):
     """
 
     __tablename__ = 'collections'
-    __table_args__ = (_one_of('collections', 'visibility', [member.value for member in CollectionVisibility]),)
+    __table_args__ = (
+        _one_of('collections', 'visibility', [member.value for member in CollectionVisibility]),
+        _one_of('collections', 'classification', CLASSIFICATIONS),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     slug: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
@@ -1145,6 +1181,13 @@ class Collection(Base):
     # -- enforced by Weave-Retrieval's collections lookup and the technical
     # identity introspection. Carried to Knowledge via the registry sync.
     chat_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
+    # Who the space's content may be told to; a document may differ
+    # (Job.classification). Reported with every search hit and used by its
+    # max_classification filter, never a read permission. Carried to
+    # Knowledge via the registry sync.
+    classification: Mapped[str] = mapped_column(
+        String(16), default='internal', server_default='internal', nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc)
@@ -2036,6 +2079,28 @@ class KnowledgeWithdrawal(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
 
+class KnowledgeMetadataUpdate(Base):
+    """Outbox of the `document.metadata` event: released documents whose
+    classification or review dates Knowledge does not have yet. Holds no
+    values -- app/workers/publication_tasks.py's deliver_document_metadata
+    reads them from the Job when it sends, and deletes the row once
+    Knowledge has them. `requested_at` moves with every change, so one made
+    while a delivery is in flight keeps the row. The lease keeps deliveries
+    of one document from overtaking each other."""
+
+    __tablename__ = 'knowledge_metadata_updates'
+
+    job_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    requested_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False
+    )
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease_token: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class DocumentRelease(Base):
     """Immutable approval snapshot and durable outbox row for the portal.
 
@@ -2132,6 +2197,9 @@ class TechnicalIdentity(Base):
             "auth_mode = 'bearer' OR client_certificate_id IS NOT NULL",
             name='ck_technical_identities_client_certificate',
         ),
+        CheckConstraint(
+            'rate_limit_per_minute BETWEEN 1 AND 6000', name='ck_technical_identities_rate_limit_per_minute'
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
@@ -2152,6 +2220,13 @@ class TechnicalIdentity(Base):
     scopes: Mapped[list[str]] = mapped_column(
         JSON, default=lambda: ['search'], server_default='["search"]', nullable=False
     )
+    # Migration 0083, all three for Weave-API only: values its /v1/search uses
+    # for fields the caller does not send (schemas.technical_identities.
+    # SearchDefaults, {} = none), the identity's own rate limit (NULL = the
+    # gateway's general one), and whether questions without hits may be stored.
+    search_defaults: Mapped[dict] = mapped_column(JSON, default=dict, server_default='{}', nullable=False)
+    rate_limit_per_minute: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    log_search_questions: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default='1', nullable=False)
     token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
     token_prefix: Mapped[str] = mapped_column(String(12), nullable=False)

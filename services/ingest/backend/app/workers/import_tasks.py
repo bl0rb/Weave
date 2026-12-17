@@ -38,7 +38,7 @@ from types import SimpleNamespace
 
 from celery.exceptions import SoftTimeLimitExceeded
 from kombu.exceptions import OperationalError as BrokerOperationalError
-from sqlalchemy import func, select, update
+from sqlalchemy import Row, func, select, update
 from sqlalchemy.exc import OperationalError as DbOperationalError
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import flag_modified
@@ -46,6 +46,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from app.core.config import settings
 from app.database.session import SessionLocal
 from app.models.models import (
+    CLASSIFICATIONS,
     Collection,
     CollectionRole,
     DocumentRelease,
@@ -1003,7 +1004,32 @@ def _previous_attachment_versions(db, page_job: Job, page: Page, filename: str) 
     ]
 
 
-def _attachment_of(job: Job, page_id) -> bool:
+def _attachment_exception(db, page_job: Job, page: Page, filename: str, collection_id: str | None) -> str | None:
+    """The classification an owner gave this attachment at an earlier version of
+    the page: an ordinary sync stores attachments as new documents, which inherit
+    nothing. Looks further back when a version has no such file (its download
+    failed). Every version of a document has the same value; of several documents
+    the strictest counts."""
+    found: set[str | None] = set()
+    previous_id = page_job.previous_job_id
+    while previous_id and not found:
+        previous = db.execute(select(Job.import_run_id, Job.previous_job_id).where(Job.id == previous_id)).one_or_none()
+        if previous is None:
+            break
+        if previous.import_run_id:
+            candidates = db.execute(select(Job.classification, Job.processing_info).where(
+                Job.import_run_id == previous.import_run_id, Job.original_filename == filename
+            ))
+            found = {candidate.classification for candidate in candidates if _attachment_of(candidate, page.id)}
+        previous_id = previous.previous_job_id
+    if len(found) < 2:
+        return found.pop() if found else None
+    collection = db.get(Collection, collection_id) if collection_id else None
+    space = collection.classification if collection is not None else 'internal'
+    return max(found, key=lambda value: (CLASSIFICATIONS.index(value or space), value is not None))
+
+
+def _attachment_of(job: Job | Row, page_id) -> bool:
     info = job.processing_info if isinstance(job.processing_info, dict) else {}
     job_settings = info.get('settings') if isinstance(info.get('settings'), dict) else {}
     import_info = job_settings.get('import') if isinstance(job_settings.get('import'), dict) else {}
@@ -1169,6 +1195,11 @@ def _store_attachments(
                 import_run_id=run.id,
                 document_version=previous_child.document_version + 1 if previous_child is not None else 1,
                 previous_job_id=previous_child.id if previous_child is not None else None,
+                # A chained version inherits its predecessor's by itself.
+                classification=(
+                    _attachment_exception(db, job, page, filename, options.get('collection_id'))
+                    if previous_child is None else None
+                ),
                 processing_info={
                     'settings': {
                         'mode': 'import_attachment',

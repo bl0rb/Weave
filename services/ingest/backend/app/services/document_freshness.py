@@ -30,6 +30,12 @@ Writers:
   date ('Erledigt' in the inbox confirms the review instead, see
   app/api/review_tasks.py); active tasks of documents that are no longer
   due are dismissed.
+- `queue_metadata_update`: every writer above queues the `document.metadata`
+  event for Knowledge in its own transaction; so does `set_classification`,
+  the third value it carries. `document.released` carries the same
+  `metadata_payload`, but an older Knowledge accepts a release and ignores
+  these fields. The event of its own waits until Knowledge knows them, so a
+  release loses nothing while services are being upgraded.
 - `has_newer_release`: the review writers refuse superseded versions (409).
 
 `version_markdown` is the Markdown of one version as the portal shows it
@@ -42,7 +48,8 @@ from __future__ import annotations
 import logging
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import literal, or_, select, text, update
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, aliased
 
 from app.core.config import settings
@@ -52,6 +59,7 @@ from app.models.models import (
     Collection,
     DocumentRelease,
     Job,
+    KnowledgeMetadataUpdate,
     KnowledgeWithdrawal,
     ReviewTask,
     ReviewTaskKind,
@@ -149,7 +157,8 @@ def apply_release_review(
     now: datetime | None = None,
 ) -> None:
     """Release hook (see module docstring). Flushes nothing itself; the
-    caller's commit stores it together with the DocumentRelease."""
+    caller's commit stores it together with the DocumentRelease and its
+    `queue_metadata_update`."""
     now = now or _now()
     explicit = parse_review_due((frontmatter or {}).get('review_due'))
     job.review_due_at = explicit or interval_due(collection, now)
@@ -179,10 +188,79 @@ def review_info(db: Session, job: Job, now: datetime | None = None) -> dict | No
     }
 
 
+def metadata_payload(job: Job) -> dict:
+    """The values Knowledge keeps next to a document without indexing it
+    again (contracts/events/document.metadata.md), read when an event is
+    sent. Never who reviewed it."""
+    reviewed, due = aware(job.last_reviewed_at), aware(job.review_due_at)
+    return {
+        'classification': job.classification,
+        'last_reviewed_at': reviewed.isoformat() if reviewed else None,
+        'review_due_at': due.isoformat() if due else None,
+    }
+
+
+_UPSERT = {'postgresql': postgresql.insert, 'sqlite': sqlite.insert}
+
+
+def queue_metadata_update(db: Session, *conditions) -> None:
+    """Queue `document.metadata` for the released, not withdrawn versions
+    matching `conditions` (on Job); the caller commits it together with the
+    change. A superseded version counts only if it was delivered: Knowledge
+    keeps it searchable while a newer one fails to index."""
+    update_row = KnowledgeMetadataUpdate
+    insert = _UPSERT[db.get_bind().dialect.name](update_row).from_select(
+        ['job_id', 'attempts', 'requested_at'],
+        select(Job.id, literal(0), literal(_now(), update_row.requested_at.type))
+        .join(DocumentRelease, DocumentRelease.job_id == Job.id)
+        .where(
+            ~withdrawn_exists(),
+            or_(DocumentRelease.status == 'sent', ~newer_release_exists()),
+            *conditions,
+        ),
+    )
+    # The lease stays: a delivery in flight still sends the old values, and
+    # the next one must not overtake it.
+    db.execute(insert.on_conflict_do_update(
+        index_elements=['job_id'],
+        set_={
+            'attempts': insert.excluded.attempts, 'requested_at': insert.excluded.requested_at,
+            'error_message': None, 'next_attempt_at': None,
+        },
+    ))
+
+
+def set_classification(db: Session, job: Job, value: str | None) -> None:
+    """PUT /documents/{id}/classification: the exception of the whole
+    lineage, so it also holds for a draft that is released later."""
+    # One change per lineage at a time: the UPDATE below also reaches a
+    # version committed after the SELECT, which is then locked last instead of
+    # first. Two changes could deadlock over that.
+    if db.get_bind().dialect.name == 'postgresql':
+        db.execute(
+            text('SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))'),
+            {'key': f'classification:{job.lineage_id}'},
+        )
+    # Newest first, the order a release locks in. Also makes a version being
+    # added right now visible to the UPDATE (_inherited_classification).
+    db.execute(
+        select(Job.id).where(Job.lineage_id == job.lineage_id)
+        .order_by(Job.document_version.desc()).with_for_update()
+    ).all()
+    db.execute(
+        update(Job).where(Job.lineage_id == job.lineage_id)
+        # Not a change of the documents themselves.
+        .values(classification=value, updated_at=Job.updated_at)
+        .execution_options(synchronize_session=False)
+    )
+    queue_metadata_update(db, Job.lineage_id == job.lineage_id)
+
+
 def set_review_due(db: Session, job: Job, value: date | None) -> None:
     """PUT /documents/{id}/review: set or clear the due date. The tick
     opens/dismisses the matching task on its next run."""
     job.review_due_at = due_at_from_date(value) if value is not None else None
+    queue_metadata_update(db, Job.id == job.id)
 
 
 def confirm_review(
@@ -196,6 +274,7 @@ def confirm_review(
     job.last_reviewed_at = now
     job.last_reviewed_by_id = user.id
     job.review_due_at = due_at_from_date(explicit) if explicit is not None else interval_due(collection, now)
+    queue_metadata_update(db, Job.id == job.id)
     return quality_tasks.close_active_tasks(
         db, kind=REVIEW_DUE_KIND, job_id=job.id, status=ReviewTaskStatus.DONE.value,
         user_id=user.id, note=_CONFIRMED_NOTE,

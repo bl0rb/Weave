@@ -83,7 +83,7 @@ _reentrant = threading.local()
 
 # Tasks whose first positional argument is the job they work on. Any task
 # may also pass it as the keyword argument job_id.
-_JOB_ID_FIRST_ARG_TASKS = frozenset({'process_job', 'deliver_knowledge_withdrawal'})
+_JOB_ID_FIRST_ARG_TASKS = frozenset({'process_job', 'deliver_knowledge_withdrawal', 'deliver_document_metadata'})
 _JOB_ID_MAX_CHARS = 64
 
 

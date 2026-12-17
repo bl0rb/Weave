@@ -227,6 +227,52 @@ Schlaegt der n8n-Aufruf fehl, WAEHREND die SSE-Antwort bereits offen ist (Timeou
 
 **Mitten im Stream** (ein echter LLM-Provider wirft `LLMError` während der Generierung — mit `FakeLLM` in dieser Stufe nie beobachtbar, siehe die `500`-Zeile der Fehlerbild-Tabelle oben für dieselbe Einschränkung bei `POST /internal/chat`): Die Antwort hat zu diesem Zeitpunkt bereits `200 OK` und `Content-Type: text/event-stream` committed — der HTTP-Status kann nicht mehr rückwirkend geändert werden. Der Fehler wird stattdessen als einzelnes, abschließendes `error`-Ereignis in den Stream geschrieben (`{type: "error", detail: "<Freitext>"}`); danach folgt garantiert **kein** `sources`- oder `done`-Ereignis mehr, und die Verbindung endet. **Für Weave-API als Konsument bedeutet das:** ein `200`-Status allein beweist NICHT, dass der Turn vollständig gelungen ist — ein Konsument dieses Streams muss jedes Ereignis bis `done` (Erfolg) oder `error` (Fehlschlag mittendrin) auswerten, darf sich für diese Unterscheidung nicht auf den HTTP-Status verlassen.
 
+## Suchfrage umformulieren: `POST /internal/search-query`
+
+Macht aus einer umgangssprachlichen oder per Spracherkennung erfassten Frage einen Suchtext, ohne Verlauf und ohne Bot (`backend/app/services/search_query.py`). Gedacht für `query_rewrite` der Such-API `POST /v1/search`. Auth wie oben (`RUNTIME_API_TOKEN`), kein neues Token.
+
+**Request**
+
+```json
+{"query": "ähm wie war das nochmal mit dem Urlaub beantragen", "collections": ["hr", "it"], "timeout_ms": 1500}
+```
+
+| Feld | Typ | Pflicht | Bedeutung |
+|---|---|---|---|
+| `query` | `string`, 1 bis 2000 Zeichen | ja | Die Frage des Aufrufers, unverändert. |
+| `collections` | `list[string]`, höchstens 1000 | ja | Slugs **aller** Wissensbereiche, die die Suche danach durchsucht, also die fertig aufgelöste Liste. Wer einen Bereich weglässt, umgeht die Regel unten. |
+| `timeout_ms` | ganze Zahl, 1 bis 10000 | nein, Default 5000 | Zeitbudget nach der Uhr für alles zusammen (Zugänge abfragen, LLM-Konfiguration holen, LLM-Aufruf). Runtime wartet höchstens 5000 ms, auch bei einem größeren Wert. |
+
+Unbekannte Felder werden ignoriert.
+
+**Response — `200 OK`**
+
+```json
+{"query": "Urlaub beantragen"}
+```
+
+`query` ist der Suchtext (eine Zeile, 1 bis 500 Zeichen, ohne Steuerzeichen, Markdown, doppelte Anführungszeichen und führende Minuszeichen) oder `null`. **`null` heißt: mit der ursprünglichen Frage suchen.** Es ist kein Fehler und nennt keinen Grund. `null` kommt, wenn
+
+- nicht **jeder** Bereich in `collections` laut Weave-Ingest (`GET /api/v1/internal/llm-access`) `mode = "global"` hat (ADR-0011). `own`, `none`, unbekannte Slugs und `"__none__"` zählen als nein;
+- `collections` leer ist oder `query` nur aus Leerraum besteht (dann gibt es auch keinen Aufruf);
+- die Zugänge nicht abrufbar sind, kein zentrales LLM eingerichtet oder eingeschaltet ist (auch Standalone), der LLM-Aufruf scheitert oder das Zeitbudget abläuft. Es gibt genau einen Versuch;
+- das Ergebnis leer, länger als 500 Zeichen oder mehrzeilig ist oder der Frage entspricht.
+
+| Status | Bedingung |
+|---|---|
+| `200` | Immer bei gültiger Anfrage, auch bei jedem Fehler dahinter. |
+| `401` | Token fehlt oder stimmt nicht. |
+| `404` | Weave-Runtime ist älter und kennt die Route nicht. |
+| `422` | Body ungültig. Der Antwort-Body enthält die Eingabe, also die Frage: nicht ins Log schreiben. |
+| `503` | `RUNTIME_API_TOKEN` ist nicht konfiguriert. |
+
+**Für Weave-API als Konsument:**
+
+- Jeder andere Status als `200`, jeder Netzfehler und jede Zeitüberschreitung bedeuten dasselbe wie `null`. Die Suche scheitert daran nie.
+- Das Budget von Runtime beginnt erst, wenn die Anfrage bearbeitet wird. Weave-API begrenzt den Aufruf deshalb zusätzlich selbst nach der Uhr, etwas über `timeout_ms`.
+- Das Ergebnis stammt von einem LLM, das eine fremde Frage gelesen hat. Es ist nur Suchtext: Es ersetzt `query` in der Suche, ändert aber nie Bereiche, Rechte oder Filter und wird nicht als Anweisung weitergegeben.
+- Frage und Ergebnis schreibt Runtime nicht ins Log; Weave-API hält es genauso.
+
 ## Versionierungsregel
 
 - **Additiv (kompatibel):** ein neues optionales Response-Feld, ein neuer möglicher `intent`-Wert, eine neue `timings_ms`-Kennzahl. Weave-API darf unbekannte Felder ignorieren (sein eigenes `ChatResponse`/`schemas/chat.py` ist bereits lose typisiert — `sources`/`trace` sind generische `list | dict | None`).
@@ -268,3 +314,4 @@ Schlaegt der n8n-Aufruf fehl, WAEHREND die SSE-Antwort bereits offen ist (Timeou
 - **v1, additiv (2026-12-14):** Neues Feld `RetrievalSearchTrace.embedding_error` (`bool`, Default `false`), übernommen aus Weave-Retrievals `SearchResponse.trace`: `true`, wenn die Anfrage-Einbettung scheiterte und die Suche nur aus dem Volltext antwortete. Im Agentenmodus ist es gesetzt, sobald eine der Suchen es meldet. Damit steht ein ausgefallener Embeddings-Dienst in `messages.trace`. Additiv: eine ältere Weave-Retrieval-Version liefert das Feld nicht, es steht dann auf `false` — keine Vertrag-Versionserhöhung nötig.
 - **v1, additiv (2026-12-16):** Technische Identitäten als Aufrufer. Neue optionale `ChatUser`-Felder `kind` (Default `"user"`), `allowed_collections` und `allowed_bots` (Default `[]`) samt eigener Regeln für Bot-Freigabe und lesbare Collections (siehe oben). Für Menschen sendet Weave-API denselben Body wie zuvor. Eine Weave-Runtime ohne diese Felder ignoriert sie und hält die Identität für eine Person ohne Teams: nur öffentliche Bots und Bereiche, aber ohne die Freigabeliste — deshalb Weave-Runtime vor Weave-API ausrollen. Keine Vertrag-Versionserhöhung nötig.
 - **v1, additiv, mit Verhaltensänderung (2026-12-15):** LLM-Zugang je Wissensbereich (ADR-0011). Runtime fragt je Turn `GET /api/v1/internal/llm-access` bei Weave-Ingest ab; Bereiche ohne Zugang werden nicht durchsucht, ohne Antwort von Ingest endet der Turn mit `503`. Neu: `ChatMessage.collections`, `ChatTrace.sections`, `ChatTrace.spaces_without_llm`, `ChatTrace.content_spaces`. n8n-Bots durchsuchen nur Bereiche mit genehmigtem globalem Zugang. `POST /internal/conversation-title` verwendet `answer` nicht mehr.
+- **v1, additiv (2026-12-16):** Neue Route `POST /internal/search-query` (Abschnitt "Suchfrage umformulieren"): formt eine Frage ohne Verlauf mit dem zentralen LLM in einen Suchtext um, nur wenn jeder durchsuchte Bereich es nutzen darf, sonst und bei jedem Fehler `{"query": null}`. Weave-Runtime vor Weave-API ausrollen; gegen eine ältere Runtime (`404`) sucht Weave-API mit der ursprünglichen Frage. Bestehende Routen unverändert — keine Vertrag-Versionserhöhung nötig.

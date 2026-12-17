@@ -11,6 +11,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.42] - 2026-12-17
+
+Upgrade order, locks and rollback: `docs/betrieb.md` §3.7. Weave-Knowledge and Weave-Ingest first, then
+Weave-Retrieval and Weave-Runtime, Weave-API last.
+
+### Added
+- **Weave-API `POST /v1/search`: more control per request.** New optional fields: `rerank: false` skips the
+  reranker; `min_score` with `score_basis` (`rerank`/`rrf`) leaves out weak hits; `mode`
+  (`hybrid`/`semantic`/`lexical`) and `semantic_weight` choose between meaning and words; `timeout_ms` answers
+  in time with what was found until then; `dedupe` returns one hit per document; `max_chars_per_hit` and
+  `snippet` shorten the text; `language` (`de`/`en`) also finds other forms of the words asked for;
+  `query_rewrite` has a colloquial question reworded by the central LLM, only if every searched space may use
+  it. `filters` (`tags`, `document_type`, `language`, `source`, `document_ids`, `max_classification`,
+  `valid_at`) and `collections` narrow the search, never beyond the caller's rights.
+- **Hits say how they may be used:** `classification`, `review_state`, review and validity dates,
+  `document_status` and `answer_hint` from the frontmatter, `quality_grade`, `space`, `confluence_path`, a
+  `citation_id` that survives re-indexing and a `section_url` that jumps to the passage. The `trace` names what
+  a search had to do without (`degraded`), the `request_id`, how current the index is and the total time.
+  Every answer carries `api_version: 2`, and the OpenAPI schema uses enums.
+- **Classification of knowledge spaces and documents ("Weitergabe an Kunden"):** may be told to customers
+  (`public`), internal only (`internal`) or confidential. Owners set it on the space, with exceptions per
+  document for all its versions. It reaches the search without a new index run (new signed event
+  `document.metadata`) and changes nobody's read access; `public` here has nothing to do with a space's
+  visibility. **Every existing space starts as `internal`**, so `max_classification: "public"` finds nothing
+  until owners change it. Migrations `0082_classification` and, in Weave-Knowledge, `0015_document_metadata`.
+- **Search settings per technical identity:** defaults for the search fields and for the filters `tags`,
+  `document_type`, `language` and `source`, the limit `max_classification` (a request can only tighten it), an
+  own rate limit of 1 to 6000 per minute, and whether questions without hits may be stored. They apply to
+  Weave-API only, not to Weave-Tools. Administration → Betrieb → Technische Identitäten → Such-API;
+  `GET /v1/me` shows what applies. Migration `0083_identity_search_settings`, contract version 3
+  (`contracts/technical-identities.md`).
+- **Search statistics (ADR 0013):** `GET /v1/search/statistics` shows admins all spaces and owners their own:
+  searches, times, errors, searches without hits, documents found and never found, distribution of scores.
+  `PUT /v1/search/{request_id}/feedback` rates the hits of one's own search. Rows live for 30 days; people
+  count only as a sum and only from five different people per space; questions are stored only for identities
+  that allow it, only without hits and only masked. An API, no portal page. Weave-API migration
+  `0012_search_statistics`.
+- **`GET /health?deep=1` on Weave-API** tells whether a search is possible and whether the embeddings and the
+  reranker answer. Not for probes.
+- **Weave-API answers with `X-Request-Id`,** and with `X-RateLimit-Limit`, `-Remaining` and `-Reset` once a call
+  was charged; a `429` also has `Retry-After`. The id is in the new log lines `search:` (counts and duration,
+  never the question) and `request failed:`, and at the end of the `gateway call:` line of technical identities.
+
+### Changed
+- **`POST /v1/search` leaves out documents that are not valid today** (frontmatter `valid_from`, `valid_until`
+  or `valid_to`). This is the only change for calls without the new fields; `"filters": {"valid_at": null}`
+  switches it off. Chat, agents and Weave-Tools search as before.
+- **Faster search:** Weave-API and Weave-Retrieval reuse their connections, parallel calls with one technical
+  token share one check, idle client connections stay open for 75 s, and the same search within 5 seconds may be
+  answered from memory.
+- **The reranker no longer scores a request whose caller has gone.**
+- **Weave-Knowledge migration `0016_chunks_fts_languages`** builds two full-text indexes at startup. Index tasks
+  wait meanwhile, searches go on; `docs/betrieb.md` §3.7 shows how to build them beforehand.
+
+### Fixed
+- **Search filters `document_type` and `language` never matched anything:** Weave-Retrieval looked for them in
+  the chunk metadata, where Weave-Knowledge does not write them. They now match the value a hit reports. No
+  re-index needed. Bots that set one of these filters now find documents again.
+- **Search filter `source` never matched an uploaded file by its name:** it was compared with the internal
+  storage name only. It now matches the file name or the address, also for bots that set it.
+- **An uploaded `.md` file keeps `valid_from`, `valid_until`, `valid_to`, `document_status`, `answer_hint`,
+  `document_type` and `language` from its own frontmatter.** They were dropped with the rest of it, so an
+  expired document was found like any other. Applies to files converted from now on.
+- **Weave-Retrieval no longer logs the answer of an embedding or rerank provider that refuses a request:** it
+  can repeat the question. Address and status code remain.
+- **`NaN` or `Infinity` in a JSON body** gets a 422 instead of a 500, in Weave-Ingest and Weave-API.
+
 ## [0.7.41] - 2026-12-16
 
 ### Added

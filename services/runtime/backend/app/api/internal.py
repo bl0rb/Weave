@@ -29,6 +29,7 @@ from app.services.chat_config_client import DEFAULT_ENDPOINT, fetch_chat_endpoin
 from app.services.llm import LLMError, OpenAICompatibleLLM
 from app.services.n8n_client import N8nUnavailable
 from app.services.retrieval_client import RetrievalUnavailable
+from app.services.search_query import rewrite_search_query
 
 router = APIRouter(prefix='/internal', dependencies=[Depends(require_service_token)])
 ingest_router = APIRouter(prefix='/internal', dependencies=[Depends(require_ingest_token)])
@@ -46,6 +47,18 @@ class ConversationTitleRequest(BaseModel):
 
 class ConversationTitleResponse(BaseModel):
     title: str
+
+
+class SearchQueryRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=2000)
+    # Every knowledge space the caller will search. Empty = no rewrite.
+    collections: list[str] = Field(max_length=1000)
+    timeout_ms: int = Field(default=5000, ge=1, le=10_000)
+
+
+class SearchQueryResponse(BaseModel):
+    # None: search the original question.
+    query: str | None
 
 
 # The title names what the USER asked about -- never what the answer said.
@@ -197,6 +210,14 @@ def conversation_title(request: ConversationTitleRequest) -> ConversationTitleRe
     if not title:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Titel konnte nicht erzeugt werden')
     return ConversationTitleResponse(title=title)
+
+
+@router.post('/search-query', response_model=SearchQueryResponse)
+def search_query(request: SearchQueryRequest) -> SearchQueryResponse:
+    """Always 200: no rewrite (not allowed, failed, too late) is `null`."""
+    return SearchQueryResponse(
+        query=rewrite_search_query(request.query, request.collections, request.timeout_ms / 1000)
+    )
 
 
 def _run_pipeline_step(step: Callable[[], _T]) -> _T:

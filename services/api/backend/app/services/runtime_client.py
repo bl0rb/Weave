@@ -44,6 +44,7 @@ import httpx
 
 from app.core.config import settings
 from app.services.ingest_identity import ingest_subject
+from app.services.retrieval_client import request_within
 
 logger = logging.getLogger(__name__)
 
@@ -159,11 +160,18 @@ def _get(path: str) -> dict | list:
     return _parse_json(response, description=description)
 
 
-def _post(path: str, json_body: dict, *, read_timeout: float | None = None) -> dict | list:
+def _post(
+    path: str, json_body: dict, *, read_timeout: float | None = None, within_seconds: float | None = None
+) -> dict | list:
+    """`within_seconds` limits the whole call by the clock, `read_timeout` only
+    each read of it."""
     description = f'POST {path}'
     try:
         with _client(read_timeout=read_timeout) as client:
-            response = client.post(path, json=json_body)
+            if within_seconds is None:
+                response = client.post(path, json=json_body)
+            else:
+                response = request_within(client, 'POST', path, within_seconds, json=json_body)
     except httpx.RequestError as exc:
         raise _unreachable(exc, description=description) from exc
 
@@ -244,6 +252,28 @@ def conversation_title(*, question: str, answer: str) -> str:
     if not isinstance(result, dict) or not isinstance(result.get('title'), str):
         raise RuntimeUnavailable('Weave-Runtime returned an invalid conversation title')
     return result['title']
+
+
+# The part of the time for a search text that Weave-Runtime is not given: the
+# way there and back.
+_SEARCH_QUERY_RESERVE_SECONDS = 0.05
+
+
+def search_query(*, question: str, collections: list[str], seconds: float) -> str | None:
+    """POST /internal/search-query -- `question` as a search text, within
+    `seconds`. None: search `question` itself. `collections` are all the spaces
+    that will be searched: Weave-Runtime asks the central LLM only if each of
+    them may use it."""
+    result = _post(
+        '/internal/search-query',
+        {
+            'query': question, 'collections': collections,
+            'timeout_ms': max(1, int((seconds - _SEARCH_QUERY_RESERVE_SECONDS) * 1000)),
+        },
+        within_seconds=seconds,
+    )
+    text = result.get('query') if isinstance(result, dict) else None
+    return text if isinstance(text, str) and text.strip() else None
 
 
 def _chat_payload(

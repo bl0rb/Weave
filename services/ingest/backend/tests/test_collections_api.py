@@ -22,11 +22,14 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from fastapi.testclient import TestClient
 from sqlalchemy import event
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.engine import Engine
 
-from app.models.models import BenchmarkRun, Collection, ImportRun, ImportRunStatus, Job, JobStatus, ManagedBot, Team, UserRole, user_teams
+from app.core.config import settings
+from app.main import app
+from app.models.models import BenchmarkRun, Collection, ImportRun, ImportRunStatus, Job, JobStatus, ManagedBot, Team, User, UserRole, user_teams
 from app.services.security import rate_limiter
 from conftest import TestingSessionLocal, create_test_user, login_as
 
@@ -397,9 +400,12 @@ def test_collections_registry_lists_every_collection_unfiltered_by_visibility():
         'memory_cards_enabled': False,
         # "Nur im Chat", off unless the owner turns it on.
         'chat_only': False,
+        # Who the content may be told to; internal unless the owner changes it.
+        'classification': 'internal',
     }
     assert set(entry.keys()) == {
         'slug', 'name', 'description', 'visibility', 'read_teams', 'read_users', 'memory_cards_enabled', 'chat_only',
+        'classification',
     }
 
     collection_id = create_resp.json()['collection_id']
@@ -410,6 +416,10 @@ def test_collections_registry_lists_every_collection_unfiltered_by_visibility():
     assert owner_client.patch(f'/api/v1/collections/{collection_id}', json={'chat_only': True}).status_code == 200
     items = admin_client.get('/api/v1/collections/registry').json()['items']
     assert next(item for item in items if item['slug'] == slug)['chat_only'] is True
+
+    assert owner_client.patch(f'/api/v1/collections/{collection_id}', json={'classification': 'public'}).status_code == 200
+    items = admin_client.get('/api/v1/collections/registry').json()['items']
+    assert next(item for item in items if item['slug'] == slug)['classification'] == 'public'
 
 
 def test_collection_chat_only_switch_is_owner_only_and_defaults_off():
@@ -1051,3 +1061,60 @@ def test_collection_start_keeps_the_result_of_finished_jobs(monkeypatch):
         assert db.get(Job, job_id).processing_info['execution'] == execution
     finally:
         db.close()
+
+
+# --- GET /internal/owned-collections/{user_id} (Weave-API's search statistics) ---
+
+
+_API = {'Authorization': 'Bearer test-api-ingest-token'}
+
+
+@pytest.fixture
+def bare_client(monkeypatch):
+    monkeypatch.setattr(settings, 'api_ingest_token', 'test-api-ingest-token')
+    return TestClient(app)
+
+
+def _owned(client, user_id: str, headers=_API):
+    return client.get(f'/api/v1/internal/owned-collections/{user_id}', headers=headers)
+
+
+def test_owned_collections_are_those_with_an_owner_grant_for_this_person(bare_client):
+    team_id = _make_team('owned')
+    owner, member = _user('owned-owner'), _user('owned-member', team_id=team_id)
+    admin = _user('owned-admin', role=UserRole.ADMIN)
+    owner_client = login_as(owner.username)
+    mine = _create(owner_client, 'Statistik eigener Bereich', team_id=team_id).json()
+    chat = _create(owner_client, 'Statistik nur Chat').json()
+    assert owner_client.patch(f"/api/v1/collections/{chat['collection_id']}", json={'chat_only': True}).status_code == 200
+    shared = _create(owner_client, 'Statistik geteilter Bereich', visibility='public', grants=[
+        {'user_id': owner.id, 'role': 'owner'}, {'user_id': member.id, 'role': 'member'},
+    ]).json()
+
+    assert _owned(bare_client, owner.id).json() == {'collections': sorted([mine['slug'], shared['slug']])}
+    # Reading, also as a member or through a team, is not owning; neither is being an admin.
+    for person in (member, admin):
+        answer = _owned(bare_client, person.id)
+        assert (answer.status_code, answer.json()) == (200, {'collections': []})
+
+
+def test_owned_collections_of_nobody_are_a_404_never_a_list(bare_client):
+    gone = _user('owned-gone')
+    assert login_as(gone.username).post(
+        '/api/v1/collections', json={'name': 'Statistik verwaister Bereich', 'description': 'Test purpose', 'visibility': 'restricted'}
+    ).status_code == 200
+    with TestingSessionLocal() as db:
+        db.get(User, gone.id).is_active = False
+        db.commit()
+    for user_id in (gone.id, str(uuid.uuid4()), 'None', 'null'):
+        assert _owned(bare_client, user_id).status_code == 404
+
+
+def test_owned_collections_are_for_weave_api_only(bare_client, monkeypatch):
+    owner = _user('owned-self')
+    assert _owned(login_as(owner.username), owner.id, {}).status_code == 401
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'test-knowledge-token')
+    for token in ('', 'other', 'test-knowledge-token'):
+        assert _owned(bare_client, owner.id, {'Authorization': f'Bearer {token}'}).status_code == 401
+    monkeypatch.setattr(settings, 'api_ingest_token', '')
+    assert _owned(bare_client, owner.id).status_code == 503

@@ -1070,6 +1070,8 @@ def _release(db, run: ReingestRun, job: Job, previous: DocumentRelease | None) -
     if review_state is not None:
         released = db.get(Job, job_id)
         released.review_due_at, released.last_reviewed_at, released.last_reviewed_by_id = review_state
+        # The release may already be on its way with the dates of the stamp.
+        document_freshness.queue_metadata_update(db, Job.id == job_id)
         db.commit()
     return True, None
 

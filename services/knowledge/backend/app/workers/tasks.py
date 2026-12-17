@@ -49,6 +49,7 @@ from app.services import contradictions, ingest_client, memory, vector_index
 from app.services.chunker import chunk_markdown
 from app.services.embeddings import EmbeddingProviderError, embed_chunks, get_provider
 from app.services.enrichment import build_chunk_meta
+from app.services.validity import validity_period
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
@@ -369,6 +370,7 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
     document.team = frontmatter.get('team')
     document.department = frontmatter.get('department')
     document.tags = frontmatter.get('tags') or []
+    document.valid_from, document.valid_until = validity_period(frontmatter)
 
     # Defensive: wipe any chunks a previous (crashed/partial) attempt at
     # indexing THIS SAME document already wrote -- an at-least-once task

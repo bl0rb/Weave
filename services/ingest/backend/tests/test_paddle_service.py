@@ -749,6 +749,44 @@ def test_markdown_upload_is_passed_through_with_its_own_frontmatter_stripped(tmp
     assert details['used_fallback'] is False
 
 
+def _uploaded_markdown_frontmatter(tmp_path, block: str) -> dict:
+    md_file = tmp_path / 'notes.md'
+    md_file.write_text(f'---\n{block}\n---\n\n# Tarif\n', encoding='utf-8')
+    markdown, _ = paddle_service.convert_to_markdown_with_details(str(md_file), profile_id='ppocrv6_tiny')
+    assert markdown.endswith('---\n\n# Tarif')
+    return yaml.safe_load(markdown.split('---\n')[1])
+
+
+def test_markdown_upload_keeps_what_its_author_says_about_the_content(tmp_path, monkeypatch):
+    """Dropped, an expired or unfinished document would be found like any other."""
+    _no_paddle(monkeypatch)
+    plain = _uploaded_markdown_frontmatter(tmp_path, 'x: 1')
+    kept = {
+        'valid_from': '2025-01-01', 'valid_until': '2025-12-31', 'valid_to': '2025-12-31T12:00:00+01:00',
+        'document_status': 'In Bearbeitung', 'answer_hint': 'Ja: "drei" Monate', 'document_type': 'tarif', 'language': 'de',
+    }
+    data = _uploaded_markdown_frontmatter(tmp_path, '\n'.join([
+        'valid_from: 2025-01-01', "valid_until: '2025-12-31'", 'valid_to: 2025-12-31T12:00:00+01:00',
+        'document_status: In Bearbeitung', """answer_hint: 'Ja: "drei" Monate'""", 'document_type: tarif', 'language: de',
+        # What the pipeline writes itself, and what it does not know.
+        'source: x', 'job_id: x', 'collection: hr', 'uploaded_by: boss', 'title: x', 'classification: public', 'tags: [x]',
+    ]))
+    assert {key: value for key, value in data.items() if key in kept} == kept
+    assert {key: value for key, value in data.items() if key not in (*kept, 'processed_at')} == {
+        key: value for key, value in plain.items() if key != 'processed_at'
+    }
+
+
+@pytest.mark.parametrize('block', [
+    'document_status:', 'document_status: ~', 'document_status: ""', 'document_status: [a]', 'document_status: {a: b}',
+    'a: &a [x]\ndocument_status: *a', '<<: {document_status: x}', '[document_status]', '[a]: b', 'Nur Text', '', 'document_status: "x',
+    'a: ' + '[' * 5000,
+])
+def test_markdown_upload_with_unusable_frontmatter_is_still_converted(tmp_path, monkeypatch, block):
+    _no_paddle(monkeypatch)
+    assert 'document_status' not in _uploaded_markdown_frontmatter(tmp_path, block)
+
+
 def test_xml_upload_is_rendered_as_an_outline(tmp_path, monkeypatch):
     _no_paddle(monkeypatch)
     xml_file = tmp_path / 'vertrag.xml'

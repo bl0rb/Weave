@@ -753,6 +753,7 @@ def _build_rag_frontmatter(
     data['engine'] = metadata.get('engine')
     if used_fallback:
         data['used_fallback'] = True
+    data.update(metadata.get('author_frontmatter') or {})
 
     dumped = yaml.safe_dump(data, default_flow_style=False, allow_unicode=True, sort_keys=False)
     return f'---\n{dumped}---\n'
@@ -2332,17 +2333,46 @@ def _decode_text_upload(data: bytes) -> str:
         return data.decode('latin-1')
 
 
-def _strip_markdown_frontmatter(text: str) -> str:
-    """Drop a leading YAML frontmatter block from an uploaded .md: the
-    pipeline prepends its own `_build_rag_frontmatter` block, and two
-    consecutive `---` blocks would make the RAG frontmatter unparseable."""
+def _split_markdown_frontmatter(text: str) -> tuple[str, str]:
+    """The leading YAML frontmatter block of an uploaded .md ('' without one)
+    and its body: the pipeline prepends its own `_build_rag_frontmatter` block,
+    and two consecutive `---` blocks would make the RAG frontmatter unparseable."""
     lines = text.splitlines()
     if not lines or lines[0].strip() != '---':
-        return text
+        return '', text
     for index in range(1, len(lines)):
         if lines[index].strip() in ('---', '...'):
-            return '\n'.join(lines[index + 1:]).lstrip('\n')
-    return text
+            return '\n'.join(lines[1:index]), '\n'.join(lines[index + 1:]).lstrip('\n')
+    return '', text
+
+
+# What an uploaded .md says about its own content and the search reports or
+# filters by. Everything else in its frontmatter is dropped: what the pipeline
+# writes itself must not come from the file.
+_AUTHOR_FRONTMATTER_KEYS = frozenset({
+    'valid_from', 'valid_until', 'valid_to', 'document_status', 'answer_hint', 'document_type', 'language',
+})
+
+
+def _author_frontmatter(source: Path) -> dict[str, str]:
+    """The _AUTHOR_FRONTMATTER_KEYS of an uploaded .md that hold plain text."""
+    block, _body = _split_markdown_frontmatter(_decode_text_upload(source.read_bytes()))
+    try:
+        # Only composed, never constructed: aliases and merge keys stay
+        # unexpanded, and a date stays as it was written.
+        root = yaml.compose(block, Loader=yaml.SafeLoader)
+    except (yaml.YAMLError, RecursionError) as exc:
+        # Often no frontmatter at all, but text between two rules.
+        logger.info('frontmatter of %s ignored: %s', source.name, type(exc).__name__)
+        return {}
+    if not isinstance(root, yaml.MappingNode):
+        return {}
+    return {
+        key.value: value.value.strip()
+        for key, value in root.value
+        if isinstance(key, yaml.ScalarNode) and key.value in _AUTHOR_FRONTMATTER_KEYS
+        and isinstance(value, yaml.ScalarNode) and value.tag != 'tag:yaml.org,2002:null' and value.value.strip()
+    }
 
 
 def _text_document_to_markdown(
@@ -2363,7 +2393,7 @@ def _text_document_to_markdown(
         return docx_to_markdown(source)
     text = _decode_text_upload(source.read_bytes())
     if suffix == '.md':
-        return _strip_markdown_frontmatter(text).strip() + '\n'
+        return _split_markdown_frontmatter(text)[1].strip() + '\n'
     if suffix == '.vtt':
         from app.services.vtt_transcript import vtt_to_markdown
 
@@ -2526,6 +2556,7 @@ def _convert_to_markdown_with_details(
             'profile_id': selected_profile_id,
             'engine': engine,
             'used_fallback': False,
+            'author_frontmatter': _author_frontmatter(source) if suffix == '.md' else {},
         }
         frontmatter = _build_rag_frontmatter(source.name, page_count, selected_profile['label'], metadata=frontmatter_metadata)
         markdown = _prepend_frontmatter(frontmatter, body)

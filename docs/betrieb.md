@@ -370,6 +370,243 @@ nichts, die Suche am Gateway kommt hinzu, Chat und Dokumente bleiben gesperrt, b
 - **Gespräche** einer Identität bleiben gespeichert, bis sie sie löscht; eine automatische
   Löschfrist gibt es in Weave-API auch für Personen nicht.
 
+### 3.7 Upgrade-Hinweis: Such-API, Einstufung und Such-Statistik
+
+`POST /v1/search` bekommt Zeitbudget, Schwelle, Filter und mehr Angaben je Treffer.
+Wissensbereiche und Dokumente haben eine Einstufung („Weitergabe an Kunden“), technische
+Identitäten eigene Such-Vorgaben und ein eigenes Rate-Limit, und Weave-API führt eine
+Such-Statistik. Die Schnittstelle beschreibt die [API-Referenz](api-referenz.md#post-v1search).
+Es gibt kein neues Geheimnis, keine neue Umgebungsvariable und keine Neu-Indizierung.
+
+**Was sich ohne Zutun ändert:**
+
+- `POST /v1/search` findet keine Dokumente mehr, deren Gültigkeit abgelaufen ist oder noch
+  nicht begonnen hat. Das betrifft alle mit `valid_from`, `valid_until` oder `valid_to` im
+  Frontmatter, etwa Importe aus Serviceware Knowledge. Chat, MCP und Tool-REST suchen wie bisher.
+- Jeder Wissensbereich steht auf „Nur intern“ (`internal`). Eine Suche nur nach Inhalten für
+  Kunden (`max_classification: "public"`) findet nichts, bis Besitzer Bereiche oder Dokumente
+  umstellen.
+
+#### Migrationen
+
+Sie laufen beim Start des jeweiligen Dienstes.
+
+| Dienst | Migration | Wirkung | Sperren |
+|---|---|---|---|
+| Knowledge | `0015_document_metadata` | Spalten für Einstufung, Prüfung und Gültigkeit; füllt die Gültigkeit aus dem gespeicherten Frontmatter | sperrt `documents` und `collections`, auch für Suchen, bis sie fertig ist (Sekunden; lokal 20.000 Dokumente: unter 2 s). **Wartet vorher auf laufende Index-Aufträge, und so lange warten auch alle Suchen** |
+| Knowledge | `0016_chunks_fts_languages` | zwei Volltext-Indexe für deutsche und englische Wortformen | Index-Aufträge und Rückzüge warten, Suchen laufen weiter. Lokal 20 s je Index bei 150.000 Abschnitten, je etwa 70 MB |
+| Ingest | `0082_classification` | Einstufung je Bereich und Dokument; legt je aktueller Freigabe einen Auftrag an, der die Werte an Knowledge schickt | kurz auf `collections` und `jobs` |
+| Ingest | `0083_identity_search_settings` | Such-Vorgaben, Rate-Limit und Fragen-Speicherung je technischer Identität | kurz auf `technical_identities` |
+| Weave-API | `0012_search_statistics` | vier neue Tabellen für die Such-Statistik | keine auf bestehende Tabellen |
+
+**Die Indexe vorab aufbauen** (empfohlen ab etwa 100.000 Abschnitten): Das sperrt nichts, und
+`0016` hat danach nichts mehr zu tun. Vor dem Update, als Datenbankbenutzer von Knowledge und
+außerhalb einer Transaktion; aus `deploy/`:
+
+```bash
+docker compose -f docker-compose.weave.yml exec postgres psql -U weave -d weave_knowledge \
+  -c "CREATE INDEX CONCURRENTLY ix_chunks_fts_german ON chunks USING GIN (to_tsvector('german', text))" \
+  -c "CREATE INDEX CONCURRENTLY ix_chunks_fts_english ON chunks USING GIN (to_tsvector('english', text))"
+```
+
+Die Namen müssen genau so lauten. Einen abgebrochenen Aufbau ersetzt die Migration selbst.
+
+Ohne Vorab-Aufbau kann der Start großer Installationen länger dauern, als die Prüfungen warten:
+im Chart startet die Liveness-Probe den Pod nach etwa 80 s neu, in Compose gilt der Container nach
+etwa 190 s als ungesund. Die Daten nehmen keinen Schaden: Postgres baut den begonnenen Index zu Ende,
+und der nächste Start macht dort weiter. Nichts von Hand löschen. In Compose bricht `docker compose up -d`
+dann mit `dependency failed to start` ab. Sobald `weave-knowledge` gesund ist, denselben Befehl noch einmal
+ausführen, sonst bleiben die Index-Worker aus.
+
+#### Reihenfolge
+
+Vorher die Datenbanken sichern. Ein einzelnes `helm upgrade` mit einem gemeinsamen Tag tauscht alle
+Dienste gleichzeitig; wer die Reihenfolge einhalten will, setzt `<dienst>.image.tag` nacheinander,
+in Compose die `*_TAG`-Werte.
+
+1. **Index-Worker von Knowledge anhalten und laufende Aufträge enden lassen** (Compose:
+   `docker compose -f docker-compose.weave.yml stop weave-knowledge-worker weave-knowledge-worker-background`;
+   Helm: `kubectl -n <namespace> scale deploy -l 'app.kubernetes.io/instance=<release>,app.kubernetes.io/component in (knowledge-worker, knowledge-worker-background)' --replicas=0`,
+   das nächste `helm upgrade` stellt die Zahl wieder her, außer bei
+   `autoscaling.knowledgeWorker.enabled`, siehe Schritt 2). Sonst wartet `0015` auf sie und hält die
+   Suche an. Neue Freigaben bleiben in der Warteschlange.
+2. **Weave-Knowledge samt Workern.** Es hat die längste Migration, und alle folgenden Dienste bauen
+   auf den neuen Spalten und Indexen auf. Danach prüfen, dass beide Index-Worker laufen. Mit
+   `autoscaling.knowledgeWorker.enabled` bleibt `knowledge-worker` bei 0, weil eine HPA von dort nicht
+   hochskaliert: `kubectl -n <namespace> scale deploy -l 'app.kubernetes.io/instance=<release>,app.kubernetes.io/component=knowledge-worker' --replicas=1`.
+3. **Weave-Ingest, Backend und alle Worker.** Es schickt danach die Einstufungen und Prüftermine.
+4. **Weave-Retrieval und der Reranker.** Vor Weave-API, weil ein älteres Retrieval unbekannte Felder
+   ohne Fehler übergeht.
+5. **Weave-Runtime.** Formuliert Fragen um (`query_rewrite`).
+6. **Weave-API.** Zuletzt: Es benutzt die neuen Routen aller anderen.
+7. **Erst jetzt** Einstufungen ändern sowie Such-Vorgaben und `max_classification` an technischen
+   Identitäten setzen. Ein älteres Weave-API ignoriert die Grenze, ein noch laufendes älteres Ingest
+   vererbt eine Ausnahme nicht an neue Versionen.
+
+**Was in der Zwischenzeit geschieht**
+
+| Zustand | Wirkung |
+|---|---|
+| Knowledge neu, Ingest alt | nichts; alles gilt als `internal` |
+| Ingest neu, Knowledge alt | Freigaben laufen weiter. Die Aufträge mit den neuen Werten bleiben stehen und werden höchstens alle 4 Minuten wiederholt, bis Knowledge sie annimmt |
+| Retrieval neu, Knowledge noch nicht migriert | Suchen laufen; alles gilt als `internal` und unbegrenzt gültig (Log: `Weave-Knowledge has not run migration 0015 yet`). Suchen mit `language` sind ohne die Indexe sehr langsam (lokal 4 bis 9 s bei 150.000 Abschnitten) |
+| Weave-API neu, Retrieval alt | `min_score`, `mode`, `dedupe`, `language`, Kürzung und `valid_at` wirken still nicht. Suchen mit `timeout_ms`, die länger dauern, kommen leer mit `degraded: "timeout"`. Mit `max_classification` `public` oder `internal` kommt **kein** Treffer (Log: `dropped … hits above max_classification`) |
+| Weave-API neu, Runtime alt | `query_rewrite` sucht mit der ursprünglichen Frage |
+| Weave-API neu, Ingest alt | keine Vorgaben je Identität, Such-Statistik nur für Administratoren, sonst `503` |
+
+#### Zurückrollen
+
+Ein älteres Image startet nicht gegen eine neuere Datenbank (`Can't locate revision identified by …`).
+Deshalb zuerst mit dem **neuen** Image zurückstufen, dann sofort das alte starten; startet das neue
+Image dazwischen noch einmal, migriert es wieder nach oben. Umgekehrte Reihenfolge, also Weave-API
+zuerst. Meist genügt das schon: Neue Versionen der übrigen Dienste arbeiten mit einem älteren
+Weave-API zusammen.
+
+```bash
+docker compose -f docker-compose.weave.yml exec weave-api alembic downgrade 0011_technical_principals
+docker compose -f docker-compose.weave.yml exec weave-ingest-backend alembic downgrade 0081_technical_identity_scopes
+docker compose -f docker-compose.weave.yml exec weave-knowledge alembic downgrade 0014_retrieval_read_grants
+```
+
+- **Weave-API:** löscht die Such-Statistik.
+- **Ingest:** löscht alle Einstufungen und Such-Vorgaben. Es bricht ab, solange eine nicht
+  widerrufene Identität die Grenze `public` oder `internal` hat, weil sie danach mehr fände. Welche
+  das sind (Datenbank `weave_ingest`):
+
+  ```sql
+  SELECT name FROM technical_identities
+  WHERE revoked_at IS NULL
+    AND search_defaults->'filters'->>'max_classification' IN ('public', 'internal');
+  ```
+- **Knowledge:** entfernt Spalten und Indexe; die Gültigkeit füllt ein späteres Upgrade wieder aus
+  dem Frontmatter. Vorher die Index-Worker anhalten wie oben. Bleibt Weave-Retrieval neu, scheitert
+  je Prozess noch die erste Suche mit `502`, danach läuft es ohne Neustart weiter.
+  **Einstufungen und Prüftermine der Dokumente fehlen danach in Knowledge**, obwohl das Portal sie
+  zeigt: Ein vertrauliches Dokument in einem Bereich für Kunden gilt in der Suche wie der Bereich.
+  Wurde Knowledge ohne Ingest zurückgestuft oder aus einer Sicherung wiederhergestellt, deshalb nach
+  dem neuen Upgrade „Index aus Freigaben neu aufbauen“ anstoßen
+  (`POST /api/v1/admin/knowledge/rebuild`) und warten, bis `knowledge_metadata_updates` leer ist.
+- **Retrieval und Runtime** haben keine eigene Datenbank; das alte Image genügt.
+
+#### Danach prüfen
+
+```sql
+-- weave_knowledge: beide Indexe fertig?
+SELECT i.indexrelid::regclass AS index, i.indisvalid AS fertig FROM pg_index i
+WHERE i.indexrelid IN (to_regclass('ix_chunks_fts_german'), to_regclass('ix_chunks_fts_english'));
+
+-- weave_knowledge: welche Dokumente POST /v1/search wegen ihrer Gültigkeit nicht mehr findet
+SELECT collection_slug, original_filename, valid_from, valid_until FROM documents
+WHERE status = 'INDEXED'
+  AND (valid_until < date_trunc('day', now(), 'UTC')
+       OR valid_from >= date_trunc('day', now(), 'UTC') + interval '1 day')
+ORDER BY collection_slug, original_filename;
+
+-- weave_ingest: noch nicht an Knowledge übertragene Einstufungen und Prüftermine
+SELECT count(*) AS offen, count(*) FILTER (WHERE attempts > 0) AS schon_versucht,
+       min(requested_at) AS aeltester, max(error_message) AS beispiel
+FROM knowledge_metadata_updates;
+```
+
+`offen` muss auf 0 fallen. Ingest überträgt höchstens 100 Aufträge je 30 Sekunden, 5.000
+Dokumente dauern also etwa 25 Minuten; neue Änderungen kommen zuerst dran. Bleibt die Zahl stehen,
+nennt `beispiel` den Grund. Eine Änderung am Wissensbereich selbst braucht keine solchen
+Aufträge, sie kommt mit dem Registry-Abgleich.
+
+```bash
+curl -s 'https://weave.example.com/health?deep=1'
+curl -s -H "Authorization: Bearer $WTI_TOKEN" https://weave.example.com/v1/me
+curl -s -X POST https://weave.example.com/v1/search \
+  -H "Authorization: Bearer $WTI_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"query": "Kündigungsfrist", "timeout_ms": 2000, "filters": {"max_classification": "public"}}'
+```
+
+Die Suche muss `api_version: 2` und in `trace` `degraded: null` melden; `results` ist leer, solange
+nichts für Kunden freigegeben ist. Im Log von Weave-API weisen diese Warnungen auf Dienste
+unterschiedlichen Stands oder eine beschädigte Einstellung hin: `dropped … hits above
+max_classification`, `unusable search default … ignored`, `unreadable max_classification, public hits
+only`, `unusable rate limit ignored`.
+
+**Eine Suche im Log finden:** `X-Request-Id` aus der Antwort steht in Weave-API in der Zeile
+`search: request_id=…` (Trefferzahl, `degraded`, Dauer), bei technischen Identitäten in
+`gateway call: …` und bei jeder Fehlerantwort in `request failed: request_id=… route=… status=…`.
+Die Frage steht in keiner dieser Zeilen.
+
+#### `GET /health?deep=1` nicht als Probe verwenden
+
+Liveness- und Readiness-Proben und jede Überwachung, die Pods neu startet, bleiben bei `GET /health`.
+`deep=1` fragt auch nach Einbettungen und Reranker; ein langsamer Reranker würde sonst gesunde Pods
+neu starten. Externe Anbieter kostet das wenig: Weave-Retrieval fragt sie höchstens zweimal je Minute
+und Pod, und nur, solange jemand den Endpunkt aufruft.
+
+#### Such-Statistik: Aufbewahrung und Sicherungen
+
+Weave-API speichert jede angenommene Suche über `POST /v1/search` in `weave_api`
+([ADR 0013](adr/0013-such-statistik.md)): Tag, Wissensbereiche, technische Identität, Ergebnis, Dauer,
+gefundene Dokumente und Score-Stufen. Personen zählen nur als Summe.
+
+- **30 Tage, fest.** Gelöscht wird beim Start und danach stündlich; jede Abfrage filtert zusätzlich nach
+  Datum. Eine Einstellung dafür gibt es nicht.
+- **Datenbank-Sicherungen halten die Zeilen länger.** Dort bleiben sie, samt gespeicherter Fragen, bis die
+  Sicherung gelöscht wird. Die Aufbewahrung der Sicherungen von `weave_api` danach ausrichten. Das Archiv
+  aus Abschnitt 12 enthält die Such-Statistik nicht.
+- **Fragetexte** speichert Weave nur für Identitäten, bei denen ein Admin es einschaltet, nur von Suchen
+  ohne Treffer und nur maskiert. Namen erkennt die Maskierung nicht zuverlässig.
+- **Wechsel von `SECRET_KEY` der Weave-API:** Personen können ihre früheren Suchen nicht mehr bewerten und
+  zählen bis zu 30 Tage lang doppelt. Zahlen gehen nicht verloren.
+- **Größe und Verbindungen:** Je Suche entsteht eine Zeile, dazu eine je durchsuchtem Bereich und je Treffer.
+  Aufrufer, die Hunderte Bereiche ohne Eingrenzung durchsuchen, lassen die Tabellen schnell wachsen.
+  Speichern und Aufräumen belegen kurzzeitig bis zu drei Datenbankverbindungen je Prozess. Die Übersicht
+  eines Administrators über alle Bereiche dauerte lokal bei 300.000 Suchen 4,7 s.
+
+Kontrolle in `weave_api`; der älteste Tag darf höchstens 29 Tage zurückliegen:
+
+```sql
+SELECT min(day) AS aeltester_tag, count(*) AS suchen, count(question) AS gespeicherte_fragen
+FROM search_events;
+```
+
+#### Rate-Limit, Reranker und Verbindungen
+
+Ein eigenes Rate-Limit je technischer Identität (1 bis 6000 je Minute, Suche und Chat zusammen) hebt nur die
+Grenze, nicht die Leistung:
+
+- **Der Reranker ist der Engpass.** Er bewertet ab Werk eine Suche nach der anderen
+  (`RERANKER_MAX_CONCURRENT=1`) und braucht etwa 43 ms je Kandidat (Abschnitt 7.1). Mit `top_k` 10 sind das
+  rechnerisch höchstens rund 140 Suchen je Minute, mit 20 rund 70, für alle Aufrufer und den Chat zusammen.
+- **Darüber** wartet eine Suche bis zu 1,5 s auf einen Platz; danach kommen die Treffer ohne Reranking, mit
+  `degraded: "rerank_error"`, und mit `min_score` gar keine.
+- **Ein Limit von mehreren Hundert** deshalb nur mit `rerank: false` als Vorgabe der Identität oder mit einem
+  schnelleren Reranker (GPU oder gehostet). Ein knappes `timeout_ms` entlastet ihn nicht zuverlässig: Eine
+  begonnene Bewertung läuft zu Ende, nur wartende Anfragen verfallen mit ihrem Aufrufer.
+- **Viele gleichzeitige Gespräche** brauchen mehr als eine Replik von Weave-API und Weave-Retrieval. Unter
+  Last verbraucht schon das Warten im Prozess das Zeitbudget.
+- **Load Balancer:** Weave-API hält ungenutzte Verbindungen 75 s offen. Die Leerlaufzeit des Load Balancers
+  oder Ingress davor muss darunter liegen (üblich sind 60 s), sonst kann er eine Anfrage auf eine gerade
+  geschlossene Verbindung schicken.
+
+#### Messwerte (lokal, keine Zusage)
+
+Gemessen auf einem Entwickler-Mac: echtes Weave-API und Weave-Retrieval, Postgres 16, künstliche Dokumente in
+zehn Bereichen, `top_k` 10, jede Frage neu. **Einbettung und Reranker waren Attrappen mit fester Wartezeit**
+(20 ms; CPU-Reranker 43 ms je Kandidat, schneller Reranker 120 ms je Suche). Auf einer echten Installation ist
+noch nichts gemessen.
+
+| Gesamtdauer in Weave-API, Median / p95 in ms | 20.000 Abschnitte | 100.000 Abschnitte |
+|---|---|---|
+| ohne Reranking, ein Aufrufer | 101 / 124 | 171 / 211 |
+| ohne Reranking, 4 gleichzeitig | 233 / 277 | 282 / 531 |
+| schneller Reranker, ein Aufrufer | 244 / 298 | 311 / 374 |
+| schneller Reranker, 4 gleichzeitig | 338 / 420 | nicht gemessen |
+| CPU-Reranker, ein Aufrufer | 588 / 631 | 653 / 730 |
+| CPU-Reranker, 4 gleichzeitig | 676 / 744 | nicht gemessen |
+| dieselbe Frage innerhalb von 5 s | 9 / 10 | 10 / 11 |
+
+Ohne Reranking bestimmt die Vektorsuche die Dauer. Sie vergleicht alle Abschnitte der durchsuchten Bereiche
+(der HNSW-Index wird dabei nicht benutzt), wächst also mit dem Bestand; eine Suche in einem von zehn Bereichen
+war deutlich schneller. Suchen mit `language` brauchten bei 60.000 Abschnitten rund 0,15 s für gewöhnliche
+Wörter und über 1 s für ein Wort, das in der Hälfte der Abschnitte steht.
+
 ## 4. Pflichtwerte
 
 Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
@@ -382,7 +619,7 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Knowledge | `WEAVE_INGEST_BASE_URL` | Woher Markdown und Registry geholt werden |
 | Ingest | `KNOWLEDGE_INGEST_API_TOKEN` | Token von Knowledge: Registry, freigegebene Snapshots, Widerspruchsmeldungen, interne Steuerungsebene (Quelle `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
 | Knowledge | `WEAVE_INGEST_API_TOKEN` | Derselbe Wert wie Ingests `KNOWLEDGE_INGEST_API_TOKEN` |
-| Ingest | `API_INGEST_TOKEN` | Token von Weave-API: nur Release-Bilder, Qualitätssignale und die Introspektion technischer Identitäten (Quelle `WEAVE_API_INGEST_TOKEN`) |
+| Ingest | `API_INGEST_TOKEN` | Token von Weave-API: nur Release-Bilder, Qualitätssignale, die Introspektion technischer Identitäten und die Bereiche, die eine Person besitzt (Such-Statistik) (Quelle `WEAVE_API_INGEST_TOKEN`) |
 | API | `INGEST_SERVICE_TOKEN` | Derselbe Wert wie Ingests `API_INGEST_TOKEN` |
 | Ingest | `RETRIEVAL_INGEST_TOKEN` | Token von Retrieval: nur `/internal/retrieval-provider` (Quelle `WEAVE_RETRIEVAL_INGEST_TOKEN`) |
 | Retrieval | `INGEST_API_TOKEN` | Derselbe Wert wie Ingests `RETRIEVAL_INGEST_TOKEN` |
@@ -2503,6 +2740,7 @@ scheitern; umgekehrt scheitern nur reine Zertifikat-Aufrufe.
 ```bash
 # 1 — Alle Dienste erreichbar
 curl -s localhost:8004/health
+curl -s 'localhost:8004/health?deep=1' # auch Einbettungen und Reranker
 curl -s localhost:8000/api/v1/health   # Ingest hat einen eigenen Pfad
 # Knowledge, Retrieval, Runtime, Tools: kein Host-Port -- im Container fragen
 for s in weave-knowledge weave-retrieval weave-runtime weave-tools-backend; do
@@ -2670,8 +2908,8 @@ gegen Veränderung geschützt ist — über Admin →
 gleichwertig per CLI
 (`python -m app.cli backup export|import`, siehe `app/cli.py`).
 
-**Nicht enthalten:** Chat-Unterhaltungen (Weave-API), lokale, dateibasierte
-Bot-YAMLs, Modell-Caches, Redis-Inhalte (wartende Queue-Nachrichten, Ratenbegrenzung, Sperren, Replay-Schutz) und
+**Nicht enthalten:** Chat-Unterhaltungen und Such-Statistik (Weave-API), lokale,
+dateibasierte Bot-YAMLs, Modell-Caches, Redis-Inhalte (wartende Queue-Nachrichten, Ratenbegrenzung, Sperren, Replay-Schutz) und
 der Wissensindex selbst. Nach einer Wiederherstellung werden alle
 Veröffentlichungen ohne bestätigte Auslieferung automatisch erneut über die
 bestehende Publikations-Outbox eingereiht — die eigentliche Neuindizierung

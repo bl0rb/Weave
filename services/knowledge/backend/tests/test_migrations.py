@@ -378,6 +378,60 @@ def test_0008_creates_hnsw_index_on_card_embeddings():
     assert 'settings.embedding_dimension' in source
 
 
+def test_0015_document_metadata_round_trip_and_validity_backfill(tmp_path, monkeypatch):
+    """No stored value may stop the upgrade, whatever an API source or the
+    Markdown editor put into the frontmatter."""
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_0015.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    command.upgrade(cfg, '0014_retrieval_read_grants')
+
+    cases = {
+        'both': {'valid_from': '2026-01-01', 'valid_until': '2026-12-31'},
+        'sabio': {'valid_from': None, 'valid_to': '2026-12-31T22:59:59Z'},
+        'broken': {'valid_from': 'sofort', 'valid_until': 20261231, 'valid_to': ['2026-12-31']},
+        'none': {'title': 'valid_from'},
+        'not-a-mapping': ['valid_from'],
+        'null': None,
+    }
+    engine = create_engine(db_url, future=True)
+    documents = Table('documents', MetaData(), autoload_with=engine)
+    now = datetime(2026, 12, 1)
+    with engine.begin() as conn:
+        for name, frontmatter in cases.items():
+            conn.execute(insert(documents).values(
+                id=uuid.uuid4().hex, source_job_id=name, lineage_id=name, content_sha256='b' * 64,
+                engine='paddleocr', frontmatter=frontmatter, tags=[], processed_at=now, created_at=now, updated_at=now,
+            ))
+        collections = Table('collections', MetaData(), autoload_with=engine)
+        conn.execute(insert(collections).values(slug='s', name='S', visibility='public', read_teams=[], synced_at=now))
+
+    command.upgrade(cfg, 'head')
+    documents = Table('documents', MetaData(), autoload_with=engine)
+    collections = Table('collections', MetaData(), autoload_with=engine)
+    with engine.connect() as conn:
+        rows = {row.source_job_id: row for row in conn.execute(select(documents))}
+        # A space everybody may read is not thereby one for customers.
+        assert conn.execute(select(collections.c.classification)).scalar_one() == 'internal'
+    assert {name: (row.valid_from, row.valid_until) for name, row in rows.items()} == {
+        'both': (datetime(2026, 1, 1), datetime(2026, 12, 31, 23, 59, 59, 999999)),
+        'sabio': (None, datetime(2026, 12, 31, 22, 59, 59)),
+        'broken': (None, None), 'none': (None, None), 'not-a-mapping': (None, None), 'null': (None, None),
+    }
+    assert {name: row.frontmatter for name, row in rows.items()} == cases
+    assert {row.updated_at for row in rows.values()} == {now}
+    assert {(row.classification, row.last_reviewed_at, row.review_due_at) for row in rows.values()} == {(None, None, None)}
+
+    command.downgrade(cfg, '0014_retrieval_read_grants')
+    insp = inspect(engine)
+    assert 'classification' not in {c['name'] for c in insp.get_columns('collections')}
+    assert not {'classification', 'last_reviewed_at', 'review_due_at', 'valid_from', 'valid_until'} & {
+        c['name'] for c in insp.get_columns('documents')
+    }
+    command.upgrade(cfg, 'head')
+    assert 'valid_until' in {c['name'] for c in inspect(engine).get_columns('documents')}
+
+
 def test_upgrade_accepts_a_percent_sign_in_the_database_url(tmp_path, monkeypatch):
     # A URL-encoded password character (%40, %23, ...) must not abort the
     # migration in Alembic's ini interpolation.

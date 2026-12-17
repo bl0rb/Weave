@@ -3,7 +3,7 @@
 GET/POST/DELETE /v1/me/tokens -- self-service personal API tokens.
 
 A technical identity (`wti_...`) may only call GET /v1/me, which then answers
-with its rights.
+with its rights and settings.
 """
 
 import uuid
@@ -39,9 +39,18 @@ def get_me(request: Request, user: User = Depends(enforce_rate_limit)) -> MeResp
     grant = user.technical
     if grant is not None:
         note_technical_call(request, collections=grant.allowed_collections)
+        search_defaults = dict(grant.search_defaults)
+        filters = grant.preset_filters()
+        if grant.max_classification is not None:
+            filters['max_classification'] = grant.max_classification
+        if filters:
+            search_defaults['filters'] = filters
         return TechnicalMeResponse(
             username=grant.name, name=grant.name, kind='technical', scopes=list(grant.scopes),
             allowed_collections=list(grant.allowed_collections), allowed_bots=list(grant.allowed_bots),
+            search_defaults=search_defaults,
+            rate_limit_per_minute=grant.rate_limit_per_minute or settings.rate_limit_per_minute,
+            log_search_questions=grant.log_search_questions,
         )
     return MeResponse(
         username=user.username, locale=user.locale, chat_url=settings.chat_public_url.rstrip('/') or None,

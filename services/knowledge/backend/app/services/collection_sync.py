@@ -35,7 +35,7 @@ from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.models import Collection, KnowledgeCard, KnowledgeMemory, RegistrySyncState
+from app.models.models import CLASSIFICATIONS, Collection, KnowledgeCard, KnowledgeMemory, RegistrySyncState
 from app.services import memory
 
 logger = logging.getLogger(__name__)
@@ -52,7 +52,8 @@ class CollectionSyncError(Exception):
     """Raised for any failure fetching or parsing the registry response --
     a transport error, a non-2xx status, or a response shaped unlike the
     contract's `{'items': [{slug, name, description, visibility, read_teams,
-    read_users, memory_cards_enabled, chat_only}, ...]}` (see `_extract_registry_items` below for why a bare
+    read_users, memory_cards_enabled, chat_only, classification}, ...]}`
+    (see `_extract_registry_items` below for why a bare
     list is still tolerated defensively).
 
     Deliberately a single flat exception type (unlike ingest_client's
@@ -134,6 +135,7 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
     `memory_cards_enabled` means OFF (fail closed); switching it off deletes
     the space's knowledge cards, switching it on marks the space for a build.
     `chat_only` ("Nur im Chat") is mirrored as given; missing means off.
+    A missing or unknown `classification` means 'internal'.
 
     Returns the number of collections in the upstream response (post-sync
     row count of `collections`). Raises CollectionSyncError on any failure;
@@ -195,6 +197,8 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
             (cards_on if cards_enabled else cards_off).append(slug)
         collection.memory_cards_enabled = cards_enabled
         collection.chat_only = entry.get('chat_only') is True
+        classification = entry.get('classification')
+        collection.classification = classification if classification in CLASSIFICATIONS else 'internal'
         collection.synced_at = now
 
     # Full-mirror semantics: drop any local row the upstream response no

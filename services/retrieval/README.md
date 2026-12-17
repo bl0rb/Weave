@@ -45,15 +45,22 @@ Weave-Retrieval ist der **Hybrid Search Service** des Weave-Systems. Sie bietet 
 `POST /api/v1/search` (siehe "API" unten) durchläuft für jede Anfrage dieselben Stufen, implementiert in `app/services/search.py:search()`:
 
 1. **Embedding**: die Query wird mit `settings.embedding_provider` (`app/services/embeddings.py`) in denselben Vektorraum eingebettet, mit dem Weave-Knowledge `chunks.embedding` befüllt hat.
-2. **Metadaten-Filterung VOR dem Ranking** (`apply_filters()`): `documents.status = 'indexed'` sowie die `allowed_teams`- UND `allowed_collections`-Zugriffsgrenzen (aus `SearchRequest`, propagiert von Weave-API und Weave-Runtime, siehe ADR-0002 bzw. den Collections-Vertrag) werden unconditional angewendet — niemals überspringbar, unabhängig davon, ob `filters.team`/`filters.collection` gesetzt sind. Ist `allowed_collections` eine konkrete Liste, entscheidet sie allein über Dokumente in einem Bereich; `allowed_teams` gilt dann nur noch für Altbestand ohne Collection (ADR 0008 — `documents.team` ist das Hauptteam des Hochladenden, keine Freigabe). Nur ohne `allowed_collections` gilt `allowed_teams` für alle Dokumente. `filters.team`/`filters.department`/`filters.collection` filtern echte `documents`-Spalten; `filters.source`/`language`/`document_type`/`tags` filtern gegen `chunks.meta` (dorthin von Weave-Knowledges `enrichment.py` denormalisiert — `documents` selbst hat kein `source`-Feld, nur `original_filename`). Siehe "Collections" unten für die genaue `allowed_collections`-Semantik, insbesondere die Sonderregel für Dokumente ohne Collection.
+2. **Metadaten-Filterung VOR dem Ranking** (`apply_filters()`): `documents.status = 'indexed'` sowie die `allowed_teams`- UND `allowed_collections`-Zugriffsgrenzen (aus `SearchRequest`, propagiert von Weave-API und Weave-Runtime, siehe ADR-0002 bzw. den Collections-Vertrag) werden unconditional angewendet — niemals überspringbar, unabhängig davon, ob `filters.team`/`filters.collection` gesetzt sind. Ist `allowed_collections` eine konkrete Liste, entscheidet sie allein über Dokumente in einem Bereich; `allowed_teams` gilt dann nur noch für Altbestand ohne Collection (ADR 0008 — `documents.team` ist das Hauptteam des Hochladenden, keine Freigabe). Nur ohne `allowed_collections` gilt `allowed_teams` für alle Dokumente. `filters.team`/`filters.department`/`filters.collection` filtern echte `documents`-Spalten; `filters.tags` filtert gegen `chunks.meta`, `filters.source` gegen `source` dort (von Weave-Knowledges `enrichment.py` denormalisiert; bei hochgeladenen Dateien nur ein interner Name) oder gegen `documents.original_filename`, `filters.language`/`document_type` gegen `chunks.meta` und, wo es dort fehlt, gegen `documents.frontmatter` (`enrichment.py` kopiert beide nicht). `filters.max_classification` und `filters.valid_at` filtern nach Vertraulichkeit und Gültigkeit (`contracts/chunk-store.md`, „Vertraulichkeit, Pruefstand und Gueltigkeit“); ohne diese Felder schränkt die Suche nichts ein. Siehe "Collections" unten für die genaue `allowed_collections`-Semantik, insbesondere die Sonderregel für Dokumente ohne Collection.
 3. **Parallele Kandidaten-Suche**, je bis zu `top_k` Treffer:
-   - **Vektor-Suche** (`vector_search()`): Cosine-Similarity über `chunks.embedding` — auf Postgres pgvectors `<=>`-Operator mit dem HNSW-Index, auf SQLite (lokale Entwicklung/Tests) ein reiner Python-Fallback. Nur Chunks, deren `embedding_model` exakt zu `settings.embedding_model` passt, werden verglichen. Optional liefert stattdessen ein Amazon-S3-Vectors-Index die Kandidaten (siehe "Vektor-Index: pgvector oder S3 Vectors" unten).
-   - **Volltext-Suche** (`fulltext_search()`): auf Postgres `websearch_to_tsquery('simple', ...)` gegen die generierte `chunks.tsv`-Spalte, gerankt mit `ts_rank`; auf SQLite ein Fallback über Token-Overlap.
+   - **Vektor-Suche** (`vector_search()`): Cosine-Similarity über `chunks.embedding` — auf Postgres pgvectors `<=>`-Operator, exakt über alle Chunks im erlaubten Bereich (sortiert wird nach Distanz und Chunk-ID, dafür nutzt Postgres 16 den HNSW-Index nicht), auf SQLite (lokale Entwicklung/Tests) ein reiner Python-Fallback. Nur Chunks, deren `embedding_model` exakt zu `settings.embedding_model` passt, werden verglichen. Optional liefert stattdessen ein Amazon-S3-Vectors-Index die Kandidaten (siehe "Vektor-Index: pgvector oder S3 Vectors" unten).
+   - **Volltext-Suche** (`fulltext_search()`): auf Postgres `websearch_to_tsquery('simple', ...)` gegen die generierte `chunks.tsv`-Spalte, gerankt mit `ts_rank`; auf SQLite ein Fallback über Token-Overlap. Mit `language` (`de`/`en`) zählen zusätzlich Wortstämme über die Ausdrucks-Indexe aus Weave-Knowledges Migration `0016`, bewertet für höchstens 1000 Chunks je Suche (`contracts/chunk-store.md`, „Volltext mit Sprache“); auf SQLite hat das Feld keine Wirkung.
+   - `mode: "semantic"` bzw. `"lexical"` lässt den jeweils anderen Suchweg weg. Fällt die Vektor-Suche aus, antwortet auch `semantic` aus dem Volltext.
 4. **Reciprocal Rank Fusion** (`rrf_fuse()`): kombiniert beide Ranglisten allein über die RANG-Position jedes Kandidaten in jeder Liste (`1 / (rrf_k + rang)`, `rrf_k` konfigurierbar über `RRF_K`, Default 60) — nicht über die Rohscores, die zwischen Cosine-Similarity und Volltext-Rang nicht vergleichbar wären. Ein Chunk, den BEIDE Signale finden, gewinnt fast immer gegen einen, den nur ein Signal findet. Die fusionierten Top `top_k` Kandidaten gehen in die nächste Stufe.
 5. **Reranking** (optional, `settings.rerank_provider`, `app/services/reranker.py`): `none` (Default) reicht die RRF-Reihenfolge unverändert durch (`NoopReranker`); `fake` ist ein deterministischer, abhängigkeitsfreier Provider für Tests/Demos; `api` spricht einen Cohere/Jina-kompatiblen `POST {base_url}/rerank`-Endpunkt. **Ein Reranker-Ausfall lässt die Suche niemals scheitern**: Eine `RerankError` wird abgefangen, die Suche fällt auf die unveränderte RRF-Reihenfolge zurück (`scores.rerank = null` für jedes Ergebnis) und `trace.rerank_error = true` markiert das für Monitoring/Debugging. Der API-Reranker hat dabei ein festes Gesamtbudget von 3,5 s je Suche (höchstens 2 Versuche), damit der Rückfall innerhalb des 10-s-Budgets der Runtime greift. **Ebenso lässt ein Embedding-Ausfall die Suche nicht scheitern**: Die Anfrage-Einbettung hat ein festes Gesamtbudget von 2,5 s (höchstens 2 Versuche, danach 10 s Pause je Provider-Einstellung); scheitert sie, antwortet die Suche nur aus dem Volltext-Leg, `trace.embedding_error = true`, `trace.vector_backend = null`.
-6. **`final_k`-Kürzung**: erst NACH dem Reranking wird auf die finalen `final_k` Ergebnisse gekürzt (Reranker-Integration "Top `top_k` → Final `final_k` Ergebnisse"). Ein explizites `final_k > top_k` wird von der API bereits vor dem eigentlichen Pipeline-Lauf mit `400` abgelehnt — ein Reranker kann eine Kandidatenmenge nur verkleinern, niemals vergrößern. Fehlt `final_k`, gilt `min(SEARCH_FINAL_K, top_k)` — ein Aufrufer, der nur ein kleines `top_k` schickt, bekommt also kein `400`. Fehlt `top_k`, gilt `max(SEARCH_TOP_K, final_k)` — ein Aufrufer, der nur `final_k` schickt (z.B. ein Bot ohne eigenes `top_k`), bekommt nie weniger Kandidaten als angefragte Ergebnisse und ebenfalls kein `400`. (`SEARCH_TOP_K`/`SEARCH_FINAL_K` meinen hier jeweils den zentralen Wert aus der Ingest-Admin-Trefferzahl, falls gesetzt.)
+6. **`min_score`, dann `dedupe`**: `min_score` (0–1) lässt jeden Treffer weg, dessen `score_basis`-Score (`rerank`, Vorgabe, oder `rrf`) darunter liegt oder fehlt; `dedupe: "document"` behält je Dokument den besten.
+7. **`final_k`-Kürzung**: erst NACH diesen Schritten wird auf die finalen `final_k` Ergebnisse gekürzt (Reranker-Integration "Top `top_k` → Final `final_k` Ergebnisse"). Ein explizites `final_k > top_k` wird von der API bereits vor dem eigentlichen Pipeline-Lauf mit `400` abgelehnt — ein Reranker kann eine Kandidatenmenge nur verkleinern, niemals vergrößern. Fehlt `final_k`, gilt `min(SEARCH_FINAL_K, top_k)` — ein Aufrufer, der nur ein kleines `top_k` schickt, bekommt also kein `400`. Fehlt `top_k`, gilt `max(SEARCH_TOP_K, final_k)` — ein Aufrufer, der nur `final_k` schickt (z.B. ein Bot ohne eigenes `top_k`), bekommt nie weniger Kandidaten als angefragte Ergebnisse und ebenfalls kein `400`. (`SEARCH_TOP_K`/`SEARCH_FINAL_K` meinen hier jeweils den zentralen Wert aus der Ingest-Admin-Trefferzahl, falls gesetzt.)
+8. **Text kürzen**: `max_chars_per_hit` (50–10000) kürzt `text` an einer Wortgrenze, `snippet` wählt statt des Anfangs die Stelle, die am besten zur Frage passt (ohne `max_chars_per_hit` 300 Zeichen). `char_count` bleibt die Länge des ganzen Chunks.
 
-Jede Antwort enthält einen `trace` mit Kandidatenzahlen pro Stufe (`vector_candidates`, `fulltext_candidates`, `fused`, `reranked`, `returned`), dem `rerank_error`- und dem `embedding_error`-Flag, `timings_ms` pro Stufe (`embed`, `vector_search`, `fulltext_search`, `fuse`, `rerank`) sowie den effektiv verwendeten Parametern (`top_k`, `final_k`, `rrf_k`, `semantic_weight`, `lexical_weight`, `rerank_requested`, `rerank_provider`/`rerank_model` — `null`, wenn kein Reranker lief —, `embedding_model`, `vector_backend`) — für genau das Monitoring, das oben unter "Verantwortlichkeiten" gefordert ist.
+**Zeitlimit (`timeout_ms`, 1–10000, nur `POST /search`):** Was bis dahin nicht fertig ist, fehlt und steht in `trace.timed_out` (`embedding`, `vector`, `fulltext`, `rerank`). 30 ms bleiben für das Laden der Dokumente und die Antwort reserviert, der Reranker wird nur mit mindestens 100 ms Rest gefragt. Ein kurzes Limit zählt nie als Ausfall eines Anbieters und löst keine Pause aus. Der Volltext läuft dann immer mit, auch bei `semantic`.
+
+**Antwort-Speicher (`cache: true`, nur `POST /search`, `app/services/response_cache.py`):** Dieselbe Suche wird bis zu 5 s aus dem Speicher des Prozesses beantwortet, höchstens 256 Einträge. Der Schlüssel enthält die ganze Anfrage samt Rechten, die wirksamen Einstellungen, den UTC-Tag und den Stand von Index und Bereichs-Spiegel vor der Suche; Filter, Rechte, Einstufung und Prüfstand der Treffer werden vor der Ausgabe neu gelesen. Unvollständige Antworten werden nie gespeichert. Nur Weave-APIs `POST /v1/search` setzt das Feld; Chat, Agenten, MCP und Evaluation suchen immer neu.
+
+Jede Antwort enthält einen `trace` mit Kandidatenzahlen pro Stufe (`vector_candidates`, `fulltext_candidates`, `fused`, `reranked`, `returned`), dem `rerank_error`- und dem `embedding_error`-Flag, `timings_ms` pro Stufe (`embed`, `vector_search`, `fulltext_search`, `fuse`, `rerank`) sowie den effektiv verwendeten Parametern (`top_k`, `final_k`, `rrf_k`, `semantic_weight`, `lexical_weight`, `rerank_requested`, `rerank_provider`/`rerank_model` — `null`, wenn kein Reranker lief —, `embedding_model`, `vector_backend`, `mode`) — für genau das Monitoring, das oben unter "Verantwortlichkeiten" gefordert ist. Dazu kommen `timed_out`, `filtered_below_min_score` und `deduplicated` (je `null` ohne das Feld), `metadata_unavailable` (Einstufung, Prüfstand und Gültigkeit mindestens eines Treffers waren nicht lesbar; er trägt dann die strengste mögliche Einstufung. Vor Knowledge-Migration `0015` bleibt es `false`), `cached` sowie `indexed_at` und `index_version` des durchsuchten Bereichs (nur `POST /search`).
 
 ## Vektor-Index: pgvector oder S3 Vectors (optional)
 
@@ -84,11 +91,15 @@ Benötigte IAM-Rechte für Weave-Retrieval: `s3vectors:QueryVectors` und `s3vect
 
 ## API
 
-`POST /api/v1/search` verlangt `Authorization: Bearer <token>` mit dem Token des Aufrufers: `RETRIEVAL_API_TOKEN` (Weave-API), `RUNTIME_RETRIEVAL_TOKEN` (Runtime) oder `TOOLS_RETRIEVAL_TOKEN` (Tools). `/collections` und `/collections/lookup` nehmen dieselben drei an, `/memory` nur Runtimes, `/passage` und `/releases/{id}/collection` nur Weave-APIs (`contracts/technical-identities.md`). `GET /health` ist unauthentifiziert und prüft per `SELECT 1`, ob die konfigurierte Datenbank erreichbar ist.
+`POST /api/v1/search` verlangt `Authorization: Bearer <token>` mit dem Token des Aufrufers: `RETRIEVAL_API_TOKEN` (Weave-API), `RUNTIME_RETRIEVAL_TOKEN` (Runtime) oder `TOOLS_RETRIEVAL_TOKEN` (Tools). `/collections` und `/collections/lookup` nehmen dieselben drei an, `/memory` nur Runtimes, `/passage`, `/releases/{id}/collection`, `/documents/indexed` und `/health/providers` nur Weave-APIs (`contracts/technical-identities.md`). `GET /health` ist unauthentifiziert und prüft per `SELECT 1`, ob die konfigurierte Datenbank erreichbar ist.
 
 `POST /api/v1/collections/lookup` mit `{"slugs": [...]}` (höchstens 1000) liefert genau die genannten Bereiche in derselben Form wie `GET /api/v1/collections`, unabhängig von deren Freigaben — für technische Identitäten, deren Berechtigung selbst eine Slug-Liste ist. Nie enthalten: „Nur im Chat“-Bereiche, veraltete Spiegel-Einträge, unbekannte Slugs; eine leere Liste ergibt `[]`.
 
-**Request** (`filters`, `allowed_teams`, `allowed_collections`, `top_k`, `final_k` sind alle optional — siehe `app/schemas/search.py:SearchRequest`). Alle Teamangaben (`allowed_teams`, `filters.team`, `teams`/`team`-Parameter, `read_teams`, `documents.team`) sind Weave-Ingest-Team-IDs (`teams.id`), nie Teamnamen:
+`POST /api/v1/documents/indexed` mit `{"slugs": [...], "lineage_ids": null}` (beide Listen höchstens 1000) nennt die Dokumente, die eine Suche in diesen Bereichen finden kann (`document_id`, `lineage_id`, `collection`, `title`, `indexed_at`), die am längsten indizierten zuerst, höchstens 10000; `complete: false` heißt, es gibt mehr. Für die Such-Statistik von Weave-API, das vorher prüft, wer die Titel sehen darf.
+
+`GET /api/v1/health/providers` sagt für Weave-APIs `GET /health?deep=1`, ob Einbettungs-Anbieter (`ok`/`error`) und Reranker (`ok`/`error`/`disabled`) antworten. Gefragt werden sie höchstens alle 30 s je Prozess, beide zusammen 2 s lang. Nie als Probe verwenden: Ein langsamer Reranker ließe sonst gesunde Pods neu starten.
+
+**Request** (außer `query` ist alles optional: `filters`, `allowed_teams`, `allowed_collections`, `top_k`, `final_k`, `rerank`, `min_score`, `score_basis`, `mode`, `semantic_weight` — nur mit `mode: "hybrid"`, sonst `422` —, `language`, `dedupe`, `max_chars_per_hit`, `snippet`, `timeout_ms`, `cache` — siehe `app/schemas/search.py:SearchRequest`). Alle Teamangaben (`allowed_teams`, `filters.team`, `teams`/`team`-Parameter, `read_teams`, `documents.team`) sind Weave-Ingest-Team-IDs (`teams.id`), nie Teamnamen:
 
 ```json
 POST /api/v1/search
@@ -104,7 +115,8 @@ Content-Type: application/json
   "allowed_teams": ["5d0b7f3a-2c41-4e8b-9a6f-1e2d3c4b5a69"],
   "allowed_collections": ["support-docs"],
   "top_k": 20,
-  "final_k": 5
+  "final_k": 5,
+  "timeout_ms": 1500
 }
 ```
 
@@ -118,6 +130,9 @@ Content-Type: application/json
       "chunk_id": 42,
       "document_id": "b4b997e4-f2e6-4944-9943-78de9dce77ae",
       "source_job_id": "0b6f3f0e-6a1d-4c51-9d3e-2f1f5a7c9e11",
+      "lineage_id": "0b6f3f0e-6a1d-4c51-9d3e-2f1f5a7c9e11",
+      "citation_id": "0b6f3f0e-6a1d-4c51-9d3e-2f1f5a7c9e11:9f2c1d7ab0e4563c",
+      "text_truncated": false,
       "text": "Sie können Ihr VPN-Passwort im Self-Service-Portal unter Einstellungen zurücksetzen, sofern Sie Ihre Mitarbeiter-ID kennen.",
       "heading_path": ["IT-Support", "VPN"],
       "page_start": 3,
@@ -138,7 +153,16 @@ Content-Type: application/json
       "tags": ["vpn", "passwort"],
       "quality_grade": "A",
       "space": null,
-      "confluence_path": []
+      "confluence_path": [],
+      "section_url": null,
+      "classification": "internal",
+      "review_state": "approved",
+      "last_reviewed_at": "2026-12-01T08:30:00Z",
+      "review_due_at": "2027-06-01T00:00:00Z",
+      "valid_from": null,
+      "valid_until": null,
+      "document_status": null,
+      "answer_hint": null
     }
   ],
   "trace": {
@@ -148,6 +172,14 @@ Content-Type: application/json
     "reranked": 15,
     "rerank_error": false,
     "embedding_error": false,
+    "timed_out": [],
+    "metadata_unavailable": false,
+    "filtered_below_min_score": null,
+    "deduplicated": null,
+    "indexed_at": "2026-12-16T21:05:12Z",
+    "index_version": "3c9d0f7a1be24586",
+    "cached": false,
+    "mode": "hybrid",
     "timings_ms": { "embed": 1.2, "vector_search": 3.4, "fulltext_search": 2.1, "fuse": 0.1, "rerank": 45.6 },
     "top_k": 20,
     "final_k": 5,
@@ -165,7 +197,7 @@ Content-Type: application/json
 
 Fehlerfälle: `401` (fehlendes/falsches Bearer-Token), `503` (für die Route ist kein Aufrufer-Token konfiguriert — niemals "Auth aus"; ein nicht gesetztes Token passt nie), `422` (z.B. leere `query`), `400` (explizites `final_k > top_k`).
 
-`source_job_id` ist die `Document.source_job_id` (stabile Weave-Ingest-Job-ID genau dieser Dokumentversion) — der Schlüssel, unter dem Feedback, Prüfaufgaben und Golden-Set-Urteile ein Dokument referenzieren.
+`source_job_id` ist die `Document.source_job_id` (stabile Weave-Ingest-Job-ID genau dieser Dokumentversion) — der Schlüssel, unter dem Feedback, Prüfaufgaben und Golden-Set-Urteile ein Dokument referenzieren. `lineage_id` ist für alle Versionen gleich. `citation_id` (`<source_job_id>:<16 Hex-Zeichen des SHA-256 über den ganzen Chunk-Text>`) bleibt anders als `chunk_id` bei einer Neu-Indizierung erhalten. `section_url` ist `source_url` mit einem Text-Fragment für den Anfang des Chunks. `classification` ist der Wert des Dokuments, sonst der des Wissensbereichs, sonst `internal`.
 
 ### Textstelle: `POST /api/v1/passage`
 

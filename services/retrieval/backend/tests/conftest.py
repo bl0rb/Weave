@@ -42,6 +42,7 @@ settings.tools_retrieval_token = TOOLS_TOKEN
 from app.core.db import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.models import Chunk, Collection, Document  # noqa: E402
+from app.services import response_cache  # noqa: E402
 from app.services.embeddings import clear_query_cache, reset_failure_cooldown  # noqa: E402
 from app.services.search import reset_control_plane_refresh  # noqa: E402
 
@@ -72,13 +73,15 @@ TOOLS_HEADERS = {'Authorization': f'Bearer {TOOLS_TOKEN}'}
 
 @pytest.fixture(autouse=True)
 def _fresh_query_embedding_cache():
-    """No test sees a query vector cached by another one, an embedding
+    """No test sees a query vector or an answer cached by another one, an embedding
     failure cooldown or a control-plane refresh interval started by it."""
     clear_query_cache()
+    response_cache.clear()
     reset_failure_cooldown()
     reset_control_plane_refresh()
     yield
     clear_query_cache()
+    response_cache.clear()
     reset_failure_cooldown()
     reset_control_plane_refresh()
 

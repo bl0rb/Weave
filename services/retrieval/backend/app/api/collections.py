@@ -2,7 +2,7 @@
 
 Behind `require_caller` (see app/core/auth.py), exactly like
 POST /api/v1/search (app/api/search.py): /collections and
-/collections/lookup for Weave-API, Weave-Runtime and Weave-Tools, /releases/{id}/collection for Weave-API only -- this is a service-to-service
+/collections/lookup for Weave-API, Weave-Runtime and Weave-Tools, /releases/{id}/collection and /documents/indexed for Weave-API only -- this is a service-to-service
 surface, never called directly by an end user. The actual "which
 collections may this team read" logic lives in app/services/collections.py;
 this module is just the HTTP shell around it, same split as search.py's own
@@ -24,8 +24,20 @@ from sqlalchemy.orm import Session
 from app.core.auth import require_caller
 from app.core.db import get_db
 from app.models.models import Collection
-from app.schemas.collections import CollectionLookupRequest, CollectionOut, ReleaseCollectionOut
-from app.services.collections import lookup_collections, mirror_is_stale, readable_collections, release_document
+from app.schemas.collections import (
+    CollectionLookupRequest,
+    CollectionOut,
+    IndexedDocumentsOut,
+    IndexedDocumentsRequest,
+    ReleaseCollectionOut,
+)
+from app.services.collections import (
+    indexed_documents,
+    lookup_collections,
+    mirror_is_stale,
+    readable_collections,
+    release_document,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,3 +116,14 @@ def get_release_collection(release_id: str, db: Session = Depends(get_db)) -> Re
     if document is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Release not found')
     return ReleaseCollectionOut(collection=document.collection_slug)
+
+
+@router.post(
+    '/documents/indexed', response_model=IndexedDocumentsOut, dependencies=[Depends(require_caller('api'))],
+)
+def list_indexed_documents(request: IndexedDocumentsRequest, db: Session = Depends(get_db)) -> IndexedDocumentsOut:
+    """The documents a search in the named spaces can find, for Weave-API's
+    search statistics: their titles, and which of them no search ever found.
+    Who may see them is decided by the caller, like for the lookup above."""
+    documents, complete = indexed_documents(db, request.slugs, request.lineage_ids)
+    return IndexedDocumentsOut(documents=documents, complete=complete)

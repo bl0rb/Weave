@@ -1,5 +1,5 @@
-"""Pydantic shapes of inbound `document.processed` and `document.released`
-webhook bodies (see the event contracts). Used by app/api/events.py to
+"""Pydantic shapes of inbound `document.processed`, `document.released` and
+`document.metadata` webhook bodies (see the event contracts). Used by app/api/events.py to
 validate signature-verified payloads before handling them.
 
 Deliberately tolerant: `extra='ignore'` on every model here, since the
@@ -18,7 +18,9 @@ from __future__ import annotations
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+
+from app.models.models import CLASSIFICATIONS
 
 # job_id is always a Weave-Ingest Job UUID string (see
 # contracts/events/document.processed.md's `job_id` field); content_sha256
@@ -70,7 +72,35 @@ class DocumentProcessedEvent(_DocumentEventBase):
     event: Literal['document.processed']
 
 
-class DocumentReleasedEvent(_DocumentEventBase):
+class _LiveMetadata(BaseModel):
+    """Values Weave-Ingest reads at send time, the same in both events that
+    carry them (contracts/events/document.metadata.md). None = no value."""
+
+    classification: str | None = None
+    last_reviewed_at: AwareDatetime | None = None
+    review_due_at: AwareDatetime | None = None
+
+    @field_validator('classification', mode='before')
+    @classmethod
+    def _known_classification(cls, value: object) -> object:
+        # Never None: that would mean the value of the knowledge space, which
+        # may be 'public'.
+        return value if value is None or value in CLASSIFICATIONS else 'internal'
+
+
+class DocumentMetadataEvent(_LiveMetadata):
+    model_config = ConfigDict(extra='ignore')
+
+    event: Literal['document.metadata']
+    job_id: UUID
+    # Required here: None deletes the stored value, so a missing field must
+    # not read as None.
+    classification: str | None
+    last_reviewed_at: AwareDatetime | None
+    review_due_at: AwareDatetime | None
+
+
+class DocumentReleasedEvent(_DocumentEventBase, _LiveMetadata):
     """Signed, immutable release notification.
 
     The release identifiers are deliberately separate from the processed

@@ -16,9 +16,13 @@ against some other, unrelated fake vector.
 """
 
 from types import SimpleNamespace
+import hashlib
 import threading
+import time
 
 import pytest
+from pydantic import ValidationError
+from sqlalchemy.dialects.postgresql import psycopg
 
 from app.core.config import settings
 from app.models.models import Chunk, Collection, Document, DocumentStatus
@@ -226,6 +230,71 @@ def test_fulltext_search_allowed_teams_is_a_hard_boundary(corpus):
     assert corpus.other_team_chunk.id not in set(_ids(results))
 
 
+def _postgres_fulltext_sql(monkeypatch, **fields) -> tuple[str, dict]:
+    """The statement fulltext_search() sends to Postgres, which this suite does
+    not have (contracts/chunk-store.md names the indexes it has to fit)."""
+    monkeypatch.setattr(settings, 'database_url', 'postgresql+psycopg://reader@db/weave_knowledge')
+    sent = []
+    db = SimpleNamespace(execute=lambda stmt: sent.append(stmt) or SimpleNamespace(all=list))
+    search_service.fulltext_search(db, 'Katzen', None, None, ['space'], 10, **fields)
+    compiled = sent[0].compile(dialect=psycopg.dialect())
+    return ' '.join(str(compiled).split()), compiled.params
+
+
+def test_fulltext_sql_without_a_language_is_the_plain_word_match(monkeypatch):
+    sql, _ = _postgres_fulltext_sql(monkeypatch)
+    query = "websearch_to_tsquery(%(websearch_to_tsquery_1)s::REGCONFIG, %(fts_query)s::VARCHAR)"
+    assert sql.partition(' FROM ')[2] == (
+        'chunks JOIN documents ON chunks.document_id = documents.id '
+        f'WHERE (chunks.tsv @@ {query}) AND documents.status = %(status_1)s '
+        'AND documents.collection_slug IN (__[POSTCOMPILE_collection_slug_1]) '
+        f'ORDER BY ts_rank(chunks.tsv, {query}) DESC, chunks.id ASC LIMIT %(param_1)s::INTEGER'
+    )
+    assert f'ts_rank(chunks.tsv, {query}) AS rank' in sql
+
+
+@pytest.mark.parametrize(('language', 'config'), [('de', 'german'), ('en', 'english')])
+def test_fulltext_sql_with_a_language_fits_its_index_and_keeps_the_plain_words(monkeypatch, language, config):
+    sql, params = _postgres_fulltext_sql(monkeypatch, language=language)
+    candidates = sql.partition('JOIN (SELECT')[2].partition(') AS anon_1')[0]
+    # Literally the indexed expression, with no bound parameter in it.
+    assert f"to_tsvector('{config}'::regconfig, chunks.text) @@ websearch_to_tsquery('{config}'::regconfig, " in candidates
+    assert '(chunks.tsv @@ websearch_to_tsquery(' in candidates and ' OR ' in candidates
+    # Only an exclusion left of the question ('was ist das -wlan') matches nothing.
+    stems = f"websearch_to_tsquery('{config}'::regconfig, %(fts_query)s::VARCHAR)"
+    assert f'OR querytree({stems}) != %(querytree_1)s::VARCHAR AND (to_tsvector(' in candidates
+    assert params['querytree_1'] == 'T'
+    # Access is decided before the cut, not after it.
+    assert 'documents.collection_slug IN' in candidates and 'LIMIT' in candidates
+    # Five times as many left a search with timeout_ms=600 without any fulltext hit.
+    assert 1000 in params.values()
+
+
+@pytest.mark.parametrize('fields', [{}, {'timeout_ms': 5000}])
+@pytest.mark.parametrize('parallel', [True, False])
+def test_language_reaches_the_fulltext_leg(corpus, monkeypatch, parallel, fields):
+    monkeypatch.setattr(settings, 'search_parallel_legs', parallel)
+    real, languages = search_service.fulltext_search, []
+
+    def _recording(db, query, filters, teams, collections, limit, language, deadline):
+        languages.append(language)
+        return real(db, query, filters, teams, collections, limit, language, deadline)
+
+    monkeypatch.setattr(search_service, 'fulltext_search', _recording)
+    deadline = time.monotonic() + 5 if fields else None
+    for language in ('de', None):
+        request = SearchRequest(query=_HIT_TEXT, allowed_teams=['Kundenservice'], language=language, **fields)
+        results, trace = search_service.search(corpus.db, request, deadline=deadline)
+        assert results and trace.fulltext_candidates
+    assert languages == ['de', None]
+
+
+@pytest.mark.parametrize('language', ['fr', 'german', 'DE', '', "de'); --"])
+def test_search_request_knows_only_the_listed_languages(language):
+    with pytest.raises(ValidationError):
+        SearchRequest(query='x', language=language)
+
+
 # --- metadata filters against chunks.meta (source/tags) ---------------------------
 
 
@@ -253,6 +322,45 @@ def test_meta_filters_source_and_tags(db):
     tag_ids = set(_ids(by_tag))
     assert matching.id in tag_ids
     assert other_source.id not in tag_ids
+
+
+def test_the_source_filter_knows_the_name_of_an_uploaded_file(db):
+    # Weave-Ingest stores an upload under an internal name, and that is its `source`.
+    text = 'Ein Dokument ueber Rechnungen und Mahnungen.'
+    expected = {}
+    for name in ('invoice.pdf', 'other.pdf'):
+        doc = _seed_doc(db, status=DocumentStatus.INDEXED, original_filename=name)
+        chunk = _seed_chunk(db, doc, text, meta={'source': f'{doc.id}.pdf'})
+        db.commit()
+        expected[name] = expected[f'{doc.id}.pdf'] = {chunk.id}
+    for value, ids in {**expected, 'INVOICE.pdf': set()}.items():
+        filters = SearchFilters(source=value)
+        assert set(_ids(search_service.vector_search(db, _embed(text), filters, None, None, limit=10))) == ids
+        assert set(_ids(search_service.fulltext_search(db, 'Rechnungen', filters, None, None, limit=10))) == ids
+
+
+def test_language_and_document_type_filter_on_what_a_hit_reports(db):
+    """Weave-Knowledge copies neither into `chunks.meta`, so a filter on meta
+    alone never matched a real document although every hit reported both."""
+    text = 'Ein Dokument ueber Rechnungen und Mahnungen.'
+    faq = _seed_doc(db, status=DocumentStatus.INDEXED, frontmatter={'document_type': 'faq', 'language': 'de'})
+    policy = _seed_doc(db, status=DocumentStatus.INDEXED, frontmatter={'document_type': 'policy', 'language': 'de'})
+    bare = _seed_doc(db, status=DocumentStatus.INDEXED, frontmatter={})
+    # The chunk's own value wins over the document's, as in the hit.
+    english = _seed_chunk(db, faq, text, chunk_index=0, meta={'language': 'en'})
+    german, other, untyped = (_seed_chunk(db, doc, text, chunk_index=1, meta={}) for doc in (faq, policy, bare))
+    db.commit()
+
+    for filters, expected in (
+        (SearchFilters(document_type='faq'), {english.id, german.id}),
+        (SearchFilters(language='de'), {german.id, other.id}),
+        (SearchFilters(language='de', document_type='faq'), {german.id}),
+        (SearchFilters(), {english.id, german.id, other.id, untyped.id}),
+    ):
+        assert set(_ids(search_service.vector_search(db, _embed(text), filters, None, None, limit=10))) == expected
+        assert set(_ids(search_service.fulltext_search(db, text, filters, None, None, limit=10))) == expected
+        results, _ = search_service.search(db, SearchRequest(query=text, filters=filters))
+        assert all(getattr(hit, key) == value for hit in results for key, value in filters.model_dump(exclude_none=True).items())
 
 
 # --- allowed_collections (Collections contract point 5) ---------------------------
@@ -823,6 +931,256 @@ def test_search_pipeline_keeps_fused_top_k_not_final_k(corpus):
     assert trace.fused > len(results)
 
 
+def test_min_score_on_the_rerank_score_drops_before_the_final_k_trim(corpus, monkeypatch):
+    monkeypatch.setattr(settings, 'rerank_provider', 'fake')
+    request = {'query': _HIT_TEXT, 'allowed_teams': ['Kundenservice'], 'top_k': 10, 'final_k': 10}
+    everything, plain_trace = search_service.search(corpus.db, SearchRequest(**request))
+    assert plain_trace.filtered_below_min_score is None
+    # FakeReranker counts shared words, so 0.5 means "at least one".
+    expected = [hit.chunk_id for hit in everything if hit.scores.rerank >= 0.5]
+    assert 0 < len(expected) < len(everything)
+
+    results, trace = search_service.search(corpus.db, SearchRequest(**request, min_score=0.5))
+    assert [hit.chunk_id for hit in results] == expected
+    assert [hit.rank for hit in results] == list(range(1, len(expected) + 1))
+    assert trace.filtered_below_min_score == len(everything) - len(expected)
+    assert trace.returned == len(expected)
+
+
+def test_min_score_on_the_rrf_score_can_make_room_for_a_lower_ranked_hit(corpus, monkeypatch):
+    """The reranker may put a hit first that the fusion rated low."""
+    request = {'query': _HIT_TEXT, 'allowed_teams': ['Kundenservice'], 'top_k': 10, 'score_basis': 'rrf'}
+    fused, _ = search_service.search(corpus.db, SearchRequest(**request, final_k=10))
+    best = max(hit.scores.rrf for hit in fused)
+    original = search_service._rerank
+    monkeypatch.setattr(search_service, '_rerank', lambda query, kept, *rest: (original(query, kept)[0][::-1], False))
+
+    results, trace = search_service.search(corpus.db, SearchRequest(**request, final_k=1, min_score=best))
+    assert [hit.scores.rrf for hit in results] == [best]
+    assert trace.filtered_below_min_score == len(fused) - 1
+
+
+@pytest.mark.parametrize('rerank', [True, False])
+def test_min_score_drops_hits_that_were_never_rated(corpus, rerank):
+    # No reranker configured (or switched off): nothing has a rerank score.
+    results, trace = search_service.search(
+        corpus.db, SearchRequest(query=_HIT_TEXT, allowed_teams=['Kundenservice'], min_score=0.0, rerank=rerank)
+    )
+    assert results == []
+    assert trace.filtered_below_min_score == trace.reranked > 0
+
+
+def test_a_switched_off_reranker_takes_no_time(corpus, monkeypatch):
+    monkeypatch.setattr(settings, 'rerank_provider', 'fake')
+    results, trace = search_service.search(
+        corpus.db, SearchRequest(query=_HIT_TEXT, allowed_teams=['Kundenservice'], rerank=False)
+    )
+    assert results and all(hit.scores.rerank is None for hit in results)
+    assert trace.timings_ms['rerank'] == 0.0
+
+
+# --- mode, weights, dedupe, shortened texts --------------------------------------
+
+
+def _search(corpus, **fields):
+    return search_service.search(
+        corpus.db, SearchRequest(**{'query': _HIT_TEXT, 'allowed_teams': ['Kundenservice'], 'top_k': 10, **fields})
+    )
+
+
+def _forbidden(*args, **kwargs):
+    raise AssertionError('this leg must not run')
+
+
+@pytest.mark.parametrize('parallel', [True, False])
+def test_mode_lexical_never_embeds(corpus, monkeypatch, parallel):
+    monkeypatch.setattr(settings, 'search_parallel_legs', parallel)
+    monkeypatch.setattr(search_service, 'embed_query', _forbidden)
+    monkeypatch.setattr(search_service, 'vector_search_traced', _forbidden)
+    results, trace = _search(corpus, mode='lexical')
+
+    assert results and all(hit.scores.vector is None and hit.scores.rrf > 0 for hit in results)
+    assert (trace.mode, trace.semantic_weight, trace.lexical_weight) == ('lexical', 0.0, 1.0)
+    assert (trace.vector_candidates, trace.vector_backend, trace.embedding_error) == (0, None, False)
+    assert (trace.timings_ms['embed'], trace.timings_ms['vector_search']) == (0.0, 0.0)
+    assert list(trace.timings_ms) == ['embed', 'vector_search', 'fulltext_search', 'fuse', 'rerank']
+
+
+@pytest.mark.parametrize('parallel', [True, False])
+def test_mode_semantic_runs_no_fulltext_leg(corpus, monkeypatch, parallel):
+    monkeypatch.setattr(settings, 'search_parallel_legs', parallel)
+    monkeypatch.setattr(search_service, 'fulltext_search', _forbidden)
+    monkeypatch.setattr(search_service, '_fulltext_leg_own_session', _forbidden)
+    results, trace = _search(corpus, mode='semantic')
+
+    assert results and all(hit.scores.fulltext is None and hit.scores.rrf > 0 for hit in results)
+    assert (trace.mode, trace.semantic_weight, trace.lexical_weight) == ('semantic', 1.0, 0.0)
+    assert (trace.fulltext_candidates, trace.timings_ms['fulltext_search']) == (0, 0.0)
+
+
+@pytest.mark.parametrize('fields', [{'mode': 'semantic'}, {'semantic_weight': 1.0}])
+@pytest.mark.parametrize('failure', ['embedding', 'index'])
+def test_a_failed_vector_leg_is_answered_from_fulltext_with_real_scores(corpus, monkeypatch, fields, failure):
+    expected, _ = _search(corpus, mode='lexical')
+    if failure == 'embedding':
+        def _outage(text):
+            raise search_service.EmbeddingProviderError('down')
+        monkeypatch.setattr(search_service, 'embed_query', _outage)
+    else:
+        monkeypatch.setattr(search_service, 'vector_search_traced', lambda *args: ([], 's3vectors-error'))
+    results, trace = _search(corpus, **fields)
+
+    assert [(hit.chunk_id, hit.scores) for hit in results] == [(hit.chunk_id, hit.scores) for hit in expected]
+    assert all(hit.scores.rrf > 0 for hit in results)
+    assert trace.embedding_error is (failure == 'embedding')
+    assert trace.lexical_weight == 1.0
+
+
+def test_semantic_weight_applies_to_this_request_only(corpus):
+    _, plain = _search(corpus)
+    results, trace = _search(corpus, semantic_weight=0.9)
+    assert (trace.semantic_weight, trace.lexical_weight) == (0.9, pytest.approx(0.1))
+    best = results[0]
+    assert best.chunk_id == corpus.hit_chunk.id
+    assert best.scores.rrf == pytest.approx(2 * (0.9 + 0.1) / (settings.rrf_k + 1))
+    only_fulltext = next(hit for hit in results if hit.chunk_id == corpus.wrong_model_chunk.id)
+    assert only_fulltext.scores.rrf == pytest.approx(2 * 0.1 / (settings.rrf_k + 2))
+    assert (plain.mode, plain.semantic_weight, plain.lexical_weight) == (
+        'hybrid', settings.semantic_weight, settings.lexical_weight,
+    )
+
+
+@pytest.mark.parametrize('fields', [
+    {'mode': 'semantic', 'semantic_weight': 0.5}, {'mode': 'lexical', 'semantic_weight': 0.0},
+    {'semantic_weight': 1.1}, {'mode': 'vector'}, {'dedupe': 'chunk'}, {'max_chars_per_hit': 49},
+])
+def test_search_request_rejects_what_it_cannot_honour(fields):
+    with pytest.raises(ValidationError):
+        SearchRequest(query='x', **fields)
+
+
+def test_dedupe_keeps_the_best_hit_of_each_document_and_makes_room(corpus):
+    everything, plain = _search(corpus)
+    assert plain.deduplicated is None
+    per_document = {}
+    for hit in everything:
+        per_document.setdefault(hit.document_id, hit.chunk_id)
+    assert 1 < len(per_document) < len(everything)
+
+    results, trace = _search(corpus, dedupe='document', final_k=len(per_document))
+    assert [hit.chunk_id for hit in results] == list(per_document.values())
+    assert [hit.rank for hit in results] == list(range(1, len(results) + 1))
+    assert trace.deduplicated == len(everything) - len(per_document)
+    assert trace.returned == len(per_document)
+
+
+def test_dedupe_counts_only_what_min_score_let_through(corpus, monkeypatch):
+    monkeypatch.setattr(settings, 'rerank_provider', 'fake')
+    passing, _ = _search(corpus, min_score=0.5, final_k=10)
+    results, trace = _search(corpus, min_score=0.5, final_k=10, dedupe='document')
+    assert trace.deduplicated == len(passing) - len({hit.document_id for hit in passing})
+    assert trace.filtered_below_min_score + trace.deduplicated + len(results) == trace.reranked
+
+
+_LONG_TEXT = (
+    'Allgemeine Hinweise zum Vertrag und wie er zustande kommt, was er ist und wer der Ansprechpartner ist. ' * 4
+    + 'Die Selbstbeteiligung beträgt 28.500 Euro je Schadenfall. '
+    + 'Weitere Regelungen stehen im Anhang dieses Dokuments. ' * 4
+).strip()
+
+
+def test_shortened_texts_change_neither_ranking_nor_citation(db):
+    doc = _seed_doc(db, team='Kundenservice', status=DocumentStatus.INDEXED)
+    chunk = _seed_chunk(db, doc, _LONG_TEXT)
+    _seed_chunk(db, doc, 'Selbstbeteiligung', chunk_index=1)
+    db.commit()
+    fields = {'query': 'wie hoch ist der Selbstbeteiligung', 'allowed_teams': ['Kundenservice'], 'top_k': 10}
+
+    def run(**extra):
+        results, _ = search_service.search(db, SearchRequest(**fields, **extra))
+        return {hit.chunk_id: hit for hit in results}, [(hit.chunk_id, hit.scores) for hit in results]
+
+    full, order = run()
+    assert (full[chunk.id].text, full[chunk.id].text_truncated) == (_LONG_TEXT, False)
+    for extra, limit in (
+        ({'max_chars_per_hit': 80}, 80), ({'max_chars_per_hit': 80, 'snippet': True}, 80), ({'snippet': True}, 300),
+    ):
+        hits, shortened_order = run(**extra)
+        assert shortened_order == order
+        hit = hits[chunk.id]
+        assert hit.text_truncated and len(hit.text) <= limit and hit.text in _LONG_TEXT
+        assert (hit.char_count, hit.citation_id) == (full[chunk.id].char_count, full[chunk.id].citation_id)
+        # A text that fits stays as it is.
+        assert [other.text_truncated for other in hits.values() if other.chunk_id != chunk.id] == [False]
+    assert run(max_chars_per_hit=80)[0][chunk.id].text == _LONG_TEXT[:80].rsplit(' ', 1)[0]
+    # The one telling word beats a stretch full of 'wie', 'ist' and 'der'.
+    assert 'Selbstbeteiligung beträgt' in run(max_chars_per_hit=80, snippet=True)[0][chunk.id].text
+
+
+@pytest.mark.parametrize('limit', range(50, 140))
+def test_an_excerpt_is_cut_between_words_only(limit):
+    words = set(_LONG_TEXT.split())
+    for query in (None, 'Selbstbeteiligung Euro', 'Anhang', 'Vertrag Dokuments', 'gar nichts davon'):
+        text = search_service._excerpt(_LONG_TEXT, limit, query)
+        assert 0 < len(text) <= limit
+        assert set(text.split()) <= words
+    assert 'Selbstbeteiligung' in search_service._excerpt(_LONG_TEXT, limit, 'Selbstbeteiligung Euro')
+    assert 'Anhang' in search_service._excerpt(_LONG_TEXT, limit, 'Anhang')
+
+
+def test_an_excerpt_of_one_endless_word_is_still_bounded():
+    endless = 'x' * 500
+    assert search_service._excerpt(endless, 60) == 'x' * 60
+    assert search_service._excerpt(f'Tarif {endless}', 60, endless) == 'Tarif'
+
+
+def test_citation_id_survives_reindexing_and_follows_the_text(db):
+    doc = _seed_doc(db, team='Kundenservice', status=DocumentStatus.INDEXED)
+    _seed_chunk(db, doc, _HIT_TEXT)
+    db.commit()
+    request = SearchRequest(query=_HIT_TEXT, allowed_teams=['Kundenservice'])
+    (before,), _ = search_service.search(db, request)
+    assert before.citation_id == f'{doc.source_job_id}:{hashlib.sha256(_HIT_TEXT.encode()).hexdigest()[:16]}'
+    assert before.lineage_id == doc.lineage_id
+
+    # Re-indexing deletes and re-inserts the chunks; here at another position.
+    db.query(Chunk).delete()
+    _seed_chunk(db, doc, _HIT_TEXT, chunk_index=3)
+    db.commit()
+    (after,), _ = search_service.search(db, request)
+    assert after.citation_id == before.citation_id
+
+    db.query(Chunk).delete()
+    _seed_chunk(db, doc, _HIT_TEXT + ' Neu.')
+    db.commit()
+    (changed,), _ = search_service.search(db, request)
+    assert changed.citation_id != before.citation_id
+
+
+@pytest.mark.parametrize(('text', 'chunk_index', 'fragment'), [
+    ('## Reisekosten\n\nDas **Tagegeld** für [Reisen](https://x.example) beträgt 28 Euro pro Tag.', 0,
+     '#:~:text=Das%20Tagegeld%20f%C3%BCr%20Reisen%20betr%C3%A4gt%2028%20Euro%20pro'),
+    ('- E-Mail an die IT\n- Anruf', 0, '#:~:text=E%2DMail%20an%20die%20IT'),
+    ('> 1. Zitat **eins**\n> weiter', 0, '#:~:text=Zitat%20eins'),
+    ('| A | B |\n|---|---|\n\nText danach', 0, '#:~:text=Text%20danach'),
+    ('## Reisekosten', 0, '#:~:text=Reisekosten'),
+    # A later chunk opens with the tail of the one before, cut anywhere.
+    ('ungskosten werden erstattet.\n\nMehr.', 2, '#:~:text=werden%20erstattet.'),
+    ('## Titel\n\nGanzer Satz.', 2, '#:~:text=Ganzer%20Satz.'),
+    (' ** ', 0, None),
+    ('| A | B |', 0, None),
+])
+def test_section_url_points_at_the_start_of_the_chunk(text, chunk_index, fragment):
+    url = 'https://wiki.example/r'
+    assert search_service._section_url(url, text, chunk_index) == (fragment and url + fragment)
+
+
+def test_section_url_needs_a_web_address_and_joins_an_existing_fragment():
+    assert search_service._section_url(None, 'Text', 0) is None
+    assert search_service._section_url('javascript:alert(1)', 'Text', 0) is None
+    assert search_service._section_url('https://a.example/#top', 'Text', 0) == 'https://a.example/#top:~:text=Text'
+
+
 def test_search_pipeline_enforces_allowed_collections_alongside_allowed_teams(db):
     """End-to-end proof that `SearchRequest.allowed_collections` is actually
     wired into search(), not just into the lower-level leg functions --
@@ -891,6 +1249,8 @@ def test_search_pipeline_reports_provenance_from_chunk_meta(db):
         'confluence', 'https://wiki.example/pages/7', 'ada',
     )
     assert by_id[wiki.id].uploaded_at == '2026-09-28T10:00:00+00:00'
+    assert by_id[wiki.id].section_url.startswith('https://wiki.example/pages/7#:~:text=Die%20Reisekostenrichtlinie')
+    assert by_id[legacy.id].section_url is None
     # Released before provenance existed (or an empty value): no guessing.
     assert by_id[legacy.id].source_kind is None and by_id[legacy.id].source_url is None
 
@@ -1028,7 +1388,8 @@ def test_result_documents_load_in_one_query_and_withdrawn_document_is_skipped(db
 
     assert [(result.chunk_id, result.rank) for result in results] == [(kept_chunk.id, 1)]
     assert trace.returned == 1
-    assert len(document_selects) == 1
+    # One for the documents, one for their classification, dates and validity.
+    assert len(document_selects) == 2
 
 
 def _full_control_plane_payload() -> dict:

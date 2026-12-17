@@ -1,6 +1,6 @@
-"""Inbound webhook consumer for three Weave-Ingest event types, delivered over
-the same signed webhook route: `document.processed`, `document.released` (see
-contracts/events/document.released.md) and
+"""Inbound webhook consumer for the Weave-Ingest event types delivered over
+the same signed webhook route: `document.processed`, `document.released`,
+`document.metadata`, `document.withdrawn` (see contracts/events/) and
 `collection.updated` (see _handle_collection_updated below for the
 rationale -- there is no separate contract doc for it, it carries no
 document-shaped payload at all).
@@ -20,7 +20,9 @@ exactly:
    _handle_collection_updated (immediate registry resync, see its
    docstring) and returns before any document-specific steps below run.
    `event == 'document.processed'` is acknowledged as `awaiting_release`
-   without persistence. `event == 'document.released'`
+   without persistence. `event == 'document.metadata'` updates the document
+   in place (_handle_metadata), without a new index run.
+   `event == 'document.released'`
    continues through steps 3-5. Any other event type is silently ignored (204), not an error
    (a webhook connection can be subscribed to more than one event).
 3. Idempotency: `event_key = f'release:{release_id}'` is inserted into
@@ -89,16 +91,17 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from redis import Redis
-from sqlalchemy import delete, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import delete, select, text, update
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.db import SessionLocal, get_db
 from app.models.models import Chunk, Collection, Document, DocumentStatus, IngestEvent, KnowledgeMemory
 from app.services import memory, vector_index
-from app.schemas.events import DocumentReleasedEvent
+from app.schemas.events import DocumentMetadataEvent, DocumentReleasedEvent
 from app.services.collection_sync import CollectionSyncError, sync_collections
+from app.services.validity import validity_period
 from app.workers.tasks import delete_vectors, index_document
 
 logger = logging.getLogger(__name__)
@@ -128,6 +131,9 @@ _EVENT_FIELDS = (
     'content_sha256', 'document_version', 'previous_job_id', 'lineage_id', 'original_filename',
     'markdown_url', 'engine',
 )
+# Values that may change after the release, see _handle_metadata.
+_LIVE_FIELDS = ('classification', 'last_reviewed_at', 'review_due_at')
+_LOCK_NOT_AVAILABLE = '55P03'
 
 
 def _verify_signature(
@@ -356,7 +362,7 @@ def _upsert_document(db: Session, event: DocumentReleasedEvent, frontmatter: dic
                 detail='job already has a different release',
             )
 
-    for field_name in _EVENT_FIELDS:
+    for field_name in _EVENT_FIELDS + _LIVE_FIELDS:
         setattr(document, field_name, getattr(event, field_name))
     document.quality_grade = event.quality.grade
     document.quality_recommendation = event.quality.recommendation
@@ -364,6 +370,7 @@ def _upsert_document(db: Session, event: DocumentReleasedEvent, frontmatter: dic
     document.team = frontmatter.get('team')
     document.department = frontmatter.get('department')
     document.tags = frontmatter.get('tags') or []
+    document.valid_from, document.valid_until = validity_period(frontmatter)
     # 'collection'/'collection_name' are optional Weave-Ingest frontmatter
     # fields (see the Collections contract point 2) -- only the slug gets
     # its own column (same "one column, frontmatter stays the source of
@@ -468,6 +475,41 @@ def _handle_withdrawal(db: Session, raw_payload: dict, raw_body: bytes) -> Respo
     return JSONResponse(status_code=200, content={'status': 'withdrawn', 'job_id': job_id})
 
 
+def _handle_metadata(db: Session, raw_payload: dict) -> Response:
+    """`document.metadata`: classification and review dates of a released
+    document changed (contracts/events/document.metadata.md). Always
+    overwrites all three, so it needs no ledger row. Weave-Ingest repeats
+    everything but a 200."""
+    try:
+        event = DocumentMetadataEvent.model_validate(raw_payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    job_id = str(event.job_id)
+    try:
+        # An index run holds the row across embedding, longer than
+        # Weave-Ingest waits for an answer. key_share: the foreign key locks
+        # of chunks and cards are no reason to refuse.
+        document_id = db.scalar(
+            select(Document.id).where(Document.source_job_id == job_id).with_for_update(nowait=True, key_share=True)
+        )
+    except OperationalError as exc:
+        if getattr(exc.orig, 'sqlstate', None) != _LOCK_NOT_AVAILABLE:
+            raise
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='document is locked') from None
+    if document_id is None:
+        if db.scalar(select(IngestEvent.id).where(IngestEvent.event_key == f'withdrawn:{job_id}')) is not None:
+            return JSONResponse(status_code=200, content={'status': 'withdrawn', 'job_id': job_id})
+        # Its release may still be on the way with the previous values.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='unknown document')
+    db.execute(
+        update(Document).where(Document.id == document_id)
+        # updated_at paces the index retries (collection_sync_tasks.py).
+        .values(updated_at=Document.updated_at, **{name: getattr(event, name) for name in _LIVE_FIELDS})
+    )
+    db.commit()
+    return JSONResponse(status_code=200, content={'status': 'updated', 'job_id': job_id})
+
+
 @router.post('/ingest')
 def ingest_event(
     raw_body: bytes = Depends(_read_raw_body),
@@ -489,6 +531,9 @@ def ingest_event(
 
     if event_type == 'document.withdrawn':
         return _handle_withdrawal(db, raw_payload, raw_body)
+
+    if event_type == 'document.metadata':
+        return _handle_metadata(db, raw_payload)
 
     if event_type == 'collection.updated':
         return _handle_collection_updated(db)

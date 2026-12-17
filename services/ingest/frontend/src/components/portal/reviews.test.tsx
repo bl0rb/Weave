@@ -556,6 +556,18 @@ it('shows „Prüfung & Aktualität“ with the comparison link on a released do
   expect((await screen.findByRole('link', { name: 'Versionen vergleichen' })).getAttribute('href')).toBe('/reviews/doc/changes?base=doc-v1');
 });
 
+it('shows who a document may be told to, also before its release, and lets only the owner change it', async () => {
+  const classification = { classification: null, space_classification: 'internal', can_edit: true };
+  mockDocument({ classification });
+  const { unmount } = render(<ReviewDocument id="doc" />);
+  expect(await screen.findByLabelText('Einstufung dieses Dokuments')).toBeTruthy();
+  unmount();
+  mockDocument({ classification: { ...classification, can_edit: false } });
+  render(<ReviewDocument id="doc" />);
+  expect(await screen.findByText('Vorgabe des Wissensbereichs')).toBeTruthy();
+  expect(screen.queryByLabelText('Einstufung dieses Dokuments')).toBeNull();
+});
+
 it('shows no review panel on an unreleased single-version document', async () => {
   render(<ReviewDocument id="doc" />);
   await screen.findByRole('button', { name: 'Geprüften Stand freigeben' });

@@ -152,6 +152,12 @@ class Collection(Base):
     chat_only: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False, deferred=True
     )
+    # May the content be told to customers: 'public', 'internal' or
+    # 'confidential'. No read right, and unrelated to `visibility` 'public'.
+    # Deferred for the same reason; app/services/search.py copes without it.
+    classification: Mapped[str] = mapped_column(
+        String(16), default='internal', server_default='internal', nullable=False, deferred=True
+    )
     synced_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc)
     )
@@ -204,6 +210,16 @@ class Document(Base):
     # app/services/search.py for the exact access rule this service applies
     # to a NULL collection_slug (Collections contract point 5).
     collection_slug: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # Knowledge migration 0015. Deferred, so that loading a document keeps
+    # working against a Weave-Knowledge database that has not migrated yet; read
+    # only by app/services/search.py, which copes without them. `classification`
+    # is this document's exception from its space's value, NULL = none.
+    classification: Mapped[str | None] = mapped_column(String(16), nullable=True, deferred=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, deferred=True)
+    review_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, deferred=True)
+    # Both inclusive, NULL = no limit on that side.
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, deferred=True)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, deferred=True)
     processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)

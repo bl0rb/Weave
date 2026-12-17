@@ -1199,6 +1199,9 @@ def requeue_releases_for_index_rebuild(db: Session) -> int:
         .where(eligible)
         .values(status='pending', attempts=0, next_attempt_at=datetime.now(timezone.utc))
     )
+    # A document Knowledge still has ignores the repeated release, its
+    # restored classification and review dates included.
+    document_freshness.queue_metadata_update(db, ~document_freshness.newer_release_exists())
 
     if collection_slugs and publication_tasks.publication_configured():
         for slug in sorted(collection_slugs):

@@ -29,16 +29,20 @@ Six tables, in three groups:
   `QualitySignalOutbox` the queue of anonymous quality signals derived from
   feedback and unanswered turns, forwarded to Weave-Ingest by
   app/services/quality_signals.py.
+
+`RateLimitWindow` and the four `Search...` tables (statistics of
+POST /v1/search) belong to neither group.
 """
 
 import enum
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    Date,
     DateTime,
     Enum,
     ForeignKey,
@@ -397,3 +401,73 @@ class RateLimitWindow(Base):
     # Unix seconds of the window's start, floored to the window length.
     window_start: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     count: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SearchEvent(Base):
+    """One answered, refused or failed POST /v1/search, for the statistics
+    (app/services/search_statistics.py, ADR 0013). Deleted after 30 days, with
+    the rows of the three tables below. Only the day is kept, not the time.
+
+    `identity_id` is the technical identity that searched; NULL is a person,
+    who is named nowhere: `caller_tag` only lets that same person rate the hits
+    of this one search. `question` is masked, and only there for a search
+    without hits by an identity whose questions may be stored."""
+
+    __tablename__ = 'search_events'
+
+    # The request id of the search.
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, nullable=False, index=True)
+    identity_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
+    identity_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    caller_tag: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # 'ok', 'no_space', 'rejected' (parameters Weave-Retrieval refused) or 'error'.
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    # SearchTrace.degraded
+    degraded: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    duration_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    result_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    question: Mapped[str | None] = mapped_column(String(120), nullable=True)
+
+
+class SearchEventSpace(Base):
+    """A space a search covered, hits or not; '' for a search that covered none."""
+
+    __tablename__ = 'search_event_spaces'
+
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey('search_events.id', ondelete='CASCADE'), primary_key=True
+    )
+    collection: Mapped[str] = mapped_column(String(255), primary_key=True, index=True)
+
+
+class SearchEventHit(Base):
+    """A hit of a search. `lineage_id` is the document across its versions, its
+    title is never stored. `score_bucket` is a tenth of the range of
+    `score_basis` (search_statistics.SCORE_BUCKET_SIZES)."""
+
+    __tablename__ = 'search_event_hits'
+
+    event_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey('search_events.id', ondelete='CASCADE'), primary_key=True
+    )
+    rank: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    collection: Mapped[str] = mapped_column(String(255), nullable=False)
+    lineage_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    score_basis: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    score_bucket: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 'useful' or 'not_useful'
+    rating: Mapped[str | None] = mapped_column(String(16), nullable=True)
+
+
+class SearchSpacePerson(Base):
+    """How many different people searched a space, so that their sums stay
+    hidden while they are few. `person_tag` is a keyed hash per space: it names
+    nobody, and the same person has another one in every space and none in
+    `search_events`."""
+
+    __tablename__ = 'search_space_persons'
+
+    collection: Mapped[str] = mapped_column(String(255), primary_key=True)
+    person_tag: Mapped[str] = mapped_column(String(64), primary_key=True)
+    last_day: Mapped[date] = mapped_column(Date, nullable=False)

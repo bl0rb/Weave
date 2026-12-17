@@ -2,7 +2,7 @@
 whatever came of it (200, 403, 429, 5xx, a stream that broke off):
 
     gateway call: kind=technical caller=<identity id> route=<METHOD template>
-    bot=<repr> collections=<repr> status=<code>
+    bot=<repr> collections=<repr> status=<code> request_id=<X-Request-Id>
 
 A technical identity has no person who would notice misuse, so what it did
 must be readable from the log (the counterpart of Weave-Tools' own audit
@@ -17,6 +17,8 @@ from dataclasses import dataclass
 
 from fastapi import Request
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from app.core.request_id import REQUEST_ID_KEY
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +92,7 @@ class TechnicalAuditMiddleware:
                 # %r: bot and collections are caller-controlled and must not
                 # be able to forge a line of their own.
                 logger.info(
-                    'gateway call: kind=technical caller=%s route=%s bot=%r collections=%r status=%s',
-                    call.caller, call.route, call.bot, call.collections, status,
+                    'gateway call: kind=technical caller=%s route=%s bot=%r collections=%r status=%s '
+                    'request_id=%s',
+                    call.caller, call.route, call.bot, call.collections, status, state.get(REQUEST_ID_KEY),
                 )

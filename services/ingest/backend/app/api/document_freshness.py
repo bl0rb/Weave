@@ -9,6 +9,9 @@ portal routers (prefix /api/v1/portal):
   member of its space -- portal.py's `_job_is_controlled`); invisible
   documents answer 404, superseded versions (a later version of the chain
   is released) 409. Logic: app/services/document_freshness.py.
+- PUT  /documents/{job_id}/classification  the document's exception to its
+  space's classification, for every version. Space owners and admins only:
+  unlike the review dates it decides what may be told to customers.
 - GET  /documents/{job_id}/diff?base=      'Versionen vergleichen': both
   versions must be in the same version chain and visible to the caller
   (404 otherwise); without `base` the previous version (409 when there is
@@ -31,6 +34,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.api.portal import _collection_for_job, _job_is_controlled, _load_visible_job, _protected
+from app.api.routes import _require_collection_owner_control
 from app.database.session import get_db
 from app.models.models import ChangeNotification, Collection, Job, TopicSubscription, User
 from app.schemas.document_freshness import (
@@ -44,6 +48,8 @@ from app.schemas.document_freshness import (
     ChangeSearchResponse,
     ChangeSubscriptionRef,
     ChangeSummary,
+    DocumentClassificationResponse,
+    DocumentClassificationUpdate,
     DocumentDiff,
     DocumentDiffVersion,
     DocumentReviewConfirm,
@@ -111,6 +117,33 @@ def confirm_document_review(
     document_freshness.confirm_review(db, job, collection, user, (payload or DocumentReviewConfirm()).review_due_at)
     db.commit()
     return _review_response(db, job)
+
+
+@router.put('/documents/{job_id}/classification', response_model=DocumentClassificationResponse)
+def set_document_classification(
+    job_id: str,
+    payload: DocumentClassificationUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> DocumentClassificationResponse:
+    """Set (or clear with null) the document's exception to the space's
+    classification. Reaches the search with the next publication tick,
+    without indexing the document again."""
+    # Unlocked: set_classification locks the whole lineage in one order.
+    job = _load_visible_job(db, job_id, user)
+    collection = _collection_for_job(db, job)
+    if collection is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Document collection not found')
+    _require_collection_owner_control(db, collection, user)
+    if document_freshness.has_newer_release(db, job):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail='A newer version of this document has been released'
+        )
+    document_freshness.set_classification(db, job, payload.classification)
+    db.commit()
+    return DocumentClassificationResponse(
+        classification=payload.classification, space_classification=collection.classification, can_edit=True
+    )
 
 
 # --- version comparison ----------------------------------------------------------

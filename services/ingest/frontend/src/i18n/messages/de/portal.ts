@@ -1740,7 +1740,7 @@ export const portal = {
   'freshness.clearedNotice': 'Prüfdatum entfernt.',
   'freshness.confirmedNotice': 'Prüfung bestätigt.',
   'freshness.compareVersions': 'Versionen vergleichen',
-  'freshness.superseded': 'Eine neuere Version dieses Dokuments wurde freigegeben. Prüftermine werden an der aktuellen Version gepflegt.',
+  'freshness.superseded': 'Eine neuere Version dieses Dokuments wurde freigegeben. Prüftermine und Einstufung werden an der aktuellen Version gepflegt.',
   'freshness.openCurrent': 'Neueste Version öffnen',
 
   // src/components/portal/date-field.tsx
@@ -1849,6 +1849,24 @@ export const portal = {
   'spaces.chatOnlyLabel': 'Nur im Chat',
   'spaces.chatOnlyHint': 'Wenn aktiv, beantwortet nur der Weave-Chat nach Anmeldung im Browser Fragen aus diesem Bereich. Such-API, OpenAI-kompatible API, MCP, Tool-REST, die Ingest-API und Webhooks sehen ihn nicht, auch nicht mit dem API-Token einer berechtigten Person oder einer technischen Identität (Admin-Tokens ausgenommen). Für interne Inhalte, die externe Dienstleister nicht erhalten dürfen.',
   'spaces.reviewDueLink': 'Fällige Prüfungen',
+
+  // Who content may be told to (knowledge.tsx, document-classification.tsx). Never call the
+  // value 'public' "Öffentlich": that is the space access mode "every employee may read".
+  'classification.value.public': 'Darf Kunden gesagt werden',
+  'classification.value.internal': 'Nur intern',
+  'classification.value.confidential': 'Vertraulich',
+  'classification.spaceLabel': 'Weitergabe an Kunden',
+  'classification.spaceHint': 'Gilt für alle Dokumente des Bereichs ohne eigene Ausnahme. Suchen über die API lassen sich auf eine Stufe begrenzen, zum Beispiel für einen Telefonbot, der nur sagen soll, was Kunden wissen dürfen. Wer den Bereich sehen und im Chat nutzen darf, ändert sich dadurch nicht – das legst du unter „Zugriff“ fest.',
+  'classification.heading': 'Weitergabe an Kunden',
+  'classification.currentLabel': 'Es gilt',
+  'classification.fromSpace': 'Vorgabe des Wissensbereichs',
+  'classification.ownValue': 'Ausnahme für dieses Dokument',
+  'classification.documentLabel': 'Einstufung dieses Dokuments',
+  'classification.inherit': 'Wie im Wissensbereich ({value})',
+  'classification.documentHint': 'Eine Ausnahme gilt für alle Versionen des Dokuments und darf strenger oder lockerer sein als die Vorgabe des Wissensbereichs. Wer das Dokument sehen darf, ändert sich dadurch nicht.',
+  'classification.save': 'Einstufung speichern',
+  'classification.saving': 'Wird gespeichert …',
+  'classification.savedNotice': 'Einstufung gespeichert. Bei freigegebenen Dokumenten gilt sie in Kürze auch für die Suche.',
 
   // src/components/portal/space-llm-access.tsx
   'llmAccess.title': 'LLM-Zugang',

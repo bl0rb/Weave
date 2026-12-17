@@ -280,9 +280,8 @@ class OpenAICompatibleProvider:
             # Any other 4xx (400 bad request, 401/403 bad key, 404 unknown
             # model, ...) is not retryable -- retrying an unchanged request
             # against an unchanged endpoint would only get the same 4xx back.
-            raise EmbeddingProviderError(
-                f'embedding request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}'
-            )
+            # Without the answer's text: it may repeat the question, and this is logged.
+            raise EmbeddingProviderError(f'embedding request to {url!r} returned HTTP {response.status_code}')
 
         # Unreachable -- the loop above always returns or raises once no
         # retry is left (at the latest when attempt == self._max_attempts). Kept as a
@@ -344,19 +343,26 @@ def _provider_identity() -> tuple:
     )
 
 
-def _embed_uncached(text: str, identity: tuple) -> list[float]:
-    """get_provider().embed_query(text), failing fast for
-    _FAILURE_COOLDOWN_SECONDS after this provider identity failed."""
-    global _cooldown
+def _cache_enabled() -> bool:
+    return settings.embedding_query_cache_size > 0 and settings.embedding_query_cache_ttl_seconds > 0
+
+
+def query_vector_at_hand(text: str) -> list[float] | None:
+    """What embed_query() can tell without asking the provider: the cached
+    vector, or EmbeddingProviderError while the provider identity is in its
+    cooldown. None when the provider has to be asked."""
+    identity = _provider_identity()
+    key = (text, *identity)
     with _query_cache_lock:
+        entry = _query_cache.get(key) if _cache_enabled() else None
+        if entry is not None:
+            if _now() - entry[0] < settings.embedding_query_cache_ttl_seconds:
+                _query_cache.move_to_end(key)
+                return list(entry[1])
+            del _query_cache[key]
         if _cooldown is not None and _cooldown[0] == identity and _now() < _cooldown[1]:
             raise EmbeddingProviderError('embedding provider failed recently, skipped during its cooldown')
-    try:
-        return get_provider().embed_query(text)
-    except EmbeddingProviderError:
-        with _query_cache_lock:
-            _cooldown = (identity, _now() + _FAILURE_COOLDOWN_SECONDS)
-        raise
+    return None
 
 
 def embed_query(text: str) -> list[float]:
@@ -373,23 +379,22 @@ def embed_query(text: str) -> list[float]:
     switch provider/model/dimension at runtime. A provider failure puts
     that identity into a short cooldown (see _FAILURE_COOLDOWN_SECONDS).
     """
+    global _cooldown
     identity = _provider_identity()
-    size = settings.embedding_query_cache_size
-    ttl = settings.embedding_query_cache_ttl_seconds
-    if size <= 0 or ttl <= 0:
-        return _embed_uncached(text, identity)
-    key = (text, *identity)
-    with _query_cache_lock:
-        entry = _query_cache.get(key)
-        if entry is not None:
-            if _now() - entry[0] < ttl:
-                _query_cache.move_to_end(key)
-                return list(entry[1])
-            del _query_cache[key]
-    vector = _embed_uncached(text, identity)
-    with _query_cache_lock:
-        _query_cache[key] = (_now(), list(vector))
-        _query_cache.move_to_end(key)
-        while len(_query_cache) > size:
-            _query_cache.popitem(last=False)
+    vector = query_vector_at_hand(text)
+    if vector is not None:
+        return vector
+    try:
+        vector = get_provider().embed_query(text)
+    except EmbeddingProviderError:
+        with _query_cache_lock:
+            _cooldown = (identity, _now() + _FAILURE_COOLDOWN_SECONDS)
+        raise
+    if _cache_enabled():
+        key = (text, *identity)
+        with _query_cache_lock:
+            _query_cache[key] = (_now(), list(vector))
+            _query_cache.move_to_end(key)
+            while len(_query_cache) > settings.embedding_query_cache_size:
+                _query_cache.popitem(last=False)
     return vector

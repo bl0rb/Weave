@@ -58,6 +58,12 @@ class VectorType(TypeDecorator):
         return dialect.type_descriptor(JSON())
 
 
+# Who content may be told to, as Weave-Ingest defines it; 'public' means
+# customers and has nothing to do with `Collection.visibility`. Anything
+# unknown is stored as 'internal'.
+CLASSIFICATIONS = ('public', 'internal', 'confidential')
+
+
 class DocumentStatus(str, enum.Enum):
     PENDING = 'pending'
     INDEXED = 'indexed'
@@ -127,6 +133,11 @@ class Collection(Base):
     # means OFF. Never interpreted here -- Weave-Retrieval leaves such
     # spaces out of every collections lookup but the chat's own.
     chat_only: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false(), nullable=False)
+    # One of CLASSIFICATIONS, mirrored from the registry. Holds for every
+    # document of the space without its own Document.classification.
+    classification: Mapped[str] = mapped_column(
+        String(16), default='internal', server_default='internal', nullable=False
+    )
     # Set to "now" on every upsert by sync_collections(), regardless of
     # whether any other field actually changed -- lets an operator (or a
     # future staleness check) tell a collection that is still being synced
@@ -230,6 +241,17 @@ class Document(Base):
     # contracts/chunk-store.md's Collections section for the full access
     # rule Weave-Retrieval applies to a NULL collection_slug.
     collection_slug: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # Live values of Weave-Ingest, set by document.released and changed by
+    # document.metadata without a new index run. Never taken from or written
+    # into `frontmatter`, which every index run replaces.
+    # One of CLASSIFICATIONS; NULL = the value of the knowledge space.
+    classification: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    review_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Derived from `frontmatter` (app/services/validity.py), both inclusive;
+    # NULL = no limit on that side.
+    valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     processed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     indexed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     chunk_count: Mapped[int] = mapped_column(Integer, default=0, server_default='0', nullable=False)

@@ -11,6 +11,7 @@ import { AccessLine } from './access-line';
 import { ownerSummary } from '@/lib/access-summary';
 import { spaceColorVar, spaceMark } from '@/lib/space-color';
 import { formatSpaceSize } from '@/lib/space-size';
+import { CLASSIFICATIONS, type Classification } from '@/lib/document-freshness';
 import { useIndexingStatus } from '@/lib/use-indexing-status';
 import { collectionDownloadName, downloadPortalFile, jsonBody, loadDirectoryTeams, loadDocuments, loadImportScopes, pipelineStage, portalDownloadError, portalError, reindexKnowledgeSpace, type DirectoryTeam, type ImportScope, type ImportScopesResponse, type KnowledgeSpace, type PortalDocument } from '@/lib/portal';
 import { apiEndpointLabel, type ImportRun, type ImportSyncListResponse, type ImportSync } from '@/lib/imports';
@@ -152,6 +153,9 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
   // "Nur im Chat" switch; only sent when changed.
   const initialChatOnly = Boolean(space.chat_only);
   const [chatOnly, setChatOnly] = useState(initialChatOnly);
+  // Who the content may be told to; only sent when changed.
+  const initialClassification = space.classification ?? 'internal';
+  const [classification, setClassification] = useState<Classification>(initialClassification);
   const [teams, setTeams] = useState<DirectoryTeam[]>(space.responsible_team ? [{ ...space.responsible_team, member_count: 0 }] : []);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
@@ -173,6 +177,7 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
           ...(reviewInterval.trim() !== initialInterval ? { review_interval_days: intervalValue } : {}),
           ...(memoryCards !== initialMemoryCards ? { memory_cards_enabled: memoryCards } : {}),
           ...(chatOnly !== initialChatOnly ? { chat_only: chatOnly } : {}),
+          ...(classification !== initialClassification ? { classification } : {}),
         }), method: 'PATCH',
       });
       await onSaved();
@@ -193,6 +198,10 @@ function KnowledgeSpaceEditor({ space, onClose, onSaved }: { space: KnowledgeSpa
       <p id="space-memory-cards-hint" className="-mt-2 text-xs text-[var(--muted)]">{t('portal.spaces.memoryCardsHint')}</p>
       <label className="flex items-start gap-2 text-sm font-medium text-slate-700"><input type="checkbox" className="mt-1" checked={chatOnly} aria-describedby="space-chat-only-hint" onChange={event => setChatOnly(event.target.checked)} />{t('portal.spaces.chatOnlyLabel')}</label>
       <p id="space-chat-only-hint" className="-mt-2 text-xs text-[var(--muted)]">{t('portal.spaces.chatOnlyHint')}</p>
+      <label className="block text-sm font-medium text-slate-700">{t('portal.classification.spaceLabel')}<select className={inputClass} value={classification} aria-describedby="space-classification-hint" onChange={event => setClassification(event.target.value as Classification)}>
+        {CLASSIFICATIONS.map(value => <option key={value} value={value}>{t(`portal.classification.value.${value}`)}</option>)}
+      </select></label>
+      <p id="space-classification-hint" className="-mt-2 text-xs text-[var(--muted)]">{t('portal.classification.spaceHint')}</p>
       <div className="flex flex-wrap justify-end gap-2"><Button type="button" variant="outline" onClick={onClose} disabled={saving}>{t('common.cancel')}</Button><Button type="submit" disabled={saving || !name.trim() || !purpose.trim() || !intervalValid}>{saving ? t('portal.access.dialog.saving') : t('common.save')}</Button></div>
     </form>
   </Modal>;

@@ -37,6 +37,7 @@ from app.core import ratelimit  # noqa: E402
 from app.core.db import Base, engine, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models.models import ApiToken, User  # noqa: E402
+from app.services import deep_health, http_client  # noqa: E402
 
 Base.metadata.drop_all(bind=engine)
 Base.metadata.create_all(bind=engine)
@@ -52,6 +53,17 @@ def _reset_rate_limiter():
     ratelimit.rate_limiter.reset()
     yield
     ratelimit.rate_limiter.reset()
+
+
+@pytest.fixture(autouse=True)
+def _nothing_kept_between_tests():
+    """Clients built while another test had patched httpx, and the last answer
+    of /health?deep=1."""
+    http_client._build.cache_clear()
+    deep_health.reset()
+    yield
+    http_client._build.cache_clear()
+    deep_health.reset()
 
 
 @pytest.fixture(autouse=True)

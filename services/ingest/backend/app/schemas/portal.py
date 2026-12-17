@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from app.schemas.jobs import MAX_MARKDOWN_CHARS, CollectionTeamRef
+from app.schemas.jobs import MAX_MARKDOWN_CHARS, Classification, CollectionTeamRef
 
 
 ReleaseStatus = Literal['pending', 'sent', 'failed']
@@ -143,6 +143,15 @@ class PortalDocumentReview(BaseModel):
     overdue: bool = False
 
 
+class PortalDocumentClassification(BaseModel):
+    """Who the document may be told to: its own exception (null = none) or
+    the space's value. `can_edit`: the caller may set the exception."""
+
+    classification: Classification | None = None
+    space_classification: Classification
+    can_edit: bool = False
+
+
 class PortalDocumentDetail(PortalDocumentItem):
     markdown: str
     markdown_sha256: str
@@ -157,6 +166,7 @@ class PortalDocumentDetail(PortalDocumentItem):
     # Review dates; null when the version has neither a due date nor a
     # recorded review (e.g. not released yet).
     review: PortalDocumentReview | None = None
+    classification: PortalDocumentClassification
 
 
 class PortalReleaseRequest(BaseModel):

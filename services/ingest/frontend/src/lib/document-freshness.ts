@@ -22,6 +22,19 @@ export type DocumentReview = {
   overdue: boolean;
 };
 
+/** Who content may be told to: 'public' = customers too. Not a space's visibility ('public' there = every employee may read). */
+export type Classification = 'public' | 'internal' | 'confidential';
+export const CLASSIFICATIONS: readonly Classification[] = ['public', 'internal', 'confidential'];
+
+/** `PortalDocumentDetail.classification` and the answer of PUT /classification. */
+export type DocumentClassification = {
+  /** The document's exception, shared by all its versions; null = the space's value applies. */
+  classification: Classification | null;
+  space_classification: Classification;
+  /** Space owners and admins, while no newer version has been released. */
+  can_edit: boolean;
+};
+
 export type DocumentDiffVersion = { job_id: string; document_version: number; created_at: string | null };
 export type DocumentDiffStats = { added_lines: number; removed_lines: number; sections_added: number; sections_removed: number; sections_changed: number };
 export type DocumentDiffHunk = { op: 'equal' | 'insert' | 'delete' | 'replace'; base: string[]; target: string[] };
@@ -73,6 +86,11 @@ export function setDocumentReviewDue(jobId: string, reviewDueAt: string | null):
 /** 'Als geprüft bestätigen': next due date = the space's interval (or none) unless a date is given. */
 export function confirmDocumentReview(jobId: string, reviewDueAt?: string): Promise<DocumentReview> {
   return apiJson(`${documentPath(jobId)}/review/confirm`, reviewDueAt ? jsonBody({ review_due_at: reviewDueAt }) : { method: 'POST' });
+}
+
+/** Set the document's exception to its space's classification; null = inherit from the space. */
+export function setDocumentClassification(jobId: string, classification: Classification | null): Promise<DocumentClassification> {
+  return apiJson(`${documentPath(jobId)}/classification`, { ...jsonBody({ classification }), method: 'PUT' });
 }
 
 /** Compare `jobId` with `base` (default: its previous version). */

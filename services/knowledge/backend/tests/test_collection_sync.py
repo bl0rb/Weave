@@ -510,6 +510,32 @@ def test_sync_mirrors_chat_only_and_defaults_to_off(monkeypatch):
             db.close()
 
 
+def test_sync_mirrors_classification_and_defaults_to_internal(monkeypatch):
+    """Missing or unknown is 'internal', never the last or a looser value."""
+    monkeypatch.setattr(settings, 'weave_ingest_base_url', 'https://weave.local')
+
+    def _sync(payload) -> dict[str, str]:
+        with patch('app.services.collection_sync.httpx.get', return_value=_FakeResponse(200, payload)):
+            db = _db()
+            try:
+                sync_collections(db)
+                return {c.slug: c.classification for c in db.query(Collection).all()}
+            finally:
+                db.close()
+
+    assert _sync([
+        {'slug': 'kunden', 'classification': 'public'}, {'slug': 'intern', 'classification': 'internal'},
+        {'slug': 'geheim', 'classification': 'confidential'}, {'slug': 'alt', 'visibility': 'public'},
+        {'slug': 'neu', 'classification': 'PUBLIC'}, {'slug': 'kaputt', 'classification': ['public']},
+    ]) == {
+        'kunden': 'public', 'intern': 'internal', 'geheim': 'confidential',
+        'alt': 'internal', 'neu': 'internal', 'kaputt': 'internal',
+    }
+    assert _sync([{'slug': 'kunden'}, {'slug': 'geheim', 'classification': 'public'}]) == {
+        'kunden': 'internal', 'geheim': 'public',
+    }
+
+
 def test_sync_switching_cards_off_deletes_them_and_on_marks_the_space(monkeypatch):
     import uuid
 

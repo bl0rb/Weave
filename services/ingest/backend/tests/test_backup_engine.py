@@ -40,6 +40,7 @@ from app.models.models import (
     Job,
     JobArtifact,
     JobStatus,
+    KnowledgeMetadataUpdate,
     KnowledgeWithdrawal,
     ManagedBot,
     RetrievalProviderConfig,
@@ -117,7 +118,7 @@ def _build_source_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, SourceSe
         webhook_connection = WebhookConnection(
             name='Hook', url='https://hooks.example.com/x', secret_encrypted=encrypt_webhook_secret('hook-secret'),
         )
-        collection = Collection(slug=f'docs-{unique}', name='Docs')
+        collection = Collection(slug=f'docs-{unique}', name='Docs', classification='public')
         db.add_all([auth_provider, import_source, managed_bot, webhook_connection, collection])
         db.flush()
 
@@ -132,6 +133,7 @@ def _build_source_data(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, SourceSe
         job2 = Job(
             original_filename='job1.pdf', upload_path='folder1/job2/job2.pdf', upload_object_id=upload.id,
             status=JobStatus.FINISHED, owner_id=owner.id, previous_job_id=job1.id, document_version=2,
+            classification='confidential',
         )
         db.add(job2)
         db.flush()
@@ -249,6 +251,11 @@ def test_round_trip_preserves_data_ids_files_blobs_and_reencrypts(monkeypatch, t
         assert release_withdrawn.status == 'sent'
         assert release_withdrawn.lease_token is None
         assert report['requeued_releases'] == 1
+        # Classification is restored; Knowledge gets it and the review dates
+        # for the live document again, whatever it holds by now.
+        assert job2.classification == 'confidential'
+        assert target_db.get(Collection, ids['collection_id']).classification == 'public'
+        assert target_db.scalars(select(KnowledgeMetadataUpdate.job_id)).all() == [ids['job2_id']]
     finally:
         target_db.close()
 
@@ -706,6 +713,8 @@ def test_client_certificates_restore_and_pre_mtls_identities_stay_bearer(monkeyp
             {
                 'id': 'ti-mtls', 'name': 'mTLS', 'token_hash': 'm' * 64, 'token_prefix': 'wti_mtlsx',
                 'auth_mode': 'bearer_mtls', 'client_certificate_id': 'cert-1',
+                'search_defaults': {'filters': {'max_classification': 'public'}},
+                'rate_limit_per_minute': 600, 'log_search_questions': True,
             },
         ],
     })
@@ -724,6 +733,10 @@ def test_client_certificates_restore_and_pre_mtls_identities_stay_bearer(monkeyp
         assert (mtls.auth_mode, mtls.client_certificate_id) == ('bearer_mtls', 'cert-1')
         # Migration 0081: a pre-scopes identity keeps search and gains nothing.
         assert (legacy.scopes, legacy.allowed_bots) == (['search'], [])
+        # Migration 0083: nor does it get search settings, unless archived with some.
+        assert (legacy.search_defaults, legacy.rate_limit_per_minute, legacy.log_search_questions) == ({}, None, False)
+        assert mtls.search_defaults == {'filters': {'max_classification': 'public'}}
+        assert (mtls.rate_limit_per_minute, mtls.log_search_questions) == (600, True)
         assert target_db.get(ClientCertificate, 'cert-1').fingerprint_sha256 == 'a' * 64
     finally:
         target_db.close()

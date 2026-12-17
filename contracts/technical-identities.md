@@ -1,6 +1,6 @@
 # Vertrag: Technische Identitäten (Schritt 5)
 
-**Vertrag-Version:** 2
+**Vertrag-Version:** 3
 **Status:** angenommen (Weave-Ingest, Weave-Tools, Weave-API und Weave-Runtime sind in diesem Monorepo implementiert)
 **Anbieter (Owner):** Weave-Ingest — verwaltet technische Identitäten (`services/ingest/backend/app/api/technical_identities.py`: Admin-CRUD, Token-Ausgabe/-Rotation/-Widerruf, Audit-Log) und beantwortet die Introspektion.
 **Konsumenten (Caller dieses Vertrags):**
@@ -43,6 +43,48 @@ Die Migration `0081_technical_identity_scopes` gibt Bestandsidentitäten `scopes
 **Nie erreichbar**, mit keinem Scope: Admin-Routen (`/api/v1/auth/admin/*`), Benutzer- und Rechteverwaltung, das Ausstellen von Tokens, die Freigabe von Dokumenten und „Nur im Chat“-Bereiche.
 
 Beide Oberflächen von Weave-Tools (MCP und REST) nutzen exakt dieselbe Rechteprüfung (`resolve_scope()`), also gilt dieser Vertrag für beide gleichermaßen — es gibt keinen separaten Code-Pfad für "MCP-Aufrufer" gegenüber "REST-Aufrufer". Ohne Scope `search` lehnen beide ab: REST mit `403` `scope not granted`, MCP mit `403` `insufficient_scope`, aber nur bei eingerichtetem MCP-OAuth; sonst mit HTTP `200` und einem Werkzeugfehler (`isError: true`, Text `scope not granted`).
+
+## Such-Einstellungen einer Identität (seit v3)
+
+Drei weitere Felder, ebenfalls nur vom Admin gepflegt (Migration `0083_identity_search_settings`). **Sie gelten nur für Weave-API (`/v1`), nicht für Weave-Tools** — dort bleiben MCP- und REST-Suchen einer Identität unverändert. Auch Weave-Ingests Dokument-APIs beachten sie nicht. Keines erweitert die Rechte aus dem Abschnitt oben.
+
+| Feld | Vorgabe | Bedeutung |
+|---|---|---|
+| `search_defaults` | `{}` | Werte für `POST /v1/search`, die gelten, wenn die Anfrage das Feld nicht selbst mitschickt. `{}` = keine. |
+| `rate_limit_per_minute` | `null` | Eigenes Rate-Limit, 1 bis 6000, für alle `/v1`-Routen zusammen (auch Chat). `null` = `RATE_LIMIT_PER_MINUTE` von Weave-API. |
+| `log_search_questions` | `false` | Ob Weave-API Fragen dieser Identität speichern darf: nur Suchen ohne Treffer, maskiert, 30 Tage. Ohne diese Freigabe wird nie ein Fragetext gespeichert. Genauer unter „Such-Statistik“. |
+
+`search_defaults` enthält nur gesetzte Felder. Erlaubt sind genau diese, mit denselben Namen, Grenzen und Kombinationsregeln wie in `POST /v1/search`; alles andere lehnt Ingest mit `422` ab:
+
+| Feld | Werte |
+|---|---|
+| `top_k`, `final_k` | 1 bis 50, `final_k` ≤ `top_k` |
+| `rerank` | `true`, `false` |
+| `min_score` | 0 bis 1, immer auf den Rerank-Wert bezogen; nicht zusammen mit `rerank: false` |
+| `mode` | `hybrid`, `semantic`, `lexical` |
+| `semantic_weight` | 0 bis 1, nur mit `mode: hybrid` oder ohne `mode` |
+| `dedupe` | `document`, `none` |
+| `max_chars_per_hit` | 50 bis 10000 |
+| `snippet` | `true`, `false` |
+| `timeout_ms` | 100 bis 10000 |
+| `filters.tags` | Liste, höchstens 100; mindestens einer der Tags |
+| `filters.document_type`, `filters.language` | exakter Wert, höchstens 255 Zeichen |
+| `filters.source` | exakter Dateiname oder exakte Adresse des Dokuments, höchstens 2000 Zeichen |
+| `filters.max_classification` | `public`, `internal`, `confidential` |
+
+Eine leere `tags`-Liste und ein leerer Text gelten als nicht gesetzt. `document_ids` und `valid_at` gehören zu einer einzelnen Frage und lassen sich nicht voreinstellen.
+
+Regeln für Weave-API:
+
+- **Der Wert der Anfrage gewinnt**, auch ein ausdrückliches `null` oder ein Wert, der dem Standard entspricht.
+- **Das gilt für jeden Filter einzeln:** `filters: {"language": "en"}` ersetzt nur die vorgegebene Sprache, `filters: {"tags": null}` hebt nur die vorgegebenen Tags auf, die übrigen Vorgaben bleiben. `filters: {}` ändert nichts. `filters: null` hebt alle vorgegebenen Filter auf, bis auf `max_classification`.
+- **Ausnahme `max_classification`: der strengere Wert gewinnt.** Eine Anfrage kann die Grenze nur verschärfen. Ein `null` in der Anfrage hebt sie nicht auf.
+- **Eine Vorgabe, die zu einem mitgeschickten Wert nicht passt, weicht** und führt nie zu `422`: ein `final_k` über dem vorgegebenen `top_k` (und umgekehrt), `rerank: false` oder `score_basis: rrf` gegenüber einem vorgegebenen `min_score`, ein anderer `mode` gegenüber einem vorgegebenen `semantic_weight` sowie `min_score` oder `semantic_weight` gegenüber einem vorgegebenen `rerank: false` oder `mode`.
+- Alle anderen Vorgaben sind Bequemlichkeit, keine Grenze. Auch die übrigen Filter sind keine Rechte: jede Anfrage kann sie ersetzen oder aufheben.
+
+`max_classification` begrenzt ausschließlich `POST /v1/search`. Dasselbe Token findet über Weave-Tools und, mit den Scopes `chat` und `documents:read`, über Chat und Dokument-APIs weiterhin alle Inhalte aus `allowed_collections`. Was eine Identität nie sehen darf, gehört deshalb in einen Bereich, der ihr nicht zugewiesen ist.
+
+In `PUT /api/v1/auth/admin/technical-identities/{id}` bleibt ein nicht gesendetes Feld unverändert. Ein gesendetes `search_defaults` ersetzt das ganze Objekt, `{}` oder `null` löscht es; `rate_limit_per_minute: null` löscht das eigene Limit.
 
 ## Token-Format
 
@@ -101,11 +143,16 @@ oder, für eine aktive Identität:
   "expires_at": null,
   "auth_mode": "bearer",
   "allowed_bots": ["legal-support"],
-  "scopes": ["search", "chat"]
+  "scopes": ["search", "chat"],
+  "search_defaults": {"final_k": 5, "timeout_ms": 800, "filters": {"max_classification": "public"}},
+  "rate_limit_per_minute": 600,
+  "log_search_questions": false
 }
 ```
 
 `allowed_bots` und `scopes` gibt es seit v2 (bei `active: false` `null`). Ein Konsument liest ein FEHLENDES `scopes` als `["search"]` und ein fehlendes `allowed_bots` als `[]` (älteres Ingest, also das Verhalten von v1). Ein vorhandener, aber falsch geformter Wert ist dagegen ein Fehler: das Token wird abgelehnt.
+
+`search_defaults`, `rate_limit_per_minute` und `log_search_questions` gibt es seit v3 (bei `active: false` `null`). Beide Aufrufer erhalten sie, nur Weave-API wendet sie an. Fehlt ein Feld oder ist es `null`, gilt die Vorgabe aus „Such-Einstellungen“ (älteres Ingest, also das Verhalten von v2). Anders als bei den Rechten führt ein vorhandener, aber falsch geformter Wert nicht zur Ablehnung des Tokens: Weave-API übergeht ihn (jede Vorgabe und jeden Filter für sich, beim Limit gilt dann `RATE_LIMIT_PER_MINUTE`, bei `log_search_questions` `false`). Damit dabei keine Grenze unbemerkt entfällt, zählt ein nicht lesbares `max_classification` als `public`, also als strengster Wert. Unbekannte Schlüssel innerhalb von `search_defaults` ignoriert ein Konsument, damit eine spätere Vorgabe kein älteres Gateway aussperrt.
 
 `auth_mode` (seit 0075, additiv; bei `active: false` `null`) ist `bearer`, `mtls` oder `bearer_mtls`. Weave-Tools prüft damit zusätzlich, dass die Antwort zu dem passt, was es vorgelegt hat; fehlt das Feld (älteres Ingest), gilt `bearer`.
 
@@ -194,13 +241,14 @@ Ein Bearer mit dem Präfix `wti_` wird bei Ingest introspektiert; das Ergebnis i
 
 | Route | Scope | Begrenzung |
 |---|---|---|
-| `GET /v1/me` | – | `{username, name, kind: "technical", scopes, allowed_collections, allowed_bots}` |
+| `GET /v1/me` | – | `{username, name, kind: "technical", scopes, allowed_collections, allowed_bots, search_defaults, rate_limit_per_minute, log_search_questions}`; die letzten drei seit v3 und so, wie sie gelten: `rate_limit_per_minute` ist das eigene oder sonst das allgemeine Limit |
 | `GET /v1/collections`, `POST /v1/search` | `search` | nur `allowed_collections`; `collection` außerhalb davon → `results: []` |
+| `PUT /v1/search/{request_id}/feedback` | `search` | nur Treffer eigener Suchen der letzten 30 Tage, sonst `404` |
 | `GET /v1/bots`, `GET /v1/bots/{bot_id}`, `GET /v1/models` | `chat` | nur Bots aus `allowed_bots`, die es in der Runtime gibt |
 | `POST /v1/chat`, `POST /v1/chat/stream`, `POST /v1/chat/completions` | `chat` | Bot ∈ `allowed_bots`, sonst `403`, bevor etwas gespeichert wird; Wissen = Bereiche des Bots ∩ `allowed_collections` |
 | `GET`/`DELETE /v1/conversations`, `GET`/`DELETE /v1/conversations/{conversation_id}` | `chat` | nur eigene Konversationen; Fortsetzen mit einem entzogenen Bot → `403`, Lesen und Löschen bleiben möglich |
 | `PUT`/`DELETE /v1/messages/{message_id}/feedback` | `chat` | nur Antworten in eigenen Konversationen |
-| jede andere angemeldete Route, u. a. `/v1/me/tokens`, `/v1/me/locale`, `/v1/sources/passage`, `/v1/portal/releases/*` | – | immer `403` |
+| jede andere angemeldete Route, u. a. `/v1/search/statistics`, `/v1/me/tokens`, `/v1/me/locale`, `/v1/sources/passage`, `/v1/portal/releases/*` | – | immer `403` |
 
 Antworten, an denen ein Client den Fall erkennt:
 
@@ -210,7 +258,7 @@ Antworten, an denen ein Client den Fall erkennt:
 | `403` | `scope not granted` | der Identität fehlt der Scope der Route |
 | `403` | `not available for technical identities` | die Route gehört nicht zur Tabelle oben |
 | `403` | `bot not available` | der Bot steht nicht in `allowed_bots` |
-| `429` | `Rate limit exceeded` | Rate-Limit, gezählt je Identität und vor der Scope-Prüfung; außerdem je Client-IP für Tokens, die dieser Prozess noch nicht als gültig kennt |
+| `429` | `Rate limit exceeded` | Rate-Limit (`rate_limit_per_minute` der Identität, sonst `RATE_LIMIT_PER_MINUTE`), gezählt je Identität und vor der Scope-Prüfung; außerdem je Client-IP für Tokens, die dieser Prozess noch nicht als gültig kennt |
 | `503` | `Identity authority unavailable` | Ingest nicht erreichbar, nicht konfiguriert oder kein freier Introspektions-Platz; nie gecacht |
 
 **Cache:** wie bei Weave-Tools. Positive Ergebnisse `TECHNICAL_IDENTITY_CACHE_SECONDS` (Vorgabe 45 s, 0–60), Schlüssel `sha256(token)`; abgelehnte Tokens 30 s in einem getrennten Cache; beide begrenzt; höchstens 16 gleichzeitige Introspektionen je Prozess, Wartezeit 0,5 s. Bevor ein noch nicht als gültig bekanntes Token bei Ingest geprüft wird, zählt es gegen ein eigenes Budget der Client-IP (`RATE_LIMIT_PER_MINUTE`): erfundene Tokens lösen so keine unbegrenzten Aufrufe aus, und eine laufende Integration bleibt davon unberührt. Ein Widerruf oder eine Rechteänderung wirkt also nach spätestens dieser Zeit, je Dienst und Prozess einzeln. Zu Weave-Tools besteht ein bewusster Unterschied im Fehlerbild: Ist Ingest nicht erreichbar, meldet Tools die eine generische Ablehnung (`401`), das Gateway `503`.
@@ -218,6 +266,21 @@ Antworten, an denen ein Client den Fall erkennt:
 `GET /v1/bots` nennt einer Identität keine Teams (`teams: []`) und unter `collections` nur ihre eigenen Bereiche; eine leere Liste heißt hier also nicht „alle“.
 
 An Weave-Runtime gehen `kind`, `allowed_collections` und `allowed_bots` mit, nie `chat_channel`, `subject` oder Teams (`contracts/internal-chat.md`, `ChatUser`).
+
+### Such-Statistik
+
+Weave-API speichert jede angenommene Suche einer Identität für 30 Tage mit deren ID und Namen (`docs/adr/0013-such-statistik.md`): Tag, Bereiche, Ergebnis, Dauer, gefundene Dokumente, Score-Stufen, Bewertungen. Den Bericht `GET /v1/search/statistics` sehen Admins und, für ihre eigenen Bereiche, deren Besitzer, nie eine Identität.
+
+- **Fragetexte** nur mit `log_search_questions`, nur von vollständigen Suchen ohne Treffer, maskiert (E-Mail, IBAN, Telefon-, Kunden- und andere Nummern, auch diktiert, Daten, Adressen mit Hausnummer), in Kleinbuchstaben und auf 120 Zeichen gekürzt. **Namen von Personen erkennt die Maskierung nicht zuverlässig.** Sichtbar sind sie für Admins und für die Besitzer aller Bereiche, in denen gesucht wurde. Nach dem Ausschalten kommt spätestens nach der Cache-Zeit keine Frage mehr hinzu; schon gespeicherte bleiben bis zum Ende ihrer 30 Tage.
+- **Bewertung:** `PUT /v1/search/{request_id}/feedback` mit `{"hits": [{"rank": 1, "rating": "useful"}]}` (`useful` oder `not_useful`, 1 bis 50 Treffer, jeder `rank` höchstens einmal) antwortet `204`. `request_id` steht im Header `X-Request-Id` und in `trace.request_id`, `rank` ist der des Treffers. Eine neue Bewertung ersetzt die alte. `404` `Search not found` heißt immer dasselbe: unbekannt, abgelaufen, Suche eines anderen Aufrufers oder ein `rank`, den es dort nicht gab; gespeichert wird dann nichts. Die Suche wird kurz nach ihrer Antwort gespeichert, eine Bewertung unmittelbar danach kann deshalb einmal `404` erhalten. Der Aufruf zählt zum Rate-Limit.
+
+### Besitzer eines Bereichs (Weave-Ingest)
+
+`GET /api/v1/internal/owned-collections/{user_id}`, Aufrufer: nur Weave-API mit `API_INGEST_TOKEN`. Antwort `{"collections": ["handbuch"]}`: die Slugs der Bereiche, die diese Person (Ingest-Benutzer-ID) selbst als Besitzer hat, ohne „Nur im Chat“-Bereiche. Mitglied- und Leserechte, Team-Freigaben und die Admin-Rolle zählen nicht. Eine bekannte Person ohne eigenen Bereich erhält `200` mit leerer Liste; `404` heißt: keine gültige Person, oder ein Weave-Ingest ohne diese Route. Für Weave-API ist alles außer `200` „nicht bekannt“ und führt zu `503`, nie zu einer Freigabe.
+
+### Indexierte Dokumente (Weave-Retrieval)
+
+`POST /api/v1/documents/indexed`, Aufrufer: nur Weave-API. `{"slugs": ["handbuch"], "lineage_ids": null}`, beide Listen höchstens 1000 Einträge; `lineage_ids` schränkt auf diese Dokumente ein, eine leere Liste heißt jeweils „keine“. Antwort: `{"documents": [{"document_id", "lineage_id", "collection", "title", "indexed_at"}], "complete": true}`, die am längsten indexierten zuerst, höchstens 10000; `complete: false` heißt, es gibt mehr. Wer die Titel sehen darf, hat der Aufrufer zu prüfen.
 
 ## Dokument-APIs (Weave-Ingest)
 
@@ -240,9 +303,9 @@ Jede andere Route antwortet `403` (`scope not granted`, wenn nur der Scope fehlt
 
 Getrennte, sich ergänzende Audit-Spuren:
 
-- **Weave-Ingest** (`technical_identity_audit`-Tabelle): eine Zeile pro Verwaltungsaktion (`created`, `rotated`, `revoked`, `updated` — auch für jede Änderung an `scopes` und `allowed_bots`, mit dem neuen Wert; für den Zertifikatsspeicher `certificate_created`/`certificate_deleted` ohne `identity_id`) mit Akteur (Admin-Username) und Details (nie das Token selbst), sowie pro abgelehntem Introspektions-Versuch (`introspected_denied`). Einsehbar im Admin-Tab „Technische Identitäten" pro Identität.
+- **Weave-Ingest** (`technical_identity_audit`-Tabelle): eine Zeile pro Verwaltungsaktion (`created`, `rotated`, `revoked`, `updated` — auch für jede Änderung an `scopes`, `allowed_bots`, `search_defaults`, `rate_limit_per_minute` und `log_search_questions`, mit dem neuen Wert; für den Zertifikatsspeicher `certificate_created`/`certificate_deleted` ohne `identity_id`) mit Akteur (Admin-Username) und Details (nie das Token selbst), sowie pro abgelehntem Introspektions-Versuch (`introspected_denied`). Einsehbar im Admin-Tab „Technische Identitäten" pro Identität.
 - **Weave-Ingest, Dokument-APIs** (Log-Zeile): eine pro Aufruf, `document api call: kind=technical caller=<Identitäts-ID> route=<METHODE Template> params=… collections=… status=<Code>`, geschrieben nach der Antwort. `collections` sind alle freigegebenen Bereiche, nicht nur der angefragte.
-- **Weave-API** (Log-Zeile): eine pro Anfrage einer erkannten technischen Identität, auch bei `403`, `429` und `5xx`, bei Streams nach dem Ende: `gateway call: kind=technical caller=<Identitäts-ID> route=<METHODE Template> bot=… collections=… status=<Code>`. `collections` sind die wirksamen Bereiche (Freigabe ∩ angefragter Filter).
+- **Weave-API** (Log-Zeile): eine pro Anfrage einer erkannten technischen Identität, auch bei `403`, `429` und `5xx`, bei Streams nach dem Ende: `gateway call: kind=technical caller=<Identitäts-ID> route=<METHODE Template> bot=… collections=… status=<Code> request_id=<X-Request-Id>`. `collections` sind die wirksamen Bereiche (Freigabe ∩ angefragter Filter).
 - **Weave-Tools** (strukturierte Log-Zeile, `app/services/tools.py`s `_audit`): eine Zeile pro Werkzeugaufruf (`list_collections`/`search`) mit `kind`, `caller` (identity_id/user_id), angefragter Collection und Trefferzahl oder `denied=True` — nie das Bearer-Token, nie Dokumenttext.
 
 Keine dieser Zeilen enthält ein Token; vom Aufrufer gesetzte Werte stehen maskiert (`%r`) darin, damit sich keine Zeile fälschen lässt.
@@ -289,12 +352,12 @@ werden nicht mehr angenommen (harter Schnitt).
 |---|---|---|---|---|
 | Runtime → Ingest | `/api/v1/internal/chat-provider`, `…/chat-provider/endpoints`, `/api/v1/internal/bots`, `/api/v1/internal/glossary`, `/api/v1/internal/llm-access` | `CHAT_CONFIG_SERVICE_TOKEN` | `CHAT_CONFIG_SERVICE_TOKEN` | `CHAT_CONFIG_SERVICE_TOKEN` |
 | Knowledge → Ingest | Registry, Release-Download, `POST /quality/contradictions`, `/internal/chat-provider`, `/internal/llm-access`, `/internal/retrieval-provider`, `/internal/knowledge-memory` | `WEAVE_KNOWLEDGE_INGEST_API_TOKEN` | `WEAVE_INGEST_API_TOKEN` | `KNOWLEDGE_INGEST_API_TOKEN` |
-| API → Ingest | Release-Artefakte (Bilder), `POST /quality/signals`, `POST /internal/technical-identities/introspect` | `WEAVE_API_INGEST_TOKEN` | `INGEST_SERVICE_TOKEN` | `API_INGEST_TOKEN` |
+| API → Ingest | Release-Artefakte (Bilder), `POST /quality/signals`, `POST /internal/technical-identities/introspect`, `GET /internal/owned-collections/{user_id}` | `WEAVE_API_INGEST_TOKEN` | `INGEST_SERVICE_TOKEN` | `API_INGEST_TOKEN` |
 | Retrieval → Ingest | `/internal/retrieval-provider` | `WEAVE_RETRIEVAL_INGEST_TOKEN` | `INGEST_API_TOKEN` | `RETRIEVAL_INGEST_TOKEN` |
 | Ingest → Knowledge | `/api/v1/internal/{reindex, reindex/status, documents, stats, memory/status, memory/rebuild}` | `WEAVE_KNOWLEDGE_ADMIN_TOKEN` | `KNOWLEDGE_ADMIN_TOKEN` | `KNOWLEDGE_ADMIN_TOKEN` |
 | API → Runtime | jede `/internal/*`-Route außer `/internal/bot-configs` | `RUNTIME_API_TOKEN` | `RUNTIME_API_TOKEN` | `RUNTIME_API_TOKEN` |
 | Ingest → Runtime | `/internal/bot-configs` | `WEAVE_INGEST_RUNTIME_TOKEN` | `INGEST_RUNTIME_TOKEN` | `INGEST_RUNTIME_TOKEN` |
-| API → Retrieval | `/collections`, `/collections/lookup`, `/releases/{id}/collection`, `/search`, `/passage` | `RETRIEVAL_API_TOKEN` | `RETRIEVAL_API_TOKEN` | `RETRIEVAL_API_TOKEN` |
+| API → Retrieval | `/collections`, `/collections/lookup`, `/releases/{id}/collection`, `/documents/indexed`, `/search`, `/passage`, `/health/providers` | `RETRIEVAL_API_TOKEN` | `RETRIEVAL_API_TOKEN` | `RETRIEVAL_API_TOKEN` |
 | Runtime → Retrieval | `/search`, `/collections`, `/collections/lookup`, `/memory` | `WEAVE_RUNTIME_RETRIEVAL_TOKEN` | `RETRIEVAL_API_TOKEN` | `RUNTIME_RETRIEVAL_TOKEN` |
 | Tools → Retrieval | `/collections`, `/collections/lookup`, `/search` | `WEAVE_TOOLS_RETRIEVAL_TOKEN` | `RETRIEVAL_API_TOKEN` | `TOOLS_RETRIEVAL_TOKEN` |
 
@@ -309,5 +372,6 @@ Kurzlebige signierte S2S-Tokens (ADR-0002) sind nicht umgesetzt.
 
 ## Änderungsprotokoll
 
+- **v3 (2026-12-16):** `search_defaults`, `rate_limit_per_minute` und `log_search_questions` an der Identität und in der Introspektions-Antwort, nur für Weave-API. Rein additiv: ein älteres Gateway ignoriert die Felder und arbeitet weiter wie bisher, ohne Vorgaben, mit dem allgemeinen Limit und ohne gespeicherte Fragen. Es beachtet dann aber auch `max_classification` nicht. Diese Grenze deshalb erst setzen, wenn Weave-Ingest, Weave-Knowledge, Weave-Retrieval und Weave-API auf diesem Stand sind. Ebenso ignoriert ein älteres Gateway die vorgegebenen Filter `tags`, `document_type`, `language` und `source` ohne Hinweis und sucht ungefiltert: Weave-API ausrollen, bevor sie gesetzt werden. `GET /v1/me` zeigt, welche Vorgaben das laufende Gateway anwendet. Dazu die Such-Statistik von Weave-API mit der Bewertung eigener Treffer und die beiden Routen, die sie braucht (`owned-collections` in Weave-Ingest, `documents/indexed` in Weave-Retrieval): diese beiden Dienste zuerst ausrollen. Das Zurücksetzen der Migration 0083 bricht ab, solange eine nicht widerrufene Identität eine Grenze `public` oder `internal` hat.
 - **v2 (2026-12-16):** `scopes` und `allowed_bots` an der Identität und in der Introspektions-Antwort; Weave-API als zweiter Aufrufer mit seinem bestehenden Token `API_INGEST_TOKEN`; technische Identitäten am Gateway (`/v1`) und an den Dokument-APIs von Weave-Ingest; Weave-Retrieval `POST /api/v1/collections/lookup`; `list_collections` liefert für technische Identitäten genau die freigegebenen Bereiche. Die Antwort ist rein additiv: ein Konsument von v1 ignoriert die neuen Felder. Er beachtet dann aber auch `scopes` nicht — eine Identität ohne `search` gilt erst mit aktualisiertem Weave-Tools als eingeschränkt. Deshalb Weave-Ingest, Weave-Retrieval und Weave-Tools ausrollen, bevor eine Identität ohne `search` angelegt wird.
 - **v1:** Suche über Weave-Tools; mTLS (`auth_mode`, `client_cert_fingerprint`) additiv seit Migration 0075.

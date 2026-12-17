@@ -187,10 +187,12 @@ def test_http_reranker_retries_transport_error_then_succeeds(monkeypatch):
 
 def test_http_reranker_400_raises_without_retry():
     candidates = _candidates('only')
-    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(400, text='bad request')) as mock_post:
-        with pytest.raises(RerankError):
+    with patch('app.services.reranker.post_json_within', return_value=_FakeResponse(400, text='{"query": "query"}')) as mock_post:
+        with pytest.raises(RerankError, match='HTTP 400$') as raised:
             _reranker().rerank('query', candidates)
     assert mock_post.call_count == 1
+    # The provider may quote the question, and search() logs this text.
+    assert 'query' not in str(raised.value)
 
 
 def test_http_reranker_401_raises_without_retry():

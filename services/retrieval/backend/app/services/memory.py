@@ -451,6 +451,7 @@ def memory_search(db: Session, request: MemoryRequest) -> MemoryResponse:
             if named else request
         )
         return MemoryResponse(collections=collections, documents=_documents(db, request, query, rank_request=rank_request))
+    db.commit()  # gives the connection back while the provider is asked, see search()
     try:
         query_vec = embed_query(request.query)  # once, for every search below
     except EmbeddingProviderError as exc:

@@ -7,6 +7,7 @@ and advancing a run mutates the jobs it plans.
 
 import hashlib
 import uuid
+from datetime import datetime, timezone
 
 import pytest
 from app.core.config import settings
@@ -26,6 +27,7 @@ from app.models.models import (
     ImportSync,
     Job,
     JobStatus,
+    KnowledgeMetadataUpdate,
     KnowledgeWithdrawal,
     ReingestItem,
     ReingestRun,
@@ -296,6 +298,10 @@ def test_released_document_becomes_a_new_version_and_is_released_again(env):
     owner = _user(env)
     collection = _collection(env, owner)
     released = _job(env, owner, collection, released=True)
+    with env.db() as db:
+        row = db.get(Job, released.id)
+        row.classification, row.review_due_at = 'confidential', datetime(2030, 1, 1, tzinfo=timezone.utc)
+        db.commit()
     env.knowledge[released.id] = 'indexed'
     client = _login(admin)
     run = _start(client)
@@ -329,6 +335,11 @@ def test_released_document_becomes_a_new_version_and_is_released_again(env):
         assert version.processing_info['settings']['webhook_connection_id'] == 'hook-1'
         assert 'reingest' not in version.processing_info['settings']
         assert db.get(ReingestRun, run['id']).status == ReingestRunStatus.FINISHED
+        # Both stay with the document; the dates are written after the
+        # release went out, so Knowledge gets them in their own event.
+        assert version.classification == 'confidential'
+        assert version.review_due_at.date().isoformat() == '2030-01-01'
+        assert db.scalars(select(KnowledgeMetadataUpdate.job_id)).all() == [version.id]
 
 
 def test_unchanged_conversion_is_discarded(env):

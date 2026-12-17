@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, apiFetch, apiJson, type JobVersionEntry } from '@/lib/api';
 import {
   changeHref, compareLink, confirmDocumentReview, createSubscription, dateInputValue, defaultBaseVersion, deleteSubscription, hasNewerRelease, loadChangeCount, loadChanges,
-  loadDocumentDiff, loadDocumentVersions, loadSubscriptions, markChangesRead, searchChanges, setDocumentReviewDue,
+  loadDocumentDiff, loadDocumentVersions, loadSubscriptions, markChangesRead, searchChanges, setDocumentClassification, setDocumentReviewDue,
 } from './document-freshness';
 
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn().mockResolvedValue({}), apiFetch: vi.fn() }));
@@ -40,6 +40,15 @@ describe('review dates', () => {
     expect(dateInputValue(null)).toBe('');
     expect(dateInputValue('not a date')).toBe('');
   });
+});
+
+it('PUTs the classification exception of an encoded document id, null to inherit', async () => {
+  await setDocumentClassification('doc/1', 'confidential');
+  expect(lastUrl().pathname).toBe('/api/v1/portal/documents/doc%2F1/classification');
+  expect((lastCall()[1] as RequestInit).method).toBe('PUT');
+  expect(lastBody()).toEqual({ classification: 'confidential' });
+  await setDocumentClassification('doc', null);
+  expect(lastBody()).toEqual({ classification: null });
 });
 
 describe('version comparison', () => {

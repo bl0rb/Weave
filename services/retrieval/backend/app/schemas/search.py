@@ -3,7 +3,10 @@ served by the hybrid-search pipeline in app/services/search.py (vector +
 fulltext + RRF fusion + optional rerank, see README).
 """
 
-from pydantic import BaseModel, Field
+from datetime import date, datetime
+from typing import Literal
+
+from pydantic import BaseModel, Field, model_validator
 
 # Caps on caller-supplied sizes. Upstream callers already send far less
 # (Weave-API queries <= 2,000 chars, scope lists of one entry per space);
@@ -12,6 +15,9 @@ from pydantic import BaseModel, Field
 MAX_QUERY_CHARS = 32_000
 MAX_LIST_ITEMS = 1_000
 
+# From the widest audience to the narrowest; 'public' = may be told to customers.
+Classification = Literal['public', 'internal', 'confidential']
+
 
 class SearchFilters(BaseModel):
     """Metadata filters applied BEFORE vector/fulltext search ever runs --
@@ -19,9 +25,10 @@ class SearchFilters(BaseModel):
     (...)`-style access control lives here, not as a post-hoc result
     filter). Every field is optional; an unset field applies no constraint
     on that column. `team`/`department`/`collection`/`document_ids` match
-    `documents` columns (joined), `source`/`language`/`document_type`/`tags`
-    match `chunks.meta` -- see app/services/search.py's apply_filters() and
-    contracts/chunk-store.md.
+    `documents` columns (joined), `tags` matches `chunks.meta`, `source` that
+    or the document's original file name, `language`/`document_type` match
+    `chunks.meta` or else the document's frontmatter -- see
+    app/services/search.py's apply_filters() and contracts/chunk-store.md.
     """
 
     team: str | None = None
@@ -44,6 +51,12 @@ class SearchFilters(BaseModel):
     # sets it to the documents the knowledge memory ranked for a question
     # (the "focus"), and a subagent's `search_knowledge(document_id=...)`.
     document_ids: list[str] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    # Only documents whose effective classification (SearchResult.classification)
+    # is at most this one.
+    max_classification: Classification | None = None
+    # Only documents valid at some time on this day (UTC). One without a
+    # validity period always is.
+    valid_at: date | None = None
 
 
 class SearchRequest(BaseModel):
@@ -94,6 +107,47 @@ class SearchRequest(BaseModel):
     # this request and keeps the RRF order (same as `RERANK_PROVIDER=none`).
     # It can only turn a configured reranker off, never on.
     rerank: bool = True
+    # Drops every hit whose `score_basis` score is below this, before the
+    # `final_k` trim. A hit WITHOUT that score (reranker off, not configured
+    # or failed) is dropped too. RRF scores are rank-based and tiny (at most
+    # 2 / (rrf_k + 1), about 0.033 by default), so a threshold for
+    # one basis means nothing for the other.
+    min_score: float | None = Field(default=None, ge=0.0, le=1.0)
+    score_basis: Literal['rerank', 'rrf'] = 'rerank'
+    # 'semantic' runs the vector leg only, 'lexical' the fulltext leg only (no
+    # embedding call). When the vector leg fails, 'semantic' is answered from
+    # fulltext, see search(). A single leg gives RRF scores of at most
+    # 2 / (rrf_k + 1), half for each leg in 'hybrid' with even weights.
+    mode: Literal['hybrid', 'semantic', 'lexical'] = 'hybrid'
+    # Language of `query`: the fulltext leg then also finds other forms of its
+    # words and ignores stop words. It says nothing about the documents, which
+    # `filters.language` restricts. Unset: only the words as they are.
+    language: Literal['de', 'en'] | None = None
+    # Share of the vector leg in this search's fusion, the fulltext leg gets
+    # the rest. Unset: settings.semantic_weight/lexical_weight.
+    semantic_weight: float | None = Field(default=None, ge=0.0, le=1.0)
+    # At most one hit per document, the best one. Applied before the `final_k`
+    # trim; fewer than `final_k` hits can remain when `top_k` is small.
+    dedupe: Literal['document', 'none'] = 'none'
+    # Shortens `SearchResult.text` after ranking, at word boundaries. `snippet`
+    # takes the part that matches the query best instead of the beginning
+    # (SNIPPET_CHARS long without `max_chars_per_hit`).
+    max_chars_per_hit: int | None = Field(default=None, ge=50, le=10_000)
+    snippet: bool = False
+    # Time this search may take, counted from its arrival (POST /search only).
+    # What is not there by then is left out and named in `SearchTrace.timed_out`:
+    # hits of one leg only, RRF order instead of the reranker's, or no hits.
+    timeout_ms: int | None = Field(default=None, ge=1, le=10_000)
+    # The same search within a few seconds may be answered from memory, as long
+    # as no document, right or setting behind it changed (POST /search only, see
+    # app/services/response_cache.py). `SearchTrace.cached` says when it was.
+    cache: bool = False
+
+    @model_validator(mode='after')
+    def _semantic_weight_needs_both_legs(self) -> 'SearchRequest':
+        if self.semantic_weight is not None and self.mode != 'hybrid':
+            raise ValueError("semantic_weight needs mode 'hybrid'")
+        return self
 
 
 class SearchScores(BaseModel):
@@ -117,7 +171,15 @@ class SearchResult(BaseModel):
     # app/services/evalharness.py). Optional only for schema symmetry with
     # older clients; search() always fills it.
     source_job_id: str | None = None
+    # `Document.lineage_id`: the same for every version of the document.
+    lineage_id: str | None = None
+    # '<source_job_id>:<hash of the full chunk text>': the same passage keeps it
+    # across re-indexing (unlike `chunk_id`), changed text gets another one.
+    # Identical chunks of one document share it.
+    citation_id: str | None = None
     text: str
+    # True when `max_chars_per_hit`/`snippet` shortened `text`.
+    text_truncated: bool = False
     heading_path: list[str] = []
     page_start: int | None = None
     page_end: int | None = None
@@ -130,6 +192,9 @@ class SearchResult(BaseModel):
     # released before.
     source_kind: str | None = None
     source_url: str | None = None
+    # `source_url` plus a text fragment (`#:~:text=`) for the start of the
+    # chunk. None without a web address or without usable words.
+    section_url: str | None = None
     uploaded_by: str | None = None
     uploaded_at: str | None = None
     # Website and API imports: fetch time of the page or record and, for
@@ -153,6 +218,7 @@ class SearchResult(BaseModel):
     # 1-based position in the final (reranked, final_k-trimmed) result list.
     rank: int = 0
     chunk_index: int | None = None
+    # Of the whole chunk, also when `text` is shortened.
     char_count: int | None = None
     # Descriptive metadata: `title`/`document_type` from the document's
     # frontmatter, `language` from the chunk meta (else frontmatter), `tags`
@@ -166,6 +232,22 @@ class SearchResult(BaseModel):
     quality_grade: str | None = None
     space: str | None = None
     confluence_path: list[str] = []
+    # The document's own classification or else its space's; 'internal' when
+    # that is missing or unknown, or a 'public' out of date. When it could not be
+    # read, the strictest value it can have (contracts/chunk-store.md).
+    classification: Classification = 'internal'
+    # 'review_due' once `review_due_at` has passed. None when the review dates
+    # could not be read.
+    review_state: Literal['approved', 'review_due'] | None = None
+    last_reviewed_at: datetime | None = None
+    review_due_at: datetime | None = None
+    # Both inclusive, None = no limit on that side.
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+    # Both as written in the document's frontmatter, free text: an editorial
+    # status, and a short released answer a voice bot may use as it is.
+    document_status: str | None = None
+    answer_hint: str | None = None
 
 
 class SearchTrace(BaseModel):
@@ -197,6 +279,11 @@ class SearchTrace(BaseModel):
     reranked: int = 0
     rerank_error: bool = False
     embedding_error: bool = False
+    # Stages left out because `SearchRequest.timeout_ms` was reached; not errors.
+    timed_out: list[Literal['embedding', 'vector', 'fulltext', 'rerank']] = []
+    # True when the classification, review and validity of a returned hit could
+    # not be read: it carries the strictest classification it can have.
+    metadata_unavailable: bool = False
     timings_ms: dict[str, float] = {}
     # The effective parameters this search ran with (request override or
     # settings default) and how many results it returned. `rerank_provider`/
@@ -206,6 +293,7 @@ class SearchTrace(BaseModel):
     final_k: int | None = None
     returned: int = 0
     rrf_k: int | None = None
+    mode: str | None = None
     semantic_weight: float | None = None
     lexical_weight: float | None = None
     rerank_requested: bool = True
@@ -218,8 +306,21 @@ class SearchTrace(BaseModel):
     # settings.s3vectors_fallback_pgvector re-ran the pgvector leg), or
     # 's3vectors-error' (S3 Vectors failed, fallback off: empty vector leg).
     # None for traces not produced by search() and when the vector leg did
-    # not run (embedding_error).
+    # not run or was late (embedding_error, timed_out, mode 'lexical').
     vector_backend: str | None = None
+    # Candidates `SearchRequest.min_score` dropped; None without a min_score.
+    filtered_below_min_score: int | None = None
+    # Further hits of an already listed document that `SearchRequest.dedupe`
+    # dropped; None without it.
+    deduplicated: int | None = None
+    # How current the searched spaces are (POST /search only): when a document of
+    # theirs was last indexed, and a value that changes with every document
+    # indexed, replaced or withdrawn there. None when it could not be read.
+    indexed_at: datetime | None = None
+    index_version: str | None = None
+    # True when the answer came from memory (`SearchRequest.cache`): no stage ran,
+    # so `timings_ms` are 0; the counts are those of the search it came from.
+    cached: bool = False
 
 
 class SearchResponse(BaseModel):

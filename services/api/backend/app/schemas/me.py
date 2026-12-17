@@ -3,7 +3,7 @@
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -20,8 +20,8 @@ class MeResponse(BaseModel):
 
 class TechnicalMeResponse(BaseModel):
     """What GET /v1/me tells a technical identity (`wti_...` token): its
-    rights instead of a person's preferences. `username` repeats the name,
-    because existing clients check for that field."""
+    rights and settings instead of a person's preferences. `username` repeats
+    the name, because existing clients check for that field."""
 
     username: str
     name: str
@@ -29,6 +29,13 @@ class TechnicalMeResponse(BaseModel):
     scopes: list[str]
     allowed_collections: list[str]
     allowed_bots: list[str]
+    # What POST /v1/search uses for fields a request does not send, in the form
+    # of its body; `filters.max_classification` is a limit instead.
+    search_defaults: dict[str, Any]
+    # The limit that applies, its own or the general one.
+    rate_limit_per_minute: int
+    # Whether questions of this identity may be stored.
+    log_search_questions: bool
 
 
 class LocaleUpdateRequest(BaseModel):

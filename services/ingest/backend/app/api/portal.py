@@ -26,6 +26,7 @@ from app.api.routes import (
     _enqueue_requeued,
     _prepare_requeue,
     _can_manage_collection,
+    _can_own_collection,
     _collection_control_job_filter,
     _content_disposition,
     _is_import_page_job,
@@ -63,6 +64,7 @@ from app.schemas.portal import (
     PortalBulkActionResponse,
     PortalBulkErrorItem,
     PortalConfigResponse,
+    PortalDocumentClassification,
     PortalDocumentDetail,
     PortalDocumentItem,
     PortalDocumentListResponse,
@@ -946,6 +948,11 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
     review = PortalDocumentReview(**review_info) if review_info is not None else None
     if review is not None and technical_grant(user) is not None:
         review.last_reviewed_by = None
+    classification = PortalDocumentClassification(
+        classification=job.classification,
+        space_classification=collection.classification,
+        can_edit=_can_own_collection(db, collection, user) and not document_freshness.has_newer_release(db, job),
+    )
     if release is not None:
         return PortalDocumentDetail(
             **_item(
@@ -964,6 +971,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
             quality_missing_reason=quality_missing_reason,
             can_edit=can_edit,
             review=review,
+            classification=classification,
         )
     try:
         markdown, digest, _ = canonical_snapshot(db, job, collection)
@@ -989,6 +997,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         quality_missing_reason=quality_missing_reason,
         can_edit=can_edit,
         review=review,
+        classification=classification,
     )
 
 
@@ -1352,6 +1361,8 @@ def release_portal_document(
     )
     db.add(release)
     try:
+        db.flush()
+        document_freshness.queue_metadata_update(db, Job.id == job.id)
         db.commit()
     except IntegrityError:
         db.rollback()
@@ -1551,6 +1562,9 @@ def bulk_portal_documents(
         except Exception:  # noqa: BLE001 - never abort the whole batch on one job
             logger.exception('bulk portal action failed for job %s', job_id)
             errors.append(PortalBulkErrorItem(job_id=job_id, reason='Unerwarteter Fehler'))
+    if releases:
+        db.flush()
+        document_freshness.queue_metadata_update(db, Job.id.in_([release.job_id for release in releases]))
     db.commit()
     for release in releases:
         try:

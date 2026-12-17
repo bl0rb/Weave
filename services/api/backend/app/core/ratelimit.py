@@ -42,9 +42,32 @@ from app.core import db as db_module
 from app.core.auth import authorize_technical_route, get_credential_user, refresh_credential_user
 from app.core.config import settings
 from app.core.db import get_db
+from app.core.request_id import RATE_LIMIT_HEADERS_KEY
 from app.models.models import RateLimitWindow, User
 
 _WINDOW_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class RateLimitState:
+    """What is left of a budget after a call was charged to it."""
+
+    limit: int
+    remaining: int
+    # Seconds until the window ends, the same number as `Retry-After`.
+    reset: int
+
+    def headers(self) -> dict[str, str]:
+        return {
+            'X-RateLimit-Limit': str(self.limit),
+            'X-RateLimit-Remaining': str(self.remaining),
+            'X-RateLimit-Reset': str(self.reset),
+        }
+
+
+def _whole_seconds(seconds_left: float) -> int:
+    """Rounded up, so a caller that waits this long is in the next window."""
+    return max(0, int(seconds_left)) + 1
 
 
 @dataclass
@@ -73,24 +96,23 @@ class FixedWindowRateLimiter:
         self._lock = Lock()
         self._state: dict[str, _WindowState] = {}
 
-    def check(self, key: str) -> None:
-        """Raise HTTP 429 (with a `Retry-After` header) if `key` has already
-        used up its budget in the current window; otherwise count this call
-        and return normally."""
+    def check(self, key: str, limit: int | None = None) -> RateLimitState:
+        """Raise HTTP 429 (`Retry-After` and `X-RateLimit-*` headers) if
+        `key` has already used up its budget in the current window; otherwise
+        count this call and return what is left. `limit` replaces the
+        instance's own one for this key."""
+        if limit is None:
+            limit = self._limit
         now = self._clock()
         with self._lock:
             state = self._state.get(key)
             if state is None or now - state.window_start >= self._window_seconds:
-                self._state[key] = _WindowState(window_start=now, count=1)
-                return
-            if state.count >= self._limit:
-                retry_after = max(0, int(self._window_seconds - (now - state.window_start)) + 1)
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail='Rate limit exceeded',
-                    headers={'Retry-After': str(retry_after)},
-                )
+                state = self._state[key] = _WindowState(window_start=now, count=0)
+            reset = _whole_seconds(self._window_seconds - (now - state.window_start))
+            if state.count >= limit:
+                raise _too_many_requests(limit, reset)
             state.count += 1
+            return RateLimitState(limit, limit - state.count, reset)
 
     def reset(self) -> None:
         """Drop all tracked state -- used between pytest tests so one test's
@@ -99,11 +121,11 @@ class FixedWindowRateLimiter:
             self._state.clear()
 
 
-def _too_many_requests(retry_after: float) -> HTTPException:
+def _too_many_requests(limit: int, reset: int) -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         detail='Rate limit exceeded',
-        headers={'Retry-After': str(max(0, int(retry_after)) + 1)},
+        headers={'Retry-After': str(reset), **RateLimitState(limit, 0, reset).headers()},
     )
 
 
@@ -127,7 +149,10 @@ class DatabaseRateLimiter:
         self._window_seconds = window_seconds
         self._clock = clock
 
-    def check(self, key: str) -> None:
+    def check(self, key: str, limit: int | None = None) -> RateLimitState:
+        """Same contract as `FixedWindowRateLimiter.check`."""
+        if limit is None:
+            limit = self._limit
         now = self._clock()
         window_start = int(now // self._window_seconds * self._window_seconds)
         with db_module.SessionLocal() as db:
@@ -146,8 +171,10 @@ class DatabaseRateLimiter:
             if random.random() < self._PRUNE_PROBABILITY:
                 db.execute(delete(RateLimitWindow).where(RateLimitWindow.window_start < window_start - self._KEEP_SECONDS))
             db.commit()
-        if count > self._limit:
-            raise _too_many_requests(window_start + self._window_seconds - now)
+        reset = _whole_seconds(window_start + self._window_seconds - now)
+        if count > limit:
+            raise _too_many_requests(limit, reset)
+        return RateLimitState(limit, limit - count, reset)
 
     def reset(self) -> None:
         with db_module.SessionLocal() as db:
@@ -209,7 +236,10 @@ def enforce_rate_limit(
        its User with every local check applied -- an unauthenticated,
        expired or disabled caller is rejected here and never burns budget
        it has no user to charge.
-    2. The shared `rate_limiter` charges that user id.
+    2. The shared `rate_limiter` charges that user id, for a technical
+       identity against its own limit if it has one. What is left goes out
+       as `X-RateLimit-*` headers with whatever the request is answered
+       (app/core/request_id.py); a 429 carries its own.
     3. `authorize_technical_route` refuses a technical identity on a route
        its scopes do not cover. After the charge, so refused calls count too.
     4. Only then `refresh_credential_user` runs the Weave-Ingest identity
@@ -224,6 +254,12 @@ def enforce_rate_limit(
     dependency (see app/api/conversations.py, app/api/bots.py,
     app/api/chat.py).
     """
-    rate_limiter.check(str(user.id))
+    # `get_credential_user` has given its database connection back: the limiter
+    # takes one of its own.
+    budget = rate_limiter.check(
+        str(user.id), limit=None if user.technical is None else user.technical.rate_limit_per_minute
+    )
+    if budget is not None:
+        setattr(request.state, RATE_LIMIT_HEADERS_KEY, budget.headers())
     authorize_technical_route(request, user)
     return refresh_credential_user(db, user)
