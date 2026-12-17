@@ -9,6 +9,7 @@ manually to simulate the queue).
 
 import logging
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -18,6 +19,9 @@ from sqlalchemy import select, update
 
 from app.core.config import settings
 from app.models.models import (
+    Collection,
+    CollectionGrant,
+    CollectionRole,
     ImportAuthType,
     ImportRun,
     ImportRunStatus,
@@ -29,7 +33,7 @@ from app.models.models import (
     WebhookConnection,
     WebhookDelivery,
 )
-from app.services import security
+from app.services import document_freshness, security
 from app.services.confluence import AttachmentMeta, ConfluenceError, Page, PageContext
 from app.workers import import_tasks
 from app.workers import tasks as worker_tasks
@@ -892,6 +896,64 @@ def test_finalize_backstop_send_failure_does_not_abort_other_children_or_run(mon
     assert len(children) == 2
     backstop_child_ids = {args[0] for args in process_job_sends[2:]}
     assert backstop_child_ids == {child.id for child in children}
+
+
+def test_a_sync_keeps_the_classification_of_an_attachment(sent, client_holder) -> None:
+    """A changed page brings its attachments as new documents. Without the
+    owner's exception a confidential one would take the value of its space,
+    which here allows telling it to customers."""
+    client = _three_page_tree()
+    client.attachments['101'].append(_attachment('101', 'plain.pdf', PDF_BYTES))
+    client_holder['client'] = client
+    owner = _make_owner()
+    source_id = _make_source(owner.id)
+    with _db() as db:
+        slug = f'space-{uuid.uuid4().hex[:8]}'
+        space = Collection(slug=slug, name=slug, classification='public')
+        space.grants.append(CollectionGrant(user_id=owner.id, role=CollectionRole.OWNER))
+        db.add(space)
+        db.commit()
+        space_id = space.id
+
+    def sync(version: int) -> dict[str, Job]:
+        client.pages['101'] = replace(client.pages['101'], version=version, html=f'<p>version {version}</p>')
+        run_id = _make_run(owner.id, source_id, options={
+            'ocr_attachments': True, 'ocr_profile_id': 'ppocrv6_small', 'collection_id': space_id,
+            'is_refresh': version > 1,
+        })
+        import_confluence(run_id, 0)
+        _drain_continuations(sent)
+        return {job.original_filename: job for job in _run_jobs(run_id)}
+
+    def classify(job: Job, value: str | None) -> None:
+        with _db() as db:
+            document_freshness.set_classification(db, db.get(Job, job.id), value)
+            db.commit()
+
+    classify(sync(1)['report.pdf'], 'confidential')
+    second = sync(2)
+    assert second['report.pdf'].document_version == 1  # a new document, as before
+    assert second['report.pdf'].classification == 'confidential'
+    assert second['plain.pdf'].classification is None
+
+    # Also after a sync that could not fetch the file.
+    attachments = client.attachments['101']
+    client.attachments['101'] = []
+    assert 'report.pdf' not in sync(3)
+    client.attachments['101'] = attachments
+    fourth = sync(4)
+    assert fourth['report.pdf'].classification == 'confidential'
+
+    # Two documents of the same name: the strictest, also that of the space.
+    with _db() as db:
+        twin = db.get(Job, fourth['plain.pdf'].id)
+        twin.original_filename = 'report.pdf'
+        db.commit()
+    assert sync(5)['report.pdf'].classification == 'confidential'
+
+    # An exception taken back stays taken back.
+    classify(sync(6)['report.pdf'], None)
+    assert sync(7)['report.pdf'].classification is None
 
 
 def test_attachment_rules_svg_never_image_and_magic_bytes_enforced(sent, client_holder) -> None:

@@ -20,12 +20,12 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
 - **[betrieb.md](betrieb.md)** — dieselbe Betriebsdoku als Markdown. Das ist die
   maßgebliche Fassung; das HTML ist die lesbare Aufbereitung davon.
 - **[api-referenz.md](api-referenz.md)** — die Schnittstellen für Fachbereiche und
-  Integratoren (Chat, OpenAI-kompatibler Zugang, Suche für Agenten, Wissensbereiche
-  und Dokumente) mit Beispielen in curl und Python. Vorlage für die Referenz auf
+  Integratoren (Chat, OpenAI-kompatibler Zugang, Suche für Sprachbots und Agenten,
+  Wissensbereiche und Dokumente) mit Beispielen in curl und Python. Vorlage für die Referenz auf
   werkworks.de.
-- **[adr/](adr/)** — zehn Architekturentscheidungen mit Kontext, Konsequenzen und
-  verworfenen Alternativen, zuletzt 0009 (Wissensgedächtnis) und 0010
-  (S3 Vectors als optionaler Vektorindex). Sie beantworten die Frage, die in einem Jahr am
+- **[adr/](adr/)** — dreizehn Architekturentscheidungen mit Kontext, Konsequenzen und
+  verworfenen Alternativen, zuletzt 0012 (technische Identitäten) und 0013
+  (Such-Statistik). Sie beantworten die Frage, die in einem Jahr am
   teuersten wird: „Warum eigentlich so?"
 - **[firewall-requirements.md](firewall-requirements.md)** — aus dem
   PaddleDoc-Erbe, betrifft weiterhin den Ingest-Dienst.
@@ -84,9 +84,9 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
   importierbarer n8n-Beispielflow: Weave-RAG über Weave-Tools abfragen und mit
   einem externen OpenAI-kompatiblen LLM beantworten.
 - **[integrations/live-gespraech.md](integrations/live-gespraech.md)** — Fragen
-  aus einem live transkribierten Kundengespräch mit Weave beantworten: Weg A
-  (Passagen über Weave-Tools) und Weg B (Bot-Antwort über `/v1/chat`), je mit
-  Minimal-Loop.
+  aus einem live transkribierten Kundengespräch oder von einem Sprachbot mit Weave
+  beantworten: Weg A (Passagen aus der Suche über Weave-API oder Weave-Tools) und
+  Weg B (Bot-Antwort über `/v1/chat`), je mit Minimal-Loop.
 
 Die Datenverträge zwischen den Diensten liegen nicht hier, sondern zentral in
 [../contracts/](../contracts/).

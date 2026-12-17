@@ -1,6 +1,9 @@
 import logging
+from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -18,12 +21,16 @@ from app.api.me import router as me_router
 from app.api.openai_compat import router as openai_compat_router
 from app.api.portal_artifacts import router as portal_artifacts_router
 from app.api.search import router as search_router
+from app.api.search_statistics import router as search_statistics_router
 from app.api.sources import router as sources_router
 from app.core.config import insecure_secret_key_reason, settings
 from app.core.db import get_db
+from app.core.request_id import RequestIdMiddleware
 from app.core.technical_audit import TechnicalAuditMiddleware
 from app.core.version import weave_version
-from app.schemas.health import HealthResponse
+from app.schemas.health import DeepHealthResponse, HealthResponse
+from app.services.deep_health import search_health
+from app.services.search_statistics import SearchStatisticsMiddleware, start_cleanup
 
 # Fail at startup, not at the first forged login state: SECRET_KEY signs
 # the OIDC state cookie (app/core/security.py), and its default is public.
@@ -108,9 +115,20 @@ def api_docs_urls(enabled: bool) -> dict[str, str | None]:
     return {'docs_url': None, 'redoc_url': None, 'openapi_url': None}
 
 
-app = FastAPI(title=settings.app_name, **api_docs_urls(settings.api_docs_enabled))
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    cleanup = start_cleanup()
+    yield
+    cleanup.set()
+
+
+app = FastAPI(title=settings.app_name, lifespan=lifespan, **api_docs_urls(settings.api_docs_enabled))
 app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(TechnicalAuditMiddleware)
+# The id exists before the audit line and is also on the 413 of the size limit.
+app.add_middleware(RequestIdMiddleware)
+# Last added = outermost: what it does comes after every kind of answer.
+app.add_middleware(SearchStatisticsMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 if settings.oidc_issuer and settings.oidc_client_id and settings.ingest_login_url and settings.ingest_api_url:
     # app/api/auth.py's oidc_enabled(): the Ingest handoff wins (ADR 0006).
@@ -119,12 +137,36 @@ if settings.oidc_issuer and settings.oidc_client_id and settings.ingest_login_ur
     )
 
 
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request: Request, exc: RequestValidationError) -> Response:
+    """FastAPI's own 422, which repeats the refused value. NaN and Infinity
+    cannot be written as JSON, so they are left out instead of ending in a 500."""
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except ValueError:
+        errors = [{key: error[key] for key in ('type', 'loc', 'msg')} for error in exc.errors()]
+        return JSONResponse({'detail': errors}, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
+
+
 # Unversioned and unauthenticated on purpose -- a liveness/readiness probe
 # has no bearer token to present and shouldn't have to care about API
 # versioning either; contrast with the versioned, auth+ratelimit-guarded
 # /v1 surface registered below.
-@app.get('/health', response_model=HealthResponse)
-def healthcheck(db: Session = Depends(get_db)) -> HealthResponse:
+@app.get('/health', response_model=HealthResponse | DeepHealthResponse, responses={503: {'model': DeepHealthResponse}})
+def healthcheck(
+    response: Response,
+    deep: bool = Query(default=False, description=(
+        'Also report whether a search is possible and whether the embeddings and the reranker answer. The state can '
+        'be up to about a minute old. 503 when no search is possible.'
+    )),
+    db: Session = Depends(get_db),
+) -> HealthResponse | DeepHealthResponse:
+    if deep:
+        # Never for a probe: a slow reranker must not get healthy pods restarted.
+        health = search_health(db)
+        if health.status == 'unavailable':
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return health
     # Actually round-trips to the database -- a fresh SELECT 1 catches a
     # missing/unreachable weave_api database, not just "the process is up".
     db.execute(text('SELECT 1'))
@@ -138,6 +180,7 @@ app.include_router(chat_router)
 app.include_router(openai_compat_router)
 app.include_router(collections_router)
 app.include_router(search_router)
+app.include_router(search_statistics_router)
 app.include_router(sources_router)
 app.include_router(feedback_router)
 app.include_router(internal_router)

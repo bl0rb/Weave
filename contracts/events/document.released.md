@@ -29,6 +29,14 @@ Das JSON entspricht `document.processed` einschließlich `event`, `job_id`,
   Knowledge muss das Dokument dann vollständig neu indizieren -- bestehende
   Chunks atomar ersetzen --, auch wenn `release_id`/`markdown_sha256`
   bereits indiziert sind; siehe die Idempotenz-Ausnahme unten.
+- `classification`, `last_reviewed_at`, `review_due_at` (additiv seit
+  2026-12-16): dieselben drei Felder und Regeln wie in `document.metadata`
+  (`document.metadata.md`). Ingest liest sie wie `lineage_id` erst beim Senden;
+  sie gehören nicht zum eingefrorenen Stand der Freigabe und können sich
+  zwischen zwei Zustellungen derselben `release_id` unterscheiden. Knowledge
+  übernimmt sie beim Anlegen des Dokuments, nicht bei einem Duplikat: spätere
+  Änderungen kommen mit `document.metadata`. Fehlen sie (älteres Ingest), gilt
+  `null`.
 
 Der Snapshot enthält das serverseitig canonicalisierte Frontmatter und bleibt
 nach der Freigabe byteweise unverändert. `frontmatter.collection` ist daher
@@ -75,7 +83,7 @@ höchste indizierte `document_version`:
 ## Signatur und Idempotenz
 
 Gilt für jedes Event an `POST /api/v1/events/ingest` (`document.released`,
-`document.withdrawn`, `collection.updated`, `document.processed`). Ingest sendet:
+`document.metadata`, `document.withdrawn`, `collection.updated`, `document.processed`). Ingest sendet:
 
 ```
 X-Weave-Ingest-Event: <event>
@@ -117,6 +125,8 @@ Material wird dadurch nicht veröffentlicht.
 
 ## Änderungsprotokoll
 
+- 2026-12-16 (additiv, weiterhin v2): `classification`, `last_reviewed_at`,
+  `review_due_at`.
 - v2 (2026-12-07): Pflichtfeld `lineage_id`, gültige Version je
   Linie, Signatur v2 mit Kontext, Zeitstempel und Event-Id samt
   Replay-Schutz. Breaking: Knowledge vor Ingest ausrollen; v1-Events werden

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, type FormEvent } from 'react';
-import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Library, LockKeyhole, Plus, RefreshCw, ShieldCheck, ShieldOff } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, Copy, KeyRound, Library, LockKeyhole, Plus, RefreshCw, Search, ShieldCheck, ShieldOff } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
@@ -21,10 +21,11 @@ import {
 } from './admin-shared';
 import type { ManagedBot } from './bots-tab';
 import { CLIENT_CERTIFICATES_PATH, shortFingerprint, type ClientCertificate } from './client-certificates-tab';
+import { SearchDialog, SearchSettingsInfo, type SearchSettings } from './technical-identity-search-dialog';
 import { useI18n } from '@/i18n/provider';
 import type { MessageKey, MessageVars } from '@/i18n/messages';
 
-type TechnicalIdentity = {
+type TechnicalIdentity = SearchSettings & {
   id: string;
   name: string;
   description: string | null;
@@ -86,6 +87,7 @@ export function TechnicalIdentitiesTab() {
   const [creating, setCreating] = useState(false);
   const [editingSpaces, setEditingSpaces] = useState<TechnicalIdentity | null>(null);
   const [editingPermissions, setEditingPermissions] = useState<TechnicalIdentity | null>(null);
+  const [editingSearch, setEditingSearch] = useState<TechnicalIdentity | null>(null);
   const [editingAuth, setEditingAuth] = useState<TechnicalIdentity | null>(null);
   const [revoking, setRevoking] = useState<TechnicalIdentity | null>(null);
   const [rotating, setRotating] = useState<TechnicalIdentity | null>(null);
@@ -153,6 +155,7 @@ export function TechnicalIdentitiesTab() {
                   <span>{t('admin.identities.scopesInfo', { list: scopes.length ? scopes.map(scope => t(`admin.identities.scope.${scope}`)).join(', ') : t('admin.identities.none') })}</span>
                   {scopes.includes('chat') ? <span>{t('admin.identities.botsInfo', { list: botNames || t('admin.identities.none') })}</span>
                     : botNames && <span>{t('admin.identities.botsInfoInactive', { list: botNames })}</span>}
+                  <SearchSettingsInfo identity={item} />
                   <span>{t('admin.identities.lastUsed', { date: fmtDate(item.last_used_at) })}</span>
                   {item.expires_at && <span>{t('admin.identities.expiresAt', { date: fmtDate(item.expires_at) })}</span>}
                   {item.client_certificate && <span>{t('admin.identities.certificateInfo', { name: item.client_certificate.name })}</span>}
@@ -161,6 +164,8 @@ export function TechnicalIdentitiesTab() {
               <div className="flex flex-wrap gap-1">
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setEditingSpaces(item)} aria-label={t('admin.identities.spacesEditAria', { name: item.name })}><Library size={15} />{t('admin.identities.knowledgeSpacesLegend')}</Button>}
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setEditingPermissions(item)} aria-label={t('admin.identities.permissionsEditAria', { name: item.name })}><ShieldCheck size={15} />{t('admin.identities.permissionsEdit')}</Button>}
+                {/* An Ingest before migration 0083 sends no search_defaults and would drop the settings silently. */}
+                {!item.revoked_at && item.search_defaults && <Button variant="ghost" size="sm" onClick={() => setEditingSearch(item)} aria-label={t('admin.identities.search.editAria', { name: item.name })}><Search size={15} />{t('admin.identities.search.edit')}</Button>}
                 <Button variant="ghost" size="sm" onClick={() => setEditingAuth(item)} aria-label={t('admin.identities.authEditAria', { name: item.name })}><LockKeyhole size={15} />{t('admin.identities.authEdit')}</Button>
                 <Button variant="ghost" size="sm" onClick={() => setRotating(item)} aria-label={t('admin.identities.rotateAria', { name: item.name })}><RefreshCw size={15} />{t('admin.identities.rotate')}</Button>
                 {!item.revoked_at && <Button variant="ghost" size="sm" onClick={() => setRevoking(item)} aria-label={t('admin.identities.revokeAria', { name: item.name })}><ShieldOff size={15} />{t('admin.identities.revoke')}</Button>}
@@ -205,6 +210,17 @@ export function TechnicalIdentitiesTab() {
       onSaved={async () => {
         setEditingPermissions(null);
         setNotice(t('admin.identities.permissionsSavedNotice'));
+        await identities.reload();
+      }}
+    />}
+
+    {editingSearch && <SearchDialog
+      identity={editingSearch}
+      path={`${BASE_PATH}/${encodeURIComponent(editingSearch.id)}`}
+      onClose={() => setEditingSearch(null)}
+      onSaved={async () => {
+        setEditingSearch(null);
+        setNotice(t('admin.identities.search.savedNotice'));
         await identities.reload();
       }}
     />}

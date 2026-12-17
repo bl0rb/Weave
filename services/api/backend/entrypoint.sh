@@ -51,4 +51,7 @@ else
 fi
 
 echo "Starting server..."
-exec uvicorn app.main:app --no-proxy-headers --host 0.0.0.0 --port 8000
+# Keep idle connections longer than the proxies in front do (usually 60 s): with
+# uvicorn's 5 s the server can close one a proxy is just sending a request on,
+# and integrations reconnect between two searches.
+exec uvicorn app.main:app --no-proxy-headers --host 0.0.0.0 --port 8000 --timeout-keep-alive 75

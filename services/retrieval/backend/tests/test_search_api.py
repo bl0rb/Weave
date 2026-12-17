@@ -18,6 +18,8 @@ RRF order rather than propagating as a 500.
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import settings
 from app.models.models import Chunk, Document, DocumentStatus
@@ -86,6 +88,7 @@ _ROUTES = {
     'memory': ('POST', '/api/v1/memory', {'query': 'x', 'allowed_collections': []}),
     'passage': ('POST', '/api/v1/passage', {'document_id': '00000000-0000-0000-0000-000000000000', 'chunk_id': 1}),
     'release': ('GET', '/api/v1/releases/unknown-release/collection', None),
+    'health': ('GET', '/api/v1/health/providers', None),
 }
 
 
@@ -96,7 +99,7 @@ def _call(route: str, headers: dict) -> int:
 
 def test_each_caller_token_opens_exactly_its_own_routes():
     allowed = {
-        'api': ({'search', 'collections', 'passage', 'release'}, AUTH_HEADERS),
+        'api': ({'search', 'collections', 'passage', 'release', 'health'}, AUTH_HEADERS),
         'runtime': ({'search', 'collections', 'memory'}, RUNTIME_HEADERS),
         'tools': ({'search', 'collections'}, TOOLS_HEADERS),
     }
@@ -598,8 +601,22 @@ def test_postgres_engine_sets_statement_timeout_sqlite_does_not():
     from app.core.db import STATEMENT_TIMEOUT_MS, _engine_kwargs
 
     kwargs = _engine_kwargs('postgresql+psycopg://reader@db/weave_knowledge')
-    assert kwargs['connect_args'] == {'options': f'-c statement_timeout={STATEMENT_TIMEOUT_MS}'}
+    assert kwargs['connect_args'] == {
+        # Nor does it plan a repeated statement without its values.
+        'options': f'-c statement_timeout={STATEMENT_TIMEOUT_MS}', 'prepare_threshold': None,
+    }
     assert 'connect_args' not in _engine_kwargs('sqlite:///./x.db')
+
+
+@pytest.mark.parametrize('url', ['sqlite://', 'postgresql+psycopg://reader@db/weave_knowledge'])
+def test_a_database_error_does_not_repeat_the_question(url):
+    from app.core.db import _engine_kwargs
+
+    hidden = _engine_kwargs(url)['hide_parameters']
+    with create_engine('sqlite://', hide_parameters=hidden).connect() as connection:
+        with pytest.raises(OperationalError) as error:
+            connection.execute(text('SELECT 1 FROM nowhere WHERE x = :q'), {'q': 'Kundennummer 4711'})
+    assert 'nowhere' in str(error.value) and 'Kundennummer' not in str(error.value)
 
 
 # --- result assembly ---------------------------------------------------

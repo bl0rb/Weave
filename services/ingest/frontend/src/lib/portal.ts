@@ -2,7 +2,7 @@ import { ApiError, apiFetch, apiJson } from '@/lib/api';
 import { DEFAULT_LOCALE, INTL_LOCALE, type Locale } from '@/i18n/config';
 import { translate } from '@/i18n/messages';
 import { currentReleaseStatus, isIndexReady, publicationState, type IndexingItem } from './indexing-status';
-import type { DocumentReview } from './document-freshness';
+import type { Classification, DocumentClassification, DocumentReview } from './document-freshness';
 import { backendText } from '@/i18n/backend';
 
 /** Roles on a knowledge space (ADR 0008): owner > member > reader. */
@@ -28,6 +28,8 @@ export type KnowledgeSpace = {
   memory_cards_enabled?: boolean;
   /** "Nur im Chat": content is answered only in the Weave chat, never via search API, OpenAI API, MCP or tool REST. Off by default; only owners and admins may change it. */
   chat_only?: boolean;
+  /** Who the content may be told to ('public' = customers); unrelated to `visibility`. Only owners and admins may change it. */
+  classification?: Classification;
   /** Size of the space, only in the GET /collections list (also for readers): current versions of all states, and the sum of their upload sizes. */
   document_count?: number | null;
   total_upload_bytes?: number | null;
@@ -83,6 +85,8 @@ export type DocumentPreview = PortalDocument & {
   can_benchmark?: boolean;
   /** 'Prüfung & Aktualität' (lib/document-freshness.ts); null when the version has neither a due date nor a recorded review. */
   review?: DocumentReview | null;
+  /** The document's exception to its space's classification. */
+  classification?: DocumentClassification | null;
 };
 export type PortalEditResult = { document_id: string; document_version: number; release: Publication };
 export type PortalConfig = { publication_configured: boolean; analysis_configured?: boolean; team_name: string | null; team_names: string[]; teams: TeamRef[] };

@@ -2314,3 +2314,111 @@ def test_0081_technical_identity_scopes_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'scopes' in {c['name'] for c in inspect(engine).get_columns('technical_identities')}
     engine.dispose()
+
+
+def test_0082_classification_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "classification.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0081_technical_identity_scopes')
+    job_indexes = {index['name'] for index in inspect(engine).get_indexes('jobs')}
+    now = '2026-12-01 00:00:00'
+    with engine.begin() as conn:
+        conn.execute(text(
+            'INSERT INTO collections (id, slug, name, email, department, folder, subfolder, visibility, created_at, updated_at)'
+            f" VALUES ('c1', 'space', 'Space', '', '', '', '', 'public', '{now}', '{now}')"
+        ))
+        for job_id, lineage, version in (
+            ('a1', 'a1', 1), ('a2', 'a1', 2), ('a3', 'a1', 3), ('gone', 'gone', 1), ('draft', 'draft', 1)
+        ):
+            conn.execute(text(
+                'INSERT INTO jobs (id, original_filename, upload_path, status, lineage_id, document_version, created_at, updated_at)'
+                f" VALUES ('{job_id}', 'a.pdf', 'a.pdf', 'FINISHED', '{lineage}', {version}, '{now}', '{now}')"
+            ))
+        for job_id in ('a1', 'a2', 'gone'):
+            conn.execute(text(
+                'INSERT INTO document_releases (id, job_id, created_at, updated_at, markdown_snapshot, markdown_sha256, payload, status)'
+                f" VALUES ('r-{job_id}', '{job_id}', '{now}', '{now}', '#', 'x', '{{}}', 'sent')"
+            ))
+        conn.execute(text(
+            f"INSERT INTO knowledge_withdrawals (job_id, status, attempts, created_at) VALUES ('gone', 'sent', 1, '{now}')"
+        ))
+    command.upgrade(cfg, '0082_classification')
+    assert {index['name'] for index in inspect(engine).get_indexes('jobs')} == job_indexes
+    with engine.begin() as conn:
+        # Never derived from the visibility.
+        assert conn.execute(text('SELECT classification FROM collections')).scalar_one() == 'internal'
+        assert conn.execute(text('SELECT DISTINCT classification FROM jobs')).scalars().all() == [None]
+        # The current release of each document that is not withdrawn; a3 is
+        # only a draft and does not replace a2.
+        assert conn.execute(text('SELECT job_id, attempts FROM knowledge_metadata_updates')).all() == [('a2', 0)]
+        conn.execute(text("UPDATE jobs SET classification = 'public' WHERE id = 'a2'"))
+    for statement in (
+        "UPDATE jobs SET classification = 'secret'", "UPDATE collections SET classification = 'secret'",
+        'UPDATE collections SET classification = NULL',
+    ):
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(text(statement))
+    command.downgrade(cfg, '0081_technical_identity_scopes')
+    inspector = inspect(engine)
+    for table in ('jobs', 'collections'):
+        assert 'classification' not in {c['name'] for c in inspector.get_columns(table)}
+    assert 'knowledge_metadata_updates' not in inspector.get_table_names()
+    assert {index['name'] for index in inspector.get_indexes('jobs')} == job_indexes
+    command.upgrade(cfg, 'head')
+    assert 'classification' in {c['name'] for c in inspect(engine).get_columns('jobs')}
+    engine.dispose()
+
+
+def test_0083_identity_search_settings_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "identity_search_settings.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0082_classification')
+    # The connection opened above would still see the schema from before.
+    engine.dispose()
+    indexes = {index['name'] for index in inspect(engine).get_indexes('technical_identities')}
+    assert 'ix_technical_identities_token_hash' in indexes
+    with engine.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO technical_identities (id, name, token_hash, token_prefix) VALUES ('t1', 'Agent', 'hash-1', 'wti_abcde')"
+        ))
+    command.upgrade(cfg, '0083_identity_search_settings')
+    assert {index['name'] for index in inspect(engine).get_indexes('technical_identities')} == indexes
+    with engine.begin() as conn:
+        # An existing identity searches as before, and nothing of it is stored.
+        assert conn.execute(text(
+            'SELECT search_defaults, rate_limit_per_minute, log_search_questions, scopes FROM technical_identities'
+        )).one() == ('{}', None, 0, '["search"]')
+        conn.execute(text('UPDATE technical_identities SET rate_limit_per_minute = 6000'))
+    for value in (0, 6001):
+        with pytest.raises(IntegrityError), engine.begin() as conn:
+            conn.execute(text(f'UPDATE technical_identities SET rate_limit_per_minute = {value}'))
+
+    def limit(classification):
+        with engine.begin() as conn:
+            conn.execute(
+                text('UPDATE technical_identities SET search_defaults = :value'),
+                {'value': json.dumps({'filters': {'max_classification': classification}})},
+            )
+
+    # The previous release would let it find internal documents again.
+    limit('public')
+    with pytest.raises(RuntimeError, match='max_classification'):
+        command.downgrade(cfg, '0082_classification')
+    limit('confidential')
+    command.downgrade(cfg, '0082_classification')
+    inspector = inspect(engine)
+    assert {'search_defaults', 'rate_limit_per_minute', 'log_search_questions'}.isdisjoint(
+        column['name'] for column in inspector.get_columns('technical_identities')
+    )
+    assert {index['name'] for index in inspector.get_indexes('technical_identities')} == indexes
+    command.upgrade(cfg, 'head')
+    assert 'search_defaults' in {c['name'] for c in inspect(engine).get_columns('technical_identities')}
+    engine.dispose()

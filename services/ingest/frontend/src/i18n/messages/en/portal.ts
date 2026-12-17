@@ -1742,7 +1742,7 @@ export const portal: Record<keyof typeof de, string> = {
   'freshness.clearedNotice': 'Review date removed.',
   'freshness.confirmedNotice': 'Review confirmed.',
   'freshness.compareVersions': 'Compare versions',
-  'freshness.superseded': 'A newer version of this document has been released. Review dates are kept on the current version.',
+  'freshness.superseded': 'A newer version of this document has been released. Review dates and classification are kept on the current version.',
   'freshness.openCurrent': 'Open the newest version',
 
   // src/components/portal/date-field.tsx
@@ -1851,6 +1851,24 @@ export const portal: Record<keyof typeof de, string> = {
   'spaces.chatOnlyLabel': 'Chat only',
   'spaces.chatOnlyHint': 'When on, only the Weave chat, signed in through the browser, answers from this space. The search API, the OpenAI-compatible API, MCP, the tool REST API, the Ingest API and webhooks never see it, not even with the API token of a person who has access or a technical identity (admin tokens excepted). Meant for internal content that external service providers must not receive.',
   'spaces.reviewDueLink': 'Due reviews',
+
+  // Who content may be told to (knowledge.tsx, document-classification.tsx). Never call the
+  // value 'public' "Public": that is the space access mode "every employee may read".
+  'classification.value.public': 'May be told to customers',
+  'classification.value.internal': 'Internal only',
+  'classification.value.confidential': 'Confidential',
+  'classification.spaceLabel': 'Sharing with customers',
+  'classification.spaceHint': 'Applies to every document of the space without its own exception. Searches through the API can be limited to a level, for example for a phone bot that should only say what customers may know. This does not change who can see the space and use it in the chat – set that under “Access”.',
+  'classification.heading': 'Sharing with customers',
+  'classification.currentLabel': 'In effect',
+  'classification.fromSpace': 'Default of the knowledge space',
+  'classification.ownValue': 'Exception for this document',
+  'classification.documentLabel': 'Classification of this document',
+  'classification.inherit': 'Same as the knowledge space ({value})',
+  'classification.documentHint': 'An exception applies to all versions of the document and may be stricter or looser than the default of the knowledge space. This does not change who can see the document.',
+  'classification.save': 'Save classification',
+  'classification.saving': 'Saving …',
+  'classification.savedNotice': 'Classification saved. For released documents it also applies to the search shortly.',
 
   // src/components/portal/space-llm-access.tsx
   'llmAccess.title': 'LLM access',

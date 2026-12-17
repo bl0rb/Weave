@@ -86,6 +86,13 @@ Das Bewertungs-LLM der Antwortmessung (`--judge-endpoint`) sieht nur Antworten u
 Bereichen mit globalem Zugang, sonst wird lexikalisch bewertet. Ohne Zugang baut das
 Gedächtnis extraktiv und holt den Rest nach, sobald der Bereich einen Zugang hat; die übrigen Funktionen melden „nicht eingerichtet“.
 
+Nachtrag 16.12.2026: Die Such-API kann auf Wunsch des Aufrufers (`query_rewrite`) die Frage vor der
+Suche vom zentralen LLM umformulieren lassen (`POST /internal/search-query`,
+`contracts/internal-chat.md`). Das LLM sieht nur die Frage, keine Inhalte. Weil die Frage selbst
+Vertrauliches oder Personendaten enthalten kann, gilt trotzdem: nur wenn **jeder** durchsuchte Bereich
+`global` ist. Bei `own`, `none`, unbekanntem Zugang oder einem Fehler wird mit der ursprünglichen Frage gesucht, nie
+ersatzweise mit dem zentralen LLM umformuliert.
+
 ### 6. Adressen
 
 Die Adresse eines eigenen Zugangs kommt nicht von einem Admin. Sie muss `https` verwenden und darf
@@ -99,5 +106,6 @@ ohne Weiterleitungen, mit Grenzen für Dauer und Größe der Antwort. Ausnahme s
   oder Besitzer einen eigenen Zugang hinterlegen.
 - Mischfragen kosten einen Aufruf je Abschnitt und eine zusätzliche Suche.
 - Nicht erfasst: Such-API, MCP und technische Identitäten (geben Inhalte an externe Aufrufer, ohne
-  LLM von Weave) sowie Vision-Modelle der Texterkennung (je Profil von Admins eingerichtet).
+  LLM von Weave; Ausnahme ist das Umformulieren der Frage, siehe Abschnitt 5) sowie Vision-Modelle
+  der Texterkennung (je Profil von Admins eingerichtet).
 - Bereits erzeugte Zusammenfassungen bleiben nach einem Widerruf bestehen.

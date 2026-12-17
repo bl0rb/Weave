@@ -443,6 +443,35 @@ def test_snapshot_metadata_wins_and_a_foreign_space_is_refused():
         db.close()
 
 
+def test_index_run_sets_the_validity_and_keeps_classification_and_review_dates():
+    """Only the validity comes from the snapshot; a `classification` in it
+    means nothing, Weave-Ingest sends that value with its events."""
+    reviewed = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, classification='confidential', last_reviewed_at=reviewed,
+            valid_from=reviewed, valid_until=reviewed,
+        )
+    finally:
+        db.close()
+
+    snapshot = _sample_markdown({**SAMPLE_FRONTMATTER, 'valid_until': '2027-06-30', 'classification': 'public'})
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=snapshot):
+        index_document(str(document.id))
+
+    db = TestingSessionLocal()
+    try:
+        indexed = db.get(Document, document.id)
+        assert indexed.status == DocumentStatus.INDEXED
+        assert (indexed.classification, indexed.review_due_at) == ('confidential', None)
+        assert indexed.last_reviewed_at == reviewed.replace(tzinfo=None)
+        assert indexed.valid_from is None
+        assert indexed.valid_until == datetime(2027, 6, 30, 23, 59, 59, 999999)
+    finally:
+        db.close()
+
+
 def test_failed_release_fetch_leaves_previous_version_active():
     db = TestingSessionLocal()
     try:

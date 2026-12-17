@@ -8,12 +8,21 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from redis import Redis
-from sqlalchemy import exists, func, or_, select, update
+from sqlalchemy import delete, exists, func, or_, select, update
 from sqlalchemy.orm import aliased
 
 from app.core.config import settings
 from app.database.session import SessionLocal
-from app.models.models import DocumentRelease, ImportRun, ImportRunStatus, Job, JobStatus, KnowledgeWithdrawal, User
+from app.models.models import (
+    DocumentRelease,
+    ImportRun,
+    ImportRunStatus,
+    Job,
+    JobStatus,
+    KnowledgeMetadataUpdate,
+    KnowledgeWithdrawal,
+    User,
+)
 from app.services.publications import (
     PublicationValidationError,
     build_collection_registry_changed_payload,
@@ -30,6 +39,7 @@ logger = logging.getLogger(__name__)
 
 DELIVERY_TASK_NAME = 'deliver_release'
 COLLECTION_NOTIFICATION_TASK_NAME = 'notify_collection_registry_changed'
+METADATA_TASK_NAME = 'deliver_document_metadata'
 TICK_TASK_NAME = 'publication_tick'
 _LOCK_KEY = 'worker:portal-publication:tick-lock'
 _MAX_ERROR_CHARS = 2000
@@ -323,6 +333,8 @@ def deliver_release(self, release_id: str) -> None:
         # The lineage identity comes from the job, the single owner of it --
         # also for payloads frozen before contract v2.
         payload['lineage_id'] = job.lineage_id
+        # Live as well: they may change after the release.
+        payload.update(document_freshness.metadata_payload(job))
         http_status, error_message = send_knowledge_event(
             release_endpoint(),
             payload,
@@ -485,6 +497,67 @@ def deliver_knowledge_withdrawal(job_id: str) -> None:
         db.commit()
 
 
+@celery_app.task(name=METADATA_TASK_NAME, acks_late=True, reject_on_worker_lost=True)
+def deliver_document_metadata(job_id: str) -> None:
+    """Send a document's current classification and review dates to Knowledge
+    and drop its outbox row. Only HTTP 200 counts: an older Knowledge answers
+    204 to the unknown event, one that does not have the document yet 404 --
+    both are tried again until it does, without a last attempt."""
+    with SessionLocal() as db:
+        token, now = str(uuid.uuid4()), _now()
+        row = KnowledgeMetadataUpdate
+        claimed = db.execute(
+            update(row)
+            .where(
+                row.job_id == job_id,
+                or_(row.next_attempt_at.is_(None), row.next_attempt_at <= now),
+                or_(row.lease_until.is_(None), row.lease_until <= now),
+            )
+            .values(lease_token=token, lease_until=now + timedelta(seconds=max(1, settings.publication_lease_seconds)))
+        ).rowcount
+        db.commit()
+        if not claimed:
+            return
+        held = (row.job_id == job_id, row.lease_token == token)
+        # Before the job: a change after this read moves requested_at.
+        seen = db.execute(select(row.requested_at, row.attempts).where(*held)).one_or_none()
+        if seen is None:
+            return
+        job = db.get(Job, job_id)
+        if job is None or db.get(KnowledgeWithdrawal, job_id) is not None:
+            db.execute(delete(row).where(*held))
+            db.commit()
+            return
+        payload = {'event': 'document.metadata', 'job_id': job_id, **document_freshness.metadata_payload(job)}
+        db.commit()  # no open transaction during the request
+        if not publication_configured():
+            http_status, error = 0, 'Knowledge publication is not configured'
+        else:
+            try:
+                http_status, error = send_knowledge_event(
+                    release_endpoint(), payload,
+                    settings.portal_knowledge_webhook_secret, frozenset(settings.webhook_private_host_allowlist),
+                )
+            except Exception:
+                logger.exception('document metadata delivery failed for job %s', job_id)
+                http_status, error = 0, 'Document metadata delivery failed'
+        delivered = error is None and http_status == 200
+        if http_status == 404:
+            # Never delivered: a superseded version no longer will be, and the
+            # retry of a failed release carries the current values itself.
+            failed = db.scalar(select(DocumentRelease.status).where(DocumentRelease.job_id == job_id)) in (None, 'failed')
+            delivered = failed or document_freshness.has_newer_release(db, job)
+        if not (delivered and db.execute(delete(row).where(*held, row.requested_at == seen.requested_at)).rowcount):
+            # Not delivered, or changed meanwhile: then due at once.
+            values = {} if delivered else {
+                'attempts': seen.attempts + 1,
+                'error_message': str(error or f'Unexpected Knowledge response: {http_status}')[:_MAX_ERROR_CHARS],
+                'next_attempt_at': _now() + timedelta(seconds=_backoff(seen.attempts + 1)),
+            }
+            db.execute(update(row).where(*held).values(lease_token=None, lease_until=None, **values))
+        db.commit()
+
+
 def reconcile_due_releases() -> int:
     db = SessionLocal()
     try:
@@ -514,6 +587,23 @@ def reconcile_due_releases() -> int:
             celery_app.send_task('deliver_knowledge_withdrawal', args=[job_id])
         except Exception:
             logger.exception('failed to enqueue Knowledge withdrawal %s', job_id)
+    with SessionLocal() as db:
+        row = KnowledgeMetadataUpdate
+        metadata_updates = db.scalars(
+            select(row.job_id)
+            .where(
+                or_(row.next_attempt_at.is_(None), row.next_attempt_at <= _now()),
+                or_(row.lease_until.is_(None), row.lease_until <= _now()),
+            )
+            # A change made now goes before a backlog, e.g. the one of 0082.
+            .order_by(row.attempts, row.requested_at.desc())
+            .limit(100)
+        ).all()
+    for job_id in metadata_updates:
+        try:
+            celery_app.send_task(METADATA_TASK_NAME, args=[job_id])
+        except Exception:
+            logger.exception('failed to enqueue document metadata of %s', job_id)
     return len(ids)
 
 

@@ -218,6 +218,23 @@ it('toggles "Nur im Chat", sending the flag only when changed', async () => {
   expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({ name: 'Servicewissen', description: 'Anleitungen für den Service.', responsible_team_id: 't-service', chat_only: true });
 });
 
+it('sets who the content may be told to, sending it only when changed and apart from the access', async () => {
+  json.mockImplementation(async (path, init) => init?.method === 'PATCH'
+    ? area
+    : path === '/api/v1/directory/teams' ? { items: [] } : { items: [{ ...area, visibility: 'public', classification: 'internal' }] });
+  render(<KnowledgeSpaces />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Servicewissen umbenennen' }));
+  const classification = screen.getByRole('combobox', { name: 'Weitergabe an Kunden' }) as HTMLSelectElement;
+  expect(classification.value).toBe('internal');
+  expect([...classification.options].map(option => option.text)).toEqual(['Darf Kunden gesagt werden', 'Nur intern', 'Vertraulich']);
+  expect(screen.getByText(/Wer den Bereich sehen und im Chat nutzen darf, ändert sich dadurch nicht/)).toBeTruthy();
+  fireEvent.change(classification, { target: { value: 'public' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(true));
+  const mutation = json.mock.calls.find(([, init]) => init?.method === 'PATCH');
+  expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({ name: 'Servicewissen', description: 'Anleitungen für den Service.', responsible_team_id: 't-service', classification: 'public' });
+});
+
 it('requires a confirmation before deleting an empty knowledge space', async () => {
   render(<KnowledgeSpaces />);
   fireEvent.click(await screen.findByRole('button', { name: 'Servicewissen löschen' }));

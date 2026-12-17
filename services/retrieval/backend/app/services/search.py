@@ -36,6 +36,7 @@ bound Session/Connection in hand.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import re
@@ -43,15 +44,23 @@ import threading
 import time
 import uuid
 import httpx
-from concurrent.futures import ThreadPoolExecutor
+from collections import Counter
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, get_args
+from urllib.parse import quote
 
 from pydantic import ValidationError
-from sqlalchemy import Float, Select, Text, and_, bindparam, cast, func, literal_column, or_, select
+from sqlalchemy import Float, Row, Select, Text, and_, bindparam, case, cast, func, inspect, literal_column, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import array as pg_array
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.core.config import settings
 
@@ -110,6 +119,12 @@ def reset_control_plane_refresh() -> None:
     _last_refresh = None
 
 
+def _refresh_due() -> bool:
+    if not settings.chat_config_base_url or not settings.ingest_api_token:
+        return False
+    return _last_refresh is None or time.monotonic() - _last_refresh >= _CONTROL_PLANE_REFRESH_SECONDS
+
+
 def refresh_control_plane() -> None:
     """Apply Weave-Ingest's central retrieval-provider config, at most once
     per _CONTROL_PLANE_REFRESH_SECONDS (a failed fetch counts too, so an
@@ -117,18 +132,30 @@ def refresh_control_plane() -> None:
     and writes `settings`; a concurrent request never waits for it and runs
     with the current settings."""
     global _last_refresh
-    if not settings.chat_config_base_url or not settings.ingest_api_token:
-        return
-    if not _refresh_lock.acquire(blocking=False):
+    if not _refresh_due() or not _refresh_lock.acquire(blocking=False):
         return
     try:
-        now = time.monotonic()
-        if _last_refresh is not None and now - _last_refresh < _CONTROL_PLANE_REFRESH_SECONDS:
-            return
-        _last_refresh = now
-        _fetch_and_apply_control_plane()
+        if _refresh_due():
+            _last_refresh = time.monotonic()
+            _fetch_and_apply_control_plane()
     finally:
         _refresh_lock.release()
+
+
+def refresh_control_plane_within(deadline: float) -> None:
+    """refresh_control_plane() for a request with a deadline: fetched in the
+    background while the request runs with the current settings. Only the first
+    fetch of a process is waited for, with at most half of the time left: until
+    then the settings may name another embedding model than the index has."""
+    if not _refresh_due():
+        return
+    first = _last_refresh is None
+    future = _stage_pools['refresh'].submit(refresh_control_plane)
+    if first:
+        try:
+            future.result(timeout=max(0.0, deadline - time.monotonic()) / 2)
+        except TimeoutError:
+            logger.warning('control plane: first refresh still running, searching with the configured settings')
 
 
 def _fetch_and_apply_control_plane() -> None:
@@ -155,10 +182,18 @@ def _fetch_and_apply_control_plane() -> None:
         if name in values:
             value = values[name]
             setattr(settings, name, value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else env_default)
-from app.models.models import Chunk, Document, DocumentStatus
-from app.schemas.search import SearchFilters, SearchRequest, SearchResult, SearchScores, SearchTrace
-from app.services.embeddings import EmbeddingProviderError, embed_query
-from app.services.reranker import RerankCandidate, RerankError, get_reranker
+from app.models.models import Chunk, Collection, Document, DocumentStatus
+from app.schemas.search import (
+    Classification,
+    SearchFilters,
+    SearchRequest,
+    SearchResult,
+    SearchScores,
+    SearchTrace,
+)
+from app.services.collections import MIRROR_MAX_AGE, _aware_utc
+from app.services.embeddings import EmbeddingProviderError, embed_query, query_vector_at_hand
+from app.services.reranker import NoopReranker, RerankCandidate, RerankError, get_reranker
 from app.services import vector_index
 
 logger = logging.getLogger(__name__)
@@ -175,6 +210,82 @@ def _is_sqlite() -> bool:
     dialect they asked for.
     """
     return settings.database_url.startswith('sqlite')
+
+
+# --- deadline of one request ----------------------------------------------------
+#
+# SearchRequest.timeout_ms: what is not there at the deadline is left out, and
+# nobody waits for it any longer. A call that cannot be interrupted runs in a
+# pool below and finishes there within its own limits, so a short deadline never
+# looks like a provider failure (that would start the cooldown in embeddings.py
+# or vector_index.py, for every caller). A stage that is late raises TimeoutError.
+
+# Kept back from the stages for loading the documents and sending the answer.
+_FINISH_RESERVE_SECONDS = 0.03
+# Part of it: kept back for building and sending the answer once its hits are there.
+SEND_RESERVE_SECONDS = 0.02
+# Less than this is not enough for any reranker, and asking costs it a slot.
+_MIN_RERANK_SECONDS = 0.1
+# One pool per stage, so calls left behind by one slow service cannot take the
+# workers of another stage. Threads start on demand and nearly only wait. Enough
+# for 40 parallel requests (FastAPI's own pool): calls left behind end after
+# 2.5-3.5 s at most, and a job still queued at its deadline is cancelled.
+# 'fulltext' is small like _executor (a DB connection each) and separate from
+# it, where a search without a deadline may hold a worker much longer.
+_stage_pools = {
+    stage: ThreadPoolExecutor(max_workers=workers, thread_name_prefix=f'search-{stage}-deadline')
+    for stage, workers in {'refresh': 1, 'embedding': 32, 'vector': 32, 'fulltext': 4, 'rerank': 32}.items()
+}
+# SQLSTATE of a statement ended by statement_timeout.
+_QUERY_CANCELED = '57014'
+
+
+def _wait(future: Future, deadline: float) -> Any:
+    try:
+        return future.result(timeout=max(0.0, deadline - time.monotonic()))
+    except TimeoutError:
+        future.cancel()
+        raise
+
+
+def _within(stage: str, deadline: float | None, call: Callable, *args) -> Any:
+    """`call(*args)`, with a deadline on a worker and waited for until then."""
+    if deadline is None:
+        return call(*args)
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    return _wait(_stage_pools[stage].submit(call, *args), deadline)
+
+
+@contextmanager
+def _statement_limit(db: Session, deadline: float | None) -> Iterator[None]:
+    """Postgres ends the one statement run inside at the deadline. The savepoint
+    is always rolled back (the legs only read): that reverts the limit and keeps
+    the transaction usable for the next query after a cancelled one. SQLite (dev,
+    tests) has no such limit."""
+    if deadline is None:
+        yield
+        return
+    if time.monotonic() < deadline:
+        # Before the time left is measured: waiting for a free one takes time too.
+        db.connection()
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    if _is_sqlite():
+        yield
+        return
+    savepoint = db.begin_nested()
+    try:
+        # Never 0, which would mean no limit.
+        db.execute(select(func.set_config('statement_timeout', str(max(1, int(remaining * 1000))), True)))
+        yield
+    except DBAPIError as exc:
+        if getattr(exc.orig, 'sqlstate', None) == _QUERY_CANCELED:
+            raise TimeoutError from exc
+        raise
+    finally:
+        savepoint.rollback()
 
 
 # --- request-level defaults ----------------------------------------------------
@@ -206,6 +317,9 @@ def resolve_final_k(request: SearchRequest) -> int:
 # see this module's own filter-scoping notes below for why these three (plus
 # 'tags') are matched against `chunks.meta`, never a `documents` column.
 _META_SCALAR_FILTERS = ('source', 'language', 'document_type')
+# Weave-Knowledge does not copy these two into `chunks.meta`: they only exist
+# in the document's own frontmatter (where _to_search_result() reads them).
+_FRONTMATTER_FALLBACK_FILTERS = ('language', 'document_type')
 
 # Magic value a caller may include in SearchRequest.allowed_collections to
 # mean "documents with NO collection at all (Document.collection_slug IS
@@ -217,6 +331,24 @@ _META_SCALAR_FILTERS = ('source', 'language', 'document_type')
 # and this exact string is reserved system-wide for this sentinel meaning
 # instead (mirrored in SearchRequest.allowed_collections's own docstring).
 NO_COLLECTION_SENTINEL = '__none__'
+
+# From the widest audience to the narrowest.
+_CLASSIFICATIONS: tuple[Classification, ...] = get_args(Classification)
+
+
+def _is_classified(level: Classification) -> ColumnElement[bool]:
+    """The documents that effectively are `level` ('public' or 'confidential'):
+    by their own value, or without one by that of their space. Every other
+    document is 'internal' (contracts/chunk-store.md). The filter and the value
+    in a hit are both built from this, so they cannot disagree."""
+    spaces = select(Collection.slug).where(Collection.classification == level)
+    if level == 'public':
+        # A mirror row too old to be trusted opens nothing, but still protects.
+        spaces = spaces.where(Collection.synced_at >= datetime.now(timezone.utc) - MIRROR_MAX_AGE)
+    return or_(
+        Document.classification == level,
+        and_(Document.classification.is_(None), Document.collection_slug.in_(spaces)),
+    )
 
 
 def apply_filters(
@@ -282,17 +414,19 @@ def apply_filters(
       `chunks.meta['source']` by Weave-Knowledge's own
       app/services/enrichment.py; `language`/`document_type` aren't even
       formal frontmatter keys -- contracts/frontmatter.schema.json allows
-      arbitrary additional properties, so these two are matched
-      best-effort, only when actually present in `chunks.meta`). All three
-      are therefore matched against `chunks.meta`, the field the Chunk
-      model's own docstring says this service's filtering should read
-      directly rather than re-deriving from `documents.frontmatter` on
-      every query.
+      arbitrary additional properties, and enrichment.py does not copy
+      them). `source` is therefore matched against `chunks.meta` and, as
+      that is only an internal name for an uploaded file, against
+      `documents.original_filename`; `language`/`document_type` against `chunks.meta` and, where that has
+      no value, `documents.frontmatter` -- the value a hit reports.
+    - `filters.max_classification` / `filters.valid_at`: real columns again,
+      with the same SQL on both dialects. They exist since Weave-Knowledge's
+      migration 0015; search() replaces both filters when it has not run yet.
     - `filters.tags`: same reasoning as above -- `chunks.meta['tags']` (a
       list), matched as "at least one requested tag present" (a facet-style
       OR, the usual semantics for a multi-value tag filter).
 
-    On Postgres, the `chunks.meta` clauses above compile to raw `->>`/`?|`
+    On Postgres, the JSON clauses above compile to raw `->>`/`?|`
     JSON operator expressions (portable across the plain `json` column type
     this model currently uses and a future `jsonb` migration, since both
     support `->>`). On SQLite there is no reliable, version-independent SQL
@@ -340,12 +474,30 @@ def apply_filters(
         # malformed id is "no such document", i.e. zero rows, never an
         # error and never a fallback to "no document filter".
         stmt = stmt.where(Document.id.in_(_document_uuids(filters.document_ids)))
+    if filters.max_classification == 'public':
+        stmt = stmt.where(_is_classified('public'))
+    elif filters.max_classification == 'internal':
+        # Not NOT: for a document without a space the condition is NULL.
+        stmt = stmt.where(_is_classified('confidential').is_not(True))
+    if filters.valid_at is not None:
+        day_start = datetime.combine(filters.valid_at, datetime.min.time(), timezone.utc)
+        day_end = datetime.combine(filters.valid_at, datetime.max.time(), timezone.utc)
+        stmt = stmt.where(
+            or_(Document.valid_from.is_(None), Document.valid_from <= day_end),
+            or_(Document.valid_until.is_(None), Document.valid_until >= day_start),
+        )
 
     if not _is_sqlite():
         for key in _META_SCALAR_FILTERS:
             value = getattr(filters, key)
             if value is not None:
-                stmt = stmt.where(Chunk.meta.op('->>')(key) == value)
+                stored = Chunk.meta.op('->>')(key)
+                if key in _FRONTMATTER_FALLBACK_FILTERS:
+                    stored = func.coalesce(stored, Document.frontmatter.op('->>')(key))
+                matches = stored == value
+                if key == 'source':
+                    matches = or_(matches, Document.original_filename == value)
+                stmt = stmt.where(matches)
         if filters.tags:
             # jsonb's `?|` ("any of these array elements present") needs an
             # actual jsonb value on the left-hand side -- `meta` is a plain
@@ -373,8 +525,8 @@ def _document_uuids(values: list[str]) -> list[uuid.UUID]:
     return parsed
 
 
-def meta_matches(meta: dict, filters: SearchFilters | None) -> bool:
-    """Python-side equivalent of apply_filters()'s `chunks.meta`-based
+def meta_matches(meta: dict, document: Document, filters: SearchFilters | None) -> bool:
+    """Python-side equivalent of apply_filters()'s JSON-based
     clauses (source/language/document_type/tags) -- used ONLY by the SQLite
     fallback paths of vector_search()/fulltext_search(), since apply_filters()
     itself leaves those four filters off the SQL statement on that dialect
@@ -387,13 +539,122 @@ def meta_matches(meta: dict, filters: SearchFilters | None) -> bool:
         return True
     for key in _META_SCALAR_FILTERS:
         value = getattr(filters, key)
-        if value is not None and meta.get(key) != value:
+        if value is None:
+            continue
+        stored = meta.get(key)
+        if stored is None and key in _FRONTMATTER_FALLBACK_FILTERS:
+            stored = (document.frontmatter or {}).get(key)
+        if stored != value and not (key == 'source' and document.original_filename == value):
             return False
     if filters.tags:
         chunk_tags = meta.get('tags') or []
         if not any(tag in chunk_tags for tag in filters.tags):
             return False
     return True
+
+
+# --- classification, review and validity of documents ------------------------------
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    return None if value is None else _aware_utc(value).astimezone(timezone.utc)
+
+
+# Set once Weave-Knowledge's migration 0015 has been seen, checked until then and
+# again after a failed query.
+_document_metadata_migrated = False
+
+
+def _has_document_metadata(db: Session) -> bool:
+    """Whether the columns of migration 0015 exist. Weave-Retrieval may be
+    deployed before Weave-Knowledge, and no search may fail because of that."""
+    global _document_metadata_migrated
+    if not _document_metadata_migrated:
+        columns = inspect(db.connection()).get_columns(Document.__tablename__)
+        _document_metadata_migrated = any(column['name'] == 'classification' for column in columns)
+        if not _document_metadata_migrated:
+            logger.warning(
+                'Weave-Knowledge has not run migration 0015 yet: every document counts as internal and always valid'
+            )
+    return _document_metadata_migrated
+
+
+def check_document_metadata_again() -> None:
+    """After a failed query: Weave-Knowledge may have been rolled back."""
+    global _document_metadata_migrated
+    _document_metadata_migrated = False
+
+
+def _effective_filters(db: Session, filters: SearchFilters | None, deadline: float | None) -> SearchFilters | None:
+    """`filters` as this database can answer them. Without the columns every
+    document is 'internal' and without a validity period: 'public' then finds
+    nothing, and no other value of the two filters excludes anything."""
+    if filters is None or (filters.max_classification is None and filters.valid_at is None):
+        return filters
+    if _document_metadata_migrated:
+        return filters
+    try:
+        with _statement_limit(db, deadline):
+            migrated = _has_document_metadata(db)
+    except TimeoutError:
+        return filters  # no time left for the legs either: they query nothing
+    db.commit()  # gives the connection back, as before the reranking in search()
+    if migrated:
+        return filters
+    nothing = {'document_ids': []} if filters.max_classification == 'public' else {}
+    return filters.model_copy(update={'max_classification': None, 'valid_at': None, **nothing})
+
+
+def _if_possible(
+    db: Session, deadline: float | None, what: str, load: Callable[[], list[Row] | None],
+) -> list[Row] | None:
+    """Rows that only add to an answer: none when they cannot be read or are
+    late, which must not cost the caller the hits. In a savepoint, so that a
+    failure leaves the transaction usable."""
+    try:
+        with db.begin_nested() if deadline is None else _statement_limit(db, deadline):
+            return load()
+    except (SQLAlchemyError, TimeoutError) as exc:
+        if isinstance(exc, SQLAlchemyError):
+            check_document_metadata_again()
+        logger.warning('%s could not be read, answering without: %s', what, type(exc).__name__)
+        return []
+
+
+def _document_metadata(
+    db: Session, document_ids: set[uuid.UUID], deadline: float | None
+) -> dict[uuid.UUID, Row] | None:
+    """By document id, empty when it could not be read; None when the columns do
+    not exist yet."""
+    stmt = select(
+        Document.id,
+        case(
+            (_is_classified('public'), 'public'), (_is_classified('confidential'), 'confidential'), else_='internal',
+        ).label('classification'),
+        Document.last_reviewed_at, Document.review_due_at, Document.valid_from, Document.valid_until,
+    ).where(Document.id.in_(document_ids))
+    rows = _if_possible(
+        db, deadline, 'document metadata', lambda: db.execute(stmt).all() if _has_document_metadata(db) else None
+    )
+    return None if rows is None else {row.id: row for row in rows}
+
+
+def index_state(
+    db: Session, allowed_teams: list[str] | None, allowed_collections: list[str] | None, deadline: float | None = None,
+) -> tuple[datetime | None, str | None]:
+    """When a document in this scope was last indexed, and a value that changes
+    with every document indexed, replaced or withdrawn in it. The count is part
+    of it because a withdrawn document simply is no longer there."""
+    stmt = apply_filters(
+        select(func.max(Document.indexed_at), func.max(Document.updated_at), func.count()).select_from(Document),
+        None, allowed_teams, allowed_collections,
+    )
+    rows = _if_possible(db, deadline, 'index state', lambda: db.execute(stmt).all())
+    if not rows:
+        return None, None
+    indexed_at, updated_at, count = rows[0]
+    stamp = f'{_utc(updated_at).isoformat() if updated_at else None}|{count}'
+    return _utc(indexed_at), hashlib.sha256(stamp.encode()).hexdigest()[:16]
 
 
 # --- vector search ---------------------------------------------------------------
@@ -433,7 +694,7 @@ def _vector_search_sqlite(
     scored = [
         (chunk, _cosine_similarity(query_vec, chunk.embedding))
         for chunk, document in rows
-        if meta_matches(chunk.meta, filters)
+        if meta_matches(chunk.meta, document, filters)
     ]
     scored.sort(key=lambda pair: (-pair[1], pair[0].id))
     return scored[:limit]
@@ -462,6 +723,7 @@ def vector_search_traced(
     allowed_teams: list[str] | None,
     allowed_collections: list[str] | None,
     limit: int,
+    deadline: float | None = None,
 ) -> tuple[list[tuple[Chunk, float]], str]:
     """vector_search() plus the backend that actually answered it, for
     SearchTrace.vector_backend: 'pgvector' (default; also the SQLite dev/test
@@ -470,17 +732,18 @@ def vector_search_traced(
     's3vectors-error' (S3 Vectors failed with the fallback off: the vector
     leg is empty for this request, fulltext still answers -- reported
     distinctly so monitoring can tell an outage from a legitimately empty
-    result).
+    result). Raises TimeoutError when the backend has not answered by
+    `deadline`.
     """
+    args = (filters, allowed_teams, allowed_collections, limit, deadline)
     if not vector_index.enabled():
-        return _vector_search_db(db, query_vec, filters, allowed_teams, allowed_collections, limit), 'pgvector'
+        return _vector_search_db(db, query_vec, *args), 'pgvector'
     try:
-        return _vector_search_s3(db, query_vec, filters, allowed_teams, allowed_collections, limit), 's3vectors'
+        return _vector_search_s3(db, query_vec, *args), 's3vectors'
     except vector_index.VectorIndexError as exc:
         if settings.s3vectors_fallback_pgvector:
             logger.warning('s3vectors query failed, falling back to pgvector: %s', exc)
-            results = _vector_search_db(db, query_vec, filters, allowed_teams, allowed_collections, limit)
-            return results, 'pgvector-fallback'
+            return _vector_search_db(db, query_vec, *args), 'pgvector-fallback'
         logger.warning('s3vectors query failed, vector leg empty for this request: %s', exc)
         return [], 's3vectors-error'
 
@@ -492,6 +755,7 @@ def _vector_search_s3(
     allowed_teams: list[str] | None,
     allowed_collections: list[str] | None,
     limit: int,
+    deadline: float | None = None,
 ) -> list[tuple[Chunk, float]]:
     """S3 Vectors leg: over-fetch `limit * s3vectors_overfetch` candidate
     ids (capped at s3vectors_max_top_k) under vector_index.build_filter()'s
@@ -517,7 +781,7 @@ def _vector_search_s3(
             's3vectors: topK capped at %d (limit %d x overfetch %d); raise S3VECTORS_MAX_TOP_K if the index allows',
             top_k, limit, settings.s3vectors_overfetch,
         )
-    hits = vector_index.query(query_vec, top_k, s3_filter)
+    hits = _within('vector', deadline, vector_index.query, query_vec, top_k, s3_filter)
     if not hits:
         return []
 
@@ -531,10 +795,12 @@ def _vector_search_s3(
     )
     stmt = apply_filters(stmt, filters, allowed_teams, allowed_collections)
     sqlite = _is_sqlite()
+    with _statement_limit(db, deadline):
+        rows = db.execute(stmt).all()
     verified = {
         chunk.id: chunk
-        for chunk, _document in db.execute(stmt).all()
-        if not sqlite or meta_matches(chunk.meta, filters)
+        for chunk, document in rows
+        if not sqlite or meta_matches(chunk.meta, document, filters)
     }
 
     results: list[tuple[Chunk, float]] = []
@@ -557,6 +823,7 @@ def _vector_search_db(
     allowed_teams: list[str] | None,
     allowed_collections: list[str] | None,
     limit: int,
+    deadline: float | None = None,
 ) -> list[tuple[Chunk, float]]:
     """The pgvector vector leg (the default backend): nearest chunks to
     `query_vec` by cosine similarity, restricted to chunks embedded with the SAME model
@@ -573,12 +840,12 @@ def _vector_search_db(
     rrf_fuse() below treat both legs' scores uniformly.
     """
     if _is_sqlite():
-        return _vector_search_sqlite(db, query_vec, filters, allowed_teams, allowed_collections, limit)
+        with _statement_limit(db, deadline):
+            return _vector_search_sqlite(db, query_vec, filters, allowed_teams, allowed_collections, limit)
 
-    # Postgres: `chunks.embedding <=> :vec`, using the HNSW index
-    # (`ix_chunks_embedding_hnsw`, `vector_cosine_ops` -- see
-    # Weave-Knowledge's alembic/versions/0001_init.py) rather than a
-    # sequential scan. The query vector is bound as a `:query_vec` parameter
+    # Postgres: `chunks.embedding <=> :vec`, exact: the second sort key below
+    # keeps Postgres 16 from using the HNSW index (`ix_chunks_embedding_hnsw`),
+    # so every permitted chunk is compared. The query vector is bound as a `:query_vec` parameter
     # typed as `Chunk.embedding`'s own column type (VectorType) rather than
     # passed as a bare Python list -- that is what makes SQLAlchemy apply
     # VectorType's bind_processor (which on Postgres delegates to
@@ -605,7 +872,8 @@ def _vector_search_db(
     # deterministic across executions (the SQLite fallback tie-breaks
     # the same way).
     stmt = stmt.order_by(distance.asc(), Chunk.id.asc()).limit(limit)
-    rows = db.execute(stmt).all()
+    with _statement_limit(db, deadline):
+        rows = db.execute(stmt).all()
     return [(chunk, 1.0 - float(dist)) for chunk, dist in rows]
 
 
@@ -632,6 +900,23 @@ def _fulltext_score(query_tokens: list[str], chunk_tokens: set[str]) -> float:
     return matches / len(query_tokens)
 
 
+# SearchRequest.language -> text search configuration, for stemming and stop
+# words. SQL literals on purpose: Postgres uses Weave-Knowledge's expression
+# indexes (migration 0016) only for exactly this expression, never for a bound
+# parameter, and no caller text gets near it.
+_LANGUAGE_CONFIGS = {
+    'de': literal_column("'german'::regconfig"),
+    'en': literal_column("'english'::regconfig"),
+}
+# Most chunks a search with a language ranks by word stems. That needs the text
+# of every chunk parsed again (about 0.1 ms each), while a common word can match
+# tens of thousands. Cut by the plain words' rank, which is the same for every
+# chunk that has none of them exactly as asked: of those the oldest are kept,
+# however well they fit. More would cost time that a caller with `timeout_ms`
+# does not have (contracts/chunk-store.md has the figures).
+_MAX_STEM_RANKED = 1000
+
+
 def _fulltext_search_sqlite(
     db: Session,
     query: str,
@@ -647,7 +932,7 @@ def _fulltext_search_sqlite(
 
     scored = []
     for chunk, document in rows:
-        if not meta_matches(chunk.meta, filters):
+        if not meta_matches(chunk.meta, document, filters):
             continue
         score = _fulltext_score(query_tokens, set(_tokenize(chunk.text)))
         if score > 0.0:
@@ -663,14 +948,20 @@ def fulltext_search(
     allowed_teams: list[str] | None,
     allowed_collections: list[str] | None,
     limit: int,
+    language: str | None = None,
+    deadline: float | None = None,
 ) -> list[tuple[Chunk, float]]:
     """The fulltext leg of hybrid search. Returns `(chunk, score)` pairs,
     `limit` at most, ordered by score descending; a chunk with zero textual
     overlap with `query` is never included (there is no meaningful "0.0
     fulltext score" candidate, only an absent one, on either dialect).
+    `language` also finds other forms of the words and ignores stop words
+    (Postgres only, SQLite has neither); None matches the words as they are.
+    Raises TimeoutError when Postgres has not answered by `deadline`.
     """
     if _is_sqlite():
-        return _fulltext_search_sqlite(db, query, filters, allowed_teams, allowed_collections, limit)
+        with _statement_limit(db, deadline):
+            return _fulltext_search_sqlite(db, query, filters, allowed_teams, allowed_collections, limit)
 
     # Postgres: `websearch_to_tsquery('simple', :q)` against the GENERATED
     # `chunks.tsv` column (see Weave-Knowledge's alembic/versions/
@@ -684,17 +975,38 @@ def fulltext_search(
     tsv_column = literal_column('chunks.tsv')
     ts_query = func.websearch_to_tsquery('simple', bindparam('fts_query', query))
     rank = func.ts_rank(tsv_column, ts_query)
-    stmt = (
-        select(Chunk, rank.label('rank'))
-        .join(Document, Chunk.document_id == Document.id)
-        .where(tsv_column.op('@@')(ts_query))
-    )
-    stmt = apply_filters(stmt, filters, allowed_teams, allowed_collections)
+    matches = tsv_column.op('@@')(ts_query)
+    if language is None:
+        stmt = (
+            select(Chunk, rank.label('rank'))
+            .join(Document, Chunk.document_id == Document.id)
+            .where(matches)
+        )
+        stmt = apply_filters(stmt, filters, allowed_teams, allowed_collections)
+    else:
+        config = _LANGUAGE_CONFIGS[language]
+        stems = func.to_tsvector(config, Chunk.text)
+        stem_query = func.websearch_to_tsquery(config, bindparam('fts_query', query))
+        # The words as written stay an alternative: a name made of stop words
+        # ('Alles drin') is nothing to the language's configuration. Of 'was ist
+        # das -wlan' it leaves only the exclusion ('T' for querytree()), which
+        # would match every chunk without that word.
+        candidates = (
+            select(Chunk.id)
+            .join(Document, Chunk.document_id == Document.id)
+            .where(or_(matches, and_(func.querytree(stem_query) != 'T', stems.op('@@')(stem_query))))
+        )
+        candidates = apply_filters(candidates, filters, allowed_teams, allowed_collections)
+        candidates = candidates.order_by(rank.desc(), Chunk.id.asc()).limit(_MAX_STEM_RANKED).subquery()
+        # The words exactly as asked count on top of their other forms.
+        rank = func.ts_rank(stems, stem_query) + case((matches, rank), else_=0.0)
+        stmt = select(Chunk, rank.label('rank')).join(candidates, candidates.c.id == Chunk.id)
     # Chunk.id as secondary key keeps ties at the `limit` cutoff
     # deterministic across executions (the SQLite fallback tie-breaks
     # the same way).
     stmt = stmt.order_by(rank.desc(), Chunk.id.asc()).limit(limit)
-    rows = db.execute(stmt).all()
+    with _statement_limit(db, deadline):
+        rows = db.execute(stmt).all()
     return [(chunk, float(rank_value)) for chunk, rank_value in rows]
 
 
@@ -713,6 +1025,9 @@ def rrf_fuse(
     vector_results: list[tuple[Chunk, float]],
     fulltext_results: list[tuple[Chunk, float]],
     k: int | None = None,
+    *,
+    semantic_weight: float | None = None,
+    lexical_weight: float | None = None,
 ) -> list[FusedResult]:
     """Reciprocal Rank Fusion: each leg's rank (1-indexed, best match first)
     contributes `1 / (k + rank)` to a chunk's fused score, summed across
@@ -724,14 +1039,18 @@ def rrf_fuse(
     NOT comparable numbers -- RRF only ever looks at rank, never at score
     magnitude, which is the whole point of using it to fuse them).
 
-    `k` defaults to settings.rrf_k, read at CALL time (not as a mutable
-    default argument) so a test that monkeypatches settings.rrf_k is
+    `k` and the weights default to their settings, read at CALL time (not as
+    a mutable default argument) so a test that monkeypatches settings.rrf_k is
     observed correctly. Sorted by fused score descending, tie-broken by
     `chunk.id` ascending for a fully deterministic, stable order regardless
     of dict/insertion ordering.
     """
     if k is None:
         k = settings.rrf_k
+    if semantic_weight is None:
+        semantic_weight = settings.semantic_weight
+    if lexical_weight is None:
+        lexical_weight = settings.lexical_weight
 
     contributions: dict[int, FusedResult] = {}
 
@@ -743,7 +1062,7 @@ def rrf_fuse(
         # The legacy 50/50 default must remain numerically identical to plain
         # RRF. Weights are UI percentages, so scale the normalized 0..1 value
         # by two before applying it to the legacy unit contribution.
-        entry.rrf_score += (2.0 * settings.semantic_weight) / (k + rank)
+        entry.rrf_score += (2.0 * semantic_weight) / (k + rank)
         entry.vector_score = score
 
     for rank, (chunk, score) in enumerate(fulltext_results, start=1):
@@ -751,12 +1070,108 @@ def rrf_fuse(
         if entry is None:
             entry = FusedResult(chunk=chunk, rrf_score=0.0, vector_score=None, fulltext_score=None)
             contributions[chunk.id] = entry
-        entry.rrf_score += (2.0 * settings.lexical_weight) / (k + rank)
+        entry.rrf_score += (2.0 * lexical_weight) / (k + rank)
         entry.fulltext_score = score
 
     fused = list(contributions.values())
     fused.sort(key=lambda entry: (-entry.rrf_score, entry.chunk.id))
     return fused
+
+
+# --- text excerpts and deep links -------------------------------------------------
+
+# Length of a `snippet` when the request sets no `max_chars_per_hit`.
+SNIPPET_CHARS = 300
+
+_RUN_RE = re.compile(r'\S+')
+
+
+def _best_span(text: str, query: str, limit: int) -> tuple[int, int] | None:
+    """Start and end of the stretch of `text` (at most `limit` characters) that
+    covers the query best, None when no query word occurs. Each distinct word
+    counts once, by its length: 'wie ist der' must not beat the one word the
+    question is about."""
+    wanted = set(_tokenize(query))
+    matches = []
+    for run in _RUN_RE.finditer(text):
+        words = wanted.intersection(_tokenize(run.group()))
+        if words:
+            matches.append((run.start(), run.end(), words))
+
+    best, best_score, left = None, 0, 0
+    inside: Counter[str] = Counter()
+    for right, (_start, end, words) in enumerate(matches):
+        inside.update(words)
+        while left <= right and end - matches[left][0] > limit:
+            inside.subtract(matches[left][2])
+            left += 1
+        score = sum(len(word) for word, count in inside.items() if count > 0)
+        if score > best_score:
+            best, best_score = (matches[left][0], end), score
+    return best
+
+
+def _excerpt(text: str, limit: int, query: str | None = None) -> str:
+    """At most `limit` characters of `text`, cut at whitespace so that no word
+    or number changes its meaning ('28.500' -> '28'): the beginning, or the part
+    around the words of `query`."""
+    if len(text) <= limit:
+        return text
+    start = 0
+    span = _best_span(text, query, limit) if query is not None else None
+    if span is not None:
+        first, last = span
+        # Share the room left over between the text before and after the span.
+        start = max(0, min(first - (limit - (last - first)) // 2, len(text) - limit))
+        while start < first and start > 0 and not text[start - 1].isspace():
+            start += 1
+    window = text[start:start + limit]
+    end = start + limit
+    if end < len(text) and not text[end].isspace() and not window[-1].isspace():
+        parts = window.rsplit(None, 1)
+        if len(parts) == 2:
+            window = parts[0]
+    return window.strip()
+
+
+def _citation_id(source_job_id: str, text: str) -> str:
+    return f'{source_job_id}:{hashlib.sha256(text.encode()).hexdigest()[:16]}'
+
+
+# Same rules as withTextFragment() in Weave-Chat's passage-dialog.tsx: a text
+# fragment matches whole words inside ONE block of the rendered page, so it is
+# built from one line without markdown syntax.
+_FRAGMENT_WORDS = 8
+_HEADING_RE = re.compile(r'#{1,6}[ \t]')
+_SKIPPED_BLOCK_RE = re.compile(r'\||```|~~~|<!--')
+_LINE_MARKER_RE = re.compile(r'^(?:(?:[-*+]|\d+[.)]|>)[ \t]+)+')
+
+
+def _plain_words(line: str) -> list[str]:
+    rest = _LINE_MARKER_RE.sub('', line.strip())
+    rest = re.sub(r'!\[[^\]]*\]\([^)]*\)', ' ', rest)
+    rest = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', rest)
+    return re.sub(r'[#*_`>|~\[\]]', ' ', rest).split()
+
+
+def _section_url(source_url: str | None, text: str, chunk_index: int) -> str | None:
+    """`source_url` with a text fragment for the start of the chunk, so that a
+    browser scrolls to the passage. None when there is nothing to point at."""
+    if source_url is None or not source_url.startswith(('https://', 'http://')):
+        return None
+    blocks = [block.strip() for block in re.split(r'\n[ \t]*\n', text) if block.strip()]
+    headings = [i for i, block in enumerate(blocks) if _HEADING_RE.match(block)]
+    prose = [i for i, block in enumerate(blocks) if i not in headings and not _SKIPPED_BLOCK_RE.match(block)]
+    for index in (prose or headings)[:1]:
+        words = next(filter(None, map(_plain_words, blocks[index].split('\n'))), [])
+        # Every chunk but the first opens with an overlap that may start mid-word.
+        if index == 0 and chunk_index > 0 and len(words) > 1:
+            words = words[1:]
+        if words:
+            # '-' is the fragment syntax's own separator.
+            fragment = quote(' '.join(words[:_FRAGMENT_WORDS]), safe='').replace('-', '%2D')
+            return f"{source_url}{'' if '#' in source_url else '#'}:~:text={fragment}"
+    return None
 
 
 # --- top-level pipeline ---------------------------------------------------------
@@ -774,16 +1189,23 @@ def _str_list(value: object) -> list[str]:
 
 
 def _to_search_result(
-    entry: FusedResult, document: Document, rerank_score: float | None, rank: int = 0
+    entry: FusedResult, document: Document, rerank_score: float | None, rank: int, text: str,
+    classification: Classification, metadata: Row | None,
 ) -> SearchResult:
+    """`text` is what the caller gets to read: the chunk's text or an excerpt.
+    `metadata` is the document's row of _document_metadata()."""
     chunk = entry.chunk
     meta = chunk.meta or {}
+    source_url = _meta_str(meta, 'source_url')
     frontmatter = document.frontmatter if isinstance(document.frontmatter, dict) else {}
     return SearchResult(
         chunk_id=chunk.id,
         document_id=str(document.id),
         source_job_id=document.source_job_id,
-        text=chunk.text,
+        lineage_id=document.lineage_id,
+        citation_id=_citation_id(document.source_job_id, chunk.text),
+        text=text,
+        text_truncated=text != chunk.text,
         heading_path=chunk.heading_path or [],
         page_start=chunk.page_start,
         page_end=chunk.page_end,
@@ -796,7 +1218,8 @@ def _to_search_result(
         # non-string `source`, which must not fail the whole search.
         source=_meta_str(meta, 'source'),
         source_kind=_meta_str(chunk.meta, 'source_kind'),
-        source_url=_meta_str(chunk.meta, 'source_url'),
+        source_url=source_url,
+        section_url=_section_url(source_url, chunk.text, chunk.chunk_index),
         uploaded_by=_meta_str(chunk.meta, 'uploaded_by'),
         uploaded_at=_meta_str(chunk.meta, 'uploaded_at'),
         fetched_at=_meta_str(chunk.meta, 'fetched_at'),
@@ -827,11 +1250,59 @@ def _to_search_result(
         quality_grade=document.quality_grade,
         space=_meta_str(meta, 'space'),
         confluence_path=_str_list(meta.get('confluence_path')),
+        classification=classification,
+        document_status=_meta_str(frontmatter, 'document_status'),
+        answer_hint=_meta_str(frontmatter, 'answer_hint'),
+        **(_review_and_validity(metadata) if metadata is not None else {}),
     )
 
 
+def _review_and_validity(metadata: Row) -> dict[str, Any]:
+    review_due_at = _utc(metadata.review_due_at)
+    return {
+        # Every hit is a released, current version, so nothing else is possible.
+        'review_state': (
+            'review_due' if review_due_at is not None and review_due_at <= datetime.now(timezone.utc) else 'approved'
+        ),
+        'last_reviewed_at': _utc(metadata.last_reviewed_at),
+        'review_due_at': review_due_at,
+        'valid_from': _utc(metadata.valid_from),
+        'valid_until': _utc(metadata.valid_until),
+    }
+
+
+def still_current(
+    db: Session, request: SearchRequest, results: list[SearchResult], deadline: float | None
+) -> bool:
+    """Whether every one of these earlier hits would still be found and reported
+    the same way: what can change without the document being indexed again, or
+    merely because time passes. False also when that could not be read."""
+    if not results:
+        return True
+    filters = _effective_filters(db, request.filters, deadline)
+    visible = _if_possible(db, deadline, 'earlier hits', lambda: db.execute(apply_filters(
+        select(Chunk.id).join(Document, Chunk.document_id == Document.id)
+        .where(Chunk.id.in_({hit.chunk_id for hit in results})),
+        filters, request.allowed_teams, request.allowed_collections,
+    )).all())
+    if {row.id for row in visible} != {hit.chunk_id for hit in results}:
+        return False
+    metadata = _document_metadata(db, {uuid.UUID(hit.document_id) for hit in results}, deadline)
+    for hit in results:
+        if metadata is None:
+            now = {'classification': 'internal'}
+        else:
+            row = metadata.get(uuid.UUID(hit.document_id))
+            if row is None:
+                return False
+            now = {'classification': row.classification, **_review_and_validity(row)}
+        if any(getattr(hit, name) != value for name, value in now.items()):
+            return False
+    return True
+
+
 def _rerank(
-    query: str, kept: list[FusedResult]
+    query: str, kept: list[FusedResult], deadline: float | None = None
 ) -> tuple[list[tuple[FusedResult, float | None]], bool]:
     """Run `kept` (the RRF-fused top `top_k`, already trimmed by the caller)
     through get_reranker(), and pair each FusedResult back up with its
@@ -851,6 +1322,9 @@ def _rerank(
     `rerank_error=True` -- functionally identical to what a NoopReranker
     would have produced, plus the trace flag a caller/operator needs to
     tell "no reranker configured" apart from "reranker outage this call".
+
+    Raises TimeoutError when the reranker cannot answer, or has not answered,
+    by `deadline`.
     """
     if not kept:
         return [], False
@@ -859,12 +1333,32 @@ def _rerank(
     by_chunk_id = {entry.chunk.id: entry for entry in kept}
 
     try:
-        scored_candidates = get_reranker().rerank(query, candidates)
+        if deadline is None:
+            scored_candidates = get_reranker().rerank(query, candidates)
+        else:
+            remaining = deadline - time.monotonic()
+            # The budget ends the call itself soon after nobody waits for it.
+            reranker = get_reranker(budget_seconds=remaining)
+            if isinstance(reranker, NoopReranker):
+                scored_candidates = reranker.rerank(query, candidates)
+            elif remaining < _MIN_RERANK_SECONDS:
+                raise TimeoutError
+            else:
+                scored_candidates = _within('rerank', deadline, reranker.rerank, query, candidates)
     except RerankError as exc:
+        if deadline is not None and time.monotonic() >= deadline:
+            # Its budget ran out just before ours, the reranker did not fail.
+            raise TimeoutError from exc
         logger.warning('reranker failed, falling back to RRF order: %s', exc)
         return [(entry, None) for entry in kept], True
 
     return [(by_chunk_id[candidate.chunk_id], score) for candidate, score in scored_candidates], False
+
+
+def _reaches(score: float | None, min_score: float) -> bool:
+    """A hit without the score the threshold is about does not pass: the
+    caller asked for nothing rather than for an unrated hit."""
+    return score is not None and score >= min_score
 
 
 # --- parallel fulltext leg -----------------------------------------------------------
@@ -877,10 +1371,13 @@ _PARALLEL_WORKERS = 4
 _executor = ThreadPoolExecutor(max_workers=_PARALLEL_WORKERS, thread_name_prefix='search-fulltext')
 
 
-def _fulltext_leg(db: Session, query: str, filters, allowed_teams, allowed_collections, limit: int):
+def _fulltext_leg(
+    db: Session, query: str, filters, allowed_teams, allowed_collections, limit: int, language: str | None = None,
+    deadline: float | None = None,
+):
     """fulltext_search() plus its own elapsed time, for timings_ms."""
     start = time.perf_counter()
-    results = fulltext_search(db, query, filters, allowed_teams, allowed_collections, limit)
+    results = fulltext_search(db, query, filters, allowed_teams, allowed_collections, limit, language, deadline)
     return results, (time.perf_counter() - start) * 1000
 
 
@@ -910,8 +1407,20 @@ def _pool_has_headroom(bind: Engine) -> bool:
         return True  # pools without a size (StaticPool, NullPool) never queue
 
 
+def _weights(request: SearchRequest) -> tuple[float, float]:
+    """The (semantic, lexical) weights this request is fused with."""
+    if request.mode == 'semantic':
+        return 1.0, 0.0
+    if request.mode == 'lexical':
+        return 0.0, 1.0
+    if request.semantic_weight is not None:
+        return request.semantic_weight, 1.0 - request.semantic_weight
+    return settings.semantic_weight, settings.lexical_weight
+
+
 def search(
     db: Session, request: SearchRequest, *, refresh: bool = True, query_vec: list[float] | None = None,
+    deadline: float | None = None,
 ) -> tuple[list[SearchResult], SearchTrace]:
     """Run the full hybrid-search pipeline for one request: embed the query,
     run the vector and fulltext legs (each capped at `top_k` candidates),
@@ -936,69 +1445,173 @@ def search(
     as sequentially; a worker error, a busy worker pool or a session not
     bound to an Engine runs fulltext on the request session instead. The
     second session only sees committed rows.
+
+    `request.mode` leaves one leg out (its timings stay 0.0). A 'semantic'
+    search whose vector leg failed is answered from the fulltext leg: a weaker
+    answer, which the trace names, rather than none.
+
+    `deadline` (a time.monotonic() value, from `request.timeout_ms`) is when the
+    answer has to be ready: what is late is left out and named in
+    `trace.timed_out`, see "deadline of one request" above. The fulltext leg then
+    always runs next to the embedding, also for 'semantic': once the embedding
+    is late there is no time left to start it.
     """
     if refresh:
         refresh_control_plane()
     timings_ms: dict[str, float] = {}
+    timed_out: list[str] = []
+    stages_end = None if deadline is None else deadline - _FINISH_RESERVE_SECONDS
+    legs_started = time.perf_counter()
     top_k = resolve_top_k(request)
     final_k = resolve_final_k(request)
-    filters = request.filters
+    filters = _effective_filters(db, request.filters, stages_end)
     allowed_teams = request.allowed_teams
     allowed_collections = request.allowed_collections
+    semantic_weight, lexical_weight = _weights(request)
 
-    fulltext_args = (request.query, filters, allowed_teams, allowed_collections, top_k)
+    fulltext_args = (request.query, filters, allowed_teams, allowed_collections, top_k, request.language, stages_end)
     bind = db.get_bind()
     fulltext_future = None
-    if settings.search_parallel_legs and isinstance(bind, Engine) and _pool_has_headroom(bind):
-        fulltext_future = _executor.submit(_fulltext_leg_own_session, bind, *fulltext_args)
+    if (
+        (request.mode != 'semantic' or deadline is not None)
+        and settings.search_parallel_legs and isinstance(bind, Engine) and _pool_has_headroom(bind)
+    ):
+        pool = _executor if deadline is None else _stage_pools['fulltext']
+        fulltext_future = pool.submit(_fulltext_leg_own_session, bind, *fulltext_args)
 
-    start = time.perf_counter()
+    embedding_future = None
+    fulltext, fulltext_late = None, False
+    if deadline is not None:
+        if request.mode != 'lexical' and query_vec is None:
+            try:
+                query_vec = query_vector_at_hand(request.query)
+            except EmbeddingProviderError as exc:
+                embedding_future = Future()
+                embedding_future.set_exception(exc)
+            else:
+                if query_vec is None:
+                    embedding_future = _stage_pools['embedding'].submit(embed_query, request.query)
+        if fulltext_future is None:
+            # No second session: use the wait for the embedding, but leave the
+            # vector leg its share of the time.
+            now = time.monotonic()
+            share = stages_end if request.mode == 'lexical' else now + (stages_end - now) / 2
+            try:
+                fulltext = _fulltext_leg(db, *fulltext_args[:-1], share)
+            except TimeoutError:
+                fulltext_late = True
+            db.commit()  # gives the connection back, as before the reranking below
+
     embedding_error = False
-    if query_vec is None:
-        # A provider outage costs only the vector leg: the fulltext leg
-        # still answers (trace.embedding_error), like a reranker failure.
-        try:
-            query_vec = embed_query(request.query)
-        except EmbeddingProviderError as exc:
-            logger.warning('query embedding failed, answering from the fulltext leg only: %s', exc)
-            embedding_error = True
-    timings_ms['embed'] = (time.perf_counter() - start) * 1000
+    vector_results, vector_backend = [], None
+    timings_ms['embed'] = timings_ms['vector_search'] = 0.0
+    if request.mode != 'lexical':
+        start = time.perf_counter()
+        if query_vec is None:
+            # A provider outage costs only the vector leg: the fulltext leg
+            # still answers (trace.embedding_error), like a reranker failure.
+            try:
+                query_vec = (
+                    embed_query(request.query) if embedding_future is None else _wait(embedding_future, stages_end)
+                )
+            except EmbeddingProviderError as exc:
+                logger.warning('query embedding failed, answering from the fulltext leg only: %s', exc)
+                embedding_error = True
+            except TimeoutError:
+                timed_out.append('embedding')
+        timings_ms['embed'] = (time.perf_counter() - start) * 1000
 
-    start = time.perf_counter()
-    if embedding_error:
-        vector_results, vector_backend = [], None
-    else:
-        vector_results, vector_backend = vector_search_traced(
-            db, query_vec, filters, allowed_teams, allowed_collections, top_k
-        )
-    timings_ms['vector_search'] = (time.perf_counter() - start) * 1000
+        start = time.perf_counter()
+        if query_vec is not None:
+            try:
+                vector_results, vector_backend = vector_search_traced(
+                    db, query_vec, filters, allowed_teams, allowed_collections, top_k, stages_end
+                )
+            except TimeoutError:
+                timed_out.append('vector')
+        timings_ms['vector_search'] = (time.perf_counter() - start) * 1000
 
-    fulltext = None
+    vector_failed = embedding_error or vector_backend == 's3vectors-error' or bool(timed_out)
+    if vector_failed and not lexical_weight:
+        # The fulltext hits are all there is: without a weight each would score 0.
+        semantic_weight, lexical_weight = 0.0, 1.0
+    if request.mode == 'semantic' and not vector_failed:
+        if fulltext_future is not None:  # only started in case the vector leg is late
+            fulltext_future.cancel()
+        fulltext, fulltext_late, fulltext_future = ([], 0.0), False, None
     # cancel() succeeds only for a job no worker has started yet (pool busy):
     # running it here is then never slower than waiting for a worker.
     # The wait is bounded: a worker stuck waiting for a pooled connection
     # must not hold the request up until the pool timeout.
     if fulltext_future is not None and not fulltext_future.cancel():
         try:
-            fulltext = fulltext_future.result(timeout=settings.search_parallel_wait_seconds)
-        except Exception:  # noqa: BLE001 - incl. TimeoutError; the request session can still answer
-            logger.warning('parallel fulltext leg failed or timed out, running it on the request session',
-                           exc_info=True)
-    if fulltext is None:
-        fulltext = _fulltext_leg(db, *fulltext_args)
+            if deadline is None:
+                fulltext = fulltext_future.result(timeout=settings.search_parallel_wait_seconds)
+            else:
+                fulltext = _wait(fulltext_future, stages_end)
+        except Exception as exc:  # noqa: BLE001 - incl. TimeoutError; the request session can still answer
+            fulltext_late = deadline is not None and isinstance(exc, TimeoutError)
+            if not fulltext_late:
+                logger.warning('parallel fulltext leg failed or timed out, running it on the request session',
+                               exc_info=True)
+    if fulltext is None and not fulltext_late:
+        try:
+            fulltext = _fulltext_leg(db, *fulltext_args)
+        except TimeoutError:
+            fulltext_late = True
+    if fulltext_late:
+        timed_out.append('fulltext')
+        fulltext = ([], (time.perf_counter() - legs_started) * 1000)
+        if vector_results and not semantic_weight:
+            # As above, the other way round.
+            semantic_weight, lexical_weight = 1.0, 0.0
     fulltext_results, timings_ms['fulltext_search'] = fulltext
 
     start = time.perf_counter()
-    fused = rrf_fuse(vector_results, fulltext_results, settings.rrf_k)
+    fused = rrf_fuse(
+        vector_results, fulltext_results, settings.rrf_k,
+        semantic_weight=semantic_weight, lexical_weight=lexical_weight,
+    )
     kept = fused[:top_k]
     timings_ms['fuse'] = (time.perf_counter() - start) * 1000
 
-    start = time.perf_counter()
     if request.rerank:
-        reranked, rerank_error = _rerank(request.query, kept)
+        start = time.perf_counter()
+        # Gives the connection back to the pool: a slow reranker would otherwise
+        # keep it from searches that only need the database. Nothing is written
+        # here, and the loaded chunks stay usable (expire_on_commit=False;
+        # a rollback would expire them).
+        db.commit()
+        try:
+            reranked, rerank_error = _rerank(request.query, kept, stages_end)
+        except TimeoutError:
+            timed_out.append('rerank')
+            reranked, rerank_error = [(entry, None) for entry in kept], False
+        timings_ms['rerank'] = (time.perf_counter() - start) * 1000
     else:
         reranked, rerank_error = [(entry, None) for entry in kept], False
-    timings_ms['rerank'] = (time.perf_counter() - start) * 1000
+        timings_ms['rerank'] = 0.0
+
+    filtered_below_min_score = None
+    if request.min_score is not None:
+        # Before the final_k trim, so a dropped hit makes room for the next
+        # one that passes.
+        passing = [
+            (entry, rerank_score) for entry, rerank_score in reranked
+            if _reaches(rerank_score if request.score_basis == 'rerank' else entry.rrf_score, request.min_score)
+        ]
+        filtered_below_min_score = len(reranked) - len(passing)
+        reranked = passing
+
+    deduplicated = None
+    if request.dedupe == 'document':
+        # After min_score, so a document counts with a hit that passes; before
+        # the final_k trim, so a dropped hit makes room for another document.
+        best_per_document: dict[uuid.UUID, tuple[FusedResult, float | None]] = {}
+        for pair in reranked:
+            best_per_document.setdefault(pair[0].chunk.document_id, pair)
+        deduplicated = len(reranked) - len(best_per_document)
+        reranked = list(best_per_document.values())
 
     final_pairs = reranked[:final_k]
 
@@ -1012,16 +1625,41 @@ def search(
         {document.id: document for document in db.scalars(select(Document).where(Document.id.in_(document_ids)))}
         if document_ids else {}
     )
+    metadata = _document_metadata(db, document_ids, deadline) if document_ids else {}
+    max_classification = filters.max_classification if filters is not None else None
+    max_chars = request.max_chars_per_hit or (SNIPPET_CHARS if request.snippet else None)
     results: list[SearchResult] = []
+    metadata_unavailable = False
     for entry, rerank_score in final_pairs:
         document = documents.get(entry.chunk.document_id)
         if document is not None:
-            results.append(_to_search_result(entry, document, rerank_score, len(results) + 1))
+            row = None if metadata is None else metadata.get(document.id)
+            if row is not None:
+                classification = row.classification
+            elif metadata is None:
+                classification = 'internal'
+            else:
+                # Could not be read: the strictest value the filter can have let through.
+                classification = max_classification or 'confidential'
+                metadata_unavailable = True
+            if max_classification is not None and (
+                _CLASSIFICATIONS.index(classification) > _CLASSIFICATIONS.index(max_classification)
+            ):
+                continue  # changed since the leg query
+            text = entry.chunk.text
+            if max_chars is not None:
+                text = _excerpt(text, max_chars, request.query if request.snippet else None)
+            results.append(_to_search_result(entry, document, rerank_score, len(results) + 1, text, classification, row))
 
     provider = settings.rerank_provider.strip().lower()
     # _rerank() never calls the provider for an empty pool, so report no
     # reranker then; only the 'api' provider actually uses rerank_model.
+    # One that was late or skipped for time is still named, like a failed one.
     reranker_ran = request.rerank and provider != 'none' and bool(kept)
+
+    if timed_out:
+        logger.info('search deadline reached (timeout_ms=%s), answered without: %s',
+                    request.timeout_ms, ', '.join(timed_out))
 
     trace = SearchTrace(
         vector_candidates=len(vector_results),
@@ -1030,17 +1668,22 @@ def search(
         reranked=len(kept),
         rerank_error=rerank_error,
         embedding_error=embedding_error,
+        timed_out=timed_out,
+        metadata_unavailable=metadata_unavailable,
         timings_ms=timings_ms,
         top_k=top_k,
         final_k=final_k,
         returned=len(results),
         rrf_k=settings.rrf_k,
-        semantic_weight=settings.semantic_weight,
-        lexical_weight=settings.lexical_weight,
+        mode=request.mode,
+        semantic_weight=semantic_weight,
+        lexical_weight=lexical_weight,
         rerank_requested=request.rerank,
         rerank_provider=provider if reranker_ran else None,
         rerank_model=(settings.rerank_model or None) if reranker_ran and provider == 'api' else None,
         embedding_model=settings.embedding_model,
         vector_backend=vector_backend,
+        filtered_below_min_score=filtered_below_min_score,
+        deduplicated=deduplicated,
     )
     return results, trace

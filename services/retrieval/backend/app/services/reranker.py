@@ -273,9 +273,8 @@ class HttpReranker:
             # Any other 4xx (400 bad request, 401/403 bad key, 404 unknown
             # model, ...) is not retryable -- retrying an unchanged request
             # against an unchanged endpoint would only get the same 4xx back.
-            raise RerankError(
-                f'rerank request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}'
-            )
+            # Without the answer's text: it may repeat the question, and this is logged.
+            raise RerankError(f'rerank request to {url!r} returned HTTP {response.status_code}')
 
         # Unreachable -- the loop above always returns or raises once no
         # retry is left (at the latest when attempt == self._max_attempts). Kept as a
@@ -283,8 +282,9 @@ class HttpReranker:
         raise RerankError(f'rerank request to {url!r} did not complete')
 
 
-def get_reranker() -> Reranker:
+def get_reranker(budget_seconds: float | None = None) -> Reranker:
     """Instantiate the reranker named by settings.rerank_provider.
+    `budget_seconds` shortens the time one call may take, never extends it.
 
     Raises ValueError for anything other than 'none'/'fake'/'api' -- fail
     fast at startup time rather than silently falling back to a provider
@@ -297,7 +297,9 @@ def get_reranker() -> Reranker:
     if provider_name == 'fake':
         return FakeReranker()
     if provider_name == 'api':
-        return HttpReranker()
+        if budget_seconds is None:
+            return HttpReranker()
+        return HttpReranker(budget_seconds=min(_BUDGET_SECONDS, budget_seconds))
     raise ValueError(
         f"unknown RERANK_PROVIDER {settings.rerank_provider!r} (expected 'none', 'fake', or 'api')"
     )

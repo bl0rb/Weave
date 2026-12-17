@@ -11,13 +11,15 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - POST `/v1/chat/completions`: optionaler OpenAI-kompatibler, zustandsloser Shim (Modell = bot_id), inkl. `"stream": true`
 - GET `/v1/models`: OpenAI-kompatible Modell-Liste, gespeist aus der Bot-Registry
 - GET `/v1/collections`: die Collections, die der aufrufende Nutzer (über sein Team) lesen darf — proxied zu Weave-Retrievals Collections-Lese-Autorität
-- POST `/v1/search`: Hybridsuche nur über die Collections, die der Aufrufer lesen darf (Treffer statt Bot-Antwort, z. B. für die Desktop-App)
+- POST `/v1/search`: Hybridsuche nur über die Collections, die der Aufrufer lesen darf (Treffer statt Bot-Antwort, z. B. für die Desktop-App oder einen Sprachbot)
+- GET `/v1/search/statistics`: wie die Suchen gelaufen sind, für Admins und die Besitzer eines Wissensbereichs; PUT `/v1/search/{request_id}/feedback`: Treffer einer eigenen Suche bewerten ([ADR-0013](../../docs/adr/0013-such-statistik.md))
+- GET `/health?deep=1`: ob eine Suche möglich ist und ob Einbettungen und Reranker antworten, öffentlich
 - GET `/v1/sources/passage`: die zitierte Textstelle einer Quelle samt Nachbarabschnitten („Textstelle öffnen“), proxied zu Weave-Retrieval mit denselben Leserechten wie die Suche
 - PUT/DELETE `/v1/messages/{message_id}/feedback`: Rückmeldung zu einer Antwort (Hilfreich/Falsch/Veraltet); wird anonym als Qualitätssignal an Weave-Ingest weitergereicht (Prüfaufgaben für Wissensverantwortliche, `QUALITY_SIGNALS_ENABLED`, Default `true`)
 - GET `/v1/branding`, GET `/v1/branding/assets/{kind}`: das Erscheinungsbild der Instanz (Farben, Logo, Lade-Animation) aus Weave-Ingest, öffentlich und nur lesend, für den Chat und die Desktop-App
 - POST `/internal/tokens/introspect`: service-zu-service Token-Introspection für andere Weave-Dienste (z. B. einen künftigen MCP-Dienst)
 - OIDC + API-Token Authentifizierung (nach Weave-Ingest-Muster), dazu technische Identitäten (`wti_…`) für Integrationen ohne Person
-- Rate-Limiting pro User
+- Rate-Limiting pro User; eine technische Identität kann ein eigenes Limit haben
 - Konversations-State-Verwaltung (Users, Bots, Conversations, Messages)
 - Session-Handling und Audit-Logging
 
@@ -47,7 +49,9 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - GET `/v1/collections`: kein Body — die Team-Zugehörigkeit kommt aus dem Bearer-Token/der Session des Aufrufers, nie aus einem Parameter
 - GET `/v1/me`: kein Body — das eigene Profil des Aufrufers
 - PUT `/v1/me/locale`: { locale: "de" | "en" | null } — eigene UI-Sprachpräferenz setzen/löschen
-- POST `/v1/search`: { query, collection?, top_k?, final_k? } (`final_k > top_k` → 422) — `collection` kann den lesbaren Bereich nur einschränken; eine nicht lesbare Collection liefert eine leere Trefferliste
+- POST `/v1/search`: { query, collection? | collections?, filters?, top_k?, final_k?, rerank?, min_score?, score_basis?, mode?, semantic_weight?, language?, query_rewrite?, dedupe?, max_chars_per_hit?, snippet?, timeout_ms? } — Grenzen und Kombinationsregeln (`422`) in `docs/api-referenz.md`. `collection`/`collections`/`filters` können den lesbaren Bereich nur einschränken; eine nicht lesbare Collection liefert eine leere Trefferliste. `filters.valid_at` ist ohne Angabe heute (UTC). Bei einer technischen Identität füllen deren Such-Vorgaben nicht gesendete Felder, `max_classification` ist eine Grenze (`_with_identity_settings` in `app/api/search.py`)
+- GET `/v1/search/statistics?collection=&identity_id=&days=` (1–30, Default 30)
+- PUT `/v1/search/{request_id}/feedback`: { hits: [{ rank, rating: "useful" | "not_useful" }] } (1–50) — fremde, unbekannte oder abgelaufene Suche und unbekannter `rank` → einheitlich `404`
 - Native Apps (`NATIVE_LOGIN_ENABLED=true`, RFC 8252): beide Login-Wege akzeptieren zusätzlich `return_to=http://127.0.0.1:<port>/callback` (oder `[::1]`) — nur zusammen mit `code_challenge` (PKCE S256). Der Einmal-Code lässt sich dann nur mit dem passenden `code_verifier` einlösen. Die App schickt das Sitzungs-Token danach wie die Chat-Oberfläche als Sitzungs-Cookie: `__Host-weave_api_session` bei https-`WEAVE_API_PUBLIC_BASE_URL`, sonst `weave_api_session`. Weave Desktop kennt diese Einstellung nicht und schickt beide Namen.
 - GET `/v1/sources/passage?document_id=<uuid>&chunk_id=<int>&context=<0..3>` (Default `context=1`) — ungültige IDs, nicht lesbare, unbekannte oder ersetzte Dokumente → einheitlich `404`, Weave-Retrieval nicht erreichbar → `502`
 - PUT `/v1/messages/{message_id}/feedback`: { rating: "helpful" | "wrong" | "outdated", comment? (max. 2000 Zeichen) } — nur für Antworten (`assistant`) in eigenen Konversationen, sonst `404`; DELETE nimmt die Rückmeldung zurück (`204`, idempotent)
@@ -68,9 +72,11 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - **Wissensbereiche der Antwort (`knowledge_spaces`)**: Liste `{ collection, refs, notice }` der Wissensbereiche, aus denen die Quellen der Antwort stammen, in der Reihenfolge ihres ersten Auftretens; `refs` sind die Nummern der Quellen, die der Text als `[N]` zitiert. Clients färben jeden Bereich nach seiner Position in der Liste ein, so ist bei gemischten Antworten sichtbar, welcher Text woher stammt. Immer an der `/v1/chat`-Antwort und an jeder Nachricht von `GET /v1/conversations/{id}`; am `sources`-Ereignis von `/v1/chat/stream` und unter `weave` bei `/v1/chat/completions` nur, wenn die Antwort gekennzeichnet ist oder mehr als einen Wissensbereich nutzt (dann zusammen mit `notices`).
 - GET `/v1/models`: JSON im OpenAI-Format `{ object: "list", data: [{ id, object, created, owned_by }, ...] }`
 - GET `/v1/collections`: JSON-Array `[{ slug, name, description, public }, ...]` — Weave-Retrievals eigenes `CollectionOut`, unverändert durchgereicht
-- POST `/v1/search`: `{ query, results: [{ rank, text, scores: { vector, fulltext, rrf, rerank }, source: { document, document_id, chunk_id, page, collection, source_url, heading_path, document_version, page_start, page_end, chunk_index, title, language, document_type, tags, source_kind, uploaded_at, fetched_at, legal_status } }], trace? }` (siehe `docs/api-referenz.md`)
+- POST `/v1/search`: `{ api_version: 2, query, results: [{ rank, text, text_truncated, scores, source }], trace }`; alle Felder von `source` (u. a. `classification`, `review_state`, `valid_until`, `citation_id`) und `trace` (u. a. `request_id`, `degraded`) in `docs/api-referenz.md` und `app/schemas/search.py`
+- GET `/v1/search/statistics`: `{ first_day, last_day, total, spaces, identities, people, questions_without_hits, found_documents, unfound_documents, scores }` (`app/schemas/search_statistics.py`); PUT `/v1/search/{request_id}/feedback`: `204`
+- Jede Antwort trägt `X-Request-Id`, jede auf das Rate-Limit angerechnete zusätzlich `X-RateLimit-Limit`, `-Remaining` und `-Reset`, ein `429` auch `Retry-After` (`app/core/request_id.py`, `app/core/ratelimit.py`)
 - GET `/v1/me`: `{ username, locale, chat_url, api_tokens_enabled }` — `api_tokens_enabled` spiegelt `SELF_SERVICE_API_TOKENS_ENABLED` (Default `false`: GET/POST/DELETE `/v1/me/tokens` antworten `403`, der Chat blendet „API-Zugang“ aus); `chat_url` ist `CHAT_PUBLIC_URL` (Herkunft des Web-Chats, ohne abschließenden `/`) oder `null`, wenn nicht gesetzt; die Desktop-App verlinkt damit Unterhaltungen (`<chat_url>/?conversation=<id>`)
-  Mit einer technischen Identität stattdessen `{ username, name, kind: "technical", scopes, allowed_collections, allowed_bots }`
+  Mit einer technischen Identität stattdessen `{ username, name, kind: "technical", scopes, allowed_collections, allowed_bots, search_defaults, rate_limit_per_minute, log_search_questions }`
 - PUT `/v1/me/locale`: `{ locale }` bei Erfolg; `422` bei ungültigem Wert; `503` (Wert bleibt lokal unverändert), wenn der Aufrufer über Weave-Ingest authentifiziert ist und Weave-Ingest nicht erreichbar/konfiguriert ist
 - POST `/internal/tokens/introspect`: `{ active: true, user_id, username, team, is_admin }` bei gültigem Token, sonst `{ active: false }` (immer HTTP 200)
 - GET `/v1/auth/oidc/login`: `302` zum Provider, setzt ein kurzlebiges signiertes State-Cookie
@@ -81,9 +87,9 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - GET `/v1/branding/assets/{kind}`: die Datei (`image/svg+xml`, `image/gif` oder `image/png`) mit Sandbox-CSP, `304` bei passendem `If-None-Match`, `404` ohne Datei, `502` bei Fehlern von Weave-Ingest
 
 **Abhängigkeiten:**
-- Weave-Runtime: Message-Verarbeitung
-- Weave-Retrieval: Collections-Lese-Autorität (GET `/v1/collections`)
-- Weave-Ingest: Erscheinungsbild (öffentliches GET `/api/v1/branding` und `/api/v1/branding/assets/{kind}`, ohne Token, über `INGEST_API_URL`); mit `INGEST_SERVICE_TOKEN` Release-Bilder, Qualitätssignale und die Introspektion technischer Identitäten
+- Weave-Runtime: Message-Verarbeitung; mit `query_rewrite` auch das Umformulieren der Suchfrage (`POST /internal/search-query`)
+- Weave-Retrieval: Collections-Lese-Autorität (GET `/v1/collections`), Suche, Dokumenttitel der Such-Statistik, Zustand von Einbettungen und Reranker
+- Weave-Ingest: Erscheinungsbild (öffentliches GET `/api/v1/branding` und `/api/v1/branding/assets/{kind}`, ohne Token, über `INGEST_API_URL`); mit `INGEST_SERVICE_TOKEN` Release-Bilder, Qualitätssignale, die Introspektion technischer Identitäten und die Wissensbereiche, die eine Person besitzt (Such-Statistik)
 - PostgreSQL: Konversations-Persistierung
 - OIDC-Provider (optional, siehe unten) oder Personal-API-Token
 - Weave Chat (`services/chat`) oder ein optionaler OpenAI-kompatibler Client
@@ -187,7 +193,11 @@ daran. Anmelden oder API-Tokens bekommen kann sie nicht. Welche Route welchen
 Scope braucht, steht in `TECHNICAL_ROUTE_SCOPES` (`app/core/auth.py`): **eine
 neue Route ist für technische Identitäten gesperrt, bis sie dort steht.** Jede
 Anfrage schreibt eine Log-Zeile `gateway call: kind=technical …`
-(`app/core/technical_audit.py`). Vertrag samt Routentabelle und Fehlern:
+(`app/core/technical_audit.py`). Such-Vorgaben, `max_classification`, eigenes
+Rate-Limit und die Freigabe, Fragen zu speichern, kommen mit derselben Antwort;
+eine unbrauchbare Vorgabe wird übergangen, ein unlesbares `max_classification`
+zählt als `public`. Parallele Anfragen mit demselben Token teilen sich eine
+Introspektion, außer bei einer Cache-Zeit von 0. Vertrag samt Routentabelle und Fehlern:
 `contracts/technical-identities.md`, Begründung: ADR-0012.
 
 ### OIDC-Anmeldung einrichten
@@ -313,14 +323,39 @@ cd backend
 ../.venv/bin/uvicorn app.main:app --reload --port 8004
 ```
 
-`GET /health` prüft dabei per `SELECT 1` aktiv die Datenbankverbindung.
+`GET /health` prüft dabei per `SELECT 1` aktiv die Datenbankverbindung und
+fragt keinen anderen Dienst; nur das gehört in Proben. `GET /health?deep=1`
+(`app/services/deep_health.py`) fragt auch Weave-Retrieval nach Einbettungen und
+Reranker, höchstens alle 10 s je Prozess. Im Container hält uvicorn ungenutzte
+Verbindungen 75 s offen (`entrypoint.sh`).
 Jede `/v1/*`-Route außer `/v1/branding` (siehe unten) verlangt
 `Authorization: Bearer <Token>` (siehe `app/core/auth.py`) und läuft
 zusätzlich durch das Rate-Limiting aus `app/core/ratelimit.py`
 (`RATE_LIMIT_PER_MINUTE`, Default 30 Requests pro Nutzer und festem
 60-Sekunden-Fenster). Gezählt wird in der eigenen Datenbank (Tabelle
 `rate_limit_windows`), sodass sich alle Replicas und alle `/v1/*`-Routen ein
-Budget pro Nutzer teilen.
+Budget pro Nutzer teilen. Eine technische Identität mit eigenem Limit zählt gegen
+dieses.
+
+### Such-Statistik
+
+Jede angenommene Suche über `POST /v1/search` wird gespeichert, sobald die Antwort
+gesendet ist (`app/services/search_statistics.py`), in vier Tabellen aus Migration
+`0012_search_statistics`:
+
+| Tabelle | Inhalt |
+|---|---|
+| `search_events` | eine Zeile je Suche: Tag, technische Identität, Ergebnis, Dauer, Trefferzahl, ggf. die maskierte Frage |
+| `search_event_spaces` | durchsuchte Wissensbereiche |
+| `search_event_hits` | Treffer: Dokument, Score-Stufe, Bewertung |
+| `search_space_persons` | Prüfwert je Person und Bereich, nur um verschiedene Personen zu zählen |
+
+Die Zeilen leben 30 Tage; ein Thread löscht beim Start und stündlich. Schlägt das
+Speichern fehl, fehlt die Suche in der Statistik, die Antwort ist nie betroffen.
+Fragetexte gibt es nur von Identitäten mit `log_search_questions`, nur von
+vollständigen Suchen ohne Treffer, zuerst maskiert (`question_masking.py`) und dann
+gekürzt. **Eine Frage darf nie in ein Log gelangen.** Was gespeichert wird und warum:
+[ADR-0013](../../docs/adr/0013-such-statistik.md).
 
 ### Beispiel: POST /v1/chat
 

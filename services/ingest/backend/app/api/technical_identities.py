@@ -105,6 +105,9 @@ def _response(identity: TechnicalIdentity) -> TechnicalIdentityResponse:
             fingerprint_sha256=identity.client_certificate.fingerprint_sha256,
             not_after=identity.client_certificate.not_after,
         ) if identity.client_certificate is not None else None,
+        search_defaults=dict(identity.search_defaults or {}),
+        rate_limit_per_minute=identity.rate_limit_per_minute,
+        log_search_questions=identity.log_search_questions,
     )
 
 
@@ -230,6 +233,9 @@ def create_technical_identity(
         expires_at=_expires_at_from_days(payload.expires_in_days),
         auth_mode=payload.auth_mode,
         client_certificate=certificate,
+        search_defaults=payload.search_defaults.stored() if payload.search_defaults else {},
+        rate_limit_per_minute=payload.rate_limit_per_minute,
+        log_search_questions=payload.log_search_questions,
         created_by=user.id,
     )
     db.add(identity)
@@ -237,6 +243,8 @@ def create_technical_identity(
     _audit(db, identity_id=identity.id, event='created', actor=user.username, details={
         'name': identity.name, 'auth_mode': identity.auth_mode, 'client_certificate_id': identity.client_certificate_id,
         'scopes': identity.scopes, 'allowed_bots': identity.allowed_bots,
+        'search_defaults': identity.search_defaults, 'rate_limit_per_minute': identity.rate_limit_per_minute,
+        'log_search_questions': identity.log_search_questions,
     })
     db.commit()
     return TechnicalIdentityCreateResponse(**_response(identity).model_dump(), token=raw_token)
@@ -302,6 +310,18 @@ def update_technical_identity(
         if new_certificate_id != identity.client_certificate_id:
             identity.client_certificate = certificate
             changed['client_certificate_id'] = new_certificate_id
+    if 'search_defaults' in payload.model_fields_set:
+        new_defaults = payload.search_defaults.stored() if payload.search_defaults else {}
+        if new_defaults != (identity.search_defaults or {}):
+            identity.search_defaults = new_defaults
+            changed['search_defaults'] = new_defaults
+    if 'rate_limit_per_minute' in payload.model_fields_set:
+        if payload.rate_limit_per_minute != identity.rate_limit_per_minute:
+            identity.rate_limit_per_minute = payload.rate_limit_per_minute
+            changed['rate_limit_per_minute'] = payload.rate_limit_per_minute
+    if payload.log_search_questions is not None and payload.log_search_questions != identity.log_search_questions:
+        identity.log_search_questions = payload.log_search_questions
+        changed['log_search_questions'] = payload.log_search_questions
 
     if changed:
         _audit(db, identity_id=identity.id, event='updated', actor=user.username, details=changed)
@@ -444,4 +464,7 @@ def introspect_technical_identity(
         scopes=list(identity.scopes or []),
         expires_at=identity.expires_at,
         auth_mode=identity.auth_mode,
+        search_defaults=dict(identity.search_defaults or {}),
+        rate_limit_per_minute=identity.rate_limit_per_minute,
+        log_search_questions=identity.log_search_questions,
     )

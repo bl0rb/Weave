@@ -5,6 +5,9 @@ from pydantic import BaseModel, Field, model_validator
 
 from app.models.models import CollectionRole, CollectionVisibility, JobStatus
 
+# Who content may be told to ('public' = customers); not a space's visibility.
+Classification = Literal['public', 'internal', 'confidential']
+
 # Every save stores a full markdown version and runs the quality gate over
 # it within the request: bounded so one request cannot store or scan an
 # arbitrarily large document. Shared with PortalEditRequest.
@@ -65,6 +68,7 @@ class CollectionCreateRequest(BaseModel):
     memory_cards_enabled: bool = False
     # "Nur im Chat": hidden from search API, OpenAI API, MCP and tool REST.
     chat_only: bool = False
+    classification: Classification = 'internal'
 
 
 class CollectionUpdateRequest(BaseModel):
@@ -88,6 +92,7 @@ class CollectionUpdateRequest(BaseModel):
     review_interval_days: int | None = Field(default=None, ge=1, le=3650)
     memory_cards_enabled: bool | None = None
     chat_only: bool | None = None
+    classification: Classification | None = None
 
 
 class CollectionGrantResponse(BaseModel):
@@ -131,6 +136,7 @@ class CollectionResponse(BaseModel):
     review_interval_days: int | None = None
     memory_cards_enabled: bool = False
     chat_only: bool = False
+    classification: Classification = 'internal'
     # Size of the space, filled only by GET /collections (the overview) for
     # every caller who sees the space, readers included (an aggregate, no
     # document details): current versions of all states, benchmark variants
@@ -161,10 +167,18 @@ class CollectionRegistryEntry(BaseModel):
     # "Nur im Chat"; Weave-Retrieval leaves such spaces out of every
     # collections lookup except the chat's own (include_chat_only).
     chat_only: bool = False
+    # A consumer treats a missing or unknown value as 'internal'.
+    classification: Classification = 'internal'
 
 
 class CollectionRegistryResponse(BaseModel):
     items: list[CollectionRegistryEntry] = Field(default_factory=list)
+
+
+class OwnedCollectionsResponse(BaseModel):
+    """GET /internal/owned-collections/{user_id}: slugs."""
+
+    collections: list[str]
 
 
 class JobCollectionEntry(BaseModel):

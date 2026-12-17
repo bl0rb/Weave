@@ -15,7 +15,13 @@ from redis import Redis
 from sqlalchemy import and_, false, func, or_, select, text
 from sqlalchemy.orm import Session, aliased, defer, selectinload
 
-from app.api.deps import get_current_user, require_admin, require_knowledge_registry_reader
+from app.api.deps import (
+    get_current_user,
+    identity_is_current,
+    require_admin,
+    require_knowledge_registry_reader,
+    require_service_caller,
+)
 from app.api.http_utils import _content_disposition  # noqa: F401 -- re-exported for app.api.portal
 from app.api.managed_bots import _runtime_bots
 from app.core.config import settings
@@ -77,6 +83,7 @@ from app.schemas.jobs import (
     JobSaveRequest,
     JobSaveResponse,
     JobSearchResponse,
+    OwnedCollectionsResponse,
     PaddleCapabilitiesResponse,
     PaddleSettingsResponse,
     PaddleSettingsUpdate,
@@ -555,6 +562,7 @@ def _collection_to_response(
         review_interval_days=collection.review_interval_days,
         memory_cards_enabled=collection.memory_cards_enabled,
         chat_only=collection.chat_only,
+        classification=collection.classification,
     )
 
 
@@ -1188,6 +1196,7 @@ def create_collection(
         review_interval_days=payload.review_interval_days,
         memory_cards_enabled=payload.memory_cards_enabled,
         chat_only=payload.chat_only,
+        classification=payload.classification,
     )
     # The creator is always an owner (ADR 0008).
     collection.grants.append(CollectionGrant(user_id=user.id, role=CollectionRole.OWNER))
@@ -1256,7 +1265,7 @@ def get_collections_registry(
     single authoritative public/restricted flag) and the two additive ACLs,
     `read_teams`/`read_users`, computed from the grants (ADR 0008), plus
     `memory_cards_enabled`, the per-space switch for Knowledge's cards,
-    and `chat_only` ("Nur im Chat").
+    `chat_only` ("Nur im Chat") and `classification`.
     """
     collections = db.scalars(select(Collection).order_by(Collection.slug)).all()
     items = []
@@ -1271,6 +1280,7 @@ def get_collections_registry(
             read_users=read_users,
             memory_cards_enabled=collection.memory_cards_enabled,
             chat_only=collection.chat_only,
+            classification=collection.classification,
         ))
     return CollectionRegistryResponse(items=items)
 
@@ -1312,6 +1322,32 @@ def get_job_collections(
         JobCollectionEntry(job_id=row_job_id, collection=slug, collection_name=name)
         for row_job_id, slug, name in rows
     ])
+
+
+@knowledge_router.get(
+    '/internal/owned-collections/{user_id}', response_model=OwnedCollectionsResponse,
+    dependencies=[Depends(require_service_caller('api'))],
+)
+def get_owned_collections(user_id: str, db: Session = Depends(get_db)) -> OwnedCollectionsResponse:
+    """The spaces a person owns, for Weave-API: whose search statistics they
+    may see. The registry above names who may read, not who owns, and an
+    admin's wider rights are not in this answer (Weave-API knows who is one).
+
+    A known person without a space gets an empty list, so that 404 only ever
+    means "no such person" -- or, from an older Weave-Ingest, no such route.
+    "Nur im Chat" spaces are left out: they are never searched there."""
+    user = db.get(User, user_id)
+    if user is None or not identity_is_current(user):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Identity unavailable')
+    return OwnedCollectionsResponse(collections=list(db.scalars(
+        select(Collection.slug)
+        .join(CollectionGrant, CollectionGrant.collection_id == Collection.id)
+        .where(
+            CollectionGrant.user_id == user.id, CollectionGrant.role == CollectionRole.OWNER,
+            Collection.chat_only.is_(False),
+        )
+        .order_by(Collection.slug)
+    )))
 
 
 @router.get('/collections/{collection_id}', response_model=CollectionResponse)
@@ -1375,6 +1411,8 @@ def update_collection(
         collection.memory_cards_enabled = payload.memory_cards_enabled
     if payload.chat_only is not None:
         collection.chat_only = payload.chat_only
+    if payload.classification is not None:
+        collection.classification = payload.classification
 
     db.commit()
     try:

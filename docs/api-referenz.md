@@ -27,9 +27,11 @@ Weave-Ingest und Weave-API liefern ihre Schnittstellen interaktiv aus — direkt
 | Weave-Ingest | `https://ingest.example.com/docs` | `/redoc` | `/openapi.json` |
 | Weave-API | `https://weave.example.com/docs` | `/redoc` | `/openapi.json` |
 
-Lokal (Compose): `http://localhost:8000/docs` (Ingest) und `http://localhost:8004/docs` (API). Im Kubernetes-Cluster sind beide Dienste nur erreichbar, wenn `ingress.ingestBackend` bzw. `ingress.api` eingeschaltet ist; zum Ausprobieren genügt `kubectl port-forward svc/<release>-ingest-backend 8000:8000`.
+Lokal (Compose): `http://localhost:8000/docs` (Ingest) und `http://localhost:8004/docs` (API). Im Kubernetes-Cluster sind beide Dienste nur erreichbar, wenn `ingress.ingestBackend` bzw. `ingress.api` eingeschaltet ist; zum Ausprobieren genügt `kubectl port-forward svc/<release>-ingest-backend 8000:8000`. Der Ingress von Weave-API veröffentlicht nur `/v1` und `/health`, für `/docs` und `/openapi.json` also ebenfalls `port-forward` verwenden.
 
-Die Swagger UI dient vor allem als vollständige, stets aktuelle Routen- und Schema-Übersicht. Ein **Authorize**-Knopf fehlt bisher (die Dienste deklarieren kein Security-Schema im OpenAPI-Dokument); geschützte Endpunkte ruft man daher mit `curl` bzw. einem HTTP-Client und `Authorization: Bearer <Token>` auf (siehe [Authentifizierung](#authentifizierung)). Abschalten lässt sich die Dokumentation mit `API_DOCS_ENABLED=false` in `weave.yaml` (gilt für beide Dienste) — dann antworten `/docs`, `/redoc` und `/openapi.json` mit `404`. Das verbirgt nur die Routenliste; die Authentifizierung der Endpunkte selbst bleibt unverändert.
+Die Swagger UI dient vor allem als vollständige, stets aktuelle Routen- und Schema-Übersicht. Ein **Authorize**-Knopf fehlt bisher (die Dienste deklarieren kein Security-Schema im OpenAPI-Dokument); geschützte Endpunkte ruft man daher mit `curl` bzw. einem HTTP-Client und `Authorization: Bearer <Token>` auf (siehe [Authentifizierung](#authentifizierung)). Ein- und ausschalten lässt sich die Dokumentation mit `API_DOCS_ENABLED` in `weave.yaml` (gilt für beide Dienste, Vorgabe `false`, auch in den Werten des Helm-Charts). Bei `false` antworten `/docs`, `/redoc` und `/openapi.json` mit `404`. Das verbirgt nur die Routenliste; die Authentifizierung der Endpunkte selbst bleibt unverändert.
+
+Das Schema von Weave-API beschreibt die Such-API vollständig mit Grenzen und Aufzählungstypen (`classification`, `mode`, `degraded`), es eignet sich also zum Erzeugen typisierter Clients. Eingecheckt ist nur das Schema von Weave-Ingest (`contracts/openapi.json`).
 
 ## Was geht per API
 
@@ -40,6 +42,9 @@ Die Swagger UI dient vor allem als vollständige, stets aktuelle Routen- und Sch
 | Verfügbare Bots auflisten / Details ansehen | Weave-API | `GET /v1/bots`, `GET /v1/bots/{bot_id}` |
 | Wissensbereiche sehen, die ich lesen darf | Weave-API | `GET /v1/collections` |
 | In meinen lesbaren Wissensbereichen suchen (Treffer statt Bot-Antwort) | Weave-API | `POST /v1/search` |
+| Treffer einer eigenen Suche bewerten | Weave-API | `PUT /v1/search/{request_id}/feedback` |
+| Sehen, wie gut die Suche in meinen Wissensbereichen funktioniert | Weave-API | `GET /v1/search/statistics` |
+| Prüfen, ob die Suche bereit ist (ohne Anmeldung) | Weave-API | `GET /health?deep=1` |
 | Eigene Konversationen einsehen/löschen | Weave-API | `GET /v1/conversations`, `DELETE /v1/conversations/{id}` |
 | Eigenes Profil / UI-Sprache lesen und setzen | Weave-API | `GET /v1/me`, `PUT /v1/me/locale` |
 | Eigene API-Tokens erstellen, auflisten, widerrufen | Weave-API | `GET/POST /v1/me/tokens`, `DELETE /v1/me/tokens/{id}` |
@@ -47,6 +52,7 @@ Die Swagger UI dient vor allem als vollständige, stets aktuelle Routen- und Sch
 | Als Agent/Skript in meinem eigenen Scope suchen | Weave-Tools | MCP `search`, `POST /api/v1/tools/search` |
 | Als Agent/Skript meine lesbaren Collections auflisten | Weave-Tools | MCP `list_collections`, `GET /api/v1/tools/collections` |
 | Einen Wissensbereich anlegen, pflegen, freigeben, löschen | Weave-Ingest | `POST/GET/PATCH/DELETE /api/v1/collections` |
+| Festlegen, ob ein Dokument Kunden gesagt werden darf | Weave-Ingest | `PUT /api/v1/portal/documents/{job_id}/classification` |
 | Dokumente in einen Wissensbereich hochladen und verarbeiten | Weave-Ingest | `POST /api/v1/collections/{id}/upload`, `POST /api/v1/collections/{id}/start` |
 | Den Status eines hochgeladenen Dokuments prüfen | Weave-Ingest | `GET /api/v1/jobs/{id}` |
 | Ein geprüftes Dokument in den Wissensindex freigeben | Weave-Ingest | `POST /api/v1/portal/documents/{id}/release` |
@@ -71,13 +77,13 @@ Authorization: Bearer wti_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | Scope | Dienst | Endpunkte |
 |---|---|---|
 | `search` (Vorgabe) | Weave-Tools | MCP `search`, `list_collections`; REST `/api/v1/tools/*` |
-| | Weave-API | `GET /v1/collections`, `POST /v1/search` |
+| | Weave-API | `GET /v1/collections`, `POST /v1/search`, `PUT /v1/search/{request_id}/feedback` |
 | `chat` | Weave-API | `GET /v1/bots`, `GET /v1/bots/{bot_id}`, `GET /v1/models`; `POST /v1/chat`, `/v1/chat/stream`, `/v1/chat/completions`; `GET`/`DELETE /v1/conversations` und `/v1/conversations/{id}`; `PUT`/`DELETE /v1/messages/{id}/feedback` |
 | `documents:read` oder `documents:write` | Weave-Ingest | `GET /api/v1/collections`, `/api/v1/collections/{id}`, `/api/v1/jobs/{id}`, `/api/v1/portal/indexing-status` |
 | `documents:read` | Weave-Ingest | `GET /api/v1/jobs`, `/api/v1/jobs/{id}/versions`, `…/download`, `…/preview`; `GET /api/v1/portal/documents`, `/api/v1/portal/documents/{job_id}`; `GET /api/v1/portal/releases/{release_id}/download` und `…/artifacts/{filename}` |
 | `documents:write` | Weave-Ingest | `POST /api/v1/collections/{id}/upload`; `POST /api/v1/portal/documents/{job_id}/reindex`, `/api/v1/portal/collections/{id}/reindex` |
 
-`GET /v1/me` geht ohne Scope und zeigt die eigenen Rechte. Alles andere antwortet `403`, insbesondere Token- und Benutzerverwaltung, das Freigeben, Ändern und Löschen von Dokumenten und `/v1/sources/passage`.
+`GET /v1/me` geht ohne Scope und zeigt die eigenen Rechte und Einstellungen. Alles andere antwortet `403`, insbesondere Token- und Benutzerverwaltung, das Freigeben, Ändern, Einstufen und Löschen von Dokumenten, `/v1/search/statistics` und `/v1/sources/passage`.
 
 - **Wissensbereiche:** nur die zugeordneten, sonst nichts — auch keine öffentlichen. Bereiche „Nur im Chat“ bleiben immer gesperrt, Dokumente ohne Wissensbereich ebenso.
 - **Bots:** nur die zugeordneten, auch wenn ein anderer Bot für alle Personen freigegeben ist.
@@ -144,7 +150,7 @@ Für `Authorization` akzeptiert Weave-Tools drei Arten von Tokens, rein an ihrer
 
 ## Weave-API — Chat-Gateway
 
-Alle folgenden Endpunkte liegen unter der Basis-URL von Weave-API und verlangen einen gültigen Bearer-Token bzw. eine Session (siehe oben). Jeder Endpunkt ist zusätzlich pro Nutzer rate-limitiert (siehe „Fehlercodes & Rate-Limits“). Einzige Ausnahme ist das öffentliche Erscheinungsbild (siehe „Erscheinungsbild (öffentlich)“ am Ende dieses Abschnitts).
+Alle folgenden Endpunkte liegen unter der Basis-URL von Weave-API und verlangen einen gültigen Bearer-Token bzw. eine Session (siehe oben). Jeder Endpunkt ist zusätzlich pro Nutzer rate-limitiert (siehe „Fehlercodes & Rate-Limits“). Ausnahmen sind das öffentliche Erscheinungsbild und `GET /health` (siehe „Erscheinungsbild (öffentlich)“ und „Zustand (öffentlich)“ am Ende dieses Abschnitts).
 
 ### Eigenes Profil
 
@@ -178,7 +184,7 @@ print(resp.json())
 { "username": "alice", "locale": "de", "chat_url": "https://chat.example.com", "api_tokens_enabled": false }
 ```
 
-Mit einer technischen Identität liefert derselbe Endpunkt stattdessen deren Rechte — der schnellste Test, ob ein `wti_`-Token richtig eingerichtet ist:
+Mit einer technischen Identität liefert derselbe Endpunkt stattdessen deren Rechte und Einstellungen — der schnellste Test, ob ein `wti_`-Token richtig eingerichtet ist:
 
 ```json
 {
@@ -187,9 +193,18 @@ Mit einer technischen Identität liefert derselbe Endpunkt stattdessen deren Rec
   "kind": "technical",
   "scopes": ["search", "chat"],
   "allowed_collections": ["vertragsvorlagen"],
-  "allowed_bots": ["legal-support"]
+  "allowed_bots": ["legal-support"],
+  "search_defaults": { "final_k": 3, "rerank": false, "timeout_ms": 800, "filters": { "max_classification": "public" } },
+  "rate_limit_per_minute": 600,
+  "log_search_questions": false
 }
 ```
+
+| Feld | Bedeutung |
+|---|---|
+| `search_defaults` | Voreinstellungen für `POST /v1/search` in der Form der Anfrage, `{}` ohne; siehe [Voreinstellungen je technischer Identität](#voreinstellungen-je-technischer-identität) |
+| `rate_limit_per_minute` | das Limit, das gilt: das eigene oder das allgemeine |
+| `log_search_questions` | ob Fragen ohne Treffer maskiert für 30 Tage gespeichert werden |
 
 #### `PUT /v1/me/locale`
 
@@ -299,49 +314,342 @@ curl -s https://weave.example.com/v1/collections \
 
 #### `POST /v1/search`
 
-Hybride Suche über die Wissensbereiche, die der Aufrufer lesen darf — für Clients, die Treffer statt einer Bot-Antwort wollen. Gleiches Antwortformat wie `POST /api/v1/tools/search` (Weave-Tools). Die Rechte kommen ausschließlich aus den eigenen Zugangsdaten; eine `collection` außerhalb davon liefert ein leeres Ergebnis.
+Hybride Suche über die Wissensbereiche, die der Aufrufer lesen darf — für Clients, die Treffer statt einer Bot-Antwort wollen. Die Antwort hat mehr Felder als die von `POST /api/v1/tools/search` (Weave-Tools); gemeinsame Felder heißen gleich. Die Rechte kommen ausschließlich aus den eigenen Zugangsdaten: Kein Parameter erweitert sie, und ein Wissensbereich außerhalb davon bringt keine Treffer und keinen Fehler.
 
-| Feld | Typ | Pflicht | Bedeutung |
+> **Geändert für bestehende Aufrufer:** Ohne `filters.valid_at` durchsucht Weave nur Dokumente, die heute gültig sind. Abgelaufene und noch nicht gültige Dokumente sind keine Treffer mehr. Das ist die einzige Änderung für Anfragen ohne die neuen Felder; `"filters": {"valid_at": null}` schaltet die Prüfung ab. Dokumente ohne Gültigkeitszeitraum sind immer gültig. Chat, Agenten und Weave-Tools prüfen die Gültigkeit nicht.
+
+**Anfrage.** Nur `query` ist Pflicht.
+
+| Feld | Typ und Grenzen | Default | Bedeutung | Beispiel |
+|---|---|---|---|---|
+| `query` | `string`, 1–2000 Zeichen | — | Suchtext | `"query": "Kündigungsfrist"` |
+| `collection` | `string` | alle lesbaren | genau ein Wissensbereich | `"collection": "hr"` |
+| `collections` | `list[string]`, höchstens 100 | alle lesbaren | mehrere Wissensbereiche; nicht zusammen mit `collection`. Eine leere Liste bringt keine Treffer | `"collections": ["hr", "vertragsvorlagen"]` |
+| `filters` | Objekt | `valid_at` = heute | fachliche Eingrenzung, siehe unten | `"filters": {"tags": ["hr"]}` |
+| `top_k` | `int`, 1–50 | Dienst-Default (ab Werk 20) | Kandidaten je Suchweg, vor dem Reranking | `"top_k": 10` |
+| `final_k` | `int`, 1–50 | Dienst-Default (ab Werk 5), höchstens `top_k` | Zahl der Treffer; nicht größer als ein mitgeschicktes `top_k`. Ohne `top_k` steigt die Kandidatenzahl auf mindestens `final_k` | `"final_k": 3` |
+| `rerank` | `bool` | `true` | `false` überspringt das Reranking: schneller, Treffer in RRF-Reihenfolge, `scores.rerank` ist `null` | `"rerank": false` |
+| `min_score` | `float`, 0–1 | keine Schwelle | nur Treffer, deren Score mindestens so hoch ist. Ein Treffer ohne diesen Score fällt weg | `"min_score": 0.3` |
+| `score_basis` | `"rerank"`, `"rrf"` | `"rerank"` | der Score, auf den sich `min_score` bezieht | `"score_basis": "rrf"` |
+| `mode` | `"hybrid"`, `"semantic"`, `"lexical"` | `"hybrid"` | nach Bedeutung und Wörtern, nur nach Bedeutung oder nur nach Wörtern suchen | `"mode": "lexical"` |
+| `semantic_weight` | `float`, 0–1 | zentrale Gewichte | Anteil der Bedeutung, der Rest entfällt auf die Wörter; nur mit `mode: "hybrid"` | `"semantic_weight": 0.7` |
+| `language` | `"de"`, `"en"` | keine | Sprache der Frage, nicht der Dokumente: Der Volltext findet dann auch andere Wortformen und übergeht Stoppwörter | `"language": "de"` |
+| `query_rewrite` | `bool` | `false` | umgangssprachliche oder per Spracherkennung erfasste Frage vor der Suche von einem LLM umformulieren lassen | `"query_rewrite": true` |
+| `dedupe` | `"document"`, `"none"` | `"none"` | `"document"`: höchstens ein Treffer je Dokument, der beste | `"dedupe": "document"` |
+| `max_chars_per_hit` | `int`, 50–10000 | ungekürzt | kürzt `text` zwischen zwei Wörtern | `"max_chars_per_hit": 400` |
+| `snippet` | `bool` | `false` | statt des Textanfangs die Stelle, die am besten zur Frage passt; ohne `max_chars_per_hit` höchstens 300 Zeichen | `"snippet": true` |
+| `timeout_ms` | `int`, 100–10000 | kein Limit | Zeitbudget: Danach kommt, was bis dahin gefunden ist | `"timeout_ms": 800` |
+
+**`filters`.** Alle Felder sind optional, mehrere gelten gemeinsam.
+
+| Feld | Typ und Grenzen | Bedeutung | Beispiel |
 |---|---|---|---|
-| `query` | `string`, 1–2000 Zeichen | ja | Suchtext |
-| `collection` | `string \| null` | nein | grenzt auf einen Wissensbereich ein — nur wirksam innerhalb der eigenen Rechte |
-| `top_k` | `int`, 1–50 | nein | Kandidatenzahl pro Suchweg, Default dienstseitig |
-| `final_k` | `int`, 1–50 | nein | Trefferzahl nach dem Reranking; darf ein gesetztes `top_k` nicht übersteigen (sonst `422`). Ohne `top_k` hebt der Dienst die Kandidatenzahl auf mindestens `final_k` an. Fehlt es, gilt der Dienst-Default, höchstens aber `top_k` |
+| `tags` | `list[string]`, höchstens 100 | mindestens einer der Tags. Leere Liste = kein Filter | `"tags": ["hr", "vertrieb"]` |
+| `document_type` | `string`, höchstens 255 Zeichen | genau dieser Wert, wie ihn `source.document_type` zeigt. Dokumente ohne Angabe fallen weg | `"document_type": "vorlage"` |
+| `language` | `string`, höchstens 255 Zeichen | Sprache des Dokuments, genau wie in `source.language`. Dokumente ohne Angabe fallen weg | `"language": "de"` |
+| `source` | `string`, höchstens 2000 Zeichen | genauer Dateiname, wie ihn `source.document` zeigt, oder die Adresse im Frontmatter-Schlüssel `source`. Groß- und Kleinschreibung zählen | `"source": "Vertragsvorlage.pdf"` |
+| `document_ids` | `list[string]`, höchstens 100 | `source.document_id` früherer Treffer. Leere Liste = keine Treffer | `"document_ids": ["b4b997e4-f2e6-4944-9943-78de9dce77ae"]` |
+| `max_classification` | `"public"`, `"internal"`, `"confidential"` | nur Treffer bis zu dieser Einstufung | `"max_classification": "public"` |
+| `valid_at` | Datum `JJJJ-MM-TT` \| `null`, Default heute (UTC) | nur Dokumente, die irgendwann an diesem Tag gültig sind; `null` = keine Prüfung (`"filters": null` schaltet sie nicht ab). Eine Uhrzeit ergibt `422` | `"valid_at": "2027-01-01"` |
+
+> **`public` heißt „darf Kunden gesagt werden“.** Das hat nichts mit der Sichtbarkeit `public` eines Wissensbereichs zu tun, die allen Beschäftigten das Lesen erlaubt. **Jeder bestehende Wissensbereich beginnt als `internal`.** Eine Suche mit `max_classification: "public"` findet deshalb nichts, bis Besitzer Bereiche oder Dokumente freigeben (siehe [Einstufung eines Dokuments](#put-apiv1portaldocumentsjob_idclassification)).
+
+**Was zusammenwirkt**
+
+- **Reihenfolge:** Suchwege zusammenführen, Reranking, `min_score`, `dedupe`, `final_k`, Text kürzen. Mit `dedupe` oder `min_score` können weniger als `final_k` Treffer übrig bleiben; dann `top_k` erhöhen.
+- **`min_score`** mit `score_basis: "rerank"` (Vorgabe) braucht einen Reranker. Fällt er aus, fehlt er oder reicht die Zeit nicht für ihn, kommen keine Treffer statt unbewerteter; `trace.degraded` nennt den Grund. RRF-Werte ergeben sich aus dem Rang und sind klein (höchstens etwa 0,033). Eine Schwelle wie 0,3 passt nur zu `"rerank"`, und RRF-Werte lassen sich zwischen verschiedenen `mode` und Gewichten nicht vergleichen.
+- **`mode: "lexical"`** verlangt jedes Wort der Frage im selben Abschnitt. Das passt zu Kennungen, Tarifnamen und Paragrafen, nicht zu ganzen Sätzen. `mode: "semantic"` antwortet aus dem Volltext, wenn die Bedeutungssuche ausfällt; `trace.degraded` zeigt es an.
+- **`language`**: Auch damit muss jedes Wort vorkommen, das kein Stoppwort ist. Passen mehr als 1000 Abschnitte, bewertet der Volltext nur 1000 davon; unter denen, die kein Wort genau so enthalten, entscheidet dann das Alter. Sehr häufige Wörter kosten Zeit: Mit einem knappen `timeout_ms` fehlt dann der Volltext (`semantic_only`).
+- **`query_rewrite`** schickt die Frage samt Personendaten darin an das zentrale LLM, und nur, wenn jeder durchsuchte Wissensbereich es nutzen darf. Es dauert bis zu 5 Sekunden, mit `timeout_ms` höchstens die Hälfte der restlichen Zeit; bleiben weniger als etwa 900 ms, unterbleibt es. Ist es nicht erlaubt oder scheitert es, sucht Weave mit der Frage selbst. `trace.query_rewritten` sagt, was geschehen ist, nennt aber keinen Grund.
+- **`timeout_ms`** zählt ab Eingang der Anfrage. Davon sind rund 50 ms für Transport und Antwort reserviert, und der Reranker wird nur gefragt, wenn noch mindestens 100 ms übrig sind. Rechnen Sie mit bis zu 50 ms mehr und der Netzlaufzeit. Die Prüfung der Zugangsdaten kommt zuerst und lässt sich nicht abkürzen: Sie dauert normalerweise Millisekunden, bei langsamem Weave-Ingest für eine technische Identität bis zu 2 Sekunden, für Personen bis zu 10.
+- **Dieselbe Suche innerhalb von 5 Sekunden** kann Weave aus dem Speicher beantworten (`trace.cached`). Ein neues, ersetztes oder zurückgezogenes Dokument, ein geändertes Recht oder eine geänderte Einstellung beendet das sofort. Nur ein Dokument, das gerade erst einen Filter erfüllt, etwa nach einer neuen Einstufung, kann bis zu 5 Sekunden fehlen. Der Aufruf zählt trotzdem zum Rate-Limit.
 
 ```bash
 curl -s -X POST https://weave.example.com/v1/search \
   -H "Authorization: Bearer $WEAVE_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"query": "Kündigungsfrist", "top_k": 20, "final_k": 5}'
+
+# Nur Vorlagen aus zwei Bereichen, die am 1. Januar 2027 gelten
+curl -s -X POST https://weave.example.com/v1/search \
+  -H "Authorization: Bearer $WEAVE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"query": "Kündigungsfrist", "collections": ["vertragsvorlagen", "hr"], "min_score": 0.3,
+       "filters": {"document_type": "vorlage", "valid_at": "2027-01-01"}}'
 ```
 
 **Antwort (Beispiel)**
 
 ```json
 {
+  "api_version": 2,
   "query": "Kündigungsfrist",
   "results": [
     {
       "rank": 1,
       "text": "Die ordentliche Kündigungsfrist beträgt …",
+      "text_truncated": false,
       "scores": { "vector": 0.71, "fulltext": 0.12, "rrf": 0.031, "rerank": 0.92 },
       "source": {
-        "document": "Vertragsvorlage.pdf", "document_id": "doc-123", "chunk_id": 4, "page": "3", "collection": "vertragsvorlagen",
+        "document": "Arbeitsvertrag", "document_id": "b4b997e4-f2e6-4944-9943-78de9dce77ae", "chunk_id": 4711,
+        "citation_id": "0b6f3f0e-6a1d-4c51-9d3e-2f1f5a7c9e11:9f2c1d7ab0e4563c", "page": "3", "collection": "vertragsvorlagen",
+        "source_url": "https://wiki.example.com/x/Arbeitsvertrag",
+        "section_url": "https://wiki.example.com/x/Arbeitsvertrag#:~:text=Die%20ordentliche%20K%C3%BCndigungsfrist%20betr%C3%A4gt",
         "heading_path": ["Arbeitsvertrag", "§ 8 Kündigung"], "document_version": 2, "page_start": 3, "page_end": 3,
-        "chunk_index": 17, "title": "Vertragsvorlage Arbeitsvertrag", "language": "de", "document_type": "vorlage",
-        "tags": ["hr"], "source_kind": "upload", "source_url": null, "uploaded_at": "2026-03-02T09:14:00Z",
-        "fetched_at": null, "legal_status": null
+        "chunk_index": 17, "title": "Vorlage Arbeitsvertrag", "language": "de", "document_type": "vorlage",
+        "tags": ["hr"], "source_kind": "confluence", "uploaded_at": "2026-03-02T09:14:00Z", "fetched_at": null,
+        "legal_status": null, "quality_grade": "A", "space": "HR", "confluence_path": ["Personal", "Vorlagen"],
+        "classification": "internal", "review_state": "approved", "last_reviewed_at": "2026-12-01T08:30:00Z",
+        "review_due_at": "2027-06-01T00:00:00Z", "valid_from": "2026-01-01T00:00:00Z", "valid_until": null,
+        "document_status": "freigegeben", "answer_hint": "Die Frist beträgt vier Wochen zum Monatsende."
       }
     }
   ],
   "trace": {
-    "top_k": 20, "final_k": 5, "vector_candidates": 20, "fulltext_candidates": 8, "fused": 24, "reranked": 24,
-    "returned": 5, "rerank_error": false, "embedding_error": false, "timings_ms": { "embed": 12.3, "vector_search": 8.1, "fulltext_search": 3.4, "fuse": 0.2, "rerank": 95.0 }
+    "request_id": "5f0c6a5e0d5c4b0f9a53c1f0e7b1d2a4", "top_k": 20, "final_k": 5,
+    "vector_candidates": 20, "fulltext_candidates": 8, "fused": 24, "reranked": 20, "returned": 1,
+    "rerank_error": false, "embedding_error": false, "degraded": null, "query_rewritten": null,
+    "filtered_below_min_score": null, "deduplicated": null,
+    "indexed_at": "2026-12-16T21:05:12Z", "index_version": "3c9d0f7a1be24586", "cached": false,
+    "timings_ms": { "embed": 12.3, "vector_search": 8.1, "fulltext_search": 3.4, "fuse": 0.2, "rerank": 95.0, "total": 141.7 }
   }
 }
 ```
 
-Jeder Treffer enthält neben `text` seinen `rank` (1-basierte Position nach Reranking), die `scores` der einzelnen Suchstufen (`vector`, `fulltext`, `rrf`, `rerank` — jeweils `null`, wenn die Stufe den Treffer nicht bewertet hat, z. B. kein Volltext-Treffer oder Reranking übersprungen) und in `source` weitere Metadaten: `heading_path` (Überschriftenpfad), `document_version`, `page_start`/`page_end`, `chunk_index`, `title`, `language`, `document_type`, `tags`, `source_kind`, `source_url`, `uploaded_at`, `fetched_at`, `legal_status` — alle optional, `null`/leer, wenn nicht vorhanden; `source_url` nur als `http(s)`-Link. `trace` fasst die Suche zusammen (effektive `top_k`/`final_k`, Kandidaten pro Suchweg, Anzahl nach Fusion/Reranking, `rerank_error`, `embedding_error` — `true`, wenn die Anfrage-Einbettung scheiterte und die Treffer nur aus der Volltextsuche stammen —, Laufzeiten in ms) und ist `null`, wenn Weave-Retrieval keinen Trace liefert.
+`api_version` ist immer `2`. `query` ist die eigene Frage, auch nach `query_rewrite`. Neue Felder können hinzukommen; unbekannte bitte ignorieren.
+
+**Felder eines Treffers**
+
+| Feld | Bedeutung |
+|---|---|
+| `rank` | Platz, beginnend bei 1 |
+| `text`, `text_truncated` | Text des Abschnitts; `true`, wenn `max_chars_per_hit` oder `snippet` ihn gekürzt hat |
+| `scores.vector`, `.fulltext`, `.rrf`, `.rerank` | Werte der Suchstufen; `null`, wenn die Stufe den Treffer nicht bewertet hat |
+| `source.document`, `.title` | Dateiname (ersatzweise die Dokument-ID) und Titel |
+| `source.document_id`, `.chunk_id`, `.chunk_index` | Dokument in dieser Version, Abschnitt und dessen Position. `chunk_id` ändert sich, wenn das Dokument neu indiziert wird |
+| `source.citation_id` | dauerhafte Kennung der Textstelle: gleich nach einer Neu-Indizierung und auch bei gekürztem Text. Eine neue Version oder geänderter Text ergibt eine andere, gleiche Abschnitte eines Dokuments haben dieselbe |
+| `source.collection` | Wissensbereich |
+| `source.source_url`, `.section_url` | Web-Adresse und dieselbe Adresse mit Sprung zur Textstelle (`#:~:text=…`); nur `http(s)`, sonst `null`. Browser, die das nicht können, öffnen einfach die Seite |
+| `source.page`, `.page_start`, `.page_end`, `.heading_path` | Seiten und Überschriftenpfad |
+| `source.document_version`, `.source_kind`, `.uploaded_at`, `.fetched_at` | Version, Herkunft (`upload`, `confluence`, `website`, `api`, `mail`), Zeitpunkt des Hochladens bzw. des Abrufs |
+| `source.language`, `.document_type`, `.tags`, `.quality_grade`, `.legal_status` | Sprache, Dokumenttyp, Tags, Qualitätsnote (`A`, `B`, `C`), Rechtsstand |
+| `source.space`, `.confluence_path` | nur bei Confluence: Bereich und Seitenpfad |
+| `source.classification` | immer gesetzt. `public`: darf Kunden gesagt werden. `internal`: nur für Beschäftigte. `confidential`: noch enger begrenzt. Es gilt der Wert des Dokuments, sonst der des Wissensbereichs, sonst `internal` |
+| `source.review_state` | `approved`: freigegeben und keine Prüfung überfällig — mehr nicht. `review_due`: der Prüftermin ist vorbei. `null`: nicht bekannt |
+| `source.last_reviewed_at`, `.review_due_at` | letzte inhaltliche Prüfung und nächster Prüftermin |
+| `source.valid_from`, `.valid_until` | Gültigkeitszeitraum, beide Grenzen eingeschlossen; `null` = auf dieser Seite offen |
+| `source.document_status`, `.answer_hint` | redaktioneller Stand und kurze Kernaussage, beides freier Text aus dem Frontmatter. Weave leitet nichts ab |
+
+Listen sind leer und übrige Felder `null`, wenn die Angabe fehlt. Zeitpunkte sind ISO 8601 in UTC.
+
+`valid_from`, `valid_until`, `document_status`, `answer_hint`, `document_type` und `language` stammen aus Frontmatter-Schlüsseln mit genau diesem Namen (statt `valid_until` auch `valid_to`). Sie lassen sich im Frontmatter einer hochgeladenen `.md`-Datei, im Markdown-Editor des Portals oder in der Feldzuordnung einer API-Quelle setzen und gelten ab der nächsten Freigabe. Andere Schlüssel einer hochgeladenen Datei, auch `title` und `tags`, verwirft Weave. Eine neue Version aus Upload oder Synchronisierung übernimmt nur, was in ihr selbst steht: Werte aus dem Editor dann erneut setzen. Gültigkeiten sind ISO-Daten oder -Zeitpunkte; ein Datum ohne Uhrzeit umfasst den ganzen UTC-Tag. Andere Schreibweisen wie `31.12.2026` gelten als nicht gesetzt.
+
+**Felder von `trace`**
+
+| Feld | Bedeutung |
+|---|---|
+| `request_id` | dieselbe ID wie im Header `X-Request-Id` |
+| `top_k`, `final_k` | die Werte, mit denen gesucht wurde |
+| `vector_candidates`, `fulltext_candidates`, `fused`, `reranked`, `returned` | Kandidaten je Suchweg, nach dem Zusammenführen, für das Reranking, zurückgegebene Treffer |
+| `rerank_error`, `embedding_error` | Reranker bzw. Einbettung der Frage ist ausgefallen |
+| `degraded` | was dieser Suche fehlte, sonst `null`; siehe unten |
+| `query_rewritten` | ob ein umformulierter Text gesucht wurde; `null` ohne `query_rewrite` |
+| `filtered_below_min_score` | Kandidaten, die `min_score` aussortiert hat; `null` ohne `min_score` |
+| `deduplicated` | weitere Treffer desselben Dokuments, die `dedupe` aussortiert hat; `null` ohne `dedupe` |
+| `indexed_at`, `index_version` | wann zuletzt ein Dokument der durchsuchten Bereiche indiziert wurde, und ein Wert, der sich mit jedem indizierten, ersetzten oder zurückgezogenen Dokument dort ändert. Eine geänderte Einstufung oder Prüfung ändert ihn nicht. `null`, wenn nicht bekannt, z. B. weil `timeout_ms` aufgebraucht war |
+| `cached` | `true`: Antwort aus dem Speicher, siehe oben |
+| `timings_ms` | Dauer je Stufe in ms (`embed`, `vector_search`, `fulltext_search`, `fuse`, `rerank`), mit `query_rewrite` auch `rewrite`; `total` ist die Gesamtdauer in Weave-API samt Anmeldung. Übersprungene Stufen und Antworten aus dem Speicher stehen auf 0 |
+
+Bleibt kein lesbarer Wissensbereich übrig, ist `results` leer, und `trace` enthält nur `request_id`, `timings_ms.total` und ggf. `query_rewritten`. `trace` selbst ist nur `null`, wenn ein älteres Weave-Retrieval keinen liefert.
+
+**Werte von `trace.degraded`.** Treffen mehrere zu, steht der erste dieser Reihenfolge da.
+
+| Wert | Was fehlte | Was in `results` steht |
+|---|---|---|
+| `timeout` | in der Zeit wurde kein Suchweg fertig | nichts. Das heißt **nicht** „nichts gefunden“ |
+| `embedding_error` | die Einbettung der Frage ist ausgefallen | nur Volltext-Treffer |
+| `fulltext_only` | die Bedeutungssuche kam zu spät oder ist ausgefallen | nur Volltext-Treffer |
+| `semantic_only` | der Volltext kam zu spät | nur Treffer nach Bedeutung |
+| `rerank_error` | der Reranker ist ausgefallen oder überlastet | RRF-Reihenfolge; mit `min_score` auf `"rerank"` nichts |
+| `rerank_skipped_timeout` | keine Zeit für den Reranker | RRF-Reihenfolge; mit `min_score` auf `"rerank"` nichts |
+| `rerank_unavailable` | `min_score` braucht einen Reranker, es ist keiner eingerichtet | nichts |
+| `metadata_unavailable` | die Einstufung mindestens eines Treffers war nicht lesbar | alle Treffer; die betroffenen tragen die strengste mögliche Einstufung (den Wert von `max_classification`, sonst `confidential`) und keine Prüf- und Gültigkeitsdaten |
+
+**Fehler**
+
+| Status | `detail` | Ursache |
+|---|---|---|
+| `401` | `Not authenticated` | Token fehlt, ist unbekannt, abgelaufen oder widerrufen |
+| `403` | `scope not granted` | der technischen Identität fehlt der Scope `search` |
+| `403` | `No knowledge space access` | Person ohne Freigabe auf einen Wissensbereich |
+| `413` | `Request body too large` | Anfrage größer als 1 MiB (Vorgabe) |
+| `422` | Liste der Feldfehler | Wert außerhalb der Grenzen oder unzulässige Kombination: `collection` mit `collections`, `final_k` über `top_k`, `min_score` auf `"rerank"` mit `rerank: false`, `semantic_weight` mit anderem `mode`. Auch ein unbekanntes Feld in `filters`, `max_classification` oder `valid_at` außerhalb von `filters` sowie NUL-Zeichen im Text. Andere unbekannte Felder werden ignoriert |
+| `429` | `Rate limit exceeded` | siehe [Rate-Limits](#rate-limits) |
+| `502` | Beschreibung | Weave-Retrieval nicht erreichbar oder fehlerhaft |
+| `503` | `Identity authority unavailable`, `Access authority unavailable` | Zugangsdaten oder Rechte sind gerade nicht prüfbar; später erneut versuchen |
+
+#### Voreinstellungen je technischer Identität
+
+Eine Administration kann für eine Identität Such-Werte, Filter und ein eigenes Rate-Limit festlegen (Weave-Ingest: Administration → Betrieb → Technische Identitäten → **Such-API**). Was gilt, zeigt [`GET /v1/me`](#get-v1me). Änderungen wirken nach spätestens `TECHNICAL_IDENTITY_CACHE_SECONDS` (Vorgabe 45 Sekunden). Sie gelten nur an Weave-API, nicht an Weave-Tools (MCP und REST).
+
+Voreinstellbar sind `top_k`, `final_k`, `rerank`, `min_score` (immer auf den Rerank-Wert bezogen), `mode`, `semantic_weight`, `dedupe`, `max_chars_per_hit`, `snippet`, `timeout_ms` sowie die Filter `tags`, `document_type`, `language`, `source` und `max_classification`. Alles andere gehört in die Anfrage.
+
+| Fall | Was gilt |
+|---|---|
+| Feld nicht mitgeschickt | die Voreinstellung, sonst der Default der Tabelle oben |
+| Feld mitgeschickt, auch als `null` oder mit dem Default-Wert | der Wert der Anfrage |
+| einzelner Filter mitgeschickt, auch als `null` | der Wert der Anfrage nur für diesen Filter; die übrigen Voreinstellungen bleiben |
+| `filters` fehlt oder ist `{}` | alle voreingestellten Filter |
+| `filters: null` | keine voreingestellten Filter, aber weiter `max_classification` |
+| `max_classification` | **immer der strengere Wert.** Eine Anfrage kann die Grenze nur verschärfen |
+| Voreinstellung passt nicht zu einem mitgeschickten Wert | die Voreinstellung entfällt, nie ein `422`. Beispiel: voreingestellt `mode: "lexical"`, mitgeschickt `semantic_weight: 0.7` — gesucht wird hybrid |
+
+Nur `max_classification` ist eine Grenze, und nur für `POST /v1/search`. Mit demselben Token liefern Weave-Tools, Chat und Dokument-APIs weiterhin alles aus den zugeordneten Bereichen. Die anderen Voreinstellungen sind Bequemlichkeit: Jede Anfrage kann sie ersetzen.
+
+#### Sprachbot: empfohlene Anfrage
+
+Eine Verbindung für alle Anfragen verwenden (Keep-Alive): Das spart den TLS-Aufbau je Frage. Weave-API hält ungenutzte Verbindungen 75 Sekunden offen. Es spricht HTTP/1.1; HTTP/2 gibt es nur, wenn der Ingress davor es anbietet.
+
+```python
+import requests
+
+http = requests.Session()                      # eine Sitzung für alle Anfragen: Keep-Alive
+http.headers["Authorization"] = f"Bearer {WEAVE_TOKEN}"
+
+SEARCH = {
+    "top_k": 10, "final_k": 3,
+    "rerank": False,                           # siehe unten
+    "dedupe": "document",
+    "timeout_ms": 800,
+    "snippet": True, "max_chars_per_hit": 400,
+    "filters": {"max_classification": "public"},
+}
+
+def search(question: str) -> tuple[list[dict], str | None]:
+    """Vorlesbare Treffer und, wenn es keine gibt, der Grund."""
+    resp = http.post("https://weave.example.com/v1/search", json={**SEARCH, "query": question[:2000]}, timeout=2)
+    if resp.status_code == 429:
+        return [], f"Limit erreicht, weiter in {resp.headers['Retry-After']} s"
+    resp.raise_for_status()
+    data = resp.json()
+    degraded = (data["trace"] or {}).get("degraded")
+    if not data["results"]:
+        return [], f"Suche unvollständig: {degraded}" if degraded else "nichts gefunden"
+    speakable = [
+        hit for hit in data["results"]
+        if hit["source"]["classification"] == "public" and hit["source"]["review_state"] == "approved"
+    ]
+    return speakable, None if speakable else "nur Treffer, die niemand vorlesen darf"
+```
+
+Was der Bot prüfen muss:
+
+1. **`trace.degraded`.** Ein leeres Ergebnis heißt nur dann „nichts gefunden“, wenn der Wert `null` ist. Sonst ist die Antwort unvollständig, und der Bot sollte das sagen oder die Frage wiederholen.
+2. **`source.classification`.** Vorlesen nur bei `public`, auch wenn der Filter gesetzt ist. `internal` und `confidential` sind für Beschäftigte.
+3. **`source.review_state`.** `review_due` und `null` nicht als gesicherte Auskunft ausgeben. `document_status` ist freier Text: Nur auswerten, wenn die Redaktion feste Werte vereinbart hat.
+4. **`X-RateLimit-Remaining`.** Geht der Wert gegen 0, langsamer werden; nach `429` so lange warten, wie `Retry-After` sagt.
+
+Damit `public` etwas findet, müssen Besitzer ihre Bereiche oder Dokumente zuerst freigeben. Am sichersten steht `max_classification: "public"` zusätzlich als Voreinstellung an der Identität: Dann vergisst sie keine Anfrage.
+
+**Mit oder ohne Reranking?** Ohne ist die Suche schneller, aber es gibt keine brauchbare Schwelle: Die Bedeutungssuche liefert immer die nächstliegenden Abschnitte, auch unpassende. Mit `"rerank": true` und `"min_score": 0.3` kommt lieber nichts als etwas Falsches. Das setzt einen schnellen Reranker voraus: Der mitgelieferte braucht auf der CPU etwa 43 ms je Kandidat, für `top_k: 10` also rund 430 ms, und bewertet eine Suche nach der anderen. `min_score` und `timeout_ms` an echten Fragen einstellen; die [Such-Statistik](#get-v1searchstatistics) zeigt die Verteilung der Werte.
+
+Vor dem Telefonat sagt [`GET /health?deep=1`](#get-health), ob die Suche bereit ist.
+
+#### `GET /v1/search/statistics`
+
+Wie die Suchen über `POST /v1/search` gelaufen sind, für höchstens 30 Tage. Administratoren sehen alle Wissensbereiche, andere Personen nur die, deren Besitzer sie sind. Technische Identitäten erhalten `403`. Was gespeichert wird, erklärt [ADR 0013](adr/0013-such-statistik.md).
+
+| Parameter | Typ und Grenzen | Default | Bedeutung |
+|---|---|---|---|
+| `collection` | `string`, 1–255 Zeichen | alle sichtbaren | nur dieser Wissensbereich; nennt auch die Dokumente, die keine Suche gefunden hat |
+| `identity_id` | `uuid` | alle | nur diese technische Identität |
+| `days` | `int`, 1–30 | `30` | Kalendertage (UTC), heute eingeschlossen |
+
+```bash
+curl -s "https://weave.example.com/v1/search/statistics?collection=vertragsvorlagen&days=30" \
+  -H "Authorization: Bearer $WEAVE_TOKEN"
+```
+
+**Antwort (Beispiel)**
+
+```json
+{
+  "first_day": "2026-11-18", "last_day": "2026-12-17",
+  "total": {
+    "searches": 412, "errors": 2, "rejected": 1, "error_rate": 0.0049, "degraded": 9,
+    "without_hits": 31, "without_hits_rate": 0.0775, "median_ms": 148, "p95_ms": 412, "useful": 12, "not_useful": 3
+  },
+  "spaces": [
+    {
+      "searches": 412, "errors": 2, "rejected": 1, "error_rate": 0.0049, "degraded": 9,
+      "without_hits": 31, "without_hits_rate": 0.0775, "median_ms": 148, "p95_ms": 412, "useful": 12, "not_useful": 3,
+      "collection": "vertragsvorlagen"
+    }
+  ],
+  "identities": [
+    {
+      "searches": 412, "errors": 2, "rejected": 1, "error_rate": 0.0049, "degraded": 9,
+      "without_hits": 31, "without_hits_rate": 0.0775, "median_ms": 148, "p95_ms": 412, "useful": 12, "not_useful": 3,
+      "identity_id": "7c1b7a52-2f0e-4c8e-9a53-0d6d1f1f4b11", "name": "cognigy-prod"
+    }
+  ],
+  "people": null,
+  "questions_without_hits": [{ "question": "aussteuerungsgründe", "searches": 4 }],
+  "found_documents": [
+    {
+      "collection": "vertragsvorlagen", "lineage_id": "0b6f3f0e-6a1d-4c51-9d3e-2f1f5a7c9e11",
+      "document_id": "b4b997e4-f2e6-4944-9943-78de9dce77ae", "title": "Vorlage Arbeitsvertrag", "searches": 87
+    }
+  ],
+  "unfound_documents": {
+    "count": 1,
+    "documents": [
+      {
+        "lineage_id": "51c0a1de-8f3b-4f0e-8d27-6b1f0c9a2e44", "document_id": "e2d9b6a0-1c3f-4b6a-9f58-7a4d2c1b0e93",
+        "title": "Vorlage Werkvertrag", "indexed_at": "2026-10-02T07:40:00Z"
+      }
+    ]
+  },
+  "scores": [{ "day": "2026-12-17", "score_basis": "rerank", "bucket_size": 0.1, "counts": [0, 1, 4, 6, 3, 2, 5, 9, 11, 4] }]
+}
+```
+
+| Feld | Bedeutung |
+|---|---|
+| `searches` | angenommene Suchen. `401`, `403`, `429` und eine ungültige Anfrage (`422`) zählen nicht |
+| `errors`, `error_rate` | Suchen mit `5xx` und ihr Anteil (0–1) |
+| `rejected` | Suchen, deren Werte Weave-Retrieval abgelehnt hat (`422`) |
+| `degraded` | beantwortete Suchen mit gesetztem `trace.degraded` |
+| `without_hits`, `without_hits_rate` | vollständige Suchen ohne Treffer in **allen** durchsuchten Bereichen und ihr Anteil an allen vollständigen |
+| `median_ms`, `p95_ms` | Gesamtdauer der beantworteten Suchen |
+| `useful`, `not_useful` | Bewertungen der Treffer (nächster Abschnitt) |
+| `total`, `spaces`, `identities` | dieselben Zahlen insgesamt, je Bereich und je technischer Identität. Eine Suche über mehrere Bereiche zählt in `spaces` je Bereich, in `total` einmal. `collection: null` steht für Suchen ohne lesbaren Bereich |
+| `people` | alle Personen zusammen, nie einzeln. Nur bei `days=30` und nur in Bereichen, in denen innerhalb von 30 Tagen mindestens 5 verschiedene Personen gesucht haben; sonst fehlen ihre Suchen in allen Zahlen |
+| `questions_without_hits` | die 50 häufigsten Fragen ohne Treffer, maskiert und in Kleinbuchstaben. Nur von Identitäten, für die das Speichern eingeschaltet ist (Vorgabe: aus) |
+| `found_documents` | die 50 am häufigsten gefundenen Dokumente, Versionen zusammengezählt. `document_id` und `title` sind `null`, wenn das Dokument dort nicht mehr indiziert ist |
+| `unfound_documents` | nur mit `collection`: Zahl der Dokumente, die keine gezählte Suche gefunden hat, und die 100 am längsten indizierten davon. Chat und MCP zählen nicht mit. `count` ist `null` bei mehr als 10000 Dokumenten |
+| `scores` | je Tag zehn Stufen mit der Breite `bucket_size`: `counts[0]` zählt Werte von 0 bis unter `bucket_size`, die letzte Stufe auch alles darüber. Nur zurückgegebene Treffer technischer Identitäten; wer damit `min_score` einstellen will, lässt die Schwelle vorher weg |
+
+**Fehler:** `404` `Collection not found` für einen Bereich, der fremd ist oder nicht existiert; `503` `Access authority unavailable`, wenn Weave-Ingest nicht sagen kann, welche Bereiche der Person gehören. Sonst wie bei der Suche.
+
+#### `PUT /v1/search/{request_id}/feedback`
+
+Treffer einer eigenen Suche der letzten 30 Tage bewerten. `request_id` steht in `trace.request_id` und im Header `X-Request-Id`.
+
+| Feld | Typ und Grenzen | Pflicht | Bedeutung |
+|---|---|---|---|
+| `hits` | Liste, 1–50 Einträge, jeder `rank` höchstens einmal | ja | die bewerteten Treffer |
+| `hits[].rank` | `int`, 1–1000 | ja | `rank` des Treffers in der Antwort |
+| `hits[].rating` | `"useful"`, `"not_useful"` | ja | Bewertung; eine neue ersetzt die alte |
+
+```bash
+curl -s -X PUT https://weave.example.com/v1/search/5f0c6a5e0d5c4b0f9a53c1f0e7b1d2a4/feedback \
+  -H "Authorization: Bearer $WEAVE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"hits": [{"rank": 1, "rating": "useful"}, {"rank": 2, "rating": "not_useful"}]}'
+```
+
+Antwort: `204` ohne Inhalt. `404` `Search not found` heißt immer dasselbe: Suche unbekannt, abgelaufen oder von jemand anderem, oder ein `rank`, den es dort nicht gab; gespeichert wird dann nichts. Die Suche wird erst kurz nach ihrer Antwort gespeichert, eine sofortige Bewertung kann deshalb einmal `404` erhalten. Der Aufruf zählt zum Rate-Limit.
 
 ### Chat
 
@@ -641,6 +949,34 @@ Liefert die Datei selbst; `kind` ist `logo` oder `busy`, alles andere ergibt `40
 
 > **Wichtig:** Binden Sie die Datei nur als Bild ein (`<img src="…">`), nie als SVG-Markup im eigenen Dokument.
 
+### Zustand (öffentlich)
+
+#### `GET /health`
+
+Ohne Anmeldung, nicht rate-limitiert. Ohne Parameter prüft der Endpunkt nur Weave-API und seine Datenbank.
+
+Mit `deep=1` sagt er auch, ob eine Suche möglich ist und ob Einbettungen und Reranker antworten — etwa damit ein Sprachbot vor dem Telefonat entscheidet, ob er Weave nutzt.
+
+```bash
+curl -s "https://weave.example.com/health?deep=1"
+```
+
+**Antwort (Beispiel)**
+
+```json
+{ "status": "degraded", "version": "0.7.42", "search": "ok", "embeddings": "ok", "reranker": "error" }
+```
+
+| Feld | Werte |
+|---|---|
+| `status` | `healthy`: alles antwortet. `degraded`: die Suche antwortet, aber ohne Bedeutungssuche oder Reranking, oder deren Zustand ist unbekannt. `unavailable`: keine Suche möglich; nur dann ist der HTTP-Status `503`, sonst `200` |
+| `version` | Release von Weave-API oder `null` |
+| `search` | `ok`, `unavailable` |
+| `embeddings` | `ok`, `error`, `unknown` |
+| `reranker` | `ok`, `error`, `disabled` (keiner eingerichtet, kein Fehler), `unknown` |
+
+Der Zustand kann bis zu etwa einer Minute alt sein. Liegt keine frische Antwort vor, dauert der Aufruf bis zu etwa 3 Sekunden. Ob Weave-Ingest erreichbar ist, prüft er nicht: Ohne Weave-Ingest werden Zugangsdaten nach Ablauf des Zwischenspeichers mit `503` abgewiesen, auch wenn hier `healthy` steht.
+
 ---
 
 ## Weave-Tools — Werkzeug-Oberfläche für Agenten
@@ -758,7 +1094,7 @@ print(resp.json())
 
 Jeder Treffer enthält neben `text` seinen `rank` (1-basierte Position nach Reranking), die `scores` der einzelnen Suchstufen (`vector`, `fulltext`, `rrf`, `rerank` — jeweils `null`, wenn die Stufe den Treffer nicht bewertet hat, z. B. kein Volltext-Treffer oder Reranking übersprungen) und in `source` weitere Metadaten: `heading_path` (Überschriftenpfad), `document_version`, `page_start`/`page_end`, `chunk_index`, `title`, `language`, `document_type`, `tags`, `source_kind`, `source_url`, `uploaded_at`, `fetched_at`, `legal_status` — alle optional, `null`/leer, wenn nicht vorhanden; `source_url` nur als `http(s)`-Link. `trace` fasst die Suche zusammen (effektive `top_k`/`final_k`, Kandidaten pro Suchweg, Anzahl nach Fusion/Reranking, `rerank_error`, `embedding_error` — `true`, wenn die Anfrage-Einbettung scheiterte und die Treffer nur aus der Volltextsuche stammen —, Laufzeiten in ms) und ist `null`, wenn Weave-Retrieval keinen Trace liefert.
 
-> **Tipp:** `document_id`/`chunk_id` sind stabile Kennungen — nützlich, um Treffer aus mehreren Suchen zu deduplizieren oder zu referenzieren.
+> **Tipp:** `document_id`/`chunk_id` eignen sich, um Treffer aus mehreren Suchen zu deduplizieren. `chunk_id` ändert sich, wenn das Dokument neu indiziert wird; eine dauerhafte Kennung (`citation_id`) liefert nur `POST /v1/search` von Weave-API.
 
 ---
 
@@ -832,6 +1168,7 @@ Legt einen neuen Wissensbereich an. Der Ersteller wird automatisch Owner.
 | `slug` | `string` \| `null` | nein | eigener Kurzname (`a-z0-9-`); fehlt → wird generiert |
 | `visibility` | `"public"` \| `"restricted"` \| `null` | nein | Default: `restricted`; `public` nur, wenn ausdrücklich gesendet |
 | `responsible_team_id` | `string` \| `null` | nein | rein informativ, kein Recht |
+| `classification` | `"public"` \| `"internal"` \| `"confidential"` | nein | Einstufung der Inhalte für die Such-API, Default `internal`. `public` heißt „darf Kunden gesagt werden“ und hat nichts mit `visibility` zu tun |
 | `grants` | `list[{user_id? , team_id?, role}]` | nein | zusätzliche Freigaben; `role` ∈ `owner`/`member`/`reader` (Teams nie `owner`) |
 | `department`, `email`, `folder`, `subfolder`, `password` | `string` | nein | Verarbeitungsvorgaben bzw. optionaler Dokumentenschutz |
 
@@ -872,6 +1209,7 @@ print(collection["collection_id"], collection["slug"])
   "name": "Vertragsvorlagen",
   "description": "Vorlagen und Musterverträge für den Vertrieb",
   "visibility": "restricted",
+  "classification": "internal",
   "role": "owner",
   "can_manage": true,
   "can_upload": true,
@@ -894,6 +1232,15 @@ curl -s -X PATCH https://ingest.example.com/api/v1/collections/coll_7a1c... \
   -H "Authorization: Bearer $INGEST_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"description": "Aktualisierte Vertragsvorlagen 2026"}'
+```
+
+Den ganzen Bereich für Kunden freigeben (nur Besitzer und Administratoren; gilt für alle Dokumente ohne eigene Ausnahme und wirkt in der Suche normalerweise nach wenigen Sekunden, spätestens mit dem nächsten Abgleich):
+
+```bash
+curl -s -X PATCH https://ingest.example.com/api/v1/collections/coll_7a1c... \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"classification": "public"}'
 ```
 
 #### `DELETE /api/v1/collections/{id}`
@@ -1057,6 +1404,31 @@ curl -s -X POST https://ingest.example.com/api/v1/portal/documents/job_4f9b.../r
 
 > **Wichtig:** Der Job muss `FINISHED` sein, ein zugehöriger Wissensbereich muss bekannt sein, und der Aufrufer braucht mindestens die Rolle `member` auf diesem Wissensbereich. Weicht `markdown_sha256` vom aktuellen Stand ab, antwortet der Endpunkt mit `409` — vorher also den aktuellen Markdown-Stand erneut abrufen.
 
+### Einstufung eines Dokuments
+
+#### `PUT /api/v1/portal/documents/{job_id}/classification`
+
+Legt für ein Dokument eine Ausnahme von der Einstufung seines Wissensbereichs fest. Sie darf strenger oder lockerer sein, gilt für alle Versionen und lässt sich schon vor der Freigabe setzen. Eine Synchronisierung behält sie, auch für Anhänge mit demselben Dateinamen. Anhänge sind aber nach jeder Synchronisierung eigene Dokumente: Wartet schon eine neuere Fassung des Anhangs auf Freigabe, muss die Ausnahme auch dort gesetzt werden. Ein neu gestarteter Import legt eigene Dokumente ohne Ausnahme an. Nur Besitzer des Wissensbereichs und Administratoren; im Portal steht sie am Dokument unter „Weitergabe an Kunden“.
+
+| Feld | Typ | Pflicht | Bedeutung |
+|---|---|---|---|
+| `classification` | `"public"` \| `"internal"` \| `"confidential"` \| `null` | ja | `public`: darf Kunden gesagt werden. `internal`: nur intern. `confidential`: vertraulich. `null` hebt die Ausnahme auf, dann gilt der Wert des Wissensbereichs |
+
+```bash
+curl -s -X PUT https://ingest.example.com/api/v1/portal/documents/job_4f9b.../classification \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"classification": "public"}'
+```
+
+**Antwort**
+
+```json
+{ "classification": "public", "space_classification": "internal", "can_edit": true }
+```
+
+Bei freigegebenen Dokumenten wirkt die Änderung meist innerhalb einer Minute in der Suche, ohne neue Indizierung. `403`: nicht Besitzer. `404`: Dokument nicht sichtbar. `409`: Eine neuere Version ist freigegeben; die Einstufung an dieser setzen. Den aktuellen Stand zeigt `GET /api/v1/portal/documents/{job_id}` im Feld `classification`.
+
 ### Dokument löschen (inkl. Rückzug aus dem Index)
 
 #### `DELETE /api/v1/jobs/{id}`
@@ -1144,18 +1516,45 @@ Alle drei Dienste folgen demselben Grundmuster: Standard-HTTP-Statuscodes, Fehle
 | `409` | Konflikt | z. B. Slug bereits vergeben, Wissensbereich nicht leer, Dokument bereits freigegeben |
 | `422` | Validierungsfehler | fehlendes Pflichtfeld, falsches Format (z. B. `description` leer, `slug` mit Großbuchstaben) |
 | `429` | Rate-Limit erreicht | siehe unten |
-| `502` | Vorgelagerter Dienst nicht erreichbar/fehlerhaft | Weave-API, wenn Weave-Runtime nicht antwortet |
+| `502` | Vorgelagerter Dienst nicht erreichbar/fehlerhaft | Weave-API, wenn Weave-Runtime (Chat) oder Weave-Retrieval (Suche) nicht antwortet |
 | `503` | Dienst (bewusst) nicht verfügbar | z. B. fehlend konfiguriertes Service-Secret, oder Weave-Ingest als Identitätsquelle nicht erreichbar (`wti_`-Token an Weave-API: `Identity authority unavailable`, später erneut versuchen) |
+
+### Antwort-Header von Weave-API
+
+| Header | Wann | Bedeutung |
+|---|---|---|
+| `X-Request-Id` | jede Antwort, auch `4xx` und `5xx` | eindeutige ID dieser Anfrage (32 Hex-Zeichen). Einen mitgeschickten Wert übernimmt Weave nicht. Dieselbe ID steht im Log von Weave-API; so lässt sich ein Telefonat abgleichen, ohne die Frage zu kennen |
+| `X-RateLimit-Limit` | jede Antwort, die zum Limit zählt: auch `403`, `404`, `422`, `5xx` und Streams | Anfragen pro Minute für diesen Aufrufer |
+| `X-RateLimit-Remaining` | ebenso | was in dieser Minute noch übrig ist |
+| `X-RateLimit-Reset` | ebenso | ganze Sekunden bis zum Ende des Fensters, kein Zeitstempel. Aufgerundet, kann also 61 sein |
+| `Retry-After` | `429` | Sekunden bis zum nächsten Versuch, derselbe Wert wie `X-RateLimit-Reset` |
+
+Nicht gezählt und deshalb ohne `X-RateLimit-*`: `401`, `413`, Anfragen mit ungültigem JSON, `GET /health` und das Erscheinungsbild.
+
+```
+HTTP/1.1 429 Too Many Requests
+X-Request-Id: 5f0c6a5e0d5c4b0f9a53c1f0e7b1d2a4
+X-RateLimit-Limit: 600
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 17
+Retry-After: 17
+
+{"detail": "Rate limit exceeded"}
+```
 
 ### Rate-Limits
 
 | Dienst | Limit (Default) | Fenster | Schlüssel | Antwort bei Überschreitung |
 |---|---|---|---|---|
-| Weave-API | 30 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster (an der Uhrzeit ausgerichtet), gezählt in der Datenbank von Weave-API (alle Instanzen teilen sich das Limit, ebenso alle `/v1/*`-Routen) | pro angemeldetem Nutzer bzw. pro technischer Identität | `429` mit Header `Retry-After: <Sekunden>` |
+| Weave-API | 30 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`); eine technische Identität kann ein eigenes Limit von 1 bis 6000 haben, ohne dass es für Personen steigt | festes 60-s-Fenster (an der Uhrzeit ausgerichtet), gezählt in der Datenbank von Weave-API (alle Instanzen teilen sich das Limit, ebenso alle `/v1/*`-Routen) | pro angemeldetem Nutzer bzw. pro technischer Identität | `429` mit `Retry-After` und `X-RateLimit-*` |
 | Weave-Ingest | 60 Anfragen/Minute (`RATE_LIMIT_PER_MINUTE`) | festes 60-s-Fenster, über Redis (mehrere Instanzen teilen sich das Limit) | pro Client (i. d. R. IP) | `429 "Rate limit exceeded"` |
 | Weave-Tools | kein eigenes Rate-Limit | — | — | — (Begrenzung liegt beim `X-Tools-Service-Token`-Ausgeber bzw. den vorgelagerten Diensten) |
 
 > **Hinweis:** Ein festes Fenster erlaubt an der Fenstergrenze kurzzeitig bis zum Doppelten des Limits (Ende des einen, Anfang des nächsten Fensters).
+
+> **Hinweis:** Ein hohes Limit macht die Suche nicht schneller. Der Reranker schafft nur wenige Suchen pro Sekunde, und zwar für alle Aufrufer zusammen; mehrere Hundert Suchen pro Minute brauchen deshalb `rerank: false` oder einen leistungsfähigeren Reranker.
+
+> **Hinweis:** Bis Weave-API ein `wti_`-Token zum ersten Mal geprüft hat, zählt die Anfrage zusätzlich gegen ein Budget der Client-IP (`RATE_LIMIT_PER_MINUTE`). Gleichzeitige erste Anfragen mit demselben Token zählen dort einmal, solange Weave-Ingest zügig antwortet. Kurz nach einem Neustart von Weave-API kann eine Integration trotzdem einzelne `429` erhalten.
 
 > **Hinweis:** Der Datei-Upload (`POST /api/v1/collections/{id}/upload`) ist in Weave-Ingest bewusst von der Rate-Begrenzung ausgenommen, damit ein Batch mit vielen Dateien nicht mittendrin blockiert wird.
 

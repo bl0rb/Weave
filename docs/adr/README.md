@@ -18,6 +18,7 @@ Dieses Verzeichnis enthält die Architektur-Entscheidungen der Weave-Plattform. 
 | [0010](0010-s3-vectors-index.md) | Amazon S3 Vectors als optionaler Vektorindex neben pgvector | angenommen | 2026-11-17 |
 | [0011](0011-llm-zugang-je-wissensbereich.md) | LLM-Zugang je Wissensbereich | angenommen | 2026-12-15 |
 | [0012](0012-technische-identitaeten-als-principal.md) | Technische Identitäten als eigener Principal | angenommen | 2026-12-16 |
+| [0013](0013-such-statistik.md) | Such-Statistik in Weave-API | angenommen | 2026-12-16 |
 
 ## Format
 
@@ -67,3 +68,6 @@ Nicht mehr der Bot allein entscheidet, welches LLM Inhalte sieht: Jeder Wissensb
 
 ### 0012: Technische Identitäten als eigener Principal
 Integrationen nutzen Suche, Chat und Dokument-APIs mit ihrem `wti_`-Token, begrenzt auf Scopes, Wissensbereiche und Bots, die ein Admin vergibt. Im Gateway ist eine Identität eine `users`-Zeile mit `kind='technical'` und der Identitäts-ID als Schlüssel; Weave-Ingest legt bewusst keinen Benutzer an. Das bestehende Token API → Ingest öffnet zusätzlich die Introspektion, ein neues Geheimnis gibt es nicht. Gespräche werden nicht automatisch gelöscht, wie bei Menschen.
+
+### 0013: Such-Statistik
+Weave-API speichert nach jeder Antwort auf `POST /v1/search` Kennzahlen für 30 Tage: je Tag, Wissensbereich und technischer Identität, nie mit dem Namen einer Person. Personen zählen nur als Summe und erst ab fünf verschiedenen je Bereich mit. Fragetexte gibt es nur von Suchen ohne Treffer, nur nach Freigabe je Identität und nur maskiert; Namen erkennt die Maskierung nicht. Admins sehen alles, andere nur ihre eigenen Bereiche. Der Bericht ist eine API, keine Portalseite.

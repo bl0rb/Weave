@@ -24,6 +24,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session, undefer
 
 from app.models.models import Collection, Document, DocumentStatus
+from app.schemas.collections import IndexedDocumentOut
 
 # Weave-Knowledge's own reserved frontmatter key for the release a document
 # row was indexed from (its app/api/events.py `_RELEASE_ID_KEY`).
@@ -152,6 +153,39 @@ def mirror_is_stale(db: Session) -> bool:
     `readable_collections()` itself stays fail-closed either way."""
     oldest = db.scalar(select(func.min(Collection.synced_at)))
     return oldest is not None and _aware_utc(oldest) < datetime.now(timezone.utc) - MIRROR_MAX_AGE
+
+
+# Bounds what one call reads and sends; a space rarely has more.
+MAX_INDEXED_DOCUMENTS = 10_000
+
+
+def indexed_documents(
+    db: Session, slugs: list[str], lineage_ids: list[str] | None = None
+) -> tuple[list[IndexedDocumentOut], bool]:
+    """The indexed documents of exactly the named spaces, the longest indexed
+    first, and whether that is all of them. `lineage_ids` narrows to these."""
+    stmt = (
+        select(
+            Document.id, Document.lineage_id, Document.collection_slug, Document.original_filename,
+            # Not the whole frontmatter: there may be thousands of rows.
+            Document.frontmatter['title'].as_string().label('title'), Document.indexed_at,
+        )
+        .where(Document.collection_slug.in_(slugs), Document.status == DocumentStatus.INDEXED)
+        .order_by(Document.indexed_at, Document.id)
+        .limit(MAX_INDEXED_DOCUMENTS + 1)
+    )
+    if lineage_ids is not None:
+        stmt = stmt.where(Document.lineage_id.in_(lineage_ids))
+    rows = db.execute(stmt).all()
+    documents = [
+        IndexedDocumentOut(
+            document_id=str(row.id), lineage_id=row.lineage_id, collection=row.collection_slug,
+            title=row.title or row.original_filename,
+            indexed_at=row.indexed_at and _aware_utc(row.indexed_at),
+        )
+        for row in rows[:MAX_INDEXED_DOCUMENTS]
+    ]
+    return documents, len(rows) <= MAX_INDEXED_DOCUMENTS
 
 
 def release_document(db: Session, release_id: str) -> Document | None:

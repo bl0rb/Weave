@@ -163,10 +163,12 @@ def test_openai_provider_retries_transport_error_then_succeeds(monkeypatch):
 
 def test_openai_provider_400_raises_without_retry():
     provider = _provider()
-    with patch('app.services.embeddings.post_json_within', return_value=_FakeResponse(400, text='bad request')) as mock_post:
-        with pytest.raises(EmbeddingProviderError):
+    with patch('app.services.embeddings.post_json_within', return_value=_FakeResponse(400, text='{"input": ["only"]}')) as mock_post:
+        with pytest.raises(EmbeddingProviderError, match='HTTP 400$') as raised:
             provider.embed_query('only')
     assert mock_post.call_count == 1
+    # The provider may quote the question, and search() logs this text.
+    assert 'only' not in str(raised.value)
 
 
 def test_openai_provider_exhausts_retries_and_raises(monkeypatch):

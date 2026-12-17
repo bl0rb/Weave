@@ -6,7 +6,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.schemas.portal import PortalDocumentReview
+from app.schemas.jobs import Classification
+from app.schemas.portal import PortalDocumentClassification, PortalDocumentReview
 
 
 class DocumentReviewUpdate(BaseModel):
@@ -24,6 +25,17 @@ class DocumentReviewConfirm(BaseModel):
 
 class DocumentReviewResponse(PortalDocumentReview):
     """`{review_due_at, last_reviewed_at, last_reviewed_by, overdue}`."""
+
+
+class DocumentClassificationUpdate(BaseModel):
+    """PUT /documents/{id}/classification: the document's exception; null =
+    the space's value applies."""
+
+    classification: Classification | None
+
+
+class DocumentClassificationResponse(PortalDocumentClassification):
+    """`{classification, space_classification, can_edit}`."""
 
 
 class DocumentDiffVersion(BaseModel):

@@ -392,7 +392,7 @@ PostgreSQL and Redis have no host port either and sit only on the internal
 | Weave-API | Retrieval | Resolve readable collections and forward search requests (`POST /api/v1/search`), always restricted to the caller's readable collections | `RETRIEVAL_API_TOKEN` |
 | Weave-API | Ingest | Redeem the single-use login handoff code (ADR-0006) | `HANDOFF_SECRET` |
 | Weave-API | Retrieval | Load a cited passage with its neighbouring chunks for the "open at passage" view, within the caller's read rights | `RETRIEVAL_API_TOKEN` |
-| Weave-API | Ingest | Forward anonymous quality signals (answer feedback, unanswered questions), fetch released document images and resolve technical identities | `INGEST_SERVICE_TOKEN` (= `WEAVE_API_INGEST_TOKEN`, Ingest: `API_INGEST_TOKEN`) |
+| Weave-API | Ingest | Forward anonymous quality signals (answer feedback, unanswered questions), fetch released document images, resolve technical identities and read which knowledge spaces a person owns (search statistics) | `INGEST_SERVICE_TOKEN` (= `WEAVE_API_INGEST_TOKEN`, Ingest: `API_INGEST_TOKEN`) |
 | Runtime | Retrieval | Hybrid search, collection scope, memory | `RETRIEVAL_API_TOKEN` (= `WEAVE_RUNTIME_RETRIEVAL_TOKEN`, Retrieval: `RUNTIME_RETRIEVAL_TOKEN`) |
 | Runtime | Ingest | Fresh chat-provider snapshot and the managed n8n bots (ADR-0007) | `CHAT_CONFIG_SERVICE_TOKEN` |
 | Ingest | Runtime | List the YAML bots for the bot administration (`/internal/bot-configs` only) | `INGEST_RUNTIME_TOKEN` (= `WEAVE_INGEST_RUNTIME_TOKEN`) |

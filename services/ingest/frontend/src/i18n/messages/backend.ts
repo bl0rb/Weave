@@ -472,6 +472,8 @@ export const backendMessages: readonly (readonly [de: string, en: string])[] = [
   ['search_final_k muss kleiner oder gleich search_top_k sein', 'search_final_k must be less than or equal to search_top_k'],
   // schemas/technical_identities.py
   ['token oder client_cert_fingerprint ist erforderlich', 'token or client_cert_fingerprint is required'],
+  ['min_score benötigt rerank', 'min_score needs rerank'],
+  ["semantic_weight benötigt mode 'hybrid'", "semantic_weight needs mode 'hybrid'"],
   // services/api_presets.py
   ['Freigegebene Texte aus Serviceware Knowledge: Inhalt, Tags, Inhaltsansichten, Gültigkeit und verknüpfte Dateien. Empfohlen ist ein API-Schlüssel mit den Rechten SEARCH_READ, TEXT_READ und FILE_READ.', 'Released texts from Serviceware Knowledge: content, tags, content views, validity and linked files. An API key with the rights SEARCH_READ, TEXT_READ and FILE_READ is recommended.'],
   ['Beliebige REST/JSON-Schnittstelle: Liste, Detailabruf und Feldzuordnung frei konfigurierbar.', 'Any REST/JSON interface: list, detail retrieval and field mapping are freely configurable.'],

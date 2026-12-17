@@ -217,8 +217,9 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from typing import TypeVar
 
 from pydantic import ValidationError
 
@@ -276,6 +277,8 @@ from app.services.chat_common import (  # noqa: F401 -- re-exported for tests/ap
 )
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 
 
@@ -1595,6 +1598,37 @@ def _rewrite_applies(
     return _query_rewrite_enabled(bot) and bool(history) and llm_provider is not None
 
 
+class CallTimedOut(Exception):
+    """`call_within` gave up waiting."""
+
+
+def call_within(seconds: float, name: str, call: Callable[[], _T]) -> _T:
+    """`call()`'s result or exception, or CallTimedOut after `seconds` of wall
+    clock: the HTTP timeout alone applies per connect/read phase, so a slow
+    connect plus a slow first byte could take twice as long. A call still
+    running at the deadline finishes in the background on its worker thread
+    and its result is dropped. The caller's context goes along (answer_eval
+    counts LLM calls through it)."""
+    outcome: list[tuple[_T | None, Exception | None]] = []
+    context = contextvars.copy_context()
+
+    def _run() -> None:
+        try:
+            outcome.append((context.run(call), None))
+        except Exception as exc:  # noqa: BLE001 -- raised again in the caller's thread
+            outcome.append((None, exc))
+
+    worker = threading.Thread(target=_run, name=name, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if not outcome:
+        raise CallTimedOut(name)
+    result, error = outcome[0]
+    if error is not None:
+        raise error
+    return result
+
+
 def _rewrite_query(
     bot: BotConfig,
     message: str,
@@ -1618,39 +1652,20 @@ def _rewrite_query(
     with_limits = getattr(llm_provider, 'with_limits', None)
     if with_limits is not None:
         llm_provider = with_limits(_QUERY_REWRITE_TIMEOUT_SECONDS, _QUERY_REWRITE_MAX_ATTEMPTS)
-    # On a worker thread with a wall-clock deadline: the HTTP timeout alone
-    # applies per connect/read phase, so a slow connect plus a slow first
-    # byte could take twice as long. A call still running at the deadline
-    # finishes in the background and its result is dropped. The turn's
-    # context goes along (answer_eval counts LLM calls through it).
-    outcome: list = []
-    turn_context = contextvars.copy_context()
     provider = llm_provider
-
-    def _call() -> None:
-        try:
-            outcome.append(('ok', turn_context.run(
-                lambda: provider.chat(
-                    _query_rewrite_messages(message, history), model=bot.model.model, temperature=0.0
-                ).content
-            )))
-        except Exception as exc:  # noqa: BLE001 -- any provider failure falls back to the raw message
-            outcome.append(('error', exc))
-
-    worker = threading.Thread(target=_call, name='weave-query-rewrite', daemon=True)
-    worker.start()
-    worker.join(_QUERY_REWRITE_TIMEOUT_SECONDS)
-    if not outcome:
+    try:
+        raw = call_within(_QUERY_REWRITE_TIMEOUT_SECONDS, 'weave-query-rewrite', lambda: provider.chat(
+            _query_rewrite_messages(message, history), model=bot.model.model, temperature=0.0
+        ).content)
+    except CallTimedOut:
         logger.warning(
             'query rewrite for bot %s gave up after %.1fs, searching the raw message',
             bot.id, _QUERY_REWRITE_TIMEOUT_SECONDS,
         )
         return None
-    kind, value = outcome[0]
-    if kind == 'error':
-        logger.warning('query rewrite failed for bot %s, searching the raw message: %s', bot.id, value)
+    except Exception as exc:  # noqa: BLE001 -- any provider failure falls back to the raw message
+        logger.warning('query rewrite failed for bot %s, searching the raw message: %s', bot.id, exc)
         return None
-    raw = value
     candidate = ' '.join((raw or '').split()).strip().strip('"\'„“')
     if not candidate or candidate == message.strip() or len(candidate) > _QUERY_REWRITE_MAX_CHARS:
         return None

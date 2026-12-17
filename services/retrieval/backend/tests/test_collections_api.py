@@ -6,6 +6,8 @@ own readable_collections() unit tests cover the underlying logic in
 isolation).
 """
 
+from datetime import datetime, timezone
+
 import pytest
 
 from app.models.models import Collection, Document, DocumentStatus
@@ -390,3 +392,65 @@ def test_lookup_is_for_the_three_calling_services_only():
         assert _lookup([], headers).status_code == 200
     assert _lookup([], {}).status_code == 401
     assert _lookup([], {'Authorization': 'Bearer wrong-token'}).status_code == 401
+
+
+# --- indexed documents ----------------------------------------------------------
+
+
+def _indexed(body: dict, headers=AUTH_HEADERS):
+    return client.post('/api/v1/documents/indexed', json=body, headers=headers)
+
+
+@pytest.fixture
+def documents():
+    """Two indexed documents of a space, one of another, and what no search
+    finds: a superseded version, one that is not indexed yet, one without a
+    space."""
+    def document(name, *, collection='hr', status=DocumentStatus.INDEXED, title=None, day=1):
+        return make_document(
+            lineage_id=name, collection_slug=collection, status=status, original_filename=f'{name}.pdf',
+            frontmatter={'title': title} if title else {}, indexed_at=datetime(2026, 1, day, tzinfo=timezone.utc),
+        )
+
+    rows = [
+        document('new', day=2), document('old', title='Altes Handbuch'), document('it', collection='it'),
+        document('replaced', status=DocumentStatus.SUPERSEDED), document('waiting', status=DocumentStatus.PENDING),
+        document('loose', collection=None),
+    ]
+    with TestingSessionLocal() as db:
+        db.add_all(rows)
+        db.commit()
+        yield {row.lineage_id: str(row.id) for row in rows}
+        db.query(Document).delete()
+        db.commit()
+
+
+def test_indexed_documents_are_those_a_search_in_the_named_spaces_can_find(documents):
+    body = _indexed({'slugs': ['hr', 'no-such-space']}).json()
+    assert body == {'complete': True, 'documents': [
+        {'document_id': documents['old'], 'lineage_id': 'old', 'collection': 'hr', 'title': 'Altes Handbuch',
+         'indexed_at': '2026-01-01T00:00:00Z'},
+        {'document_id': documents['new'], 'lineage_id': 'new', 'collection': 'hr', 'title': 'new.pdf',
+         'indexed_at': '2026-01-02T00:00:00Z'},
+    ]}
+
+    def names(request):
+        return [entry['lineage_id'] for entry in _indexed(request).json()['documents']]
+
+    # Asking for a document never reaches beyond the named spaces.
+    assert names({'slugs': ['hr'], 'lineage_ids': ['new', 'it', 'replaced']}) == ['new']
+    assert names({'slugs': ['hr'], 'lineage_ids': []}) == []
+    assert names({'slugs': []}) == []
+    assert _indexed({}).status_code == 422
+
+
+def test_indexed_documents_say_when_there_are_more(documents, monkeypatch):
+    monkeypatch.setattr('app.services.collections.MAX_INDEXED_DOCUMENTS', 1)
+    body = _indexed({'slugs': ['hr']}).json()
+    assert (len(body['documents']), body['complete']) == (1, False)
+
+
+def test_indexed_documents_are_for_the_gateway_only():
+    assert _indexed({'slugs': []}).status_code == 200
+    for headers in (RUNTIME_HEADERS, TOOLS_HEADERS, {}):
+        assert _indexed({'slugs': []}, headers).status_code == 401

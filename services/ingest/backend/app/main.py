@@ -2,7 +2,9 @@ import logging
 import re
 
 import redis as redis_lib
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, status
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -218,6 +220,18 @@ app.add_middleware(
 # Outermost, so CORS preflights and 413s carry the headers too.
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(TechnicalAuditMiddleware)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """FastAPI's own 422, also for a value that JSON cannot carry: Python reads
+    NaN and Infinity in a body, but the answer repeats the rejected input and
+    would end in a 500."""
+    try:
+        return await request_validation_exception_handler(request, exc)
+    except ValueError:
+        errors = [{key: value for key, value in error.items() if key != 'input'} for error in exc.errors()]
+        return await request_validation_exception_handler(request, RequestValidationError(errors))
 
 
 @app.on_event('startup')

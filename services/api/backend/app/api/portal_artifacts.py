@@ -18,6 +18,7 @@ releases fail closed with the same 404 as a missing artifact.
 
 import logging
 import uuid
+from contextlib import AbstractContextManager
 from urllib.parse import quote
 
 import httpx
@@ -27,6 +28,7 @@ from app.core.auth import authenticated_by_session
 from app.core.config import settings
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import User
+from app.services.http_client import shared_client
 from app.services.ingest_identity import ingest_subject
 from app.services.retrieval_client import RetrievalClientError, list_collections, release_collection
 
@@ -66,17 +68,10 @@ def _content_disposition(disposition: str, filename: str) -> str:
     return f'{disposition}; filename="{fallback}"; filename*=UTF-8\'\'{quote(filename, safe="")}'
 
 
-def _client() -> httpx.Client:
+def _client() -> AbstractContextManager[httpx.Client]:
     """Factored out so tests can monkeypatch it with a fake client/response
     pair (mirrors app/services/runtime_client.py's own `_client()`)."""
-    timeout = httpx.Timeout(
-        connect=settings.http_connect_timeout_seconds,
-        read=settings.http_read_timeout_seconds,
-        write=settings.http_read_timeout_seconds,
-        pool=settings.http_read_timeout_seconds,
-    )
-    headers = {'Authorization': f'Bearer {settings.ingest_service_token}'}
-    return httpx.Client(base_url=settings.ingest_api_url.rstrip('/'), headers=headers, timeout=timeout)
+    return shared_client(settings.ingest_api_url.rstrip('/'), settings.ingest_service_token)
 
 
 def _require_read_access(release_id: str, user: User, *, include_chat_only: bool) -> str:

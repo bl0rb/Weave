@@ -172,6 +172,7 @@ def test_process_job_logs_carry_job_id(monkeypatch):
         (_task('process_job', ['job-positional', 'ppocrv6_tiny']), 'job-positional'),
         (_task('process_job', kwargs={'job_id': 'job-keyword'}), 'job-keyword'),
         (_task('deliver_knowledge_withdrawal', ['job-withdrawn']), 'job-withdrawn'),
+        (_task('deliver_document_metadata', ['job-metadata']), 'job-metadata'),
         (_task('deliver_webhook', ['delivery-1']), None),
         (_task('publication_tick', kwargs={'lock_token': 'x'}), None),
         (None, None),

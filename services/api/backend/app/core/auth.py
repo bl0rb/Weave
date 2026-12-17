@@ -127,6 +127,9 @@ def _direct_oidc_identity_current(user: User) -> bool:
 
 
 def _refresh_ingest_identity(db: Session, user: User) -> User | None:
+    # Nothing is pending: this only returns the connection that loaded `user`
+    # to the pool before the calls to Weave-Ingest and Weave-Retrieval.
+    db.commit()
     prefix = 'weave-ingest:'
     if not user.oidc_subject or not user.oidc_subject.startswith(prefix):
         if user.oidc_subject and settings.ingest_login_url and settings.ingest_api_url:
@@ -283,6 +286,7 @@ TECHNICAL_ROUTE_SCOPES: dict[tuple[str, str], str | None] = {
     ('GET', '/v1/me'): None,
     ('GET', '/v1/collections'): 'search',
     ('POST', '/v1/search'): 'search',
+    ('PUT', '/v1/search/{request_id}/feedback'): 'search',
     ('GET', '/v1/bots'): 'chat',
     ('GET', '/v1/bots/{bot_id}'): 'chat',
     ('GET', '/v1/models'): 'chat',
@@ -415,13 +419,22 @@ def get_credential_user(
     if authorization and authorization.startswith(_BEARER_PREFIX):
         raw_token = authorization[len(_BEARER_PREFIX):]
         if raw_token.startswith(TECHNICAL_TOKEN_PREFIX):
-            return _authenticate_technical_identity(request, db, raw_token)
-        user = resolve_api_token(db, raw_token, refresh=False)
-        if user is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
-        return user
+            user = _authenticate_technical_identity(request, db, raw_token)
+        else:
+            user = resolve_api_token(db, raw_token, refresh=False)
+            if user is None:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Not authenticated')
+    else:
+        user = _authenticate_session_cookie(request, db)
 
-    return _authenticate_session_cookie(request, db)
+    # Hand the connection that loaded the user back to the pool, here and not in
+    # the next dependency: FastAPI runs each one as a job of its own, and a
+    # request waiting for a worker thread with a connection in its hand blocks
+    # the threads that wait for one, until the pool's timeout. Nothing is
+    # pending, so this writes nothing, and `expire_on_commit=False` keeps `user`
+    # usable.
+    db.commit()
+    return user
 
 
 def refresh_credential_user(db: Session, user: User) -> User:

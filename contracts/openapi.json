@@ -4549,6 +4549,16 @@
             "title": "Chat Only",
             "type": "boolean"
           },
+          "classification": {
+            "default": "internal",
+            "enum": [
+              "public",
+              "internal",
+              "confidential"
+            ],
+            "title": "Classification",
+            "type": "string"
+          },
           "department": {
             "default": "",
             "title": "Department",
@@ -4893,6 +4903,16 @@
             "title": "Chat Only",
             "type": "boolean"
           },
+          "classification": {
+            "default": "internal",
+            "enum": [
+              "public",
+              "internal",
+              "confidential"
+            ],
+            "title": "Classification",
+            "type": "string"
+          },
           "description": {
             "anyOf": [
               {
@@ -4972,6 +4992,16 @@
             "default": false,
             "title": "Chat Only",
             "type": "boolean"
+          },
+          "classification": {
+            "default": "internal",
+            "enum": [
+              "public",
+              "internal",
+              "confidential"
+            ],
+            "title": "Classification",
+            "type": "string"
           },
           "collection_id": {
             "title": "Collection Id",
@@ -5211,6 +5241,22 @@
               }
             ],
             "title": "Chat Only"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "public",
+                  "internal",
+                  "confidential"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
           },
           "description": {
             "anyOf": [
@@ -5800,6 +5846,72 @@
           }
         },
         "title": "DirectoryUsersResponse",
+        "type": "object"
+      },
+      "DocumentClassificationResponse": {
+        "description": "`{classification, space_classification, can_edit}`.",
+        "properties": {
+          "can_edit": {
+            "default": false,
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "public",
+                  "internal",
+                  "confidential"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "space_classification": {
+            "enum": [
+              "public",
+              "internal",
+              "confidential"
+            ],
+            "title": "Space Classification",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_classification"
+        ],
+        "title": "DocumentClassificationResponse",
+        "type": "object"
+      },
+      "DocumentClassificationUpdate": {
+        "description": "PUT /documents/{id}/classification: the document's exception; null =\nthe space's value applies.",
+        "properties": {
+          "classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "public",
+                  "internal",
+                  "confidential"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          }
+        },
+        "required": [
+          "classification"
+        ],
+        "title": "DocumentClassificationUpdate",
         "type": "object"
       },
       "DocumentDiff": {
@@ -11588,6 +11700,23 @@
         "title": "OwnLlmAccessUpdate",
         "type": "object"
       },
+      "OwnedCollectionsResponse": {
+        "description": "GET /internal/owned-collections/{user_id}: slugs.",
+        "properties": {
+          "collections": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Collections",
+            "type": "array"
+          }
+        },
+        "required": [
+          "collections"
+        ],
+        "title": "OwnedCollectionsResponse",
+        "type": "object"
+      },
       "OwnedItem": {
         "properties": {
           "id": {
@@ -12603,6 +12732,46 @@
         "title": "PortalConfigResponse",
         "type": "object"
       },
+      "PortalDocumentClassification": {
+        "description": "Who the document may be told to: its own exception (null = none) or\nthe space's value. `can_edit`: the caller may set the exception.",
+        "properties": {
+          "can_edit": {
+            "default": false,
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "public",
+                  "internal",
+                  "confidential"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Classification"
+          },
+          "space_classification": {
+            "enum": [
+              "public",
+              "internal",
+              "confidential"
+            ],
+            "title": "Space Classification",
+            "type": "string"
+          }
+        },
+        "required": [
+          "space_classification"
+        ],
+        "title": "PortalDocumentClassification",
+        "type": "object"
+      },
       "PortalDocumentDetail": {
         "properties": {
           "can_benchmark": {
@@ -12623,6 +12792,9 @@
             "default": false,
             "title": "Can Reprocess",
             "type": "boolean"
+          },
+          "classification": {
+            "$ref": "#/components/schemas/PortalDocumentClassification"
           },
           "collection_id": {
             "title": "Collection Id",
@@ -12774,7 +12946,8 @@
           "can_release",
           "source",
           "markdown",
-          "markdown_sha256"
+          "markdown_sha256",
+          "classification"
         ],
         "title": "PortalDocumentDetail",
         "type": "object"
@@ -16237,6 +16410,230 @@
         "title": "S3CheckOverrides",
         "type": "object"
       },
+      "SearchDefaultFilters": {
+        "additionalProperties": false,
+        "description": "Same types and bounds as Weave-API's SearchFilters, without its\n`document_ids` and `valid_at`: they belong to a single question.",
+        "properties": {
+          "document_type": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Document Type"
+          },
+          "language": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Language"
+          },
+          "max_classification": {
+            "anyOf": [
+              {
+                "enum": [
+                  "public",
+                  "internal",
+                  "confidential"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Classification"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 100,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tags"
+          }
+        },
+        "title": "SearchDefaultFilters",
+        "type": "object"
+      },
+      "SearchDefaults": {
+        "additionalProperties": false,
+        "description": "What Weave-API's POST /v1/search uses for fields an identity's request\ndoes not send. Same names, bounds and combination rules as its\nSearchRequest (services/api/backend/app/schemas/search.py) and never wider:\nthe gateway ignores a stored default it cannot use. Unknown fields are a\n422, so nothing without effect is ever saved. None is the same as not set.",
+        "properties": {
+          "dedupe": {
+            "anyOf": [
+              {
+                "enum": [
+                  "document",
+                  "none"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Dedupe"
+          },
+          "filters": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchDefaultFilters"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "final_k": {
+            "anyOf": [
+              {
+                "maximum": 50.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Final K"
+          },
+          "max_chars_per_hit": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 50.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Chars Per Hit"
+          },
+          "min_score": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Score"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "enum": [
+                  "hybrid",
+                  "semantic",
+                  "lexical"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mode"
+          },
+          "rerank": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rerank"
+          },
+          "semantic_weight": {
+            "anyOf": [
+              {
+                "maximum": 1.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Semantic Weight"
+          },
+          "snippet": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snippet"
+          },
+          "timeout_ms": {
+            "anyOf": [
+              {
+                "maximum": 10000.0,
+                "minimum": 100.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timeout Ms"
+          },
+          "top_k": {
+            "anyOf": [
+              {
+                "maximum": 50.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Top K"
+          }
+        },
+        "title": "SearchDefaults",
+        "type": "object"
+      },
       "SidebarSummaryResponse": {
         "description": "GET /api/v1/portal/sidebar-summary: the sidebar's badges and the\nactivity flag in one response; each value equals what its own endpoint\nreports for the same caller (see app/api/sidebar_summary.py).",
         "properties": {
@@ -17189,11 +17586,29 @@
             ],
             "title": "Expires In Days"
           },
+          "log_search_questions": {
+            "default": false,
+            "title": "Log Search Questions",
+            "type": "boolean"
+          },
           "name": {
             "maxLength": 100,
             "minLength": 1,
             "title": "Name",
             "type": "string"
+          },
+          "rate_limit_per_minute": {
+            "anyOf": [
+              {
+                "maximum": 6000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limit Per Minute"
           },
           "scopes": {
             "items": {
@@ -17208,6 +17623,16 @@
             "maxItems": 1000,
             "title": "Scopes",
             "type": "array"
+          },
+          "search_defaults": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchDefaults"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -17323,9 +17748,25 @@
             ],
             "title": "Last Used At"
           },
+          "log_search_questions": {
+            "default": false,
+            "title": "Log Search Questions",
+            "type": "boolean"
+          },
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "rate_limit_per_minute": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limit Per Minute"
           },
           "revoked_at": {
             "anyOf": [
@@ -17351,6 +17792,11 @@
             },
             "title": "Scopes",
             "type": "array"
+          },
+          "search_defaults": {
+            "additionalProperties": true,
+            "title": "Search Defaults",
+            "type": "object"
           },
           "token": {
             "title": "Token",
@@ -17491,6 +17937,17 @@
             ],
             "title": "Identity Id"
           },
+          "log_search_questions": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Log Search Questions"
+          },
           "name": {
             "anyOf": [
               {
@@ -17501,6 +17958,17 @@
               }
             ],
             "title": "Name"
+          },
+          "rate_limit_per_minute": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limit Per Minute"
           },
           "scopes": {
             "anyOf": [
@@ -17521,6 +17989,18 @@
               }
             ],
             "title": "Scopes"
+          },
+          "search_defaults": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Search Defaults"
           }
         },
         "required": [
@@ -17652,9 +18132,25 @@
             ],
             "title": "Last Used At"
           },
+          "log_search_questions": {
+            "default": false,
+            "title": "Log Search Questions",
+            "type": "boolean"
+          },
           "name": {
             "title": "Name",
             "type": "string"
+          },
+          "rate_limit_per_minute": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limit Per Minute"
           },
           "revoked_at": {
             "anyOf": [
@@ -17680,6 +18176,11 @@
             },
             "title": "Scopes",
             "type": "array"
+          },
+          "search_defaults": {
+            "additionalProperties": true,
+            "title": "Search Defaults",
+            "type": "object"
           },
           "token_prefix": {
             "title": "Token Prefix",
@@ -17811,6 +18312,17 @@
             ],
             "title": "Expires In Days"
           },
+          "log_search_questions": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Log Search Questions"
+          },
           "name": {
             "anyOf": [
               {
@@ -17823,6 +18335,19 @@
               }
             ],
             "title": "Name"
+          },
+          "rate_limit_per_minute": {
+            "anyOf": [
+              {
+                "maximum": 6000.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate Limit Per Minute"
           },
           "scopes": {
             "anyOf": [
@@ -17844,6 +18369,16 @@
               }
             ],
             "title": "Scopes"
+          },
+          "search_defaults": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SearchDefaults"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "title": "TechnicalIdentityUpdateRequest",
@@ -23598,7 +24133,7 @@
     },
     "/api/v1/collections/registry": {
       "get": {
-        "description": "Sync source for Weave-Knowledge's `collections` registry table (see\nthe Collections contract in README.md) and, transitively, for\nWeave-Retrieval's per-team read authorization -- NOT scoped by the\ncaller's own visibility (unlike GET /collections above): a sync\nconsumer needs the full registry to answer \"which collections can team\nX read\" for every team, not just the collections the syncing token's\nown user happens to own or share a team with.\n\nAdmin-only (`require_admin`, not just `get_current_user`): unlike GET\n/collections/{id} or a single job, this single call hands back every\ncollection's slug + full `read_teams` ACL in one response -- the\ncomplete cross-team access map of the system. Any authenticated user\nbeing able to enumerate that would itself be an information leak (which\nteams can read which collections, system-wide), even though no document\ncontent or job data is ever included. Weave-Knowledge's own sync token\nmust therefore belong to an admin account (see README's Collections\nsection).\n\nDeliberately never returns anything document-shaped: no job_ids, no\nfolder/subfolder/email/department, no document content of any kind --\nonly the ACL/identity fields the contract defines\n(CollectionRegistryEntry): slug/name/description plus `visibility` (the\nsingle authoritative public/restricted flag) and the two additive ACLs,\n`read_teams`/`read_users`, computed from the grants (ADR 0008), plus\n`memory_cards_enabled`, the per-space switch for Knowledge's cards,\nand `chat_only` (\"Nur im Chat\").",
+        "description": "Sync source for Weave-Knowledge's `collections` registry table (see\nthe Collections contract in README.md) and, transitively, for\nWeave-Retrieval's per-team read authorization -- NOT scoped by the\ncaller's own visibility (unlike GET /collections above): a sync\nconsumer needs the full registry to answer \"which collections can team\nX read\" for every team, not just the collections the syncing token's\nown user happens to own or share a team with.\n\nAdmin-only (`require_admin`, not just `get_current_user`): unlike GET\n/collections/{id} or a single job, this single call hands back every\ncollection's slug + full `read_teams` ACL in one response -- the\ncomplete cross-team access map of the system. Any authenticated user\nbeing able to enumerate that would itself be an information leak (which\nteams can read which collections, system-wide), even though no document\ncontent or job data is ever included. Weave-Knowledge's own sync token\nmust therefore belong to an admin account (see README's Collections\nsection).\n\nDeliberately never returns anything document-shaped: no job_ids, no\nfolder/subfolder/email/department, no document content of any kind --\nonly the ACL/identity fields the contract defines\n(CollectionRegistryEntry): slug/name/description plus `visibility` (the\nsingle authoritative public/restricted flag) and the two additive ACLs,\n`read_teams`/`read_users`, computed from the grants (ADR 0008), plus\n`memory_cards_enabled`, the per-space switch for Knowledge's cards,\n`chat_only` (\"Nur im Chat\") and `classification`.",
         "operationId": "get_collections_registry_api_v1_collections_registry_get",
         "responses": {
           "200": {
@@ -26091,6 +26626,46 @@
         ]
       }
     },
+    "/api/v1/internal/owned-collections/{user_id}": {
+      "get": {
+        "description": "The spaces a person owns, for Weave-API: whose search statistics they\nmay see. The registry above names who may read, not who owns, and an\nadmin's wider rights are not in this answer (Weave-API knows who is one).\n\nA known person without a space gets an empty list, so that 404 only ever\nmeans \"no such person\" -- or, from an older Weave-Ingest, no such route.\n\"Nur im Chat\" spaces are left out: they are never searched there.",
+        "operationId": "get_owned_collections_api_v1_internal_owned_collections__user_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "title": "User Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OwnedCollectionsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Owned Collections"
+      }
+    },
     "/api/v1/internal/retrieval-provider": {
       "get": {
         "operationId": "internal_retrieval_provider_api_v1_internal_retrieval_provider_get",
@@ -28198,6 +28773,56 @@
           }
         },
         "summary": "Cancel Portal Benchmark Variant"
+      }
+    },
+    "/api/v1/portal/documents/{job_id}/classification": {
+      "put": {
+        "description": "Set (or clear with null) the document's exception to the space's\nclassification. Reaches the search with the next publication tick,\nwithout indexing the document again.",
+        "operationId": "set_document_classification_api_v1_portal_documents__job_id__classification_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocumentClassificationUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentClassificationResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Document Classification"
       }
     },
     "/api/v1/portal/documents/{job_id}/diff": {

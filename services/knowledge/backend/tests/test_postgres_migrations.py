@@ -8,8 +8,8 @@ insert synthetic rows, `upgrade head`, assert.
 
 Schema drift: `compare_metadata` with the options alembic/env.py uses
 (compare_type) finds exactly the documented PostgreSQL-only objects that
-0001_init/0008 create by hand and the models leave out on purpose (pgvector
-HNSW indexes, the generated `chunks.tsv` column and its GIN index).
+0001_init/0008/0016 create by hand and the models leave out on purpose (pgvector
+HNSW indexes, the generated `chunks.tsv` column and the GIN indexes).
 """
 
 import uuid
@@ -21,7 +21,8 @@ from alembic.autogenerate import compare_metadata
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy.engine import Engine
 from sqlalchemy.exc import IntegrityError
 
 from app.core.db import Base
@@ -38,6 +39,8 @@ DOCUMENTED_DRIFT = {
     ('remove_index', 'ix_chunks_embedding_hnsw'),
     ('remove_index', 'ix_knowledge_cards_embedding_hnsw'),
     ('remove_index', 'ix_chunks_tsv'),
+    ('remove_index', 'ix_chunks_fts_german'),
+    ('remove_index', 'ix_chunks_fts_english'),
     ('remove_column', 'tsv'),
 }
 
@@ -244,3 +247,78 @@ def test_retrieval_role_reads_exactly_the_contract_tables(postgres_url):
     readable = {name for name, can_select, _ in rows if can_select}
     assert readable == {'collections', 'documents', 'chunks', 'knowledge_memory', 'knowledge_cards'}
     assert not any(can_write for _, _, can_write in rows)
+
+
+def _fts_indexes(conn) -> dict[str, tuple[int, bool]]:
+    return {name: (oid, valid) for name, oid, valid in conn.execute(text(
+        "SELECT relname, oid, indisvalid FROM pg_class JOIN pg_index ON indexrelid = oid "
+        "WHERE relname LIKE 'ix_chunks_fts_%'"
+    ))}
+
+
+@pytest.mark.parametrize('config', ['german', 'english'])
+def test_language_index_serves_the_search_expression(postgres_url, config):
+    """Weave-Retrieval's fulltext_search() writes exactly this condition."""
+    command.upgrade(_config(), 'head')
+    engine = create_engine(postgres_url, future=True)
+    try:
+        with engine.connect() as conn:
+            conn.execute(text('SET enable_seqscan = off'))
+            plan = '\n'.join(conn.execute(text(
+                "EXPLAIN SELECT id FROM chunks WHERE chunks.tsv @@ websearch_to_tsquery('simple', 'Katzen') "
+                f"OR to_tsvector('{config}'::regconfig, chunks.text) @@ websearch_to_tsquery('{config}', 'Katzen')"
+            )).scalars())
+        assert f'Bitmap Index Scan on ix_chunks_fts_{config}' in plan and 'ix_chunks_tsv' in plan, plan
+    finally:
+        engine.dispose()
+
+
+def test_language_indexes_keep_a_prebuilt_one_and_replace_an_unfinished_one(postgres_url):
+    """Built CONCURRENTLY by an operator before the upgrade; the second one was
+    interrupted."""
+    cfg = _config()
+    command.upgrade(cfg, '0015_document_metadata')
+    engine = create_engine(postgres_url, future=True)
+    try:
+        with engine.begin() as conn:
+            for config in ('german', 'english'):
+                conn.execute(text(
+                    f"CREATE INDEX ix_chunks_fts_{config} ON chunks USING GIN (to_tsvector('{config}', text))"
+                ))
+            conn.execute(text(
+                "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'ix_chunks_fts_english'::regclass"
+            ))
+            before = _fts_indexes(conn)
+        assert [valid for _, valid in (before['ix_chunks_fts_german'], before['ix_chunks_fts_english'])] == [True, False]
+        command.upgrade(cfg, 'head')
+        with engine.connect() as conn:
+            after = _fts_indexes(conn)
+        assert after['ix_chunks_fts_german'] == before['ix_chunks_fts_german']
+        assert after['ix_chunks_fts_english'][1] and after['ix_chunks_fts_english'] != before['ix_chunks_fts_english']
+    finally:
+        engine.dispose()
+
+
+def test_language_indexes_are_built_without_the_locks_of_earlier_migrations(postgres_url):
+    """One `upgrade head` runs every revision in one transaction. 0015's locks on
+    `documents`/`collections` must be gone before the long index build starts."""
+    cfg = _config()
+    command.upgrade(cfg, '0014_retrieval_read_grants')
+    engine = create_engine(postgres_url, future=True)
+    held = []
+
+    @event.listens_for(Engine, 'before_cursor_execute')
+    def _look(conn, cursor, statement, parameters, context, executemany):
+        if 'CREATE INDEX IF NOT EXISTS ix_chunks_fts_' in statement:
+            with engine.connect() as other:
+                held.append(other.execute(text(
+                    "SELECT count(*) FROM pg_locks WHERE pid <> pg_backend_pid() "
+                    "AND relation IN ('documents'::regclass, 'collections'::regclass)"
+                )).scalar_one())
+
+    try:
+        command.upgrade(cfg, 'head')
+    finally:
+        event.remove(Engine, 'before_cursor_execute', _look)
+        engine.dispose()
+    assert held == [0, 0]

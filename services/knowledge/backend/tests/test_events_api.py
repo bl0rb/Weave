@@ -1091,3 +1091,116 @@ def test_superseded_version_is_never_reset(monkeypatch, _mock_index_document_del
     assert _post({**payload, 'reindex': True}).status_code == 409
     assert _get_document(payload['job_id']).status == DocumentStatus.SUPERSEDED
     _mock_index_document_delay.assert_not_called()
+
+
+# --- document.metadata ----------------------------------------------------------
+
+_LIVE = {
+    'classification': 'confidential',
+    'last_reviewed_at': '2026-12-16T09:30:00+00:00',
+    'review_due_at': '2027-06-16T00:00:00+00:00',
+}
+_LIVE_STORED = ('confidential', datetime(2026, 12, 16, 9, 30), datetime(2027, 6, 16))
+_NO_LIVE = dict.fromkeys(_LIVE)
+
+
+def _live_values(job_id: str) -> tuple:
+    document = _get_document(job_id)
+    return document.classification, document.last_reviewed_at, document.review_due_at
+
+
+def _metadata(job_id: str, values: dict) -> dict:
+    return {'event': 'document.metadata', 'job_id': job_id, **values}
+
+
+def test_release_stores_the_live_values_and_the_validity(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    frontmatter = {'valid_from': '2026-01-01', 'valid_to': '2026-12-31T12:00:00+01:00', 'classification': 'public'}
+    event = _event_payload(frontmatter=frontmatter, **_LIVE)
+    assert _post(event).status_code == 202
+    assert _live_values(event['job_id']) == _LIVE_STORED
+    document = _get_document(event['job_id'])
+    assert (document.valid_from, document.valid_until) == (datetime(2026, 1, 1), datetime(2026, 12, 31, 11))
+
+    # An older Weave-Ingest sends none of the fields.
+    plain = _event_payload(frontmatter=frontmatter)
+    assert _post(plain).status_code == 202
+    assert _live_values(plain['job_id']) == (None, None, None)
+
+
+def test_redelivered_release_does_not_undo_a_later_metadata_event(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload()
+    assert _post(event).status_code == 202
+    assert _post(_metadata(event['job_id'], _LIVE)).status_code == 200
+    assert _post(event).json()['status'] == 'duplicate'
+    assert _live_values(event['job_id']) == _LIVE_STORED
+
+
+@pytest.mark.parametrize('document_status', [DocumentStatus.INDEXED, DocumentStatus.SUPERSEDED])
+def test_metadata_event_overwrites_all_values_without_an_index_run(
+    monkeypatch, _mock_index_document_delay, document_status,
+):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload()
+    job_id = event['job_id']
+    assert _post(event).status_code == 202
+    with TestingSessionLocal() as db:
+        db.query(Document).filter_by(source_job_id=job_id).update({'status': document_status})
+        db.commit()
+    before = _get_document(job_id)
+    _mock_index_document_delay.reset_mock()
+
+    # Job ids are stored in lower case.
+    for _attempt in range(2):
+        assert _post(_metadata(job_id.upper(), _LIVE)).status_code == 200
+    assert _live_values(job_id) == _LIVE_STORED
+    after = _get_document(job_id)
+    assert (after.status, after.updated_at, after.frontmatter) == (document_status, before.updated_at, before.frontmatter)
+
+    assert _post(_metadata(job_id, _NO_LIVE)).status_code == 200
+    assert _live_values(job_id) == (None, None, None)
+    _mock_index_document_delay.assert_not_called()
+
+
+@pytest.mark.parametrize('unknown', ['secret', 'PUBLIC', '', 7, ['public']])
+def test_unknown_classification_is_stored_as_internal_never_as_none(monkeypatch, unknown):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(classification=unknown)
+    assert _post(event).status_code == 202
+    assert _live_values(event['job_id'])[0] == 'internal'
+    assert _post(_metadata(event['job_id'], _LIVE)).status_code == 200
+    assert _post(_metadata(event['job_id'], {**_LIVE, 'classification': unknown})).status_code == 200
+    assert _live_values(event['job_id'])[0] == 'internal'
+
+
+def test_metadata_event_for_an_unknown_document_is_404_until_it_is_withdrawn(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    job_id = str(uuid.uuid4())
+    assert _post(_metadata(job_id, _LIVE)).status_code == 404
+    assert _post({'event': 'document.withdrawn', 'job_id': job_id}).status_code == 200
+    response = _post(_metadata(job_id, _LIVE))
+    assert (response.status_code, response.json()['status']) == (200, 'withdrawn')
+
+
+@pytest.mark.parametrize('broken', [
+    {'job_id': 'nope'}, {'last_reviewed_at': 'soon'}, {'review_due_at': '2027-06-16T00:00:00'},
+    *({missing: ...} for missing in _LIVE),
+])
+def test_incomplete_metadata_event_changes_nothing(monkeypatch, broken):
+    """A missing field must not read as null, which would delete the value."""
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(**_LIVE)
+    assert _post(event).status_code == 202
+    body = {**_metadata(event['job_id'], _NO_LIVE), **broken}
+    body = {key: value for key, value in body.items() if value is not ...}
+    assert _post(body).status_code == 400
+    assert _live_values(event['job_id']) == _LIVE_STORED
+
+
+def test_metadata_event_requires_a_valid_signature(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(**_LIVE)
+    assert _post(event).status_code == 202
+    assert _post(_metadata(event['job_id'], _NO_LIVE), secret='wrong').status_code == 401
+    assert _live_values(event['job_id']) == _LIVE_STORED

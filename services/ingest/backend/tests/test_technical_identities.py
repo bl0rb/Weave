@@ -103,6 +103,10 @@ def test_introspect_active_identity_returns_grants():
         'scopes': ['search'],
         'expires_at': None,
         'auth_mode': 'bearer',
+        # Contract version 3, likewise.
+        'search_defaults': {},
+        'rate_limit_per_minute': None,
+        'log_search_questions': False,
     }
 
 
@@ -131,6 +135,7 @@ def test_introspect_unknown_token_is_inactive_not_an_error():
     assert introspect(client, 'wti_this-was-never-issued') == {
         'active': False, 'identity_id': None, 'name': None, 'allowed_collections': None, 'expires_at': None,
         'auth_mode': None, 'allowed_bots': None, 'scopes': None,
+        'search_defaults': None, 'rate_limit_per_minute': None, 'log_search_questions': None,
     }
 
 
@@ -391,6 +396,149 @@ def test_a_bot_of_an_active_identity_cannot_be_deleted(bots, monkeypatch, kind):
 
     client.post(f"{IDENTITIES_URL}/{created['id']}/revoke")
     assert client.delete(url).status_code == 200
+
+
+# --- search settings (Weave-API only) ------------------------------------------
+
+ALL_SEARCH_DEFAULTS = {
+    'top_k': 30, 'final_k': 5, 'rerank': True, 'min_score': 0.35, 'mode': 'hybrid', 'semantic_weight': 0.7,
+    'dedupe': 'document', 'max_chars_per_hit': 600, 'snippet': True, 'timeout_ms': 800,
+    'filters': {
+        'tags': ['Außendienst', 'a, b'], 'document_type': 'vorlage', 'language': 'de', 'source': 'handbuch.pdf',
+        'max_classification': 'public',
+    },
+}
+
+
+def test_search_settings_round_trip_to_introspection_and_audit():
+    client = admin_client('search-settings')
+    plain = client.post(IDENTITIES_URL, json={'name': 'plain'}).json()
+    assert (plain['search_defaults'], plain['rate_limit_per_minute'], plain['log_search_questions']) == ({}, None, False)
+
+    settings_ = {'search_defaults': ALL_SEARCH_DEFAULTS, 'rate_limit_per_minute': 600, 'log_search_questions': True}
+    created = client.post(IDENTITIES_URL, json={'name': 'voicebot', **settings_})
+    assert created.status_code == 201, created.text
+    created = created.json()
+    listed = next(i for i in client.get(IDENTITIES_URL).json()['items'] if i['id'] == created['id'])
+    answer = introspect(client, created['token'])
+    for seen in (created, listed, answer, _audit_details(client, created['id'], 'created')[0]):
+        assert {key: seen[key] for key in settings_} == settings_
+
+    # Fields left out stay unchanged, and a no-op is not audited.
+    url = f"{IDENTITIES_URL}/{created['id']}"
+    renamed = client.put(url, json={'name': 'renamed'}).json()
+    assert {key: renamed[key] for key in settings_} == settings_
+    assert client.put(url, json=settings_).status_code == 200
+    assert client.put(url, json={'log_search_questions': None}).json()['log_search_questions'] is True
+    assert _audit_details(client, created['id'], 'updated') == [{'name': 'renamed'}]
+
+
+def test_search_settings_are_replaced_and_cleared():
+    client = admin_client('search-settings-clear')
+    created = client.post(IDENTITIES_URL, json={
+        'name': 'voicebot', 'search_defaults': ALL_SEARCH_DEFAULTS, 'rate_limit_per_minute': 6000,
+        'log_search_questions': True,
+    }).json()
+    url = f"{IDENTITIES_URL}/{created['id']}"
+
+    # The object is replaced as a whole; null and an empty filter are not set.
+    replaced = client.put(url, json={'search_defaults': {'rerank': False, 'top_k': None, 'filters': {}}}).json()
+    assert replaced['search_defaults'] == {'rerank': False}
+    assert replaced['rate_limit_per_minute'] == 6000
+    for filters, stored in (
+        ({'tags': [], 'document_type': '', 'language': None, 'source': 'a'}, {'filters': {'source': 'a'}}),
+        ({'tags': [], 'document_type': ''}, {}),
+    ):
+        assert client.put(url, json={'search_defaults': {'filters': filters}}).json()['search_defaults'] == stored
+
+    for cleared in ({}, None):
+        client.put(url, json={'search_defaults': {'mode': 'lexical'}})
+        assert client.put(url, json={'search_defaults': cleared}).json()['search_defaults'] == {}
+    cleared = client.put(url, json={'rate_limit_per_minute': None, 'log_search_questions': False}).json()
+    assert (cleared['rate_limit_per_minute'], cleared['log_search_questions']) == (None, False)
+
+    answer = introspect(client, created['token'])
+    assert (answer['search_defaults'], answer['rate_limit_per_minute'], answer['log_search_questions']) == ({}, None, False)
+    updates = _audit_details(client, created['id'], 'updated')
+    assert {'rate_limit_per_minute': None, 'log_search_questions': False} in updates
+    assert {'search_defaults': {'rerank': False}} in updates
+    assert {'search_defaults': {}} in updates
+
+
+@pytest.mark.parametrize('rejected', [
+    {'search_defaults': {'top_k': 0}},
+    {'search_defaults': {'top_k': 51}},
+    {'search_defaults': {'final_k': 51}},
+    {'search_defaults': {'top_k': 5, 'final_k': 6}},
+    {'search_defaults': {'min_score': 1.1}},
+    {'search_defaults': {'min_score': 0.3, 'rerank': False}},
+    {'search_defaults': {'mode': 'fuzzy'}},
+    {'search_defaults': {'mode': 'lexical', 'semantic_weight': 0.5}},
+    {'search_defaults': {'semantic_weight': -0.1}},
+    {'search_defaults': {'dedupe': 'chunk'}},
+    {'search_defaults': {'max_chars_per_hit': 49}},
+    {'search_defaults': {'max_chars_per_hit': 10_001}},
+    {'search_defaults': {'timeout_ms': 99}},
+    {'search_defaults': {'timeout_ms': 10_001}},
+    {'search_defaults': {'filters': {'max_classification': 'secret'}}},
+    {'search_defaults': {'filters': {'tags': ['a'] * 101}}},
+    {'search_defaults': {'filters': {'tags': 'a'}}},
+    {'search_defaults': {'filters': {'document_type': 'a' * 256}}},
+    {'search_defaults': {'filters': {'language': 'a' * 256}}},
+    {'search_defaults': {'filters': {'source': 'a' * 2001}}},
+    # Nothing is saved that would have no effect.
+    {'search_defaults': {'query': 'x'}},
+    {'search_defaults': {'score_basis': 'rrf'}},
+    {'search_defaults': {'max_classification': 'public'}},
+    {'search_defaults': {'tags': ['a']}},
+    {'search_defaults': {'filters': {'document_ids': ['a']}}},
+    {'search_defaults': {'filters': {'valid_at': '2026-12-16'}}},
+    {'rate_limit_per_minute': 0},
+    {'rate_limit_per_minute': 6001},
+])
+def test_invalid_search_settings_are_rejected(rejected):
+    client = admin_client(f'search-settings-bad-{uuid.uuid4().hex[:8]}')
+    assert client.post(IDENTITIES_URL, json={'name': 'bad', **rejected}).status_code == 422
+    created = client.post(IDENTITIES_URL, json={'name': 'good', 'search_defaults': {'top_k': 9}}).json()
+    assert client.put(f"{IDENTITIES_URL}/{created['id']}", json=rejected).status_code == 422
+    listed = next(i for i in client.get(IDENTITIES_URL).json()['items'] if i['id'] == created['id'])
+    assert (listed['search_defaults'], listed['rate_limit_per_minute']) == ({'top_k': 9}, None)
+
+
+@pytest.mark.parametrize('number', ['NaN', 'Infinity', '-Infinity'])
+def test_a_number_json_does_not_know_is_a_422_that_names_the_field(number):
+    client = admin_client(f'search-settings-nan-{uuid.uuid4().hex[:8]}')
+    created = client.post(IDENTITIES_URL, json={'name': 'good'}).json()
+    for field in ('min_score', 'semantic_weight'):
+        # Raw: Python reads these literals, but no client can send them with json=.
+        body = '{"name": "bad", "search_defaults": {"%s": %s}}' % (field, number)
+        for answer in (
+            client.post(IDENTITIES_URL, content=body, headers={'Content-Type': 'application/json'}),
+            client.put(f"{IDENTITIES_URL}/{created['id']}", content=body, headers={'Content-Type': 'application/json'}),
+        ):
+            assert answer.status_code == 422, answer.text
+            error, = answer.json()['detail']
+            assert error['loc'] == ['body', 'search_defaults', field] and error['msg']
+    assert [(i['name'], i['search_defaults']) for i in client.get(IDENTITIES_URL).json()['items']
+            if i['created_by'] == created['created_by']] == [('good', {})]
+
+
+@pytest.mark.parametrize('character', ['\\udfff', '\\u0000'])
+def test_a_filter_text_that_cannot_be_sent_is_not_saved(character):
+    """Saved, it made every later answer with this identity a 500: the list of
+    all identities and the introspection of its token."""
+    client = admin_client(f'search-settings-text-{uuid.uuid4().hex[:8]}')
+    created = client.post(IDENTITIES_URL, json={'name': 'good'}).json()
+    for field, value in (
+        ('tags', f'["{character}"]'), ('document_type', f'"{character}"'), ('language', f'"{character}"'),
+        ('source', f'"{character}"'),
+    ):
+        body = '{"search_defaults": {"filters": {"%s": %s}}}' % (field, value)
+        answer = client.put(
+            f"{IDENTITIES_URL}/{created['id']}", content=body, headers={'Content-Type': 'application/json'},
+        )
+        assert answer.status_code == 422, answer.text
+    assert introspect(client, created['token'])['search_defaults'] == {}
 
 
 def test_weave_api_may_introspect_but_not_resolve_mcp_oauth_tokens(monkeypatch):

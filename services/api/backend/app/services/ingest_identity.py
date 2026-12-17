@@ -17,12 +17,14 @@ like oidc.py and runtime_client.py already do.
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from urllib.parse import quote
 
 import httpx
 
 from app.core.config import settings
+from app.services.http_client import shared_client
 
 _HTTP_TIMEOUT_SECONDS = 10.0
 _HANDOFF_SECRET_HEADER = 'X-Weave-Handoff-Secret'
@@ -82,8 +84,8 @@ def ingest_subject(oidc_subject: str | None) -> str | None:
     return oidc_subject[len(INGEST_SUBJECT_PREFIX):]
 
 
-def _client() -> httpx.Client:
-    return httpx.Client(timeout=_HTTP_TIMEOUT_SECONDS)
+def _client() -> AbstractContextManager[httpx.Client]:
+    return shared_client(connect_timeout=_HTTP_TIMEOUT_SECONDS, read_timeout=_HTTP_TIMEOUT_SECONDS)
 
 
 def exchange_handoff_code(code: str, state: str) -> IngestIdentity:
@@ -154,6 +156,24 @@ def update_identity_locale(subject: str, locale: str | None) -> None:
         raise IngestIdentityError('Identity authority unavailable') from None
     if response.status_code != 204:
         raise IngestIdentityError('Identity authority unavailable')
+
+
+def owned_collections(subject: str) -> list[str]:
+    """Slugs of the spaces this Weave-Ingest user owns. Raises
+    `IngestIdentityError` whenever that is not known -- also for a 404, which
+    an older Weave-Ingest without this route answers."""
+    if not settings.ingest_api_url or not settings.ingest_service_token:
+        raise IngestIdentityError('Space owners cannot be asked for')
+    url = settings.ingest_api_url.rstrip('/') + '/api/v1/internal/owned-collections/' + quote(subject, safe='')
+    try:
+        with _client() as client:
+            response = client.get(url, headers={'Authorization': f'Bearer {settings.ingest_service_token}'})
+        collections = response.json()['collections'] if response.status_code == 200 else None
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        collections = None
+    if not isinstance(collections, list) or not all(isinstance(slug, str) and slug for slug in collections):
+        raise IngestIdentityError('Space owners cannot be asked for')
+    return collections
 
 
 def _parse_identity(response: httpx.Response) -> IngestIdentity:

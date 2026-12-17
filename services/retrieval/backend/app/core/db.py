@@ -22,6 +22,13 @@ def _engine_kwargs(database_url: str) -> dict:
     transparent reconnect instead of an OperationalError mid-request -- cheap
     and dialect-agnostic, so it stays on unconditionally.
 
+    prepare_threshold=None: after some repetitions of a prepared statement
+    Postgres may plan it without looking at its values, and which index a
+    fulltext search should use depends on the words asked for.
+
+    hide_parameters keeps bound values, above all a caller's question, out of
+    the text of database errors and so out of the log.
+
     pool_size/max_overflow/pool_recycle/pool_timeout are QueuePool-specific
     (see settings.db_pool_* in app/core/config.py) and only make sense for a
     real server backend: sqlite's default pool implementation
@@ -31,7 +38,7 @@ def _engine_kwargs(database_url: str) -> dict:
     Mirrors Weave-Knowledge's app/core/db.py, which mirrors Weave-Ingest's
     app/database/session.py:_engine_kwargs in turn.
     """
-    kwargs: dict = {'future': True, 'pool_pre_ping': True}
+    kwargs: dict = {'future': True, 'pool_pre_ping': True, 'hide_parameters': True}
     if database_url.startswith('sqlite'):
         return kwargs
     kwargs.update(
@@ -39,7 +46,7 @@ def _engine_kwargs(database_url: str) -> dict:
         max_overflow=settings.db_max_overflow,
         pool_recycle=settings.db_pool_recycle_seconds,
         pool_timeout=settings.db_pool_timeout_seconds,
-        connect_args={'options': f'-c statement_timeout={STATEMENT_TIMEOUT_MS}'},
+        connect_args={'options': f'-c statement_timeout={STATEMENT_TIMEOUT_MS}', 'prepare_threshold': None},
     )
     return kwargs
 

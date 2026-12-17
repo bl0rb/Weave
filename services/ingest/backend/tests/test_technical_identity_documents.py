@@ -416,6 +416,29 @@ def test_portal_answers_offer_no_action_that_stays_with_people(monkeypatch):
     assert [detail[key] for key in ('can_release', 'can_edit', 'can_reprocess', 'can_benchmark')] == [False] * 4
 
 
+def test_classification_is_readable_but_never_set_by_an_identity():
+    """It names nobody, and the search reports it with every hit anyway."""
+    space = _space('classified', classification='public')
+    job = _job(space, release=True)
+    with TestingSessionLocal() as db:
+        db.get(Job, job.id).classification = 'confidential'
+        db.commit()
+    _, token = _identity([space])
+    client = _client(token)
+    assert client.get(f'/api/v1/collections/{space.id}').json()['classification'] == 'public'
+    detail = client.get(f'/api/v1/portal/documents/{job.id}').json()
+    assert detail['classification'] == {
+        'classification': 'confidential', 'space_classification': 'public', 'can_edit': False,
+    }
+    for response in (
+        client.put(f'/api/v1/portal/documents/{job.id}/classification', json={'classification': 'public'}),
+        client.patch(f'/api/v1/collections/{space.id}', json={'classification': 'confidential'}),
+    ):
+        assert (response.status_code, response.json()['detail']) == (403, 'not available for technical identities')
+    with TestingSessionLocal() as db:
+        assert db.get(Job, job.id).classification == 'confidential'
+
+
 # --- uploads -----------------------------------------------------------------
 
 def test_upload_belongs_to_the_identity_and_never_references_users(queued):

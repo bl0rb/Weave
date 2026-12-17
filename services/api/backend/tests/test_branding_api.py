@@ -382,6 +382,7 @@ def test_asset_is_proxied_with_exactly_the_safe_headers(ingest, kind, content_ty
         'content-disposition',
         'cache-control',
         'etag',
+        'x-request-id',  # this gateway's own, on every response
     }
     [request] = ingest.requests
     assert str(request.url) == f'http://ingest.internal/api/v1/branding/assets/{kind}'

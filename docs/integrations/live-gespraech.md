@@ -13,7 +13,7 @@ die vorhandenen Schnittstellen der [API-Referenz](../api-referenz.md).
 Audio ─► Spracherkennung (Streaming, mit Sprecherkennung) ─► Gesprächsassistent (eigener Dienst)
                                                       │ 1. nur Äußerungen der Kundin
                                                       │ 2. Frage erkennen (ggf. eigenständig umformulieren)
-                                                      │ 3. Weave fragen ──────► Weg A: Weave-Tools-Suche
+                                                      │ 3. Weave fragen ──────► Weg A: Suche (Weave-API oder Weave-Tools)
                                                       │                        Weg B: Weave-Bot (/v1/chat)
                                                       │ 4. Antwort + Quellen an die Agentin
                                                       └─ nach dem Gespräch: Auswertung, offene Fragen
@@ -23,24 +23,48 @@ Es gibt zwei Wege, Weave zu fragen. Für die Live-Anzeige ist **Weg A**
 empfohlen; Weg B lohnt sich, wenn ausformulierte Antworten wichtiger sind als
 Geschwindigkeit.
 
-## Weg A: Passagen über Weave-Tools (empfohlen live)
+## Weg A: Passagen aus der Suche (empfohlen live)
 
-`POST /api/v1/tools/search` (REST) oder das MCP-Werkzeug `search` von
-Weave-Tools liefert die passendsten Textstellen mit Dokument, Seite,
+Die Suche liefert die passendsten Textstellen mit Dokument, Seite,
 Überschriftenpfad und `source_url` — ohne LLM-Aufruf: Einbettung, Vektor- und
-Volltextsuche, Fusion, Reranking (`services/tools/app/services/tools.py`).
+Volltextsuche, Fusion, Reranking. Es gibt sie an zwei Stellen, mit demselben
+Token und denselben Rechten:
 
-- **Schnell und ohne Rate-Limit:** Weave-Tools hat kein eigenes Limit. Weave-API
-  dagegen erlaubt 30 Anfragen pro Minute und Person, geteilt über alle Routen.
+| | Weave-API `POST /v1/search` | Weave-Tools `POST /api/v1/tools/search`, MCP `search` |
+|---|---|---|
+| Geeignet für | Sprachbots und eigene Dienste | Agenten und MCP-Clients |
+| Steuerung je Anfrage | Zeitbudget, Reranking, Schwelle, Filter, kurze Texte, ein Treffer je Dokument | `collection`, `top_k`, `final_k` |
+| Darf der Text Kunden gesagt werden? | `classification` je Treffer, Filter `max_classification` | keine Angabe |
+| Abgelaufene Dokumente | fehlen (Vorgabe) | kommen mit |
+| Rate-Limit | 30/min, je technischer Identität einstellbar | keins |
+
+**Spricht ein Bot selbst mit der Kundin, dann `POST /v1/search`:** Nur dort lässt
+sich die Suche auf Inhalte begrenzen, die Kunden gesagt werden dürfen, und nur
+dort antwortet sie nach einer festen Zeit. Die fertige Anfrage, die Prüfungen
+und ein Python-Beispiel mit Keep-Alive stehen in der
+[API-Referenz](../api-referenz.md#sprachbot-empfohlene-anfrage).
+
+Für den Sprachbot vorbereiten:
+
+1. Technische Identität mit dem Scope `search` und genau den nötigen
+   Wissensbereichen anlegen. Unter **Such-API** die Grenze „Nur, was Kunden
+   gesagt werden darf“ und ein eigenes Limit setzen. `GET /v1/me` zeigt, was gilt.
+2. Wissensbereiche oder einzelne Dokumente auf „Darf Kunden gesagt werden“
+   stellen („Weitergabe an Kunden“, nur Besitzer). **Alle bestehenden Bereiche
+   stehen auf „Nur intern“:** Bis dahin findet der Bot nichts.
+3. Vor dem Telefonat `GET /health?deep=1` fragen, ob die Suche bereit ist.
+
+Für beide Stellen gilt:
+
 - **Token ohne Person:** eine technische Identität (`wti_…`), angelegt unter
   *Administration › Technische Identitäten* in Weave-Ingest. Sie sieht genau die
   Wissensbereiche, die ihr dort ausdrücklich freigegeben werden — also nur die
   für den Kundenservice bestimmten. Dafür genügt der Scope `search` (Vorgabe);
   für Weg B braucht sie zusätzlich `chat` und den Bot.
-- **Header:** REST braucht `Authorization: Bearer wti_…` **und**
+- **Header:** Weave-API und MCP (`/mcp`) brauchen nur
+  `Authorization: Bearer wti_…`. Weave-Tools REST braucht zusätzlich
   `X-Tools-Service-Token: <TOOLS_API_TOKEN>` (außer bei
-  `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false`). MCP (`/mcp`) braucht nur den
-  Bearer-Token.
+  `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false`).
 - **Antwortsatz:** Die Agentin sieht die zwei, drei besten Passagen. Wer einen
   ausformulierten Satz will, lässt ein eigenes LLM ihn **nur aus diesen
   Passagen** formulieren und zeigt die Quellen daneben.
@@ -49,11 +73,14 @@ Volltextsuche, Fusion, Reranking (`services/tools/app/services/tools.py`).
   mitgelieferte `services/reranker`). Mit dem Default `none` liefert Weave
   immer bis zu `final_k` Treffer, auch unpassende, und `scores.rerank` ist
   `null`.
-- **Widerruf:** Weave-Tools hält die Rechte einer technischen Identität kurz im
-  Speicher (`technical_identity_cache_seconds`, Default 45 s); ein widerrufenes
-  Token wirkt so lange nach.
+- **Widerruf:** Weave-API und Weave-Tools halten die Rechte einer technischen
+  Identität kurz im Speicher (`TECHNICAL_IDENTITY_CACHE_SECONDS`, Default 45 s);
+  ein widerrufenes Token und geänderte Einstellungen wirken so lange nach.
 
-### Minimal-Loop für Weg A
+### Minimal-Loop für Weg A mit Weave-Tools
+
+Zeigt einer Agentin Passagen an. Die Fassung für `POST /v1/search` steht
+darunter.
 
 ```python
 import os
@@ -105,6 +132,26 @@ eigenen Dienst: Fragezeichen und Fragewörter als einfache Heuristik, für die
 Umformulierung ein kleines LLM mit den letzten Gesprächszügen, für die Anzeige
 die eigene Oberfläche.
 
+Für `POST /v1/search` an Weave-API nur `search_weave` ersetzen; die Adresse der
+Tools und das Service-Token entfallen:
+
+```python
+def search_weave(query: str) -> list[dict]:
+    resp = requests.post(
+        "https://weave.example.com/v1/search",
+        headers={"Authorization": f"Bearer {WTI_TOKEN}"},
+        json={"query": query, "final_k": 3, "min_score": MIN_RERANK, "timeout_ms": 1500},
+        timeout=2,
+    )
+    resp.raise_for_status()
+    return resp.json()["results"]
+```
+
+`min_score` setzt einen Reranker voraus, ohne ihn kommt kein Treffer; dann das
+Feld weglassen. Die Funktion `search` aus der API-Referenz passt hier nicht: Sie
+ist für einen Bot, der selbst mit Kunden spricht, gibt ein Paar aus Treffern und
+Grund zurück und lässt alles weg, was nur für Beschäftigte bestimmt ist.
+
 ## Weg B: fertige Antwort von einem Weave-Bot
 
 `POST /v1/chat` an Weave-API mit dem Token einer technischen Identität (Scope
@@ -122,9 +169,11 @@ leer und `answer` enthält den `guard.no_context_reply` des Bots.
   zusätzlich deren Titel per LLM, noch innerhalb derselben Anfrage.
 - **Rate-Limit:** 30 Anfragen pro Minute und Person bzw. technischer
   Identität (`RATE_LIMIT_PER_MINUTE`), über alle Replikate und alle
-  `/v1/…`-Routen geteilt. Teilen sich viele Agentinnen ein Token, teilen sie
-  sich auch dieses Budget — besser ein Token pro Agentin oder das Limit
-  anheben. Bei Überschreitung `429` mit `Retry-After`.
+  `/v1/…`-Routen geteilt, Suche und Chat zusammen. Teilen sich viele
+  Agentinnen ein Token, teilen sie sich auch dieses Budget — dann der
+  Identität ein eigenes, höheres Limit geben (**Such-API**). Bei
+  Überschreitung `429` mit `Retry-After`; `X-RateLimit-Remaining` zeigt
+  vorher, was noch übrig ist.
 - **Rechte:** Der Bot antwortet nur aus Wissensbereichen, die dem Bot
   zugeordnet **und** für die Person bzw. technische Identität des Tokens
   freigegeben sind.
@@ -196,16 +245,16 @@ Am Ende des Gesprächs `call.close()` aufrufen.
 
 ## Vergleich
 
-| | Weg A: Weave-Tools-Suche | Weg B: Weave-Bot (`/v1/chat`) |
+| | Weg A: Suche | Weg B: Weave-Bot (`/v1/chat`) |
 |---|---|---|
 | Ergebnis | Passagen mit Quellen | ausformulierte Antwort mit Quellen |
 | LLM in Weave | nein | ja (Antwort, ggf. Rewrite, Titel) |
-| Antwortzeit | Suche + Reranking | zusätzlich LLM, Sekunden |
+| Antwortzeit | Suche + Reranking; an Weave-API mit `timeout_ms` begrenzbar | zusätzlich LLM, Sekunden |
 | Token | technische Identität `wti_…` (Scope `search`) | technische Identität `wti_…` (Scope `chat`, Bot zugeordnet) oder persönliches API-Token |
-| Rate-Limit | keins in Weave-Tools | 30/min pro Person bzw. technischer Identität (Default) |
-| Anschlussfragen | selbst umformulieren | `retrieval.query_rewrite: true` am Bot |
-| Gespeichert in Weave | nichts | Konversation, bis sie gelöscht wird |
-| „Keine Antwort“ erkennen | `scores.rerank` unter Schwelle (Reranker nötig) | `sources` leer |
+| Rate-Limit | Weave-API 30/min (Default), je technischer Identität einstellbar; keins in Weave-Tools | wie Weave-API links, gemeinsames Budget |
+| Anschlussfragen | selbst umformulieren; `query_rewrite` an `/v1/search` kennt den Verlauf nicht | `retrieval.query_rewrite: true` am Bot |
+| Gespeichert in Weave | Weave-API: Kennzahlen für 30 Tage, Fragen nur nach Freigabe; Weave-Tools: nichts | Konversation, bis sie gelöscht wird |
+| „Keine Antwort“ erkennen | `scores.rerank` unter Schwelle (Reranker nötig), an Weave-API `min_score` und `trace.degraded` | `sources` leer |
 
 ## Worauf achten
 
@@ -216,18 +265,28 @@ Am Ende des Gesprächs `call.close()` aufrufen.
 - **Nur endgültige Äußerungen:** vorläufige Ergebnisse der Spracherkennung
   verwerfen und kurz entprellen — eine Anfrage pro Frage, nicht pro
   Zwischenstand.
-- **Deutsch:** Die Volltextsuche nutzt die PostgreSQL-Konfiguration `simple`
-  ohne Stammformbildung (`services/retrieval/backend/app/services/search.py`);
-  gebeugte, gesprochene Formulierungen trägt vor allem die Vektorsuche. Das
-  Standard-Einbettungsmodell ist mehrsprachig.
-- **Zeitgrenzen:** Weave-Tools wartet bis zu 10 s auf Weave-Retrieval. Live
-  sollte der eigene Client nach 1–2 s aufgeben (Weg A) und die Frage still
-  übergehen, statt die Anzeige zu blockieren.
-- **Mensch entscheidet:** Vorschläge der Agentin zeigen, nicht automatisch an
-  die Kundin weitergeben.
+- **Deutsch:** Die Volltextsuche findet nur die Wörter, wie sie dastehen;
+  gebeugte, gesprochene Formulierungen trägt vor allem die Vektorsuche. An
+  `/v1/search` findet sie mit `language: "de"` auch andere Wortformen, braucht
+  bei häufigen Wörtern aber länger. Das Standard-Einbettungsmodell ist
+  mehrsprachig.
+- **Zeitgrenzen:** An `/v1/search` begrenzt `timeout_ms` die Suche. Weave-Tools
+  wartet bis zu 10 s auf Weave-Retrieval; live sollte der eigene Client dort
+  nach 1–2 s aufgeben und die Frage still übergehen, statt die Anzeige zu
+  blockieren.
+- **Wer gibt weiter?** Einer Agentin Vorschläge zeigen und sie entscheiden
+  lassen. Liest ein Bot selbst vor, dann nur Treffer mit `classification:
+  "public"`.
 - **Datenschutz:** Das Transkript bleibt im eigenen Dienst. Weave sieht nur die
   einzelnen Fragen; bei Weg B werden sie als Konversation gespeichert, bis sie
-  gelöscht wird.
+  gelöscht wird. Für `/v1/search` speichert Weave-API 30 Tage lang Kennzahlen je
+  technischer Identität ([ADR 0013](../adr/0013-such-statistik.md)). Ein eigenes
+  Token je Agentin macht deren Suchen einzeln auswertbar; soll das nicht sein,
+  teilen sich alle ein Token. Fragetexte ohne Treffer speichert Weave nur, wenn
+  ein Admin es für die Identität einschaltet: maskiert, aber **Namen erkennt die
+  Maskierung nicht zuverlässig**.
+- **Abgleich:** `trace.request_id` (auch im Header `X-Request-Id`) zum Telefonat
+  speichern. Damit findet der Betrieb die Suche im Log, ohne die Frage zu kennen.
 
 ## Nach dem Gespräch
 

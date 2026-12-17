@@ -405,3 +405,122 @@ it('does not offer permissions for a revoked identity', async () => {
   await screen.findByText('n8n-Integration');
   expect(screen.queryByRole('button', { name: 'Berechtigungen und Bots von n8n-Integration bearbeiten' })).toBeNull();
 });
+
+const openSearch = async () => fireEvent.click(await screen.findByRole('button', { name: 'Such-Vorgaben und Limit von n8n-Integration bearbeiten' }));
+const numberInput = (name: RegExp) => screen.getByRole('spinbutton', { name }) as HTMLInputElement;
+const select = (name: RegExp) => screen.getByRole('combobox', { name }) as HTMLSelectElement;
+const textInput = (name: RegExp) => screen.getByRole('textbox', { name }) as HTMLInputElement | HTMLTextAreaElement;
+const saveSearch = async () => {
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  expect(await screen.findByText(/^Such-Vorgaben und Limit gespeichert/)).toBeTruthy();
+};
+
+it('saves only the search settings that are set', async () => {
+  mockIdentity({ search_defaults: {}, rate_limit_per_minute: null, log_search_questions: false });
+  render(<TechnicalIdentitiesTab />);
+  await openSearch();
+  fireEvent.change(numberInput(/^Anfragen pro Minute/), { target: { value: '600' } });
+  fireEvent.change(select(/^Höchste Einstufung/), { target: { value: 'public' } });
+  fireEvent.change(numberInput(/^Treffer \(final_k\)/), { target: { value: '5' } });
+  fireEvent.change(numberInput(/^Mindestwert/), { target: { value: '0' } });
+  fireEvent.change(select(/^Nur ein Treffer je Dokument/), { target: { value: 'document' } });
+  fireEvent.change(select(/^Passender Ausschnitt/), { target: { value: 'false' } });
+  fireEvent.change(textInput(/^Tags/), { target: { value: ' Vertrieb, Nord \n\nFAQ\n' } });
+  fireEvent.change(textInput(/^Sprache/), { target: { value: ' de ' } });
+  await saveSearch();
+  expect(sentBody('PUT')).toEqual({
+    search_defaults: {
+      final_k: 5, min_score: 0, dedupe: 'document', snippet: false,
+      filters: { tags: ['Vertrieb, Nord', 'FAQ'], language: 'de', max_classification: 'public' },
+    },
+    rate_limit_per_minute: 600,
+    log_search_questions: false,
+  });
+});
+
+it('shows the stored search settings and clears them', async () => {
+  mockIdentity({
+    search_defaults: {
+      top_k: 30, final_k: 5, rerank: true, min_score: 0.35, mode: 'hybrid', semantic_weight: 0.7, dedupe: 'document',
+      max_chars_per_hit: 600, snippet: true, timeout_ms: 800,
+      filters: { tags: ['a, b', 'c'], document_type: 'vorlage', language: 'de', source: 'handbuch.pdf', max_classification: 'internal' },
+    },
+    rate_limit_per_minute: 600,
+    log_search_questions: true,
+  });
+  render(<TechnicalIdentitiesTab />);
+  expect(await screen.findByText('Limit: 600 Anfragen pro Minute')).toBeTruthy();
+  expect(screen.getByText(/^Such-Vorgaben: top_k, .*, timeout_ms, tags, document_type, language, source, max_classification$/)).toBeTruthy();
+  expect(screen.getByText('Fragen ohne Treffer werden gespeichert')).toBeTruthy();
+  await openSearch();
+  const numbers = screen.getAllByRole('spinbutton') as HTMLInputElement[];
+  const selects = screen.getAllByRole('combobox') as HTMLSelectElement[];
+  expect(numbers.map(input => input.value)).toEqual(['600', '30', '5', '0.35', '0.7', '600', '800']);
+  expect(selects.map(input => input.value)).toEqual(['internal', 'true', 'hybrid', 'document', 'true']);
+  const texts = [/^Tags/, /^Dokumenttyp/, /^Sprache/, /^Quelle/].map(textInput);
+  expect(texts.map(input => input.value)).toEqual(['a, b\nc', 'vorlage', 'de', 'handbuch.pdf']);
+  expect(checkbox('Fragen ohne Treffer speichern').checked).toBe(true);
+  for (const input of [...numbers, ...selects, ...texts]) fireEvent.change(input, { target: { value: '' } });
+  fireEvent.click(checkbox('Fragen ohne Treffer speichern'));
+  await saveSearch();
+  expect(sentBody('PUT')).toEqual({ search_defaults: {}, rate_limit_per_minute: null, log_search_questions: false });
+});
+
+it('drops search values that make no sense together', async () => {
+  mockIdentity({ search_defaults: { min_score: 0.4, semantic_weight: 0.6 } });
+  render(<TechnicalIdentitiesTab />);
+  await openSearch();
+  fireEvent.change(select(/^Reranking/), { target: { value: 'false' } });
+  fireEvent.change(select(/^Suchweise/), { target: { value: 'lexical' } });
+  expect([numberInput(/^Mindestwert/).disabled, numberInput(/^Anteil der Bedeutung/).disabled]).toEqual([true, true]);
+  expect(screen.getByText('Nur mit Reranking möglich.')).toBeTruthy();
+  await saveSearch();
+  expect(sentBody('PUT').search_defaults).toEqual({ rerank: false, mode: 'lexical' });
+});
+
+it('does not send more hits than candidates', async () => {
+  mockIdentity({ search_defaults: { top_k: 4, final_k: 5 } });
+  render(<TechnicalIdentitiesTab />);
+  await openSearch();
+  expect(numberInput(/^Treffer \(final_k\)/).validity.rangeOverflow).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  expect(json.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+});
+
+it('says that the search settings are for Weave-API only and what storing questions means', async () => {
+  mockIdentity({ search_defaults: {}, log_search_questions: false, auth_mode: 'mtls', client_certificate_id: 'cert-1' });
+  render(<TechnicalIdentitiesTab />);
+  await openSearch();
+  expect(screen.getByText(/gelten nur für Weave-API .* Für Weave-Tools, also MCP und die Tool-REST-API, gelten sie nicht/)).toBeTruthy();
+  expect(screen.getByText(/haben diese Einstellungen keine Wirkung/)).toBeTruthy();
+  const log = checkbox('Fragen ohne Treffer speichern');
+  expect(log.checked).toBe(false);
+  expect(document.getElementById(log.getAttribute('aria-describedby')!)?.textContent).toMatch(/Standardmäßig aus.*nichts gefunden.*maskiert.*30 Tage/);
+});
+
+it('keeps the search dialog open with the error of a rejected change', async () => {
+  mockIdentity({ search_defaults: {} });
+  const answer = json.getMockImplementation()!;
+  json.mockImplementation(async (path, init) => {
+    if (init?.method === 'PUT') throw new Error('abgelehnt');
+    return answer(path, init);
+  });
+  render(<TechnicalIdentitiesTab />);
+  await openSearch();
+  fireEvent.change(numberInput(/^Anfragen pro Minute/), { target: { value: '90' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  expect((await screen.findByRole('alert')).textContent).toBe('abgelehnt');
+  expect(numberInput(/^Anfragen pro Minute/).value).toBe('90');
+});
+
+it('offers search settings neither for a revoked identity nor with an older backend', async () => {
+  mockIdentity({});
+  const { unmount } = render(<TechnicalIdentitiesTab />);
+  await screen.findByText('n8n-Integration');
+  expect(screen.queryByRole('button', { name: /^Such-Vorgaben/ })).toBeNull();
+  unmount();
+  mockIdentity({ search_defaults: {}, revoked_at: '2026-09-05T08:00:00Z' });
+  render(<TechnicalIdentitiesTab />);
+  await screen.findByText('n8n-Integration');
+  expect(screen.queryByRole('button', { name: /^Such-Vorgaben/ })).toBeNull();
+});

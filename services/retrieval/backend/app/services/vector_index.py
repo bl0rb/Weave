@@ -165,7 +165,7 @@ def build_filter(
       over the VALID UUIDs only (none valid = empty scope).
 
     Every other SearchFilters field (department, source, language,
-    document_type, tags) and `documents.status` are applied ONLY by the
+    document_type, tags, max_classification, valid_at) and `documents.status` are applied ONLY by the
     mandatory Postgres recheck -- that is a deliberate recall-for-simplicity
     trade-off covered by the over-fetch factor, never a security gap.
     """
