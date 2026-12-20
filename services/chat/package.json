@@ -41,6 +41,12 @@
   },
   "overrides": {
     "postcss": "^8.5.18",
-    "sharp": "^0.35.0"
+    "sharp": {
+      ".": "^0.35.0",
+      "semver": "^7.8.6"
+    },
+    "is-bun-module": {
+      "semver": "^7.8.6"
+    }
   }
 }
