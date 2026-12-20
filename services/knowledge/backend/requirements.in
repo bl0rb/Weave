@@ -6,8 +6,8 @@
 # Version pins for packages shared with Weave-Ingest are kept identical to
 # backend/requirements.in there, so the two services stay on the same
 # fastapi/sqlalchemy/celery/etc. major.minor across the Weave system.
-fastapi==0.166.0
-uvicorn[standard]==0.56.0
+fastapi==0.168.1
+uvicorn[standard]==0.58.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 sqlalchemy==2.1.10
@@ -15,12 +15,12 @@ psycopg[binary]==3.3.10
 pgvector==0.5.1
 alembic==1.20.1
 celery==5.7.0
-redis==8.2.0
+redis==8.2.1
 pytest==9.2.0
 httpx==0.29.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 # Optional Amazon S3 Vectors mirror (VECTOR_BACKEND=s3vectors, see
 # app/services/vector_index.py) -- imported lazily, never in pgvector mode.
 # Same pin as Weave-Ingest's requirements.in; needs the bundled `s3vectors`
 # service model.
-boto3==1.44.22
+boto3==1.45.2

@@ -13,8 +13,8 @@
 # has no worker queue (search is synchronous, see README) and owns no
 # schema of its own to migrate (it is the read-only side of the shared
 # chunk-store contract, never the writer).
-fastapi==0.166.0
-uvicorn[standard]==0.56.0
+fastapi==0.168.1
+uvicorn[standard]==0.58.0
 pydantic==2.14.4
 pydantic-settings==2.16.4
 sqlalchemy==2.1.10
@@ -22,9 +22,9 @@ psycopg[binary]==3.3.10
 pgvector==0.5.1
 pytest==9.2.0
 httpx==0.29.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 # Optional Amazon S3 Vectors vector index (settings.vector_backend=
 # 's3vectors', see app/services/vector_index.py). Pinned identical to
 # Weave-Ingest's and Weave-Knowledge's boto3; imported lazily, so the
 # pgvector default never loads it.
-boto3==1.44.22
+boto3==1.45.2
