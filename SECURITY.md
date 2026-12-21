@@ -82,22 +82,26 @@ Worth knowing before digging in:
 
 - Identity lives in Ingest. The gateway receives it through a single-use
   handoff code and keeps no second user directory (ADR-0006).
-- All containers share one flat bridge network. What separates the services is
-  the bearer token each one demands, checked fail-closed — an unset token
-  yields `503` rather than an open door. The credential on each internal hop is
-  tabulated in the README.
+- All application containers share one flat bridge network
+  (`weave_netbridge`); PostgreSQL and Redis sit only on a second,
+  `internal: true` network (`weave_data`) with the services that own data.
+  Between the application services, what separates them is the bearer token
+  each one demands, checked fail-closed — an unset token yields `503` rather
+  than an open door. The credential on each internal hop is tabulated in the
+  README.
 - Three databases share one PostgreSQL cluster (ADR-0004): `weave_ingest`,
   `weave_knowledge`, and `weave_api`. Ingest, Knowledge, and Weave-API each
-  connect with the same superuser, so what separates them is a database
-  boundary, not a privilege boundary. The one privilege boundary inside
-  PostgreSQL is `weave_retrieval_ro`, the `SELECT`-only role through which
-  Retrieval reads the Knowledge chunk store (ADR-0005).
+  connect with their own non-superuser role that owns only its own database;
+  `PUBLIC` has no `CONNECT` on them, and the superuser is used by the
+  initialization script only (`deploy/postgres-init/01-create-databases.sh`,
+  `deploy/README.md` "Database roles"). Retrieval reads the Knowledge chunk
+  store through `weave_retrieval_ro`, a `SELECT`-only role (ADR-0005).
 - Ingest routes the outbound URLs an administrator can set — OIDC discovery,
-  Confluence import, export webhooks, the vision endpoint — through an
-  SSRF-hardened fetcher (`services/ingest/backend/app/services/safe_fetch.py`)
-  that rejects private addresses unless the specific host is allowlisted. The
-  endpoints the other services call are requested over plain `httpx` without
-  that check.
+  Confluence, website and REST-API imports, export webhooks, the vision
+  endpoint, its own LLM calls — through an SSRF-hardened fetcher
+  (`services/ingest/backend/app/services/safe_fetch.py`) that rejects private
+  addresses unless the specific host is allowlisted. The endpoints the other
+  services call are requested over plain `httpx` without that check.
 
 For the detail: [docs/betrieb.md](docs/betrieb.md) is the operations guide (in
 German) — section 5 covers the values that several services must share, section

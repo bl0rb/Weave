@@ -56,7 +56,7 @@ dieser Server aufruft, und es baut jede einzelne davon aus
   Oberfläche listet, was `GET /v1/bots` zurückgibt
 - Keine Suche und keine Indexierung: das gehört zu Weave-Retrieval und
   Weave-Knowledge
-- Keine Zugriffskontrolle: die Collection-Auswahl in der Seitenleiste ist ein
+- Keine Zugriffskontrolle: die Wissensbereich-Auswahl im Composer ist ein
   *Filter* pro Anfrage, der nur einschränken kann, was der Aufrufer ohnehin
   lesen darf, und diese Menge nie erweitert — die Autorität wird serverseitig
   von Weave-Runtime und Weave-Retrieval aufgelöst (siehe
@@ -71,10 +71,11 @@ dieser Server aufruft, und es baut jede einzelne davon aus
 ## Schnittstellen
 
 **Eigene Route Handler (`src/app/api/**`)** — alles, was der Browser aufruft. Die
-vier Proxy-Routen erzwingen ihre eigene Session-Prüfung
+Proxy-Routen erzwingen ihre eigene Session-Prüfung
 (`src/lib/require-session.ts`) und antworten mit JSON, nie mit einem Redirect,
-wenn das Cookie fehlt; die Session-Routen `login`/`logout` und der SSO-Callback setzen
-bzw. löschen dieses Cookie selbst und haben deshalb keine solche Prüfung:
+wenn das Cookie fehlt; die Session-Routen `login`/`logout`, `sso/start` und der
+SSO-Callback setzen bzw. löschen Cookies selbst und haben deshalb keine solche
+Prüfung, ebenso wenig die öffentlichen Branding-Dateien:
 
 | Route | Aufruf auf Weave-API | Anmerkung |
 |---|---|---|
@@ -88,7 +89,11 @@ bzw. löschen dieses Cookie selbst und haben deshalb keine solche Prüfung:
 | `PUT /api/session/locale` | `PUT /v1/me/locale` | Speichert die UI-Sprache im Nutzerkonto |
 | `GET`/`DELETE /api/conversations`, `GET`/`DELETE /api/conversations/[id]` | `/v1/conversations[/{id}]` | Gesprächsverlauf lesen und löschen |
 | `GET`/`POST /api/tokens`, `DELETE /api/tokens/[id]` | `/v1/me/tokens[/{id}]` | Persönliche API-Tokens verwalten (einmalige Anzeige des Klartexts) |
+| `PUT`/`DELETE /api/messages/[id]/feedback` | `/v1/messages/{message_id}/feedback` | Rückmeldung zu einer Antwort (Hilfreich/Falsch/Veraltet) |
+| `GET /api/sources/passage` | `GET /v1/sources/passage` | Zitierte Textstelle samt Nachbarabschnitten („Textstelle öffnen“) |
+| `GET /api/desktop` | — (kein Upstream-Aufruf) | Daten für „Desktop-App einrichten“: `server_url` (= `WEAVE_API_PUBLIC_BASE_URL`), `setup_url` (`weave://setup?server=…`), `download_url` |
 | `GET /api/portal-artifacts/[releaseId]/[filename]` | `/v1/portal/releases/{id}/artifacts/{file}` | Bilder aus freigegebenen Dokumenten (z. B. Confluence) in Antworten |
+| `GET /api/auth/sso/start?provider=ingest\|oidc` | — (Redirect) | Legt das PKCE-Cookie an und leitet den Browser zur Login-Route von Weave-API |
 | `GET /api/auth/sso/callback` | `POST /v1/auth/session/exchange` | Löst den Einmal-Login-Code serverseitig ein |
 | Root-Layout (serverseitig, keine Route) | `GET /v1/branding` | Erscheinungsbild aus dem Portal (Farben, Logo, Lade-Animation); öffentlich, ohne Credential, 1,5 s Timeout, 30 s Cache; bei Fehler das eingebaute Aussehen |
 | `GET /api/branding/assets/[kind]` | `GET /v1/branding/assets/{kind}` | Logo bzw. Lade-Animation (`logo`/`busy`); öffentlich, ohne Credential, nur SVG/GIF/PNG mit Sandbox-CSP und `nosniff` |
@@ -142,13 +147,14 @@ Entwicklungs-Port von Weave-API.
 npm test        # vitest run
 ```
 
-Sechsundzwanzig Testdateien unter `src/`, die den SSE-Parser, die
+55 Testdateien unter `src/`, die den SSE-Parser, die
 Fehler-Mapping-Tabelle, den Chat-Request-Builder, den Aufbau der SSO-URL, den
 Weave-API-Client, jeden session-relevanten Route Handler und die
 Chat-Komponenten abdecken. Die Suite läuft standardmäßig in Vitests schlichter
 `node`-Umgebung — die Route Handler sind gewöhnlicher Web-Fetch-API-Code — und
-die sechs Komponententests (`login-form`, `chat-app`, `sidebar`, `source-cards`,
-`trace-panel`, `guard-banner`) melden sich über ein pro Datei gesetztes
+die 17 Komponenten- und DOM-Tests (u. a. `login-form`, `chat-app`, `rail`,
+`source-cards`, `sources-panel`, `trace-panel`, `guard-banner`,
+`answer-feedback`, `passage-dialog`) melden sich über ein pro Datei gesetztes
 `// @vitest-environment jsdom`-Pragma selbst für `jsdom` an. `server-only` wird
 per Alias auf einen No-Op-Stub umgeleitet (`src/test-stubs/server-only.ts`),
 damit ein `server-only`-geschütztes Modul importiert werden kann, ohne dafür
@@ -156,7 +162,7 @@ einen Next.js-Build auszuführen.
 
 ### Umgebungsvariablen
 
-Alle fünf werden pro Anfrage live in `server-only`-Modulen gelesen
+Alle werden pro Anfrage live in `server-only`-Modulen gelesen
 (`src/lib/weave-api-server.ts`, `src/lib/sso.ts`). Es gibt nirgendwo in `src/`
 eine `NEXT_PUBLIC_*`-Variable, und `next.config.ts` hat bewusst keinen
 `env`-Block — ein dort gelisteter Wert würde zur Build-Zeit fest in das
@@ -166,7 +172,7 @@ Client-Bundle eingefroren.
 |---|---|---|
 | `WEAVE_API_BASE_URL` | `http://localhost:8004` | Nie. Nur Server-zu-Server-Adresse; darf ein rein interner Host sein |
 | `WEAVE_API_PUBLIC_BASE_URL` | fällt auf `WEAVE_API_BASE_URL` zurück | Als Teil des `href` des Login-Links — genau dafür ist sie da |
-| `APP_BASE_URL` | `http://localhost:3000` | Als `return_to`-Parameter im `href` des Login-Links |
+| `APP_BASE_URL` | `CHAT_APP_BASE_URL`, sonst `http://localhost:3000` | Als `return_to`-Parameter im `href` des Login-Links |
 | `WEAVE_API_INGEST_LOGIN_ENABLED` | nicht gesetzt (aus) | Nur ihre Wirkung: ob der Knopf "Mit Weave anmelden" erscheint |
 | `WEAVE_API_OIDC_ENABLED` | nicht gesetzt (aus) | Nur ihre Wirkung: ob der Knopf "Mit SSO anmelden" erscheint |
 
@@ -183,8 +189,8 @@ abgeleitet zu werden, weil sie exakt (Schema, Host, Port) einem Eintrag in
 Weave-APIs eigener `OIDC_POST_LOGIN_ALLOWED_URLS` entsprechen muss — und zwar
 diesem Wert plus `/api/auth/sso/callback`.
 
-Eine Anmerkung zu `.env.example`: sie dokumentiert alle fünf Variablen oben und
-zusätzlich `NODE_ENV` — Letzteres nur, um festzuhalten, dass es hier nichts
+Eine Anmerkung zu `.env.example`: sie dokumentiert die fünf Variablen der Tabelle
+(ohne den Rückfall `CHAT_APP_BASE_URL`) und zusätzlich `NODE_ENV` — Letzteres nur, um festzuhalten, dass es hier nichts
 entscheidet. `src/lib/session.ts` bestimmt das `Secure`-Attribut des Cookies
 anhand der Verbindung (`X-Forwarded-Proto`, sonst das Schema der Anfrage
 selbst), ausdrücklich nicht anhand von `NODE_ENV` — diese App wird als

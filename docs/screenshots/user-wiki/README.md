@@ -38,7 +38,11 @@ the gallery; all 12 original animation frames are available in
   screenshots. Fonts finish loading before capture. The original CSS, icons,
   layout and controls are preserved in the still images.
 - Mixed German/English labels and currently unavailable controls reflect the
-  current application. They have not been silently redesigned for the wiki.
+  application at capture time. They have not been silently redesigned for the
+  wiki. Since v0.7.40 portal and chat show one UI language, and later
+  releases changed several pages (for example the administration areas, the
+  settings page and the access dialog), so some images no longer match the
+  running UI exactly.
 
 ![Overview of the new screenshot series](overview.jpg)
 
@@ -76,7 +80,7 @@ documentation, zooming and export.
 | [10-confluence-imports.png](10-confluence-imports.png) | Import history |
 | [11-new-confluence-import.png](11-new-confluence-import.png) | New Confluence import and connection form |
 | [13-job-management.png](13-job-management.png) | Advanced processing-job management |
-| [14-quality-benchmark.png](14-quality-benchmark.png) | Former admin VL benchmark (`/benchmark`, removed in v0.7.7); today's per-document profile comparison (`/reviews/<id>/benchmark`, v0.7.38) is not pictured |
+| [14-quality-benchmark.png](14-quality-benchmark.png) | Former admin VL benchmark (`/benchmark`, removed in v0.7.7); today's per-document profile comparison (`/reviews/<id>/benchmark`, v0.7.38) and the admin area *Benchmark* with its measurements (`/admin/benchmark`, v0.7.40) are not pictured |
 | [15-advanced-processing.png](15-advanced-processing.png) | Advanced processing entry point |
 | [29-connections-webhooks.png](29-connections-webhooks.png) | Outgoing webhooks |
 | [30-connections-document-ai.png](30-connections-document-ai.png) | Vision-language connections |

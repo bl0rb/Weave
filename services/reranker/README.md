@@ -136,7 +136,9 @@ Ergebnis-Reihenfolge. Deshalb:
   kurz". Ueberwacht `warm` aktiv (z.B. per Alerting), nicht nur den reinen
   HTTP-Status von `/health` -- der ist by design IMMER 200, auch waehrend
   des Ladens. `status` ist `starting` (laedt), `ok` (warm) oder `error`
-  (Laden fehlgeschlagen, wird nie warm; Ursache im Log). `GET /ready`
+  (Laden fehlgeschlagen, wird nie warm; Ursache im Log). Die Antwort
+  traegt `{status, model, threads, warm, max_documents, version}`
+  (`app/schemas/health.py`). `GET /ready`
   antwortet 503, bis das Modell warm ist -- das ist die Readiness-Probe.
 - `POST /rerank` bewertet hoechstens `RERANKER_MAX_CONCURRENT` (Vorgabe 1)
   Anfragen gleichzeitig; wer den Platz nicht binnen
@@ -177,7 +179,7 @@ Siehe `.env.example` fuer alle Variablen mit Begruendung. Kurzfassung:
 | `RERANKER_BATCH_SIZE` | `16` | Paare pro onnxruntime-Durchlauf |
 | `RERANKER_THREADS` | `4` | onnxruntime `intra_op_num_threads`. Im Cluster auf den CPU-Request setzen (`config.reranker.RERANKER_THREADS: 2` zur Helm-Vorgabe `reranker.resources.requests.cpu: 2`); `0` heißt ein Thread; mehr Threads als angeforderte CPUs konkurrieren nur |
 | `RERANKER_CACHE_DIR` | `./.cache` | HF-Hub-Cache-Verzeichnis fuer die Modellgewichte |
-| `RERANKER_MAX_DOCUMENTS` | `50` | Harte Obergrenze, siehe Betriebsempfehlung oben |
+| `RERANKER_MAX_DOCUMENTS` | `50` | Harte Obergrenze (mehr Dokumente: `413`), siehe Betriebsempfehlung oben; Request-Bodies ueber 8 MiB lehnt `app/core/body_limit.py` ebenfalls mit `413` ab |
 | `RERANKER_MAX_CONCURRENT` | `1` | Gleichzeitige Bewertungen (mindestens 1) |
 | `RERANKER_QUEUE_WAIT_SECONDS` | `1.5` | Max. Wartezeit auf einen freien Platz, danach 503; siehe Betriebshinweise oben |
 

@@ -25,12 +25,13 @@ der Wurzel-README.
 | **Fachanwender** — legt Wissensbereiche an, lädt Quellen hoch, prüft und gibt frei, fragt im Chat | [[Erste-Schritte]] | [[Wissensbereiche-und-Freigaben]], [[Chat-und-Bots]], [[Haeufige-Fragen]] |
 | **Administrator** — pflegt Nutzer, Gruppen, Anmeldeverfahren, Wissensbereiche, Bots und die KI-Einstellungen im Portal | [[Rechte-und-Sichtbarkeit]] | [[Wissensbereiche-und-Freigaben]], [Wissensportal-Doku](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md) |
 | **Betreiber** — bringt den Stack zum Laufen, setzt Werte, sucht Fehler | [[Betrieb]] | [docs/betrieb.md](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md) (maßgeblich), [deploy/README.md](https://github.com/bl0rb/Weave/blob/main/deploy/README.md) |
-| **Entwickler** — ändert einen Dienst oder programmiert gegen seine Verträge | [README, Abschnitt „Repository layout“](https://github.com/bl0rb/Weave/blob/main/README.md#repository-layout) | [contracts/](https://github.com/bl0rb/Weave/blob/main/contracts/README.md), [docs/adr/](https://github.com/bl0rb/Weave/blob/main/docs/adr/README.md) |
+| **Entwickler** — ändert einen Dienst oder programmiert gegen seine Verträge | [README, Abschnitt „The services“](https://github.com/bl0rb/Weave/blob/main/README.md#the-services) | [contracts/](https://github.com/bl0rb/Weave/blob/main/contracts/README.md), [docs/adr/](https://github.com/bl0rb/Weave/blob/main/docs/adr/README.md) |
 
 Wer das Wiki zuletzt auf dem Stand von v0.7.1 gelesen hat: [[Was-ist-neu]]
-fasst zusammen, was sich bis v0.7.17 geändert hat — unter anderem heißen
-„Teams“ in der Oberfläche jetzt „Gruppen“, und „Aufgaben“ ist in „Dokumente“
-aufgegangen.
+fasst zusammen, was sich bis v0.7.42 geändert hat — unter anderem heißen
+„Teams“ in der Oberfläche jetzt „Gruppen“, „Aufgaben“ ist in „Dokumente“
+aufgegangen, und ein Wissensbereich braucht seit v0.7.40 einen genehmigten
+LLM-Zugang, bevor der Chat ihn durchsucht.
 
 Wer sich vorher über einen Begriff klar werden will: `docs/glossar.html` erklärt
 die Fachbegriffe jeweils allgemein und in ihrer konkreten Rolle in Weave. Die

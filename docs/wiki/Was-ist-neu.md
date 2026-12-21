@@ -5,7 +5,8 @@ Stelle man es im Alltag bemerkt. Sie ersetzt nicht den
 [Changelog](https://github.com/bl0rb/Weave/blob/main/services/ingest/CHANGELOG.md)
 — dort stehen alle Einträge je Version, mit Migrationsnummern und API-Pfaden.
 Hier steht, was man wissen muss, wenn man das Wiki zuletzt auf dem Stand von
-v0.7.1 gelesen hat. Stand dieser Seite: **v0.7.17** (27. Oktober 2026).
+v0.7.1 gelesen hat. Stand dieser Seite: **v0.7.42** (17. Dezember 2026); was
+nach v0.7.17 kam, steht gesammelt unter [Seit v0.7.18](#seit-v0718).
 
 ## Was im Portal anders aussieht
 
@@ -32,11 +33,13 @@ v0.7.1 gelesen hat. Stand dieser Seite: **v0.7.17** (27. Oktober 2026).
   Auftragsdetails in der Prüfansicht; die technischen Angaben stecken in einem
   Dialog „Technische Details“. Die Prüfung markiert Schwächen im Text und holt
   auf Wunsch eine Empfehlung vom Chat-Provider.
-- **Die Administration ist in fünf Bereiche gegliedert:** *Konten &
-  Zugriffe* (Personen, Gruppen, Anmeldung, Wissensbereiche & Zugriff), *Bots &
-  KI* (Bots, Chat & LLM, Suche & Modelle, Wissensgedächtnis), *Verarbeitung &
-  Quellen*, *Betrieb & Sicherheit* (Sicherung & Wiederherstellung,
-  Konfiguration, Technische Identitäten, Werkzeuge) und *Systemstatus*.
+- **Die Administration ist in Bereiche gegliedert,** mit v0.7.42 sind es
+  sechs: *Konten & Zugriffe* (Personen, Gruppen, Anmeldung, Wissensbereiche &
+  Zugriff), *Bots & KI* (Bots, Chat & LLM, Suche & Modelle,
+  Wissensgedächtnis, LLM-Zugänge), *Verarbeitung & Quellen* (Dokument-KI, OCR,
+  Worker-Logs), *Betrieb & Sicherheit* (Sicherung & Wiederherstellung,
+  Konfiguration, Technische Identitäten, Client-Zertifikate, Werkzeuge, Neu
+  einlesen, Erscheinungsbild), *Benchmark* (seit v0.7.40) und *Systemstatus*.
 - Der VL-Benchmark ist entfernt (v0.7.7); VL-Verbindungen bleiben als
   Verarbeitungsprofil nutzbar.
 
@@ -121,13 +124,13 @@ und die öffentliche API-Adresse; siehe [[Betrieb]].
   Wissensbereich, die bis zur erneuten Freigabe oder Zuordnung zu einem
   Bereich für Gruppenmitglieder ohne Administratorrechte unsichtbar sind.
   Die IDs liefert `GET /api/v1/directory/teams`; Einzelheiten im
-  [Betriebshandbuch, Abschnitt 3.4](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#34-upgrade-hinweis-team-ids-statt-teamnamen-cl-b10-05-harter-schnitt).
+  [Betriebshandbuch, Abschnitt 3.4](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#34-upgrade-hinweis-team-ids-statt-teamnamen-harter-schnitt).
 - **Eigener Hostname je öffentlichem Dienst** (Dezember 2026): Ingest-
   Oberfläche, Ingest-API, Weave-API, Chat und MCP brauchen je einen eigenen
   Hostnamen hinter TLS; Ports oder Pfade trennen Cookies nicht. Mit
   `https://` heißen die Sitzungs-Cookies `__Host-…`, nach dem Update meldet
   sich jeder einmal neu an
-  ([Betriebshandbuch, Abschnitt 6.4](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#64-öffentliche-hostnamen-cookies-und-interner-transport-cl-a07-05-cl-a08-05-cl-a01-02)).
+  ([Betriebshandbuch, Abschnitt 6.4](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#64-öffentliche-hostnamen-cookies-und-interner-transport)).
 - **Identitätsbestätigung vor Sicherung und Wiederherstellung** (Dezember
   2026): Konten mit lokalem Passwort geben es vor dem Start erneut ein;
   Konten nur mit Anmeldung über einen Identitätsanbieter melden sich dort
@@ -138,6 +141,94 @@ und die öffentliche API-Adresse; siehe [[Betrieb]].
   (Besitz und Freigaben für Wissensbereiche und Bots) und
   [ADR-0009](https://github.com/bl0rb/Weave/blob/main/docs/adr/0009-wissensgedaechtnis.md)
   (Wissensgedächtnis).
+
+## Seit v0.7.18
+
+Was zwischen v0.7.18 und v0.7.42 für Anwender und Betreiber spürbar
+dazugekommen ist, knapp; Einzelheiten und alle übrigen Einträge im
+[Changelog](https://github.com/bl0rb/Weave/blob/main/services/ingest/CHANGELOG.md).
+
+### Zugang und Rechte
+
+- **Portal und Chat nur mit ausdrücklicher Freigabe** (v0.7.31): Wer kein
+  Administrator ist, braucht an mindestens einem Wissensbereich eine eigene
+  oder eine Gruppenfreigabe; sonst erscheint „Kein Zugriff auf
+  Wissensbereiche“. Öffentliche Bereiche allein genügen nicht.
+- **LLM-Zugang je Wissensbereich** (v0.7.40, harter Schnitt): Ohne
+  genehmigten Zugang durchsucht der Chat einen Bereich nicht. Besitzer
+  tragen einen eigenen Endpunkt ein oder beantragen den zentralen,
+  Administratoren genehmigen unter **Bots & KI → LLM-Zugänge**. Nach dem
+  Update ist kein Bereich genehmigt. Siehe [[Chat-und-Bots]].
+- **„Nur im Chat“** (v0.7.36): ein Bereich, den nur der Weave-Chat im Browser
+  beantwortet, nicht Such-API, MCP oder Webhooks.
+- **Einladungslinks** (v0.7.39): Besitzer laden per Link als Leser oder
+  Mitglied ein; Zugang gibt es erst nach ihrer Bestätigung.
+- **Technische Identitäten** (`wti_…`) können seit v0.7.41 je nach Befugnis
+  auch chatten und Dokumente lesen oder hochladen; für externe
+  MCP-Anbindungen gibt es seit v0.7.38 mTLS mit Client-Zertifikaten.
+
+### Quellen, Dokumente und Prüfung
+
+- **REST-APIs als Quelle** (v0.7.33): **Verbindungen → APIs** und **Quelle
+  hinzufügen → API / Schnittstelle**, mit einer Vorlage für Serviceware
+  Knowledge. **Automatische Freigabe** gibt es für Confluence-Importe seit
+  v0.7.20, inzwischen auch für Website- und API-Importe.
+- **Word und PowerPoint** (`.docx`, `.pptx`) werden seit v0.7.39 direkt
+  gelesen statt per OCR. Uploads gehen seit v0.7.38 über eine Ablagefläche,
+  auch als ganze Ordner; Profile erscheinen als Auswahlkarten, und
+  **Erweiterte Optionen aktivieren** in den eigenen Einstellungen zeigt alle
+  Profile. **Profile vergleichen** (v0.7.38) verarbeitet ein Dokument mit
+  drei Profilen und übernimmt das gewählte Ergebnis.
+- **Prüfaufgaben, Feedbacks, Änderungen** (v0.7.26): Bewertungen aus dem
+  Chat, Fragen ohne Treffer, fällige Prüftermine und mögliche Widersprüche
+  werden Prüfaufgaben für Besitzer und Mitglieder eines Bereichs; dazu ein
+  Versionsvergleich Abschnitt für Abschnitt und Themen-Abos unter
+  **Änderungen**.
+- **Dokumente:** Ansicht „Im Chat“ (v0.7.22), Fehlerursache in der Liste
+  (v0.7.30) und **Erneut verarbeiten** für fehlgeschlagene Dokumente
+  (v0.7.39).
+- **Wissensbereiche:** Größe und Dokumentzahl auf jeder Karte, ein
+  **Glossar** interner Abkürzungen (beide v0.7.38), **Wissenskarten** als
+  Schalter des Besitzers (v0.7.29) und seit v0.7.42 die Einstufung
+  **„Weitergabe an Kunden“** für Bereich und Dokument. Wie Schlagwörter und
+  Metadaten an ein Dokument kommen, steht in
+  [[Wissensbereiche-und-Freigaben]].
+- **Anmeldung:** Ist ein Unternehmens-Anbieter eingerichtet, steht seine
+  Schaltfläche seit v0.7.38 oben, „Lokal anmelden“ darunter. Portal und Chat
+  zeigen seit v0.7.40 nur noch die gewählte Sprache.
+
+### Im Chat und über die API
+
+- Antworten lassen sich als *Hilfreich*, *Falsch* oder *Prüfung anfordern*
+  bewerten, und ein Zitat öffnet die belegte Textstelle (v0.7.26); Antworten
+  aus mehreren Bereichen sind je Bereich eingefärbt (v0.7.22).
+- **Anschlussfragen** sind seit v0.7.40 standardmäßig aus und kommen, wenn
+  ein Bot sie einschaltet, nur noch aus den gefundenen Quellen.
+- **Such-API** (v0.7.42): `POST /v1/search` der Weave-API filtert nach
+  `tags`, `document_type`, `language`, `source` und Einstufung, lässt laut
+  Frontmatter ungültige Dokumente weg und meldet je Treffer Einstufung,
+  Gültigkeit und Prüfstand. Chat und Agenten suchen wie bisher.
+
+### Für Betreiber
+
+- Helm-Chart `weave` mit CNPG-Hochverfügbarkeit (v0.7.27), S3 Vectors als
+  optionaler Vektorindex (v0.7.26), geführter Embedding-Wechsel (v0.7.34),
+  **Neu einlesen** aller Dokumente und Verbindungen (v0.7.25),
+  **Erscheinungsbild** mit eigenen Farben und Logo (v0.7.25),
+  Versionsübersicht im **Systemstatus** (v0.7.39) und der Bereich
+  **Benchmark** mit Messungen (v0.7.40).
+- Die Upgrade-Hinweise der harten Schnitte von v0.7.37 bis v0.7.42 stehen
+  samt Reihenfolge im Betriebshandbuch, Abschnitte 3.4 bis 3.7; eingeordnet
+  auf [[Betrieb]].
+- Neue Architekturentscheidungen:
+  [ADR-0010](https://github.com/bl0rb/Weave/blob/main/docs/adr/0010-s3-vectors-index.md)
+  (S3 Vectors),
+  [ADR-0011](https://github.com/bl0rb/Weave/blob/main/docs/adr/0011-llm-zugang-je-wissensbereich.md)
+  (LLM-Zugang je Wissensbereich),
+  [ADR-0012](https://github.com/bl0rb/Weave/blob/main/docs/adr/0012-technische-identitaeten-als-principal.md)
+  (technische Identitäten) und
+  [ADR-0013](https://github.com/bl0rb/Weave/blob/main/docs/adr/0013-such-statistik.md)
+  (Such-Statistik).
 
 Die Betriebsseite dieses Wikis nennt die zugehörigen Abschnitte des
 Betriebshandbuchs: [[Betrieb]].

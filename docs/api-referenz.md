@@ -14,7 +14,7 @@ Jede Umgebung (Entwicklung, Staging, Produktion) hat eigene Hostnamen. Die folge
 | Weave-Ingest | `https://ingest.example.com` | Wissensbereiche anlegen/pflegen, Dokumente hochladen und freigeben, Bots (Fachseite) |
 | Weave-Tools | `https://tools.example.com` (REST) bzw. eigener Host/Port für MCP (z. B. `https://tools.example.com:8008`) | Suche und Collection-Liste für Agenten (MCP oder REST) |
 
-In einer lokalen Docker-Compose-Umgebung (`deploy/docker-compose.weave.yml`) laufen die Dienste standardmäßig auf `localhost` mit den Ports `8004` (Weave-API), `8000` (Weave-Ingest), `8005` (Weave-Tools REST) und `8008` (Weave-Tools MCP). In einer echten Bereitstellung fragen Sie Ihren Plattformbetreiber nach den tatsächlichen Hostnamen.
+In einer lokalen Docker-Compose-Umgebung (`deploy/docker-compose.weave.yml`) laufen die Dienste standardmäßig auf `localhost` mit den Ports `8004` (Weave-API), `8000` (Weave-Ingest) und `8008` (Weave-Tools MCP). Die REST-Oberfläche von Weave-Tools hat dort keinen Host-Port und ist nur innerhalb des Compose-Netzes erreichbar (`http://weave-tools-backend:8000`). In einer echten Bereitstellung fragen Sie Ihren Plattformbetreiber nach den tatsächlichen Hostnamen.
 
 Alle Antworten sind JSON, sofern nicht anders angegeben (Streaming-Endpunkte liefern `text/event-stream`).
 
@@ -27,7 +27,7 @@ Weave-Ingest und Weave-API liefern ihre Schnittstellen interaktiv aus — direkt
 | Weave-Ingest | `https://ingest.example.com/docs` | `/redoc` | `/openapi.json` |
 | Weave-API | `https://weave.example.com/docs` | `/redoc` | `/openapi.json` |
 
-Lokal (Compose): `http://localhost:8000/docs` (Ingest) und `http://localhost:8004/docs` (API). Im Kubernetes-Cluster sind beide Dienste nur erreichbar, wenn `ingress.ingestBackend` bzw. `ingress.api` eingeschaltet ist; zum Ausprobieren genügt `kubectl port-forward svc/<release>-ingest-backend 8000:8000`. Der Ingress von Weave-API veröffentlicht nur `/v1` und `/health`, für `/docs` und `/openapi.json` also ebenfalls `port-forward` verwenden.
+Lokal (Compose): `http://localhost:8000/docs` (Ingest) und `http://localhost:8004/docs` (API). Im Kubernetes-Cluster sind beide Dienste nur erreichbar, wenn `ingress.ingestBackend` bzw. `ingress.api` eingeschaltet ist; zum Ausprobieren genügt `kubectl port-forward svc/<release>-ingest-backend 8000:8000`. Ohne eigene `paths` veröffentlicht der Ingress von Weave-API nur `/v1` und `/health`, der von Weave-Ingest nur die öffentlichen `/api/v1/…`-Pfade; für `/docs` und `/openapi.json` also ebenfalls `port-forward` verwenden.
 
 Die Swagger UI dient vor allem als vollständige, stets aktuelle Routen- und Schema-Übersicht. Ein **Authorize**-Knopf fehlt bisher (die Dienste deklarieren kein Security-Schema im OpenAPI-Dokument); geschützte Endpunkte ruft man daher mit `curl` bzw. einem HTTP-Client und `Authorization: Bearer <Token>` auf (siehe [Authentifizierung](#authentifizierung)). Ein- und ausschalten lässt sich die Dokumentation mit `API_DOCS_ENABLED` in `weave.yaml` (gilt für beide Dienste, Vorgabe `false`, auch in den Werten des Helm-Charts). Bei `false` antworten `/docs`, `/redoc` und `/openapi.json` mit `404`. Das verbirgt nur die Routenliste; die Authentifizierung der Endpunkte selbst bleibt unverändert.
 
@@ -46,6 +46,7 @@ Das Schema von Weave-API beschreibt die Such-API vollständig mit Grenzen und Au
 | Sehen, wie gut die Suche in meinen Wissensbereichen funktioniert | Weave-API | `GET /v1/search/statistics` |
 | Prüfen, ob die Suche bereit ist (ohne Anmeldung) | Weave-API | `GET /health?deep=1` |
 | Eigene Konversationen einsehen/löschen | Weave-API | `GET /v1/conversations`, `DELETE /v1/conversations/{id}` |
+| Eine Bot-Antwort bewerten | Weave-API | `PUT`/`DELETE /v1/messages/{message_id}/feedback` |
 | Eigenes Profil / UI-Sprache lesen und setzen | Weave-API | `GET /v1/me`, `PUT /v1/me/locale` |
 | Eigene API-Tokens erstellen, auflisten, widerrufen | Weave-API | `GET/POST /v1/me/tokens`, `DELETE /v1/me/tokens/{id}` |
 | Farben, Logo und Lade-Animation der Instanz lesen (ohne Anmeldung) | Weave-API | `GET /v1/branding`, `GET /v1/branding/assets/{kind}` |
@@ -55,6 +56,8 @@ Das Schema von Weave-API beschreibt die Such-API vollständig mit Grenzen und Au
 | Festlegen, ob ein Dokument Kunden gesagt werden darf | Weave-Ingest | `PUT /api/v1/portal/documents/{job_id}/classification` |
 | Dokumente in einen Wissensbereich hochladen und verarbeiten | Weave-Ingest | `POST /api/v1/collections/{id}/upload`, `POST /api/v1/collections/{id}/start` |
 | Den Status eines hochgeladenen Dokuments prüfen | Weave-Ingest | `GET /api/v1/jobs/{id}` |
+| Dokumente auflisten, z. B. nach Tag | Weave-Ingest | `GET /api/v1/jobs?tag=…` |
+| Prüfen, ob ein freigegebenes Dokument im Wissensindex ist | Weave-Ingest | `GET /api/v1/portal/indexing-status?job_id=…` |
 | Ein geprüftes Dokument in den Wissensindex freigeben | Weave-Ingest | `POST /api/v1/portal/documents/{id}/release` |
 | Ein Dokument (ggf. inkl. Rückzug aus dem Index) löschen | Weave-Ingest | `DELETE /api/v1/jobs/{id}?withdraw=true` |
 | Eigene Bots pflegen (Inhalt, Freigaben) | Weave-Ingest | `GET /api/v1/bots`, `PATCH /api/v1/bots/{id}` |
@@ -102,7 +105,7 @@ Drei Zugangswege, die alle zur selben Prüfung führen — neben den beiden folg
    Authorization: Bearer <token>
    ```
 
-2. **Browser-Session (für Menschen in einer eigenen Chat-Oberfläche).** Nur nutzbar, wenn der Betreiber OIDC konfiguriert hat (`GET /v1/auth/oidc/login` → Provider-Login → `GET /v1/auth/oidc/callback` setzt ein httpOnly-Session-Cookie `weave_api_session`). Für eine eigene, auf einer anderen Domain laufende UI gibt es einen Cross-Origin-Übergabemechanismus (`return_to` + `POST /v1/auth/session/exchange`). Für serverseitige Integrationen ist ein Bearer-Token der richtige Weg.
+2. **Browser-Session (für Menschen in einer eigenen Chat-Oberfläche).** Nur nutzbar, wenn der Betreiber eine Browser-Anmeldung konfiguriert hat: OIDC (`GET /v1/auth/oidc/login` → Provider-Login → `GET /v1/auth/oidc/callback`) oder die Anmeldung über Weave-Ingest (`GET /v1/auth/ingest/login` → `GET /v1/auth/ingest/callback`). Beide setzen ein httpOnly-Session-Cookie `weave_api_session` (unter HTTPS `__Host-weave_api_session`); ohne konfigurierte Anmeldung antworten alle Routen unter `/v1/auth` mit `404`. Für eine eigene, auf einer anderen Domain laufende UI gibt es einen Cross-Origin-Übergabemechanismus (`return_to` + `POST /v1/auth/session/exchange`). Für serverseitige Integrationen ist ein Bearer-Token der richtige Weg.
 
 > **Zugriff nur mit Freigabe:** Personen ohne Admin-Rolle brauchen mindestens eine **explizite** Freigabe (persönlich oder über eine Gruppe, beliebige Rolle) auf einen Wissensbereich. Ein öffentlicher Wissensbereich allein reicht nicht. Ohne Freigabe antwortet jede angemeldete Route mit `403` und `{"detail": "No knowledge space access"}` — für die Browser-Session ebenso wie für ein Personal-API-Token. Auch Weave-Tools/MCP behandelt ein solches Token als ungültig. Die Prüfung läuft bei jeder Anfrage: Eine neu erteilte Freigabe wirkt, sobald Weave-Retrieval sie übernommen hat. Im Portal (Weave-Ingest) gilt dieselbe Regel für die Browser-Session und für persönliche `pd_`-Tokens; ohne Freigabe lässt sich dort auch kein `pd_`-Token erzeugen und kein eigener Wissensbereich anlegen.
 
@@ -112,7 +115,7 @@ Drei Zugangswege, die alle zur selben Prüfung führen — neben den beiden folg
 
 ### Weave-Ingest
 
-Auch hier zwei Zugangswege für Personen, beide über denselben `Authorization`-Header bzw. ein Session-Cookie (`weave_ingest_session`) geprüft; für Integrationen zusätzlich die [technische Identität](#technische-identitäten-ein-token-für-alle-drei-dienste) mit den Scopes `documents:*`:
+Auch hier zwei Zugangswege für Personen, beide über denselben `Authorization`-Header bzw. ein Session-Cookie (`weave_ingest_session`, unter HTTPS `__Host-weave_ingest_session`) geprüft; für Integrationen zusätzlich die [technische Identität](#technische-identitäten-ein-token-für-alle-drei-dienste) mit den Scopes `documents:*`:
 
 1. **Anmelden:** `POST /api/v1/auth/login` mit `{ "identifier": "<Benutzername oder E-Mail>", "password": "…" }` (oder ein konfigurierter SSO/OIDC-Anbieter, `GET /api/v1/auth/oidc/{slug}/authorize`). Erfolgreiche Anmeldung setzt das Session-Cookie.
 2. **Persönliches API-Token erzeugen** (nur mit einer Browser-Session möglich, siehe unten): `POST /api/v1/auth/tokens`. Das Token beginnt mit `pd_` und wird ebenfalls nur einmal in der Antwort ausgegeben. Für alle weiteren Aufrufe:
@@ -134,15 +137,17 @@ Die REST-Oberfläche verlangt **zwei** unabhängige Header gleichzeitig:
 | `X-Tools-Service-Token: <TOOLS_API_TOKEN>` | Deployment-weites Secret: „darf dieser Aufrufer Weave-Tools überhaupt erreichen“ (z. B. ein n8n-HTTP-Node-Credential) |
 | `Authorization: Bearer <token>` | Wessen Leserechte gelten für diesen Aufruf |
 
-Der MCP-Server (`/mcp`) verlangt **nur** den `Authorization`-Header — es gibt dort kein `X-Tools-Service-Token`.
+Der MCP-Server (`/mcp`) verlangt **nur** den `Authorization`-Header — es gibt dort kein `X-Tools-Service-Token`. Hat der Betreiber `tools.TOOLS_REST_REQUIRE_SERVICE_TOKEN: false` gesetzt (Vorgabe `true`), entfällt das `X-Tools-Service-Token` auch an der REST-Oberfläche; dann genügt dort ebenfalls `Authorization: Bearer …`.
 
 Für `Authorization` akzeptiert Weave-Tools drei Arten von Tokens, rein an ihrer Form unterschieden:
 
 | Token-Form | Herkunft | Beispiel |
 |---|---|---|
-| Persönliches Weave-API-Token | Weave-API-CLI (`app.cli create-token`) | ein undurchsichtiger String ohne Punkt |
+| Persönliches Weave-API-Token | selbst erstellt (`POST /v1/me/tokens` bzw. **API-Zugang** im Weave-Chat) oder per Weave-API-CLI (`app.cli create-token`) | ein undurchsichtiger String ohne Punkt |
 | Delegations-Token | von Weave-Runtime kurzlebig ausgestellt, wenn ein Bot/Agentenfluss im Auftrag einer Person handelt | enthält genau einen Punkt (`payload.signatur`) |
 | Technische Identität | von einer Administration in Weave-Ingest angelegt (`/api/v1/auth/admin/technical-identities`, nicht Teil dieser Integrator-Referenz), Scope `search` nötig | beginnt mit `wti_` |
+
+Zusätzlich nimmt Weave-Tools ein OAuth-Zugriffstoken des Identitätsanbieters an (JWT, genau zwei Punkte), wenn der Betreiber MCP-OAuth eingerichtet hat (`tools.MCP_OAUTH_ISSUER`); es gilt mit den Rechten der zugehörigen Weave-Person. Einrichtung siehe [`integrations/vscode-mcp-sso.md`](integrations/vscode-mcp-sso.md).
 
 > **Wichtig:** Egal welche Token-Art: Ein `collection`-Parameter bei `search` engt die Suche nur **innerhalb** der bereits zustehenden Rechte ein. Eine Collection außerhalb der eigenen Rechte liefert ein leeres Ergebnis — nie einen Fehler und nie einen Hinweis darauf, dass sie existiert.
 
@@ -227,7 +232,7 @@ curl -s -X PUT https://weave.example.com/v1/me/locale \
 
 #### `GET /v1/me/tokens` / `POST /v1/me/tokens` / `DELETE /v1/me/tokens/{id}`
 
-Persönliche API-Tokens selbst verwalten. Nur mit `api.SELF_SERVICE_API_TOKENS_ENABLED: true` (Default: aus, dann `403` und kein **API-Zugang**-Knopf im Chat; bereits ausgestellte Tokens bleiben gültig). Die Antwort auf `POST` enthält das Token im Feld `token` — nur dieses eine Mal; `GET` listet danach nur Bezeichnung und Daten.
+Persönliche API-Tokens selbst verwalten. Nur mit `api.SELF_SERVICE_API_TOKENS_ENABLED: true` (Default: aus, dann `403` und kein **API-Zugang**-Knopf im Chat; bereits ausgestellte Tokens bleiben gültig). Die Antwort auf `POST` (`201`) enthält das Token im Feld `token` — nur dieses eine Mal; `GET` listet danach unter `items` nur Bezeichnung und Daten. `DELETE` antwortet `204`, ein fremdes oder unbekanntes Token `404`.
 
 | Feld (`POST`) | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
@@ -344,7 +349,7 @@ Hybride Suche über die Wissensbereiche, die der Aufrufer lesen darf — für Cl
 
 | Feld | Typ und Grenzen | Bedeutung | Beispiel |
 |---|---|---|---|
-| `tags` | `list[string]`, höchstens 100 | mindestens einer der Tags. Leere Liste = kein Filter | `"tags": ["hr", "vertrieb"]` |
+| `tags` | `list[string]`, höchstens 100 | mindestens einer der Tags, genau wie in `source.tags` (Groß- und Kleinschreibung zählen; Upload-Tags speichert Weave klein). Leere Liste = kein Filter | `"tags": ["hr", "vertrieb"]` |
 | `document_type` | `string`, höchstens 255 Zeichen | genau dieser Wert, wie ihn `source.document_type` zeigt. Dokumente ohne Angabe fallen weg | `"document_type": "vorlage"` |
 | `language` | `string`, höchstens 255 Zeichen | Sprache des Dokuments, genau wie in `source.language`. Dokumente ohne Angabe fallen weg | `"language": "de"` |
 | `source` | `string`, höchstens 2000 Zeichen | genauer Dateiname, wie ihn `source.document` zeigt, oder die Adresse im Frontmatter-Schlüssel `source`. Groß- und Kleinschreibung zählen | `"source": "Vertragsvorlage.pdf"` |
@@ -442,7 +447,7 @@ curl -s -X POST https://weave.example.com/v1/search \
 
 Listen sind leer und übrige Felder `null`, wenn die Angabe fehlt. Zeitpunkte sind ISO 8601 in UTC.
 
-`valid_from`, `valid_until`, `document_status`, `answer_hint`, `document_type` und `language` stammen aus Frontmatter-Schlüsseln mit genau diesem Namen (statt `valid_until` auch `valid_to`). Sie lassen sich im Frontmatter einer hochgeladenen `.md`-Datei, im Markdown-Editor des Portals oder in der Feldzuordnung einer API-Quelle setzen und gelten ab der nächsten Freigabe. Andere Schlüssel einer hochgeladenen Datei, auch `title` und `tags`, verwirft Weave. Eine neue Version aus Upload oder Synchronisierung übernimmt nur, was in ihr selbst steht: Werte aus dem Editor dann erneut setzen. Gültigkeiten sind ISO-Daten oder -Zeitpunkte; ein Datum ohne Uhrzeit umfasst den ganzen UTC-Tag. Andere Schreibweisen wie `31.12.2026` gelten als nicht gesetzt.
+`valid_from`, `valid_until`, `document_status`, `answer_hint`, `document_type` und `language` stammen aus Frontmatter-Schlüsseln mit genau diesem Namen (statt `valid_until` auch `valid_to`). Sie lassen sich im Frontmatter einer hochgeladenen `.md`-Datei, im Markdown-Editor des Portals oder in der Feldzuordnung einer API-Quelle setzen und gelten ab der nächsten Freigabe. Andere Schlüssel einer hochgeladenen Datei, auch `title` und `tags`, verwirft Weave. `source.tags` kommen stattdessen aus dem Formularfeld `tags` des [Uploads](#post-apiv1collectionsidupload); im Markdown-Editor des Portals („Speichern & freigeben“) lassen sie sich im Frontmatter-Schlüssel `tags` ändern. Tags eines Imports (Confluence samt Seitenpfad-Tags, Webseite, API-Quelle) stehen nur am Dokument in Weave-Ingest (`GET /api/v1/jobs?tag=…`), nicht in der Suche; nur per OCR verarbeitete Anhänge tragen die Tags des Importlaufs (ohne Seitenpfad-Tags) auch im Frontmatter. Eine neue Version aus Upload oder Synchronisierung übernimmt nur, was in ihr selbst steht: Werte aus dem Editor dann erneut setzen. Gültigkeiten sind ISO-Daten oder -Zeitpunkte; ein Datum ohne Uhrzeit umfasst den ganzen UTC-Tag. Andere Schreibweisen wie `31.12.2026` gelten als nicht gesetzt.
 
 **Felder von `trace`**
 
@@ -692,13 +697,16 @@ print(data["answer"])
 ```json
 {
   "conversation_id": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
+  "message_id": 812,
   "answer": "Die ordentliche Kündigungsfrist beträgt laut Vorlage …",
   "sources": [
-    { "source": "confluence", "original_filename": "Vertragsvorlage.pdf", "document_id": "doc-123", "chunk_id": 4, "score": 0.82 }
+    { "source": "Vertragsvorlage.pdf", "original_filename": "Vertragsvorlage.pdf", "document_id": "doc-123", "chunk_id": 4, "score": 0.82 }
   ],
   "trace": { "intent": "knowledge", "confidence": 0.83, "needs_retrieval": true, "model": "gpt-4o", "router_mode": "rules" }
 }
 ```
+
+`message_id` ist die ID der gespeicherten Antwort (für die [Bewertung einer Antwort](#put-v1messagesmessage_idfeedback--delete-v1messagesmessage_idfeedback)). Außerdem enthält die Antwort `notices` (Hinweise der Wissensbereiche ihrer Quellen, z. B. „Nur intern“; sonst `[]`) und `knowledge_spaces` (die Wissensbereiche der Quellen in der Reihenfolge ihres ersten Auftretens).
 
 > **Hinweis:** Ohne `conversation_id` wird eine neue Konversation angelegt; deren ID steht in der Antwort und muss für den nächsten Turn mitgeschickt werden, sonst startet jede Anfrage eine neue Konversation.
 
@@ -797,6 +805,24 @@ curl -s -X DELETE https://weave.example.com/v1/conversations/3fa85f64-5717-4562-
 
 > **Hinweis:** Eine fremde `conversation_id` liefert immer `404`, nie `403` — so lässt sich nicht per Statuscode unterscheiden, ob eine ID gar nicht existiert oder nur einer anderen Person gehört.
 
+#### `PUT /v1/messages/{message_id}/feedback` / `DELETE /v1/messages/{message_id}/feedback`
+
+Eine Antwort des Bots bewerten bzw. die eigene Bewertung zurücknehmen. `message_id` steht in `message_id` der Antwort von `POST /v1/chat`, im `done`-Ereignis des Streams und in `GET /v1/conversations/{id}`; dort trägt jede Nachricht auch die eigene Bewertung (`feedback`).
+
+| Feld (`PUT`) | Typ und Grenzen | Pflicht | Bedeutung |
+|---|---|---|---|
+| `rating` | `"helpful"`, `"wrong"`, `"outdated"` | ja | Bewertung; eine neue ersetzt die alte |
+| `comment` | `string`, höchstens 2000 Zeichen \| `null` | nein | Freitext; leer zählt als `null` |
+
+```bash
+curl -s -X PUT https://weave.example.com/v1/messages/812/feedback \
+  -H "Authorization: Bearer $WEAVE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"rating": "outdated", "comment": "Frist gilt seit 2026 nicht mehr"}'
+```
+
+`PUT` antwortet mit `{message_id, rating, comment, updated_at}`, `DELETE` mit `204`, auch wenn keine Bewertung bestand. Eine fremde Nachricht, eine Nachricht der Person statt des Bots oder eine unbekannte ID ergibt `404` `Message not found`.
+
 ### OpenAI-kompatibler Zugang
 
 Für Werkzeuge, die bereits „OpenAI Chat Completions“ sprechen (z. B. Open WebUI, LangChain-OpenAI-Client). `model` entspricht dabei `bot_id`.
@@ -826,7 +852,7 @@ curl -s https://weave.example.com/v1/models \
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
 | `model` | `string` | ja | Bot-ID |
-| `messages` | `list[{role, content}]` | ja, min. 1 Eintrag | `role` ∈ `system`/`user`/`assistant`; `system` wird verworfen (Systemprompt gehört dem Bot) |
+| `messages` | `list[{role, content}]`, 1–200 Einträge, `content` höchstens 32000 Zeichen | ja | `role` ∈ `system`/`user`/`assistant`; `system` wird verworfen (Systemprompt gehört dem Bot) |
 | `stream` | `bool` | nein, Default `false` | `true` liefert `text/event-stream` |
 
 ```bash
@@ -1040,7 +1066,7 @@ Hybride Suche über die eigenen lesbaren Collections.
 
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
-| `query` | `string`, min. 1 Zeichen | ja | Suchtext |
+| `query` | `string`, 1–2000 Zeichen | ja | Suchtext |
 | `collection` | `string \| null` | nein | grenzt auf eine Collection ein — nur wirksam innerhalb der eigenen Rechte |
 | `top_k` | `int`, 1–200 | nein | Kandidatenzahl pro Suchweg, Default dienstseitig |
 | `final_k` | `int`, 1–200 | nein | Trefferzahl nach dem Reranking; darf ein gesetztes `top_k` nicht übersteigen (sonst `422`). Ohne `top_k` hebt der Dienst die Kandidatenzahl auf mindestens `final_k` an. Fehlt es, gilt der Dienst-Default, höchstens aber `top_k` |
@@ -1087,12 +1113,12 @@ print(resp.json())
   ],
   "trace": {
     "top_k": 20, "final_k": 5, "vector_candidates": 20, "fulltext_candidates": 8, "fused": 24, "reranked": 24,
-    "returned": 5, "rerank_error": false, "embedding_error": false, "timings_ms": { "embed": 12.3, "vector_search": 8.1, "fulltext_search": 3.4, "fuse": 0.2, "rerank": 95.0 }
+    "returned": 5, "rerank_error": false, "timings_ms": { "embed": 12.3, "vector_search": 8.1, "fulltext_search": 3.4, "fuse": 0.2, "rerank": 95.0 }
   }
 }
 ```
 
-Jeder Treffer enthält neben `text` seinen `rank` (1-basierte Position nach Reranking), die `scores` der einzelnen Suchstufen (`vector`, `fulltext`, `rrf`, `rerank` — jeweils `null`, wenn die Stufe den Treffer nicht bewertet hat, z. B. kein Volltext-Treffer oder Reranking übersprungen) und in `source` weitere Metadaten: `heading_path` (Überschriftenpfad), `document_version`, `page_start`/`page_end`, `chunk_index`, `title`, `language`, `document_type`, `tags`, `source_kind`, `source_url`, `uploaded_at`, `fetched_at`, `legal_status` — alle optional, `null`/leer, wenn nicht vorhanden; `source_url` nur als `http(s)`-Link. `trace` fasst die Suche zusammen (effektive `top_k`/`final_k`, Kandidaten pro Suchweg, Anzahl nach Fusion/Reranking, `rerank_error`, `embedding_error` — `true`, wenn die Anfrage-Einbettung scheiterte und die Treffer nur aus der Volltextsuche stammen —, Laufzeiten in ms) und ist `null`, wenn Weave-Retrieval keinen Trace liefert.
+Jeder Treffer enthält neben `text` seinen `rank` (1-basierte Position nach Reranking), die `scores` der einzelnen Suchstufen (`vector`, `fulltext`, `rrf`, `rerank` — jeweils `null`, wenn die Stufe den Treffer nicht bewertet hat, z. B. kein Volltext-Treffer oder Reranking übersprungen) und in `source` weitere Metadaten: `heading_path` (Überschriftenpfad), `document_version`, `page_start`/`page_end`, `chunk_index`, `title`, `language`, `document_type`, `tags`, `source_kind`, `source_url`, `uploaded_at`, `fetched_at`, `legal_status` — alle optional, `null`/leer, wenn nicht vorhanden; `source_url` nur als `http(s)`-Link. `trace` fasst die Suche zusammen (effektive `top_k`/`final_k`, Kandidaten pro Suchweg, Anzahl nach Fusion/Reranking, `rerank_error`, Laufzeiten in ms) und ist `null`, wenn Weave-Retrieval keinen Trace liefert. `embedding_error` und `degraded` wie bei `POST /v1/search` enthält dieser `trace` nicht. Einstufung, Prüf- und Gültigkeitsdaten, `citation_id`, `section_url`, `quality_grade`, `space` und `confluence_path` liefert nur `POST /v1/search`.
 
 > **Tipp:** `document_id`/`chunk_id` eignen sich, um Treffer aus mehreren Suchen zu deduplizieren. `chunk_id` ändert sich, wenn das Dokument neu indiziert wird; eine dauerhafte Kennung (`citation_id`) liefert nur `POST /v1/search` von Weave-API.
 
@@ -1106,7 +1132,7 @@ Alle Endpunkte hier verlangen entweder eine Browser-Session (Cookie) oder ein pe
 
 #### `POST /api/v1/auth/tokens`
 
-Erzeugt ein neues Token für den eingeloggten Benutzer (**nur mit Session-Cookie**, siehe Hinweis oben). Maximal 50 Tokens pro Benutzer.
+Erzeugt ein neues Token für den eingeloggten Benutzer (**nur mit Session-Cookie**, siehe Hinweis oben). Maximal 50 Tokens pro Benutzer (`409` darüber); ohne Freigabe auf einen Wissensbereich `403`. Antwort `201`.
 
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
@@ -1127,7 +1153,7 @@ curl -s -X POST https://ingest.example.com/api/v1/auth/tokens \
   "id": "tok_8f2a…",
   "name": "CI-Pipeline",
   "token": "pd_9sQ3…",
-  "token_prefix": "pd_9sQ3xy",
+  "token_prefix": "pd_9sQ3x",
   "created_at": "2026-09-27T09:00:00Z",
   "expires_at": "2026-12-26T09:00:00Z"
 }
@@ -1170,6 +1196,9 @@ Legt einen neuen Wissensbereich an. Der Ersteller wird automatisch Owner.
 | `responsible_team_id` | `string` \| `null` | nein | rein informativ, kein Recht |
 | `classification` | `"public"` \| `"internal"` \| `"confidential"` | nein | Einstufung der Inhalte für die Such-API, Default `internal`. `public` heißt „darf Kunden gesagt werden“ und hat nichts mit `visibility` zu tun |
 | `grants` | `list[{user_id? , team_id?, role}]` | nein | zusätzliche Freigaben; `role` ∈ `owner`/`member`/`reader` (Teams nie `owner`) |
+| `chat_only` | `bool`, Default `false` | nein | „Nur im Chat“: Der Bereich ist für Such-API, OpenAI-kompatiblen Zugang, MCP und Weave-Tools-REST gesperrt |
+| `review_interval_days` | `int`, 1–3650 \| `null` | nein | Intervall der regelmäßigen inhaltlichen Prüfung; `null` = keine |
+| `memory_cards_enabled` | `bool`, Default `false` | nein | Frage-Antwort-Karten des Wissensgedächtnisses für diesen Bereich |
 | `department`, `email`, `folder`, `subfolder`, `password` | `string` | nein | Verarbeitungsvorgaben bzw. optionaler Dokumentenschutz |
 
 ```bash
@@ -1225,7 +1254,7 @@ print(collection["collection_id"], collection["slug"])
 
 #### `GET /api/v1/collections/{id}` / `PATCH /api/v1/collections/{id}`
 
-`PATCH` ändert nur die mitgeschickten Felder (Rest bleibt unverändert); `grants` ersetzt die komplette Freigabeliste und muss mindestens einen Owner enthalten.
+`PATCH` ändert nur die mitgeschickten Felder (Rest bleibt unverändert); `grants` ersetzt die komplette Freigabeliste und muss mindestens einen Owner enthalten. Änderbar sind `name`, `description`, `visibility`, `responsible_team_id` (leerer String entfernt es), `grants`, `review_interval_days` (ausdrücklich `null` schaltet die Prüfung ab), `memory_cards_enabled`, `chat_only` und `classification`; der `slug` ist unveränderlich.
 
 ```bash
 curl -s -X PATCH https://ingest.example.com/api/v1/collections/coll_7a1c... \
@@ -1255,7 +1284,7 @@ curl -s -X DELETE "https://ingest.example.com/api/v1/collections/coll_7a1c...?wi
   -H "Authorization: Bearer $INGEST_TOKEN"
 ```
 
-> **Wichtig:** Bereits freigegebene (released) Dokumente werden beim Löschen mit `with_content=true` automatisch aus dem Wissensindex zurückgezogen. Laufende Confluence-Importe, passwortgeschützte Dokumente sowie ein Bot oder eine aktive technische Identität, die diesen Slug noch nutzen, verhindern das Löschen — sonst würde ein späterer, gleichnamiger Wissensbereich deren Zugriff erben.
+> **Wichtig:** Bereits freigegebene (released) Dokumente werden beim Löschen mit `with_content=true` automatisch aus dem Wissensindex zurückgezogen. Laufende Confluence-Importe, passwortgeschützte Dokumente sowie ein Bot oder eine aktive technische Identität, die diesen Slug noch nutzen, verhindern das Löschen — sonst würde ein späterer, gleichnamiger Wissensbereich deren Zugriff erben. Der Slug eines gelöschten Bereichs wird nie wieder vergeben.
 
 ### Glossar (Quellenkatalog)
 
@@ -1284,6 +1313,15 @@ curl -s -X PUT https://ingest.example.com/api/v1/collections/coll_7a1c.../glossa
 
 `multipart/form-data`-Upload einer einzelnen Datei in einen Wissensbereich. Erfordert mindestens die Rolle `member` oder eine technische Identität mit Scope `documents:write` für diesen Bereich.
 
+| Formularfeld | Pflicht | Bedeutung |
+|---|---|---|
+| `file` | ja | die Datei |
+| `tags` | nein | Tags, durch Komma oder Zeilenumbruch getrennt. Weave entfernt Leerzeichen, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen (statt eines Fehlers) und entfernt danach Doppelte. Sie erscheinen in `GET /api/v1/jobs/{id}` und nach der Freigabe in `source.tags` der Suche |
+| `profile_id` | nein | Verarbeitungsprofil; gesetzt, startet die Verarbeitung sofort (siehe unten) |
+| `interactive` | nein, Default `false` | `true`: Jemand wartet auf das Dokument, es wird bevorzugt verarbeitet |
+| `folder`, `subfolder` | nein | Ablageordner; leer = Vorgabe des Wissensbereichs |
+| `transcript_instructions` | nein | Anweisungen zum Bereinigen eines `.vtt`-Besprechungsprotokolls durch das LLM des Wissensbereichs; bei anderen Dateitypen ohne Wirkung |
+
 Mit dem optionalen Feld `profile_id` startet die Verarbeitung sofort mit diesem Profil; ohne das Feld wird nur hochgeladen und später über `…/start` gestartet. Eine technische Identität muss `profile_id` mitschicken (sonst `422 "profile_id is required for technical identities"`), weil sie `…/start` nicht aufrufen darf:
 
 ```bash
@@ -1296,8 +1334,6 @@ curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../uploa
 Welche Profile eine Installation anbietet, nennt `GET /api/v1/paddle/capabilities` (mit Browser-Session oder `pd_`-Token, nicht mit `wti_`); die Administration gibt der Integration die passende ID mit. Ein unbekanntes Profil ergibt `422`.
 
 Als Urheber erscheint dann die Identität. Das Dokument durchläuft denselben Prüf- und Freigabe-Workflow wie jedes andere; freigeben kann es nur eine Person.
-
-Das optionale Feld `tags` nimmt Tags durch Komma oder Zeilenumbruch getrennt entgegen. Weave entfernt Leerzeichen am Rand, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen und entfernt danach Doppelte; leere Einträge entfallen. Ein längerer Tag führt also nicht zu einem Fehler, sondern wird gekürzt gespeichert.
 
 ```bash
 curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../upload \
@@ -1324,6 +1360,10 @@ print(resp.json())
 { "job_id": "job_4f9b…", "status": "PENDING" }
 ```
 
+Mit `profile_id` kann zusätzlich `start_error` stehen: Die Datei ist gespeichert, aber die Verarbeitung ließ sich nicht einreihen; der Job bleibt `PENDING`.
+
+Eine Datei mit demselben Namen wie ein vorhandenes Dokument im selben Wissensbereich wird dessen neue Version (`document_version` + 1, `previous_job_id`). Tags übernimmt sie nicht: Jede Version trägt nur die Tags ihres eigenen Uploads. Ist der Inhalt identisch mit der neuesten Version, antwortet der Endpunkt mit `409` und `{"detail": "…", "duplicate_of": "<job_id>", "existing_version": <n>}`, ohne etwas zu speichern.
+
 #### `POST /api/v1/collections/{id}/start`
 
 Startet die Verarbeitung aller hochgeladenen, noch nicht gestarteten Dokumente eines Wissensbereichs mit einem gewählten Verarbeitungsprofil.
@@ -1343,8 +1383,10 @@ curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../start
 **Antwort**
 
 ```json
-{ "collection_id": "coll_7a1c…", "profile_id": "ppocrv6_tiny", "started_jobs": 3 }
+{ "collection_id": "coll_7a1c…", "profile_id": "ppocrv6_tiny", "started_jobs": 3, "skipped_import_jobs": 0, "skipped_released_jobs": 1 }
 ```
+
+Importierte Seiten und bereits freigegebene Dokumente startet der Endpunkt nicht erneut; er zählt sie in `skipped_import_jobs` bzw. `skipped_released_jobs`.
 
 > **Hinweis:** Ohne mindestens ein hochgeladenes Dokument antwortet dieser Endpunkt mit `409 "No files uploaded to collection"`.
 
@@ -1378,6 +1420,20 @@ curl -s https://ingest.example.com/api/v1/jobs/job_4f9b... \
 
 > **Tipp:** Für Integrationen, die auf Fertigstellung warten, empfiehlt sich Polling auf diesen Endpunkt (kein Webhook-Push ist Teil dieser Integrator-Referenz, mit Ausnahme des optionalen `webhook_connection_id` bei `/start`).
 
+### Weitere Dokument-Endpunkte
+
+Alle sehen nur Dokumente, die der Aufrufer sehen darf; die nötigen Scopes einer technischen Identität nennt die [Scope-Tabelle](#technische-identitäten-ein-token-für-alle-drei-dienste).
+
+| Route | Wirkung |
+|---|---|
+| `GET /api/v1/jobs` | Dokumente als `{items: [...]}` wie bei `GET /api/v1/jobs/{id}`. Parameter: `tag` (genau ein Tag, ohne Groß-/Kleinschreibung), `q` (Teil des Dateinamens), `status`, `from_date`, `to_date` (Datum des Uploads), `limit` (0–500), `offset` |
+| `GET /api/v1/jobs/{id}/versions` | alle sichtbaren Versionen des Dokuments, neueste zuerst, mit `is_current` |
+| `GET /api/v1/jobs/{id}/download`, `…/preview` | das erzeugte Markdown samt Frontmatter als Datei bzw. als Text; `download` antwortet `409`, solange der Job nicht `FINISHED` ist |
+| `GET /api/v1/portal/documents` | Prüfliste mit Qualitätsnote und Freigabestatus; u. a. `collection_id`, `q`, `limit` (1–500, Default 50), `offset` |
+| `GET /api/v1/portal/documents/{job_id}` | ein Dokument mit `markdown`, `markdown_sha256` (für die Freigabe), `classification` und Prüfdaten |
+| `GET /api/v1/portal/indexing-status?job_id=…` | für 1–50 Dokumente (Parameter wiederholen) die Freigabe (`release`) und den Stand im Wissensindex (`indexing.state`, z. B. `pending`, `indexed`, `failed`, und `chunk_count`); unsichtbare und passwortgeschützte Dokumente fehlen |
+| `POST /api/v1/portal/documents/{job_id}/reindex`, `POST /api/v1/portal/collections/{id}/reindex` | ein freigegebenes Dokument bzw. alle freigegebenen Dokumente eines Bereichs erneut an den Wissensindex übergeben; `409`, wenn das Dokument nicht freigegeben ist |
+
 ### Dokument freigeben (in den Wissensindex)
 
 #### `POST /api/v1/portal/documents/{job_id}/release`
@@ -1386,7 +1442,7 @@ Gibt ein fertig verarbeitetes, geprüftes Dokument für die Wissenssuche/Chat fr
 
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
-| `markdown_sha256` | `string` (64 Hex-Zeichen) | ja | Prüfsumme des zuletzt angesehenen Markdown-Stands (verhindert Freigabe eines veralteten Stands) |
+| `markdown_sha256` | `string` (64 Hex-Zeichen) | ja | Prüfsumme des zuletzt angesehenen Markdown-Stands, wie sie `GET /api/v1/portal/documents/{job_id}` im Feld `markdown_sha256` liefert (verhindert Freigabe eines veralteten Stands) |
 | `accept_quality_warning` | `bool`, Default `false` | nein | muss `true` sein, wenn die Qualitätsprüfung „C“ ergeben hat |
 
 ```bash
@@ -1402,9 +1458,9 @@ curl -s -X POST https://ingest.example.com/api/v1/portal/documents/job_4f9b.../r
 { "id": "rel_1a2b…", "created_at": "2026-09-27T09:10:00Z", "status": "pending", "released_by": "alice" }
 ```
 
-`status` läuft asynchron über `pending` → `sent`/`failed`.
+Antwort `202 Accepted`; `status` läuft asynchron über `pending` → `sent`/`failed`. Ob das Dokument danach indiziert ist, zeigt `GET /api/v1/portal/indexing-status` (siehe [Weitere Dokument-Endpunkte](#weitere-dokument-endpunkte)). Eine wiederholte Freigabe desselben Stands liefert die bestehende Freigabe zurück.
 
-> **Wichtig:** Der Job muss `FINISHED` sein, ein zugehöriger Wissensbereich muss bekannt sein, und der Aufrufer braucht mindestens die Rolle `member` auf diesem Wissensbereich. Weicht `markdown_sha256` vom aktuellen Stand ab, antwortet der Endpunkt mit `409` — vorher also den aktuellen Markdown-Stand erneut abrufen.
+> **Wichtig:** Der Job muss `FINISHED` sein, ein zugehöriger Wissensbereich muss bekannt sein, und der Aufrufer braucht mindestens die Rolle `member` auf diesem Wissensbereich (oder hat das Dokument selbst hochgeladen). Weicht `markdown_sha256` vom aktuellen Stand ab, antwortet der Endpunkt mit `409` — vorher also den aktuellen Markdown-Stand erneut abrufen. Ebenfalls `409`: eine neuere Version existiert, die Qualitätsprüfung blockiert, oder ein Import läuft noch. `503`: Die Übergabe an den Wissensindex ist nicht eingerichtet.
 
 ### Einstufung eines Dokuments
 
@@ -1438,7 +1494,7 @@ Bei freigegebenen Dokumenten wirkt die Änderung meist innerhalb einer Minute in
 | Parameter | Typ | Bedeutung |
 |---|---|---|
 | `withdraw` | `bool`, Default `false` | **muss `true` sein**, wenn das Dokument bereits per `release` freigegeben wurde |
-| `password` | `string` \| `null` | für passwortgeschützte Dokumente |
+| `password` | `string` \| `null` | für passwortgeschützte Dokumente; besser als Header `X-Document-Password` (URL-kodiert) senden, der Vorrang hat und nicht in Zugriffsprotokollen landet |
 
 ```bash
 curl -s -X DELETE "https://ingest.example.com/api/v1/jobs/job_4f9b...?withdraw=true" \
@@ -1488,11 +1544,16 @@ Owner pflegen Inhalt und Nutzerfreigaben ihres Bots — die technische Anbindung
 |---|---|---|---|
 | `description` | `string`, ≤ 4000 Zeichen \| `null` | nein | |
 | `system_prompt` | `string`, ≤ 12000 Zeichen \| `null` | nein | |
-| `collections` | `list[string]`, ≤ 500 \| `null` | nein | nur Wissensbereiche, die der Owner selbst lesen darf |
+| `collections` | `list[string]`, ≤ 500 \| `null` | nein | nur Wissensbereiche, die der Owner selbst lesen darf; eine leere Liste hebt die Einschränkung auf und ist Admins vorbehalten (`403` sonst) |
 | `require_sources` | `bool` \| `null` | nein | |
 | `no_context_reply` | `string`, 1–2000 Zeichen \| `null` | nein | |
+| `min_score`, `clarify_below`, `weak_context_below` | `float`, 0–1 \| `null` | nein | Schwellen der Wissenssuche; ausdrücklich `null` setzt sie auf die Vorgabe von Weave-Runtime zurück |
+| `query_rewrite` | `bool` \| `null` | nein | Frage vor der Suche umformulieren; ausdrücklich `null` = Vorgabe von Weave-Runtime |
+| `uncertainty_hint` | `bool` \| `null` | nein | Unsicherheitshinweis in der Antwort |
 | `public` | `bool` \| `null` | nein | `true` = für alle freigegeben |
-| `grants` | `list[{user_id?, team_id?, role}]`, ≤ 500 \| `null` | nein | ersetzt die Nutzerfreigaben komplett; `role` hier ist die Bot-Rolle (`user`) |
+| `grants` | `list[{user_id?, team_id?, role}]`, ≤ 500 \| `null` | nein | ersetzt die Nutzerfreigaben komplett; `role` hier ist die Bot-Rolle (`user`). Die Owner bleiben, wie die Administration sie gesetzt hat |
+
+Unbekannte Felder ergeben `422`. Ein Bot, dessen Owner der Aufrufer nicht ist, liefert `404` (außer für Administratoren).
 
 ```bash
 curl -s -X PATCH https://ingest.example.com/api/v1/bots/rechtsberatung \

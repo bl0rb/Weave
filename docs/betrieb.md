@@ -18,7 +18,13 @@ gegengeprüft. Diese Datei ist die maßgebliche Fassung.
 | Weave-Retrieval | 8002 | liest `weave_knowledge` | Hybride Suche, Lese-Autorität für Collections. Einziger Dienst ohne eigene DB (ADR-0005) |
 | Weave-Runtime | 8003 | keine | Intent-Router, Bots aus YAML und aus Ingests Bot-Verwaltung, LLM, n8n, stellt Delegations-Token aus |
 | Weave-API | 8004 | `weave_api` | Gateway: Tokens, Sitzungen, Gespräche. Identitäten kommen aus Ingest (ADR-0006), hier liegt nur ihr Spiegel |
-| Weave-Tools | 8005 (REST) / 8008 (MCP) / 3001 (Chat) | keine | MCP-Dienst mit rechte-gebundener Suche; Chat-Oberfläche |
+| Weave-Tools | 8008 (MCP) / 3001 (Chat); REST nur intern | keine | MCP-Dienst mit rechte-gebundener Suche; Chat-Oberfläche |
+
+Im Compose-Stack (`deploy/docker-compose.weave.yml`) veröffentlichen nur Ingest
+(8000, Portal 3000), Weave-API (8004), der MCP-Server (8008) und der Chat (3001)
+einen Host-Port. Im Container hören alle Dienste auf 8000; Knowledge, Retrieval,
+Runtime und der REST-Teil von Weave-Tools sind nur im Compose-Netz erreichbar
+(siehe Abschnitt 10).
 
 Dieselben sechs Dienste noch einmal, aus Betreibersicht: wo etwas eingestellt
 wird, worauf es gebaut ist, und womit man sich bei ihm ausweist.
@@ -30,7 +36,7 @@ wird, worauf es gebaut ist, und womit man sich bei ihm ausweist.
 | Weave-Retrieval | Keine Oberfläche, nur `deploy/.env` | FastAPI · SQLAlchemy auf einer reinen `SELECT`-Rolle · pgvector + tsvector · RRF · Cross-Encoder über HTTP | Dienst-Token `RETRIEVAL_API_TOKEN` als Bearer, konstante-Zeit-Vergleich, `503` wenn nicht gesetzt |
 | Weave-Runtime | **Zwei Quellen, eine Liste:** YAML-Dateien im Volume `runtime_bots`, bei jedem Aufruf frisch von der Platte gelesen, plus die in Ingest gepflegten n8n-Bots, bei jedem Aufruf frisch über `/api/v1/internal/bots` geholt. Gleiche `id` heißt: der zentrale Eintrag gewinnt. Eine Änderung wirkt auf beiden Wegen ohne Neustart. Eigene Oberfläche hat der Dienst keine; alles Übrige `deploy/.env` | FastAPI · httpx · SSE · PyYAML. Ohne Datenbank | `RUNTIME_API_TOKEN` als Bearer. Stellt seinerseits Delegations-Token aus: HMAC-SHA256, fünf Minuten, mit dem erlaubten Collection-Umfang darin |
 | Weave-API | `python -m app.cli create-user` / `create-token` im Container; keine Oberfläche. Identitäten kommen seit ADR-0006 ohnehin aus Ingest | FastAPI · SQLAlchemy + Alembic · authlib + joserfc | Personal-Token (in der DB nur als sha256) oder Sitzungs-Cookie. Angemeldet wird föderiert über Ingest — ersatzweise ein eigener OIDC-Anbieter. `INTROSPECTION_SERVICE_TOKEN` ist der Hauptschlüssel zur Token-Auflösung |
-| Weave-Tools | Keine Oberfläche für Einstellungen, beide Teile nur `deploy/.env` | MCP-Dienst: FastAPI + `mcp`. Chat: Next.js 16 + React 19, spricht ausschließlich mit 8004 | **Zwei getrennte Ausweise pro Aufruf:** `X-Tools-Service-Token` beantwortet „darf dieses Deployment hier überhaupt anfragen", `Authorization` „wessen Rechte gelten für genau diesen Aufruf". Nie im selben Header, sonst ginge beides zusammen nicht |
+| Weave-Tools | Keine Oberfläche für Einstellungen, beide Teile nur `deploy/.env` | MCP-Dienst: FastAPI + `mcp`. Chat: Next.js 16 + React 19, spricht ausschließlich mit 8004; Quelle `services/chat`, Image und Compose-Dienst heißen weiter `weave-tools-frontend` | **Zwei getrennte Ausweise pro Aufruf:** `X-Tools-Service-Token` beantwortet „darf dieses Deployment hier überhaupt anfragen", `Authorization` „wessen Rechte gelten für genau diesen Aufruf". Nie im selben Header, sonst ginge beides zusammen nicht |
 
 Der MCP-Transport läuft als **eigener Container** (`weave-tools-mcp`, Port
 `TOOLS_MCP_PORT`, Vorgabe `8008`) aus demselben Image wie `weave-tools-backend`,
@@ -80,9 +86,11 @@ oder lokal etwas ändert, nimmt das Override — es baut jeden Dienst aus
 diesem Repository (`services/<dienst>`) statt ihn zu ziehen.
 
 ```bash
-cd deploy
-cp .env.example .env    # Werte füllen, siehe Abschnitt 4
+# Secrets exportieren (Abschnitt 4 und 11), dann aus weave.yaml rendern --
+# eine deploy/.env.example gibt es nicht, deploy/.env wird nie von Hand gepflegt
+python scripts/weave_config.py render    # im Repo-Wurzelverzeichnis; schreibt deploy/.env
 
+cd deploy
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml up -d --build
 ```
 
@@ -624,9 +632,9 @@ Ohne diese startet der Dienst nicht oder verweigert fail-closed die Arbeit.
 | Ingest | `RETRIEVAL_INGEST_TOKEN` | Token von Retrieval: nur `/internal/retrieval-provider` (Quelle `WEAVE_RETRIEVAL_INGEST_TOKEN`) |
 | Retrieval | `INGEST_API_TOKEN` | Derselbe Wert wie Ingests `RETRIEVAL_INGEST_TOKEN` |
 | Ingest + Knowledge | `KNOWLEDGE_ADMIN_TOKEN` | Bearer auf Knowledges internen Admin-Routen (Reindex, Inventar, Statistik, Gedächtnis). Ohne Wert: `503` (Quelle `WEAVE_KNOWLEDGE_ADMIN_TOKEN`) |
-| Knowledge | `WEAVE_INGEST_WEBHOOK_SECRET` | Prüft eingehende Events per HMAC. Ohne Wert: `503` — dieser Endpunkt schreibt in den Index. Nie als Header oder Bearer verwendet |
+| Ingest + Knowledge | `WEAVE_INGEST_WEBHOOK_SECRET` (Knowledge) / `PORTAL_KNOWLEDGE_WEBHOOK_SECRET` (Ingest) | Knowledge prüft eingehende Events per HMAC, Ingest signiert damit über den internen Veröffentlichungskanal `document.released`, `document.metadata`, `document.withdrawn` und den Registry-Hinweis `collection.updated`. Ohne Wert: Knowledge `503` — dieser Endpunkt schreibt in den Index —, Ingest veröffentlicht nichts. Nie als Header oder Bearer verwendet (Quelle `WEAVE_KNOWLEDGE_WEBHOOK_SECRET`) |
 | Knowledge *(sobald die Lese-API genutzt wird)* | `KNOWLEDGE_API_TOKEN` | Service-Auth für `/documents` und `/collections`. Ohne Wert: `503`; Indizierung, Webhook und `/health` laufen weiter |
-| Retrieval | `RETRIEVAL_API_TOKEN` | Token von Weave-API (alle Routen). Eine Route, für die kein Aufrufer-Token gesetzt ist, antwortet `503` |
+| Retrieval | `RETRIEVAL_API_TOKEN` | Token von Weave-API (alle Routen außer `/memory`). Eine Route, für die kein Aufrufer-Token gesetzt ist, antwortet `503` |
 | Retrieval | `RUNTIME_RETRIEVAL_TOKEN` | Token von Runtime: `/search`, `/collections`, `/collections/lookup`, `/memory` (Quelle `WEAVE_RUNTIME_RETRIEVAL_TOKEN`) |
 | Retrieval | `TOOLS_RETRIEVAL_TOKEN` | Token von Tools: `/search`, `/collections`, `/collections/lookup` (Quelle `WEAVE_TOOLS_RETRIEVAL_TOKEN`) |
 | Runtime | `RUNTIME_API_TOKEN` | Nimmt nur Aufrufe des Gateways an, nicht auf `/internal/bot-configs` |
@@ -667,7 +675,7 @@ Fehlerquelle beim Aufsetzen, und die Symptome zeigen selten auf die Ursache.
 | `WEAVE_API_INGEST_TOKEN` | Ingest (`API_INGEST_TOKEN`, prüft), API (`INGEST_SERVICE_TOKEN`) | Quellbilder im Chat fehlen, Qualitätssignale bleiben im Postausgang, jeder Aufruf mit `wti_…`-Token an Weave-API endet in 503 |
 | `WEAVE_RETRIEVAL_INGEST_TOKEN` | Ingest (`RETRIEVAL_INGEST_TOKEN`, prüft), Retrieval (`INGEST_API_TOKEN`) | Retrieval sucht mit den Umgebungs-Vorgaben statt der Admin-Einstellungen |
 | `WEAVE_KNOWLEDGE_ADMIN_TOKEN` | Knowledge (prüft), Ingest (weist vor), beide `KNOWLEDGE_ADMIN_TOKEN` | Reindex, Statistik, Wissensgedächtnis-Kennzahlen und Verwaisten-Bereinigung in der Ingest-Administration antworten 503 |
-| `WEAVE_INGEST_WEBHOOK_SECRET` | Ingest (Webhook-Verbindung), Knowledge | Events werden mit 401 abgewiesen — Dokumente erscheinen nie im Index. Nur HMAC-Schlüssel, nie Bearer |
+| `WEAVE_KNOWLEDGE_WEBHOOK_SECRET` | Ingest (`PORTAL_KNOWLEDGE_WEBHOOK_SECRET`, signiert über den internen Veröffentlichungskanal — keine Webhook-Verbindung), Knowledge und Knowledge-Worker (`WEAVE_INGEST_WEBHOOK_SECRET`, prüft) | Events werden mit 401 abgewiesen — Dokumente erscheinen nie im Index. Nur HMAC-Schlüssel, nie Bearer |
 | `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL` | Knowledge (indiziert), Retrieval (sucht) | **Kein Fehler.** Vektorsuche liefert kommentarlos nichts |
 | `EMBEDDING_DIMENSION` | Knowledge (Spaltenbreite), Retrieval | Ändern heißt: Migration *und* vollständiger Reindex |
 | `EMBEDDING_API_KEY` ↔ `EMBEDDINGS_API_TOKEN` | Knowledge/Retrieval (senden), Weave-Embeddings (prüft) | Nur relevant, wenn `EMBEDDING_BASE_URL` auf Weave-Embeddings zeigt — sonst `401` von jedem Embed-Aufruf |
@@ -676,11 +684,11 @@ Fehlerquelle beim Aufsetzen, und die Symptome zeigen selten auf die Ursache.
 Ohne Klartext prüfen — Fingerabdrücke vergleichen:
 
 ```bash
-for c in weave_runtime weave_tools_backend; do
+for c in weave_runtime weave_tools_backend weave_tools_mcp; do
   echo -n "$c: "
   docker exec $c printenv WEAVE_DELEGATION_SECRET | shasum | cut -c1-8
 done
-# Zwei gleiche Zeilen = gut.
+# Drei gleiche Zeilen = gut.
 ```
 
 ---
@@ -702,10 +710,12 @@ klaglos weiter, aber mit bedeutungslosen Pseudo-Vektoren. Gilt genauso für
 `LLM_PROVIDER`: bleibt er auf `fake`, antwortet jeder Bot mit Platzhaltertext.
 
 **`DATABASE_URL` — der Dienst schreibt in eine Datei im Container.**
-Fehlt bei Ingest sowohl `DATABASE_URL` als auch die vollständige Kombination
-aus Host, Datenbank und Benutzer, fällt der Dienst still auf SQLite zurück. Bei
-Retrieval ist der SQLite-Pfad sogar die Voreinstellung. Nach dem Start einmal
-`printenv DATABASE_URL` im Container lesen.
+Bei Knowledge und Retrieval ist ein SQLite-Pfad die Voreinstellung
+(`sqlite:///./weave_knowledge.db` bzw. `sqlite:///./weave_retrieval.db`):
+fehlt `DATABASE_URL`, startet der Dienst still gegen eine leere Datei. Ingest
+fällt nicht mehr auf SQLite zurück: ohne `DATABASE_URL` und ohne die
+vollständige Kombination `POSTGRES_HOST`/`POSTGRES_DB`/`POSTGRES_USER` startet
+es nicht. Nach dem Start einmal `printenv DATABASE_URL` im Container lesen.
 
 **`KNOWLEDGE_API_TOKEN` — die Lese-API antwortet `503`.**
 `GET /api/v1/documents`, `/documents/{id}` und `/collections` geben den
@@ -1112,9 +1122,9 @@ funktioniert vollständig, ohne Schlüssel und ohne Kosten.
 
 | Wofür | Variablen | Wo |
 |---|---|---|
-| Embeddings | `EMBEDDING_PROVIDER=openai`, `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION` | Knowledge **und** Retrieval, zeichengleich (eine einzige `x-embedding-env`-Compose-Variable, siehe `deploy/docker-compose.weave.yml`) |
+| Embeddings | `EMBEDDING_PROVIDER=openai`, `EMBEDDING_BASE_URL`, `EMBEDDING_API_KEY`, `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION`. Sobald ein Admin unter **Ingest → Administration → Suche und Modelle** einmal speichert, gelten dessen Werte; Knowledge und Retrieval holen sie über `/api/v1/internal/retrieval-provider` und behalten bei Ausfall die zuletzt geladenen | Knowledge **und** Retrieval, zeichengleich (eine einzige `x-embedding-env`-Compose-Variable, siehe `deploy/docker-compose.weave.yml`) |
 | Sprachmodell | Primär **Ingest → Administration → Chat & LLM**; `CHAT_CONFIG_SERVICE_TOKEN` zwischen Ingest/Runtime. `LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_DEFAULT_MODEL` bleiben der Standalone-Fallback | Ingest verwaltet, Runtime führt aus |
-| Reranker | `RERANK_PROVIDER=api`, `RERANK_BASE_URL`, `RERANK_API_KEY`, `RERANK_MODEL` | nur Retrieval |
+| Reranker | `RERANK_PROVIDER=api`, `RERANK_BASE_URL`, `RERANK_API_KEY`, `RERANK_MODEL`; ebenso zentral überschreibbar unter **Suche und Modelle** | nur Retrieval |
 
 **`SEARCH_TOP_K` darf `RERANKER_MAX_DOCUMENTS` nicht überschreiten.** Sobald
 `RERANK_PROVIDER=api` gesetzt ist, schickt Weave-Retrieval alle `top_k`
@@ -1234,8 +1244,9 @@ bewusste, hier dokumentierte Handlung.
 
 ### 7.1 Die vorgegebenen Modelle — was fastembed NICHT kann
 
-Beide Modelldienste (`weave-embeddings`, `weave-reranker`, im Weave-Tools-Repo)
-laden ein fest vorgegebenes Modell. Bevor dort Code entstand, wurde
+Beide Modelldienste (`weave-embeddings`, `weave-reranker`, in diesem Repository
+unter `services/embeddings` und `services/reranker`) laden ein fest
+vorgegebenes Modell. Bevor dort Code entstand, wurde
 experimentell geprüft, ob `fastembed` — die Bibliothek, mit der man CPU-Modelle
 in diesem Stack normalerweise am schnellsten einbindet — sie unterstützt:
 
@@ -1289,11 +1300,15 @@ derselbe. Fehlt das Feld (jeder gewöhnliche OpenAI-Client), verhält sich
 ### 7.3 Beide Modelldienste starten
 
 ```bash
-cd deploy
-# Je einen Token erzeugen -- siehe Abschnitt 4/5, nicht wiederverwenden:
-openssl rand -hex 32   # -> EMBEDDINGS_API_TOKEN in .env
-openssl rand -hex 32   # -> RERANKER_API_TOKEN in .env
+# Je einen Token einmal erzeugen und in der Secret-Quelle speichern -- siehe
+# Abschnitt 4/5 und 11, nicht wiederverwenden. render spiegelt WEAVE_EMBEDDING_API_KEY nach EMBEDDING_API_KEY (Knowledge,
+# Retrieval, Ingest) und EMBEDDINGS_API_TOKEN (weave-embeddings),
+# WEAVE_RERANK_API_KEY nach RERANK_API_KEY und RERANKER_API_TOKEN:
+export WEAVE_EMBEDDING_API_KEY=$(openssl rand -hex 32)
+export WEAVE_RERANK_API_KEY=$(openssl rand -hex 32)
+python scripts/weave_config.py render   # im Repo-Wurzelverzeichnis
 
+cd deploy
 docker compose -f docker-compose.weave.yml -f docker-compose.local.yml \
   up -d weave-embeddings weave-reranker
 ```
@@ -1308,7 +1323,7 @@ while sleep 5; do get weave-embeddings; get weave-reranker; done   # Strg+C been
 ```
 
 `weave-embeddings` lädt beim allerersten Start ~448 MiB, `weave-reranker`
-~2,3 GB — je nach Netz Sekunden bis mehrere Minuten. **Die Dimension aus
+~341 MB (`onnx/model_int8.onnx`, Abschnitt 7.1) — je nach Netz Sekunden bis mehrere Minuten. **Die Dimension aus
 `/health` lesen, nicht hart eintragen:**
 
 ```bash
@@ -1321,18 +1336,20 @@ Dieser `dimension`-Wert (hier: `384`) ist der, den `EMBEDDING_DIMENSION` gleich
 bekommt — nicht blind der Wert aus dieser Anleitung, falls `EMBEDDINGS_MODEL`
 inzwischen auf ein anderes e5-Modell (`-base`, `-large`) geändert wurde.
 
-In `deploy/.env` ergänzen:
+In `weave.yaml` die `value`-Einträge setzen (die `EMBEDDING_*`-Werte unter
+`shared:`, die `RERANK_*`-Werte unter `services.retrieval.settings`) und neu
+rendern (`python scripts/weave_config.py render`); `deploy/.env` nicht von
+Hand ändern. `EMBEDDING_API_KEY` und `RERANK_API_KEY` kommen aus den oben
+exportierten Secrets:
 
 ```bash
 EMBEDDING_PROVIDER=openai
 EMBEDDING_BASE_URL=http://weave-embeddings:8000
-EMBEDDING_API_KEY=<== derselbe Wert wie EMBEDDINGS_API_TOKEN oben>
 EMBEDDING_MODEL=intfloat/multilingual-e5-small
 EMBEDDING_DIMENSION=384                          # aus GET /health gelesen, siehe oben
 
 RERANK_PROVIDER=api
 RERANK_BASE_URL=http://weave-reranker:8000
-RERANK_API_KEY=<== derselbe Wert wie RERANKER_API_TOKEN oben>
 RERANK_MODEL=onnx-community/gte-multilingual-reranker-base
 ```
 
@@ -1708,9 +1725,9 @@ Vier Werte müssen zusammenpassen:
 | Variable | Dienst | Wert (lokal) |
 |---|---|---|
 | `HANDOFF_CALLBACK_URL` | Ingest | `http://localhost:8004/v1/auth/ingest/callback` |
-| `INGEST_LOGIN_URL` | API | `http://localhost:3002/login` |
+| `INGEST_LOGIN_URL` | API | `http://localhost:3000/login` (Ingest-Frontend, Port `FRONTEND_PORT`) |
 | `INGEST_API_URL` | API | `http://weave-ingest-backend:8000` |
-| `WEAVE_HANDOFF_SECRET` | beide | einmal erzeugen, geteilt |
+| `WEAVE_HANDOFF_SECRET` | beide | einmal erzeugen, geteilt; `render` schreibt es als `HANDOFF_SECRET` (Ingest) und `INGEST_HANDOFF_SECRET` (API) |
 
 Dazu im Chat `WEAVE_API_INGEST_LOGIN_ENABLED=true` (zeigt den Knopf) und in
 `OIDC_POST_LOGIN_ALLOWED_URLS` die eigene Rücksprungadresse
@@ -1812,7 +1829,7 @@ Admin-Gruppe: Der letzte aktive Admin wird nie ausgesperrt (nur eine Warnung
 im Auth-Log), damit ein vertippter Gruppenname von innen korrigierbar bleibt.
 
 Die Zugriffsgruppe gilt auch für **MCP-Token** vom IdP
-(`/internal/mcp-oauth/introspect`): Der Access-Token muss dafür denselben
+(`/api/v1/internal/mcp-oauth/introspect`): Der Access-Token muss dafür denselben
 Gruppen-Claim tragen wie das ID-Token (Keycloak: Group-Membership-Mapper
 auch für den Access-Token; Entra: Gruppen-Claim im Access-Token der
 MCP-App-Registrierung), sonst gilt er als inaktiv — mit Warnung im Auth-Log,
@@ -2234,10 +2251,11 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
      durchsetzt. NetworkPolicies addieren sich: Die des Charts
      (`networkPolicy.enabled`) lassen `weave-api` und `weave-ingest-backend` zu
      Runtime und Tools REST durch, die Sperre allein hielte sie also nicht auf.
-     Deshalb vorher die beiden Chart-Policies löschen und in den Werten aus
+     Deshalb vorher diese Chart-Policies löschen und in den Werten aus
      Schritt 3 bis Schritt 8 `networkPolicy.enabled=false` setzen
      (`kubectl -n <namespace> delete networkpolicy <release>-weave-runtime
-     <release>-weave-tools-backend`; bei abweichendem `fullnameOverride` die
+     <release>-weave-tools-backend`, bei mTLS (9.2) auch
+     `<release>-weave-tools-mcp`; bei abweichendem `fullnameOverride` die
      Namen aus `kubectl get networkpolicy`). Verbindungen vom eigenen Knoten lässt Kubernetes immer zu
      (Kubelet-Proben). Zugriffe, die mit der Knotenadresse ankommen
      (Ingress-Controller mit `hostNetwork`, NodePort/LoadBalancer mit SNAT),
@@ -2374,7 +2392,10 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
      abgelegt (0600, nicht im Repository) oder per Prozess-Substitution direkt
      aus dem Secret-Speicher, nie per `--set`. Sie setzt `secrets.values` mit
      beiden Schlüsseln als Strings; `ingress.toolsMcp.enabled` und
-     `networkPolicy.enabled` bleiben `false` bis Schritt 8. Helm legt jede Revision samt Werten als Release-Secret im
+     `networkPolicy.enabled` bleiben `false` bis Schritt 8. Ist mTLS an (9.2),
+     bricht das Rendern damit ab; dann bis Schritt 8 zusätzlich
+     `ingress.toolsMcp.clientCertificates.enabled=false` und
+     `config.tools.MCP_CLIENT_CERT_TRUSTED_PROXIES` leer (`[]`). Helm legt jede Revision samt Werten als Release-Secret im
      Namespace ab: Die alten Schlüssel bleiben dort für jeden lesbar, der
      Secrets im Namespace lesen darf, bis die Revision verfällt
      (`--history-max`). Kein Verifizierer nimmt sie nach dem Schnitt an; deshalb
@@ -2539,7 +2560,8 @@ externes Redis (`redis.mode=external`) verantwortet der Betreiber.
    docker compose -p "${PROJ:?}" --env-file deploy/.env up -d --no-deps
    weave-api weave-ingest-backend`; Helm: `kubectl -n <namespace> delete
    networkpolicy schluessel-cutover-sperre`, `ingress.toolsMcp.enabled` und
-   `networkPolicy.enabled` per `helm upgrade … --reset-then-reuse-values` wieder
+   `networkPolicy.enabled` — bei mTLS auch `clientCertificates` und
+   `MCP_CLIENT_CERT_TRUSTED_PROXIES` — per `helm upgrade … --reset-then-reuse-values` wieder
    einschalten), Workflows aktivieren, mit einem
    Bot-Turn prüfen. Danach Schritt 6 noch einmal ausführen, weil der
    Autoscaler inzwischen Replikate ergänzt haben kann. Weicht etwas ab, sofort
@@ -2634,7 +2656,11 @@ ergänzen; bis dahin können den Bot nur Besitzer und Administratoren nutzen
 ### 9.2 mTLS für externe MCP-Anbindungen
 
 Externe Systeme nutzen den MCP-Server von Weave über eine **technische
-Identität** (Administration › Betrieb › Technische Identitäten). Pro Anbindung
+Identität** (Administration › Betrieb & Sicherheit › Technische Identitäten).
+Ihre Scopes entscheiden, was sie darf: `search` für Weave-Tools und
+`/v1/search`/`/v1/collections` an Weave-API, `chat` für den Chat mit den
+freigegebenen Bots, `documents:read`/`documents:write` für die Dokument-APIs
+von Weave-Ingest (`contracts/technical-identities.md`). Pro Anbindung
 ist die Authentifizierung wählbar:
 
 | Modus | Was der Client vorlegt |
@@ -2775,9 +2801,10 @@ Embedding-Einstellungen von Knowledge und Retrieval nicht zusammenpassen.
 | `/v1/bots` antwortet `502`, Runtime meldet sich `degraded` | `CHAT_CONFIG_BASE_URL`/`CHAT_CONFIG_SERVICE_TOKEN` gesetzt, aber Ingest nicht erreichbar: Runtime antwortet `503`, das Gateway macht daraus `502`. Es scheitert die ganze Liste, auch die YAML-Bots |
 | Ein zentral gepflegter n8n-Bot taucht nicht auf | Er ist deaktiviert, oder seine Webhook-Adresse liegt außerhalb von `N8N_ALLOWED_BASE_URLS` (Default leer = kein n8n-Bot). Die Bot-Verwaltung markiert einen aktiven Bot, den Runtime verworfen hat, mit „Nicht im Chat“; das Runtime-Log nennt ihn unter `skipping managed bot` |
 | Collections bleiben leer | Registry-Sync scheitert — der Ingest-Token gehört keinem Administrator |
-| MCP antwortet `503` | `WEAVE_DELEGATION_SECRET` oder `TOOLS_API_TOKEN` nicht gesetzt |
+| Tools REST antwortet `503`, MCP meldet `service misconfigured` | REST: `TOOLS_API_TOKEN` oder `WEAVE_DELEGATION_SECRET` nicht gesetzt. MCP: `WEAVE_DELEGATION_SECRET` fehlt (Werkzeugfehler; ist MCP-OAuth an, schon HTTP `503`); mit MCP-OAuth zusätzlich `MCP_OAUTH_RESOURCE_URL` oder `TOOLS_INTROSPECTION_TOKEN` leer (dann HTTP `503`) |
+| „Mit Weave anmelden" endet mit `404` | `/v1/auth/ingest/*` am Gateway: `INGEST_LOGIN_URL` oder `INGEST_API_URL` leer; `/api/v1/auth/handoff/*` in Ingest: `HANDOFF_CALLBACK_URL` leer (8.1, `weave_config.py check` meldet beides) |
 | Login schlägt mit `403` fehl | Frontend-Adresse fehlt in `CORS_ORIGINS` |
-| SSO-Routen antworten `404` | Nur eines von Issuer und Client-ID gesetzt |
+| SSO-Routen (`/v1/auth/oidc/*`) antworten `404` | Nur eines von Issuer und Client-ID gesetzt — oder die Ingest-Anmeldung (8.1) ist konfiguriert, die OIDC direkt am Gateway abschaltet |
 
 ---
 
@@ -2820,7 +2847,8 @@ export WEAVE_POSTGRES_PASSWORD=... WEAVE_REDIS_PASSWORD=... \
        INTROSPECTION_SERVICE_TOKEN=... RETRIEVAL_API_TOKEN=... \
        RUNTIME_API_TOKEN=... WEAVE_KNOWLEDGE_WEBHOOK_SECRET=... \
        WEAVE_INGEST_SECRET_KEY=... WEAVE_KNOWLEDGE_INGEST_API_TOKEN=... \
-       TOOLS_API_TOKEN=... \
+       TOOLS_API_TOKEN=... TOOLS_INTROSPECTION_TOKEN=... \
+       CHAT_CONFIG_SERVICE_TOKEN=... WEAVE_API_SECRET_KEY=... \
        WEAVE_API_INGEST_TOKEN=... WEAVE_RETRIEVAL_INGEST_TOKEN=... \
        WEAVE_KNOWLEDGE_ADMIN_TOKEN=... WEAVE_INGEST_RUNTIME_TOKEN=... \
        WEAVE_RUNTIME_RETRIEVAL_TOKEN=... WEAVE_TOOLS_RETRIEVAL_TOKEN=...
@@ -2849,7 +2877,17 @@ python scripts/weave_config.py check
 #      - eine EMBEDDING_DIMENSION, die nicht zum konfigurierten Modell passt
 #      - S3 Vectors (Abschnitt 7.8): Retrieval auf s3vectors, Knowledge
 #        nicht; fehlender Bucket; halbes Schlüsselpaar
+#      - CORS_ORIGINS, die den lokalen FRONTEND_PORT nicht enthalten
+#      - die Kette der Ingest-Anmeldung (Abschnitt 8.1)
+#      - Geheimnisse unter 32 Zeichen oder mit Platzhalter, derselbe Wert
+#        für zwei Geheimnisse, die Signaturschlüssel (Abschnitt 9.0)
+#      - eine von `render` erzeugte .env, die nicht mehr zu weave.yaml
+#        passt (Zeilen von Hand ergänzt oder weave.yaml neuer)
 #    Exit-Code ungleich 0 bei jedem Befund.
+
+python scripts/weave_config.py helm-values
+# -> schreibt deploy/charts/weave/values.generated.yaml: dieselben Werte
+#    für das Helm-Chart, von Geheimnissen nur die Namen (deploy/README.md).
 ```
 
 `check` lässt sich mit wiederholtem `--service-env DIENST=PFAD` auch gegen
@@ -2887,15 +2925,18 @@ gerade tatsächlich läuft — nützlich, wenn unklar ist, ob ein Wert aus
   `DATABASE_URL` ohne Passwort.
 - **Manuelle Einstellungen:** was Administratoren in der Oberfläche
   gespeichert haben (Laufzeit-Einstellungen, Chat-Provider, Embeddings &
-  Reranking, Wissensgedächtnis, VL-Verbindungen, OIDC-Anbieter).
+  Reranking, Wissensgedächtnis, Branding, VL-Verbindungen, OIDC-Anbieter).
   Verschlüsselte Schlüssel erscheinen nur als `has_…`.
+- **Speicherbelegung:** Größe der Datenbank, Anzahl und Größe der Objekte in
+  der Datenbank und in S3 (aus den Metadaten, ohne Bucket-Listing), unter
+  PostgreSQL zusätzlich die zehn größten Tabellen.
 - **Export** als `.env` (nur Werte, die vom Standard abweichen; Secrets als
   auskommentierte Zeilen ohne Wert) oder als JSON (Umgebung und manuelle
   Einstellungen). Kein Export enthält ein Secret im Klartext.
 
 Die Seite ändert nichts: Die Konfiguration bleibt bei `weave.yaml` bzw. den
 Helm-Values. Gilt nur für Weave Ingest; die anderen Dienste zeigt sie nicht.
-API: `GET /api/v1/admin/config`, `POST /api/v1/admin/config/checks/{database|redis|s3|backup_dir}`,
+API: `GET /api/v1/admin/config`, `GET /api/v1/admin/config/storage`, `POST /api/v1/admin/config/checks/{database|redis|s3|backup_dir}`,
 `GET /api/v1/admin/config/export?format=env|json` (nur Administratoren).
 
 ## 12. Desaster-Recovery
@@ -2903,7 +2944,7 @@ API: `GET /api/v1/admin/config`, `POST /api/v1/admin/config/checks/{database|red
 Weave Ingest exportiert und importiert alle bestehenden Daten (Nutzer,
 Wissensbereiche, Aufträge, Verbindungen samt Zugangsdaten, Dateien) in ein
 einzelnes Archiv, das als Ganzes mit einer Passphrase verschlüsselt und
-gegen Veränderung geschützt ist — über Admin →
+gegen Veränderung geschützt ist — über Admin → „Betrieb & Sicherheit“ →
 „Sicherung & Wiederherstellung" (als Download oder in einen S3-Bucket) oder
 gleichwertig per CLI
 (`python -m app.cli backup export|import`, siehe `app/cli.py`).
@@ -2911,8 +2952,13 @@ gleichwertig per CLI
 **Nicht enthalten:** Chat-Unterhaltungen und Such-Statistik (Weave-API), lokale,
 dateibasierte Bot-YAMLs, Modell-Caches, Redis-Inhalte (wartende Queue-Nachrichten, Ratenbegrenzung, Sperren, Replay-Schutz) und
 der Wissensindex selbst. Nach einer Wiederherstellung werden alle
-Veröffentlichungen ohne bestätigte Auslieferung automatisch erneut über die
-bestehende Publikations-Outbox eingereiht — die eigentliche Neuindizierung
+Veröffentlichungen, die nicht aus dem Wissensindex zurückgezogen und nicht
+durch eine neuere Version überholt sind, automatisch erneut über die
+bestehende Publikations-Outbox eingereiht — unabhängig davon, ob ihre
+Auslieferung schon bestätigt war; zusätzlich reiht Ingest für sie eine
+Metadaten-Aktualisierung (`document.metadata`, z. B. Einstufung und
+Prüftermine) ein, weil Weave-Knowledge eine wiederholte Freigabe eines
+Dokuments, das es schon hat, ignoriert. Die eigentliche Neuindizierung
 läuft danach von selbst, sobald ein Ingest-Worker läuft (ohne laufenden
 Worker bleibt sie ausstehend; der Wiederherstellungsbericht sagt das
 ausdrücklich).
@@ -2935,6 +2981,9 @@ ein Lauf angelegt oder etwas geändert wird. Die eigentliche Einspielung läuft
 in einer einzigen Transaktion: Scheitert sie, bleibt der vorherige
 Datenbestand unverändert. Es läuft höchstens eine Wiederherstellung
 gleichzeitig (Datenbanksperre, gilt auch für die CLI und über alle Pods).
+In der Oberfläche läuft zudem höchstens ein Lauf (Export, Export nach S3
+oder Wiederherstellung) zugleich, und während eines Re-Ingest (Admin →
+„Betrieb & Sicherheit“ → „Neu einlesen“) lehnt sie jeden Start mit `409` ab.
 
 **Harter Schnitt:** Archive im alten Format 1 (`*.weave-backup.tar.gz`, nur
 die Zugangsdaten verschlüsselt, ohne Integritätsschutz) werden nicht mehr
@@ -2963,7 +3012,8 @@ Manuelle Schritte beim Update:
 
 ### Regelmäßige Sicherung
 
-In Admin → „Sicherung & Wiederherstellung" → Export eine Passphrase (zweimal,
+In Admin → „Betrieb & Sicherheit“ → „Sicherung & Wiederherstellung" unter
+„Sicherung erstellen“ eine Passphrase (zweimal,
 mindestens 12 Zeichen) vergeben und „Sicherung erstellen" klicken. Der Browser
 lädt das Archiv direkt herunter: Der Server erzeugt es während des Downloads
 aus einem einheitlichen Datenbankstand und bewahrt **keine** Kopie auf — die
@@ -2993,11 +3043,12 @@ Export nach S3, Wiederherstellung) verlangt eine Bestätigung der Identität:
   unterstützt. Vor der Freigabe mit jedem eingesetzten Identitätsanbieter
   prüfen.
 
-Jeder Start und jedes Ende eines Laufs sowie jedes
-Löschen eines Verlaufseintrags steht im Anwendungslog (Logger `app.audit`,
-Zeilen mit `backup_audit`: Aktion, Ergebnis, Lauf, Benutzer-ID und -Name,
-Ziel). Dieses Log ist der Prüfnachweis; der Verlauf in der Oberfläche ist nur
-eine Anzeige. Verlaufseinträge, deren Ersteller eine Wiederherstellung nicht
+Jeder Start und jedes Ende eines Laufs, jede abgelehnte Bestätigung der
+Identität sowie jedes Löschen eines Archivs in S3 steht im Anwendungslog
+(Logger `app.audit`, Zeilen mit `backup_audit`: Aktion, Ergebnis, Lauf,
+Benutzer-ID und -Name, Ziel). Dieses Log ist der Prüfnachweis; der Verlauf
+in der Oberfläche ist nur eine Anzeige und lässt sich nicht löschen.
+Verlaufseinträge, deren Ersteller eine Wiederherstellung nicht
 mehr enthält, zeigen keinen Ersteller mehr (statt des importierenden
 Administrators).
 
@@ -3057,8 +3108,8 @@ Sicherungsverzeichnis (`BACKUP_DIR/incoming`); dafür gilt dieselbe Grenze
 `BACKUP_MAX_UPLOAD_BYTES` wie beim Hochladen. Größere Archive mit
 `aws s3 cp` holen und per CLI importieren (oben). Aufbewahrung und Löschung
 alter Archive regelt am besten eine Lifecycle-Regel auf
-`<S3_KEY_PREFIX>backups/`. Einen Eintrag im Verlauf zu löschen, entfernt
-das Archiv im Bucket nicht — das geht nur in der Liste „Sicherungen in S3“.
+`<S3_KEY_PREFIX>backups/`. Der Verlauf selbst lässt sich nicht löschen;
+ein Archiv im Bucket entfernt nur die Liste „Sicherungen in S3“.
 
 Der Prozess, der einen Lauf ausführt, hält dafür eine PostgreSQL-Sitzungssperre.
 Wird sein Pod unterwegs beendet, endet die Sitzung und mit ihr die Sperre:
@@ -3073,8 +3124,9 @@ der Pod beim nächsten Start. (`BACKUP_RUN_STALE_SECONDS` gibt es nicht mehr.)
 2. Den ersten Administrator über die `BOOTSTRAP_ADMIN_*`-Variablen anlegen
    (Abschnitt 3). Das muss **nicht** dieselbe
    Person sein, die die ursprüngliche Sicherung erstellt hat.
-3. Als dieser Administrator zu Admin → „Sicherung & Wiederherstellung" →
-   Wiederherstellung gehen. Eine frische Installation wird ohne weiteres
+3. Als dieser Administrator zu Admin → „Betrieb & Sicherheit“ →
+   „Sicherung & Wiederherstellung" → Wiederherstellung gehen. Eine frische
+   Installation wird ohne weiteres
    Zutun als solche erkannt; ist das Ziel nicht frisch (z. B. ein zweiter
    Wiederherstellungsversuch), muss „Vorhandene Daten überschreiben"
    explizit gesetzt werden.
@@ -3099,13 +3151,13 @@ der Pod beim nächsten Start. (`BACKUP_RUN_STALE_SECONDS` gibt es nicht mehr.)
 7. Der Wissensindex baut sich anschließend automatisch neu auf, sobald ein
    Ingest-Worker läuft (kein manueller Schritt nötig) — siehe oben. Bleiben
    danach einzelne Veröffentlichungen unerwartet unausgeliefert, lässt sich
-   derselbe Neuaufbau manuell über Admin → „Betrieb" → „Werkzeuge" →
+   derselbe Neuaufbau manuell über Admin → „Betrieb & Sicherheit“ → „Werkzeuge" →
    „Index-Wartung" → „Index aus Freigaben neu aufbauen" erneut anstoßen. Steht
    stattdessen der bestehende Bestand in Zweifel (z. B. nach einem
    Embedding-Wechsel während der Wiederherstellung), berechnet „Alles neu
-   berechnen" unter Admin → „KI" → „Suche und Modelle" → „Embedding-Wechsel"
-   alle Chunks und Wissenskarten neu, statt nur ausstehende Freigaben erneut
-   einzureihen.
+   berechnen" unter Admin → „Bots & KI“ → „Suche & Modelle“ → „Embedding-Wechsel"
+   alle Chunks und Wissenskarten neu, statt nur Freigaben erneut einzureihen
+   (die Weave-Knowledge für schon vorhandene Dokumente ignoriert).
 
 ### Was im Notfall sonst nötig ist
 
@@ -3166,8 +3218,10 @@ verschlüsselt sie unter dem neuen `SECRET_KEY`. Folgen:
 - Das Archiv danach löschen, wenn es nicht als reguläre Sicherung bleibt.
 
 **Weg B — ohne Sicherung.** Neuen Schlüssel setzen, Ingest neu starten und
-anschließend alle gespeicherten Zugangsdaten neu eintragen; alle Sitzungen
-sind ebenfalls ungültig. Betroffen sind:
+anschließend alle gespeicherten Zugangsdaten neu eintragen. Sitzungen und
+API-Tokens bleiben hier gültig (sie werden ohne `SECRET_KEY` gehasht); nur
+OIDC-Anmeldungen, die während des Wechsels laufen, scheitern an ihrem
+signierten Status-Cookie und müssen neu begonnen werden. Betroffen sind:
 
 - Client-Secrets der OIDC-Verbindungen (Anmeldung),
 - Zugangsdaten der Import-Quellen (z. B. Confluence),
@@ -3205,9 +3259,10 @@ mitgelesene Tokens für **alle** Zeilen der Matrix durchführen (Abschnitt 6.4).
 
 ### REDIS_PASSWORD wechseln
 
-Ein Passwort für Redis, Ingest und Knowledge (ADR-0001). Neuen Wert für
-`REDIS_PASSWORD` in `weave.yaml` setzen, rendern und Redis samt allen
-Verbrauchern zusammen neu erstellen:
+Ein Passwort für Redis, Ingest und Knowledge (ADR-0001). Neuen Wert in der
+Umgebungsvariable `WEAVE_REDIS_PASSWORD` setzen (der Eintrag
+`REDIS_PASSWORD` in `weave.yaml` nennt nur sie, Abschnitt 11), rendern und
+Redis samt allen Verbrauchern zusammen neu erstellen:
 
 ```bash
 python scripts/weave_config.py render && python scripts/weave_config.py check
@@ -3233,7 +3288,7 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 |---|---|
 | `ingestWorker` | OCR-Pool, bedient die Queues `weave.ingest.ocr` und `weave.ingest.ocr.interactive` (P3-20). Mit `modelCache.enabled` lädt der initContainer `model-warmup` (`modelWarmup`, P3-23) vor dem Worker die Modelle des Standardprofils (oder `modelWarmup.profiles`) samt der kleineren Profile für einen erneuten Versuch in den Cache herunter; geladen wird die Pipeline weiter je Auftrag. Ein Fehler (auch ein unbekannter Profilname) steht als ERROR in dessen Log; der Pod startet nur mit `modelWarmup.required: true` nicht. Ohne Warmup bezahlte der erste Auftrag jedes neuen Pods den Download. In Compose einmalig: `docker compose -f docker-compose.weave.yml run --rm weave-ingest-worker python -m app.workers.model_warmup`. `scratch.sizeLimit` ≈ Concurrency × 3 × Uploadgröße + 1 GiB. `terminationGracePeriodSeconds` ab Werk leer = automatisch: 1830 s bei RollingUpdate (wirksames Celery-Hard-Limit plus 30 s, ein laufender Auftrag endet selbst), 120 s bei Recreate (Modell-Cache auf ReadWriteOnce, der ganze Pool stoppt auf einmal). Eine Zahl gewinnt. Drainende Pods behalten ihre Ressourcen (auch GPUs): ohne freie Kapazität bleiben neue Pods `Pending`, der Rollout läuft dann Pod für Pod und dauert ein Vielfaches; `helm upgrade --timeout` (Standard 5 min) bzw. Argo-/Flux-Fristen anpassen oder eine kürzere Zahl setzen. |
 | `knowledgeWorker.terminationGracePeriodSeconds` | 300 s Warm-Shutdown, Pflichtwert; laufende Indexierungen samt Embedding-Backoff enden selbst. Compose: `stop_grace_period: 300s`. |
-| `knowledgeWorkerBackground` | Eigener Pool für `reindex_all` und `build_memory` auf `weave.knowledge.background` (P3-11), 1 Replik, Concurrency `config.knowledge.KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (Vorgabe 1), `terminationGracePeriodSeconds` 120, Recreate, ohne Autoscaling, mit `safe-to-evict: "false"`. Keine Frist deckt einen stundenlangen Lauf: Ein abgebrochenes `reindex_all` wird nach dem `visibility_timeout` (7200 s) erneut zugestellt und übernimmt seinen Lauf; ein Build läuft mit dem nächsten Claim neu. `enabled: false` lässt `knowledgeWorker` beide Queues abarbeiten (wie vor P3-11). Compose: `weave-knowledge-worker-background`, `stop_grace_period: 120s`; der Dienst muss mitgestartet werden. |
+| `knowledgeWorkerBackground` | Eigener Pool für `reindex_all` und `build_memory` auf `weave.knowledge.background` (P3-11), 1 Replik, Concurrency `config.knowledge.KNOWLEDGE_BACKGROUND_WORKER_CONCURRENCY` (Vorgabe 1), `terminationGracePeriodSeconds` 120, Recreate, ohne Autoscaling, mit `safe-to-evict: "false"` und `karpenter.sh/do-not-disrupt: "true"` (beide per `null` unter `knowledgeWorkerBackground.podAnnotations` entfernbar). Keine Frist deckt einen stundenlangen Lauf: Ein abgebrochenes `reindex_all` wird nach dem `visibility_timeout` (7200 s) erneut zugestellt und übernimmt seinen Lauf; ein Build läuft mit dem nächsten Claim neu. `enabled: false` lässt `knowledgeWorker` beide Queues abarbeiten (wie vor P3-11). Compose: `weave-knowledge-worker-background`, `stop_grace_period: 120s`; der Dienst muss mitgestartet werden. |
 | `runtime`, `api`, `retrieval`, `chat`: `terminationGracePeriodSeconds`, `preStopSleepSeconds` | Abschalten im Chat-Pfad. Ab Werk runtime 210/10, api 240/10, retrieval 30/5, chat 240/10 (Frist/Pause in Sekunden). Vor SIGTERM hält `preStop` (`sleep`) den Pod erreichbar, bis Endpoints und Ingress ihn ausgetragen haben; danach nimmt uvicorn bzw. Next.js nichts Neues mehr an und lässt laufende Antworten samt Chat-Streams zu Ende laufen. Die Pause zählt in die Frist und muss kleiner sein (sonst bricht das Rendern ab); 0 schaltet sie ab. 210 s decken einen Agenten-Turn (Recherche bis 120 s, Endantwort, Vorschläge 12 s); die api wartet mindestens so lange wie die runtime, von der sie streamt. n8n-Bots mit längerem `timeout_seconds` werden beim Rollout weiter abgebrochen. Prüfen mit dem p99 von `trace.timings_ms.total_ms` der Assistenten-Antworten der letzten 14 Tage (Tabelle `messages` in `weave_api`, `role = 'ASSISTANT'`): p99 plus runtime-Pause muss unter der runtime-Frist liegen (ab Werk p99 unter 200 s), und p99 plus etwa 15 s für den Titel plus api-Pause unter der api-Frist; sonst die Fristen anheben. Mit `strategy: Recreate` bei der runtime (`botsPersistence` ohne `ReadWriteMany`) entfällt deren Pause, und ein Upgrade hält den Chat an, bis laufende Turns enden. Ob Next.js unter `npm run start` offene Streams bei SIGTERM sauber abwartet, ist noch nicht im Cluster geprüft. Compose: `stop_grace_period` runtime 210 s, api 240 s, retrieval 30 s (ohne Pause; das Chat-Frontend gibt es nur im Helm-Pfad). Rollouts und Scale-in dieser Dienste dauern entsprechend länger. |
 | `ingestWorkerIo` | Alles andere (Importe, Webhooks, Freigaben, Tick-Ketten samt Reaper) auf `weave.ingest.default`, `concurrency` 4, `terminationGracePeriodSeconds` 360. Es gelten dieselben Celery-Zeitlimits wie im OCR-Pool (25/30 min). Ein Import-Chunk endet nach `IMPORT_CHUNK_PAGES` Seiten (Standard 25) oder, an der nächsten Seitengrenze, nach `IMPORT_CHUNK_BUDGET_SECONDS` (Standard 300 s, höchstens 40 % des Soft-Limits, mindestens eine Seite) und gibt an eine Fortsetzung ab (Log `chunk time budget reached`). Bei API-Quellen zählt die Auflistung der Datensätze in dasselbe Budget. Ein Chunk belegt seinen Platz also höchstens etwa Budget plus eine Seite (eine Seite mit vielen langsamen Anhängen kann länger dauern); so lange wartet im schlechtesten Fall auch ein fälliger Tick, wenn alle vier Plätze belegt sind. Bei einem Rollout oder Herunterskalieren können die Ticks zusätzlich ruhen, bis der drainende Pod seinen letzten Chunk beendet hat (höchstens die Grace). Wer kürzere Tick-Verspätung braucht, senkt das Budget (`config.ingest.IMPORT_CHUNK_BUDGET_SECONDS`) und passt die Grace an (Budget plus 60 s). |
 | `<workload>.resources` | Ab Werk hat jeder Pod CPU- und Speicher-Requests (Startwerte, siehe unten), die Nicht-OCR-Dienste außer `ingestWorkerIo`, `retrieval` und Postgres zusätzlich ein Speicherlimit. Ein CPU-Limit setzt das Chart nie. |
@@ -3241,7 +3296,7 @@ PostgreSQL oder S3 (Abschnitt 6.1); jeder Pod hat nur ein flüchtiges
 | `autoscaling.<workload>` | HPA nach CPU, ab Werk überall aus. Die HPA misst gegen `resources.requests.cpu`; ab Werk ist der Wert überall gesetzt. Fehlt er bei eingeschalteter HPA, bricht das Rendern ab und nennt das Feld (bei `toolsMcp`: `toolsBackend.mcp.resources.requests.cpu`); KEDA braucht ihn nicht. OCR-Pool mit `engine: hpa`: `ingestWorker.resources.limits.cpu` ist Pflicht, sonst bricht das Rendern ab — ohne Limit nutzt ein Auftrag mehrere Kerne, und die HPA skaliert schon für einen einzigen Auftrag mehrere Repliken hoch. Mit `limits.cpu` gleich `requests.cpu` hält ein Auftrag höchstens 2 Repliken. Empfohlen ist die OCR-HPA nach CPU erst, wenn die Modelle im initContainer laden (P3-23); bis dahin zählt sie das Laden beim Start als Last. |
 | `autoscaling.<workload>.behavior` | Wie schnell HPA bzw. KEDA auf- und abbauen. Vorgaben: Worker (`ingestWorker`, `ingestWorkerIo`, `knowledgeWorker`) bauen erst nach 600 s niedriger Last ab, höchstens 1 Pod je 120 s — ein abgebauter Pod läuft noch bis zu seiner Grace-Frist aus. HTTP-Dienste nach 300 s, 1 Pod je 60 s. Aufbau überall höchstens 4 Pods je 30 s. Einzelne Schlüssel wie `stabilizationWindowSeconds` überschreiben die Vorgabe; `policies` ist eine Liste und wird als Ganzes ersetzt, jeder Eintrag braucht dann `type`, `value` und `periodSeconds`. `null` entfernt den Block (dann gelten die Kubernetes-Vorgaben: Abbau bis 100 % je 15 s nach 300 s). Das KEDA-`ScaledObject` übernimmt denselben Block; der alte Schlüssel `autoscaling.ingestWorker.keda.scaleDownStabilizationSeconds` (Vorgabe jetzt `null`) überschreibt nur noch das Abbaufenster, wenn er gesetzt ist. |
 | Welcher Pool wie skaliert | HTTP-Dienste (`ingestBackend`, `ingestFrontend`, `knowledge`, `retrieval`, `runtime`, `api`, `toolsBackend`, `toolsMcp`, `chat`): HPA nach CPU. `ingestBackend`: ein Abbau beendet laufende Sicherungen und Wiederherstellungen im Pod, siehe §„Regelmäßige Sicherung“. OCR-Pool: `engine: keda` oder feste Repliken; `engine: hpa` nur mit `limits.cpu` und erst nach P3-23. `ingestWorkerIo` und `knowledgeWorker`: feste Repliken — ihre Aufträge warten überwiegend auf Netz und Datenbank, die CPU zeigt die Warteschlange kaum; eine HPA ist möglich, skaliert aber spät. |
-| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach der Summe aus wartenden (Redis) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, je `keda.jobsPerReplica` eine Replik (`scalingModifiers`, Formel `waiting + running`). Beispiel: 2 laufende und 3 wartende Aufträge ergeben 5 Repliken, begrenzt durch `maxReplicas`. Ist Redis oder die Datenbank nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator ab 2.14 voraus; ohne die API bricht das Rendern ab. 2.12 und 2.13 zählen eine ausgefallene Quelle als 0 und bauen dann unter laufenden Aufträgen ab. Vor 2.12 bricht Helm 4 mit `unknown field "spec.advanced.scalingModifiers"` ab, Helm 3 verwirft das Feld mit einer Warnung, und KEDA nimmt den größeren der beiden Werte. |
+| `autoscaling.ingestWorker.engine: keda` | KEDA statt HPA für den OCR-Pool: skaliert nach der Summe aus wartenden (Redis, Queues `weave.ingest.ocr` und `weave.ingest.ocr.interactive`) und laufenden (PostgreSQL, alle `RUNNING`-Jobs) Aufträgen, je `keda.jobsPerReplica` eine Replik (`scalingModifiers`, Formel `waiting + interactive + running`). Beispiel: 2 laufende und 3 wartende Aufträge ergeben 5 Repliken, begrenzt durch `maxReplicas`. Ist Redis oder die Datenbank nicht erreichbar, hält KEDA die aktuelle Replikenzahl. Das hält nur die Replikenzahl; welcher Pod beim Abbau endet, wählt Kubernetes. Setzt den KEDA-Operator ab 2.14 voraus; ohne die API bricht das Rendern ab. 2.12 und 2.13 zählen eine ausgefallene Quelle als 0 und bauen dann unter laufenden Aufträgen ab. Vor 2.12 bricht Helm 4 mit `unknown field "spec.advanced.scalingModifiers"` ab, Helm 3 verwirft das Feld mit einer Warnung, und KEDA nimmt den größten der drei Werte. |
 | `autoscaling.toolsMcp` | HPA für den MCP-Server; er läuft zustandslos, jede Replik beantwortet jeden Aufruf. |
 | `replicas` bei Autoscaling | Solange eine HPA (oder KEDA) einen Workload skaliert, steht `replicas` nicht im Deployment; `<workload>.replicas` gilt nur ohne Autoscaling. Sonst setzte jedes `helm upgrade` bzw. jeder GitOps-Sync die Zahl der HPA zurück. Beim ersten Anlegen startet Kubernetes mit 1 Replik, die HPA hebt auf `minReplicas`. **Einmal auf 1 Replik:** Entfernt Helm das Feld aus einem laufenden Deployment, fällt es auf 1 Replik, bis die HPA nachzieht (nächster Abgleich etwa 15 s auf `minReplicas`, darüber nach Messung) — mit Helm 3 bzw. einem mit Helm 3 installierten Release immer, mit Helm 4 (serverseitiges Apply) nur, solange die HPA das Feld noch nicht übernommen hat. Das passiert beim Einschalten von `autoscaling.<workload>.enabled` für einen laufenden Dienst mit mehreren Repliken und, seit P2-09, beim ersten Upgrade für api, chat, runtime, tools-backend und tools-mcp (die bis dahin `minReplicas` als Startwert schrieben; mit Helm 3 setzte das jedes Upgrade die Zahl der HPA zurück, mit Helm 4 brach das Upgrade mit einem Konflikt auf `.spec.replicas` ab). In einer lastarmen Zeit ausrollen; `minReplicas` in Höhe der aktuellen Zahl verkürzt den Einbruch nur. |
 | `<workload>.dbPool` | Verbindungen je Prozess. |
@@ -3331,8 +3386,9 @@ einem Auftrag versucht es dazu einmal erneut). Zeilen von vor der Migration
 haben keine `job_id`; der Filter `?job_id=` findet sie nicht.
 
 Summe der Requests mit den Vorgaben (je eine Replik, gebündelter Postgres
-und Redis, ohne den kurzlebigen `db-bootstrap`): **3,45 CPU und 7,25 GiB**;
-mit `embeddings` und `reranker` 6,45 CPU und 9,75 GiB. Jede weitere Replik
+und Redis, samt `knowledgeWorkerBackground`, ohne den kurzlebigen
+`db-bootstrap`): **3,7 CPU und 8 GiB**; mit `embeddings` und `reranker`
+6,7 CPU und 10,5 GiB. Jede weitere Replik
 kommt mit ihren Requests hinzu. Ein Knoten, der das nicht frei hat, lässt
 Pods auf `Pending` stehen. Ein Speicherlimit beendet den Container beim
 Überschreiten (`OOMKilled`); `ingestBackend` braucht beim Restore aus einer

@@ -23,7 +23,9 @@ Erst die ausdrückliche Freigabe erzeugt den unveränderlichen Snapshot, den
 Weave-Knowledge indiziert.
 
 Weg dorthin: **Dokumente** (Voreinstellung **Zu prüfen**) → Text lesen →
-„Geprüften Stand freigeben". Der vollständige Ablauf steht in
+„Geprüften Stand freigeben". Seit v0.7.40 braucht zusätzlich der
+Wissensbereich einen genehmigten **LLM-Zugang**, sonst durchsucht der Chat
+ihn nicht und sagt das (siehe [[Chat-und-Bots]]). Der vollständige Ablauf steht in
 [wissensportal.md, „Ablauf für Fachbereiche"](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#ablauf-für-fachbereiche);
 das Konzept dahinter in [[Wissensbereiche-und-Freigaben]].
 
@@ -81,10 +83,12 @@ verwechselt:
 
 - **Im Portal** entscheiden Eigentümer- und Gruppenrechte am jeweiligen
   Auftrag. Administratoren sehen alle Aufträge.
-- **Im Chat** entscheiden die berechtigten Gruppen des Wissensbereichs. Ein
-  Wissensbereich ohne Einschränkung ist für alle lesbar; sonst muss deine
-  Gruppe ausdrücklich genannt sein. Wer gar keiner Gruppe zugeordnet ist,
-  bekommt nur die uneingeschränkten Bereiche zu sehen.
+- **Im Chat** entscheiden die Freigaben des Wissensbereichs. Ein Bereich mit
+  der Zugriffsart **Öffentlich** ist für alle lesbar; sonst musst du selbst
+  oder eine deiner Gruppen eingetragen sein. Wer an keinem einzigen Bereich
+  ausdrücklich eingetragen ist (persönlich oder über eine Gruppe), sieht seit
+  v0.7.31 in Portal und Chat nur „Kein Zugriff auf Wissensbereiche“ —
+  öffentliche Bereiche allein genügen nicht.
 
 Berechtigte Gruppen pflegt der Eigentümer beim Anlegen oder im Zugriff des
 geöffneten Wissensbereichs, ein Administrator nachträglich unter
@@ -105,11 +109,14 @@ erneut fragen.
 Das ist so gewollt: eine Freigabe ist ein unveränderlicher Snapshot, pro Auftrag
 gibt es genau eine. Bearbeiten und erneutes Verarbeiten eines freigegebenen
 Auftrags werden mit HTTP 409 abgewiesen. Für geänderten Inhalt ist eine neue
-Dokumentversion nötig.
+Dokumentversion nötig — die legt das Portal selbst an: In der Prüfansicht
+**Bearbeiten**, dann **Speichern & freigeben** macht aus dem geänderten
+Markdown eine neue Version und gibt sie sofort frei. Sie gilt, bis ein
+geändertes Original (neuer Upload oder Sync) freigegeben wird.
 
 Vor der Freigabe steht dagegen **Erneut verarbeiten** mit einem anderen
 Profil offen — auch dann, wenn die Qualitätsprüfung blockiert. Siehe
-[wissensportal.md](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#ein-dokument-mit-anderem-profil-neu-verarbeiten).
+[wissensportal.md](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#ein-dokument-erneut-prüfen-mit-anderem-profil-neu-verarbeiten).
 
 ### Wie nehme ich ein freigegebenes Dokument wieder aus der KI heraus?
 
@@ -182,6 +189,20 @@ Aufräum-Anweisungen entgegen („Entferne den Smalltalk am Anfang“); dafür m
 der zentrale Chat-Provider eingerichtet sein, sonst scheitert der Auftrag mit
 einer klaren Meldung.
 
+### Wie bekommen Dokumente Schlagwörter (Tags)?
+
+Nicht über das Upload-Formular im Portal — das hat kein Tag-Feld. Tags
+kommen beim Confluence-Import („Tags, kommagetrennt“, optional **Hierarchie
+als Tags verwenden**), aus dem Schlagwort-Feldpfad einer API-Quelle oder beim
+Upload über die Ingest-API (Formularfeld `tags`). Nach dem Tag filtern kann
+die Suche aber nur bei hochgeladenen Dateien und OCR-Anhängen; bei
+Confluence-Seiten, Webseiten und API-Datensätzen bleiben die Tags am Auftrag
+und sind nur in der Auftragsliste filterbar. Ein `tags`-Eintrag im
+eigenen Frontmatter einer hochgeladenen `.md`-Datei wird verworfen; im Editor
+der Prüfansicht lassen sich die `tags` im Frontmatter-Kopf aber ändern.
+Einzelheiten, auch zur Einstufung „Weitergabe an Kunden“, in
+[[Wissensbereiche-und-Freigaben]].
+
 ### Der Chat sagt „Weave-API ist gerade nicht erreichbar"
 
 Das ist der übersetzte Text für jeden Serverfehler des Gateways; die
@@ -221,9 +242,9 @@ startet, statt einen alten Link erneut zu öffnen.
 
 ## Administrator
 
-Gemeint ist, wer die Ingest-Oberfläche unter `/admin` verwaltet — in den fünf
+Gemeint ist, wer die Ingest-Oberfläche unter `/admin` verwaltet — in den sechs
 Bereichen **Konten & Zugriffe**, **Bots & KI**, **Verarbeitung & Quellen**,
-**Betrieb & Sicherheit** und **Systemstatus**.
+**Betrieb & Sicherheit**, **Benchmark** und **Systemstatus**.
 
 ### Dokumente warten lange auf die Verarbeitung — wo staut es sich?
 
@@ -246,11 +267,14 @@ Administration; API-Felder, Verträge und Datenbank sagen weiterhin `team`.
 
 ### Ein Nutzer sieht im Chat gar keine Wissensbereiche
 
-Zuerst prüfen, ob er überhaupt einer Gruppe zugeordnet ist: Ein Nutzer ohne
-Gruppe bekommt ausschließlich uneingeschränkt lesbare Bereiche. Danach unter
-**Administration → Konten & Zugriffe → Wissensbereiche & Zugriff** die
-berechtigten Gruppen des Bereichs kontrollieren. Beides ist eine Einstellung
-in Ingest, kein Deployment-Problem.
+Zuerst prüfen, ob er an irgendeinem Bereich ausdrücklich eingetragen ist,
+persönlich oder über eine Gruppe: Ohne eine solche Freigabe sieht er seit
+v0.7.31 nur „Kein Zugriff auf Wissensbereiche“, öffentliche Bereiche allein
+genügen nicht. Danach unter **Administration → Konten & Zugriffe →
+Wissensbereiche & Zugriff** die Freigaben des Bereichs kontrollieren und
+unter **Administration → Bots & KI → LLM-Zugänge**, ob der Bereich einen
+genehmigten LLM-Zugang hat. Das alles sind Einstellungen in Ingest, kein
+Deployment-Problem.
 
 Bleiben die Wissensbereiche für **alle** Nutzer leer, ist es dagegen der
 Registry-Sync — siehe die nächste Frage.
@@ -349,9 +373,9 @@ zu tun.
 
 ### Wer darf freigeben?
 
-Der Dokumenteigentümer, der Eigentümer des Wissensbereichs oder ein
-Administrator. Leserechte allein genügen nicht — auch nicht für **Mit anderem
-Profil neu verarbeiten**.
+Wer das Dokument hochgeladen hat, wer im Wissensbereich Besitzer oder
+Mitglied ist, oder ein Administrator. Leserechte allein genügen nicht — auch
+nicht für **Erneut verarbeiten** mit einem anderen Profil.
 
 ---
 

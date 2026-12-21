@@ -19,7 +19,7 @@ handelt.
 
 - MCP-Tool `list_collections()`: die Collections, die **dieser Aufrufer** lesen
   darf
-- MCP-Tool `search(query, collection=None, top_k=None)`: hybride Suche über
+- MCP-Tool `search(query, collection=None, top_k=None, final_k=None)`: hybride Suche über
   genau diese Collections
 - `GET /api/v1/tools/collections` und `POST /api/v1/tools/search`: der
   REST-Spiegel derselben zwei Tools, für Aufrufer, die kein MCP sprechen
@@ -87,8 +87,15 @@ reines Bearer. Details: `docs/betrieb.md` 9.2,
 | REST | `GET /health` | keine |
 
 Body von `POST /api/v1/tools/search`: `{ query, collection?, top_k?, final_k? }` —
-`query` hat `min_length=1`, `top_k`/`final_k` sind auf `1..200` begrenzt,
-`final_k > top_k` ist ein `422` (`app/schemas/tools.py`). Ein `team`-, `user_id`- oder
+`query` hat 1–2000 Zeichen, `top_k`/`final_k` sind auf `1..200` begrenzt,
+`final_k > top_k` ist ein `422` (`app/schemas/tools.py`); das MCP-Tool `search`
+prüft dieselben Grenzen. Request-Bodies über 1 MiB werden mit `413` abgewiesen
+(`app/core/body_limit.py`). Filter wie `tags`, `document_type`, `language`,
+`max_classification` oder `valid_at` gibt es hier nicht, und Such-Vorgaben
+oder `max_classification` einer technischen Identität wendet dieser Dienst
+nicht an; an Weave-Retrieval gehen nur `query`, `allowed_collections`,
+`allowed_teams`, `top_k` und `final_k` (`app/services/tools.py`,
+`search_for_scope`). Gefilterte Suche bietet Weave-APIs `POST /v1/search`. Ein `team`-, `user_id`- oder
 `allowed_collections`-Feld gibt es bewusst nicht; jeder zusätzliche Schlüssel
 wird von pydantics Default `extra='ignore'` verworfen, bevor der Handler läuft,
 und würde ohnehin nie zur Scope-Bestimmung herangezogen.
@@ -120,7 +127,7 @@ einengen, niemals erweitern.
 - Keines der beiden MCP-Tools hat einen `team`-, `user_id`- oder
   `allowed_collections`-Parameter, und der REST-Request-Body hat ebenso wenig
   ein solches Feld. Ein Test prüft dieses Fehlen an der Tool-Signatur selbst
-  (`tests/test_mcp_server.py:86`).
+  (`tests/test_mcp_server.py:120`).
 - Beide Transporte rufen dasselbe `resolve_scope()` und danach dieselben
   `list_collections_for_scope` / `search_for_scope` auf. Es gibt keine zweite
   Implementierung der Zugriffslogik, die synchron gehalten werden müsste
@@ -129,19 +136,21 @@ einengen, niemals erweitern.
   des aufgelösten Scopes. Eine Collection außerhalb davon liefert ein leeres
   Ergebnis — keinen Fehler und keinen Hinweis darauf, dass die Collection
   existiert. Geprüft wird das im eigenen Code dieses Dienstes, bevor
-  Weave-Retrieval aufgerufen wird (`app/services/tools.py:96`).
+  Weave-Retrieval aufgerufen wird (`app/services/tools.py:174`).
 - `Scope.allowed_collections` ist immer eine konkrete Liste, nie `None`, denn
   `None` ist Weave-Retrievals eigener Sentinel-Wert für "gar keine
   Einschränkung". Eine leere Liste bedeutet "liest nichts" und wird genau so
-  durchgereicht (`app/services/scope.py:185`).
+  durchgereicht (`app/services/scope.py:247`).
 - Einem Aufrufer ohne Team wird aus demselben Grund `allowed_teams: []` statt
-  `None` geschickt (`app/services/tools.py:114`).
+  `None` geschickt (`app/services/tools.py:210`); eine technische Identität
+bekommt dagegen `allowed_teams: None`, weil für sie nur `allowed_collections`
+zählt (`app/services/tools.py:207`).
 - `list_collections` holt die Collection-Metadaten von Weave-Retrieval und
   behält dann nur die Zeilen, deren Slug auch in `scope.allowed_collections`
   steht. Für einen Aufrufer mit Personal-Token ist diese Schnittmenge
   wirkungslos; für ein Delegations-Token, dessen eingebettete Liste enger ist
   als das, was der delegierende Mensch sonst lesen könnte, ist sie eine echte
-  Einschränkung (`app/services/tools.py:31`).
+  Einschränkung (`app/services/tools.py:105`).
 
 Weave-Retrievals eigener `allowed_collections`-Filter greift darunter
 weiterhin als zweite, unabhängige Grenze — er ist kein Ersatz für die Prüfung
@@ -170,14 +179,14 @@ verschiedene Fragen:
 abgedeckt sind, und vergleicht mit `hmac.compare_digest`. Geprüft wird bewusst
 auf einem eigenen Header und nie auf `Authorization`: eine einzelne Anfrage
 muss beide Antworten gleichzeitig tragen können, und beides in einen einzigen
-Header zu packen würde genau das unmöglich machen (`app/api/deps.py:19`).
+Header zu packen würde genau das unmöglich machen (`app/api/deps.py:25`).
 
 Beide Gates sind fail-closed. Ein nicht gesetztes `TOOLS_API_TOKEN` lässt jeden
 REST-Aufruf mit `503` antworten, statt einen leeren Header auf eine leere
-Einstellung passen zu lassen (`app/api/deps.py:39`). `ScopeConfigurationError`
+Einstellung passen zu lassen (`app/api/deps.py:45`). `ScopeConfigurationError`
 wird getrennt von `ScopeError` und vor diesem gefangen, damit die
 Fehlkonfiguration eines Deployments den Aufrufer nie als "dein Token ist
-falsch" erreicht (`app/api/deps.py:64`).
+falsch" erreicht (`app/api/deps.py:76`).
 
 **Nur Bearer:** Mit `TOOLS_REST_REQUIRE_SERVICE_TOKEN=false` entfällt das
 `X-Tools-Service-Token`-Gate; der Header wird dann ignoriert, und REST-Aufrufer
@@ -194,7 +203,7 @@ Aufrufer erreichen dann die Token-Prüfung (inkl. Introspection bei Weave-API).
 Tool-Aufruf wird ausschließlich über den `Authorization`-Header
 authentifiziert, den der MCP-Client mitbringt und der für genau diesen Aufruf
 aus `Context.headers` gelesen wird. Der Kommentar an der Einstellung selbst
-sagt das ausdrücklich (`app/core/config.py:9`), ebenso `.env.example`.
+sagt das ausdrücklich (`app/core/config.py:15`), ebenso `.env.example`.
 
 Der Service `weave-tools-backend` in `deploy/docker-compose.weave.yml`
 betreibt den REST-Spiegel; die MCP-App läuft seit Schritt 5 standardmäßig
@@ -264,7 +273,7 @@ mit derselben generischen Meldung aus (`invalid or expired token`), sodass ein
 abgelehntes Token kein Orakel zum Abtasten des Verifiers liefert. Das rohe
 Token gelangt nie in eine Exception, in eine Log-Zeile oder in irgendetwas
 daraus Abgeleitetes; zwei Tests sichern das für beide Token-Arten ab
-(`tests/test_scope.py:392`, `tests/test_scope.py:404`).
+(`tests/test_scope.py:540`, `tests/test_scope.py:552`).
 
 `WEAVE_DELEGATION_SECRET` wird auf Leerheit geprüft, bevor auch nur ein Byte
 des Tokens angesehen wird, und diese Prüfung löst `ScopeConfigurationError`
@@ -274,10 +283,10 @@ Signatur — auf einem Deployment, dessen Secret bloß nicht gesetzt ist, könnt
 also jeder, der das dokumentierte Wire-Format gelesen hat, ein Token mit
 beliebigen `collections` fälschen. `_sign` verweigert als zweite
 Verteidigungslinie, einen HMAC mit leerem Schlüssel zu berechnen
-(`app/services/scope.py:326`, `app/services/scope.py:234`). Beide
+(`app/services/scope.py:432`, `app/services/scope.py:327`). Beide
 ASGI-Einstiegspunkte loggen beim Prozessstart eine geheimnisfreie Warnung, wenn
 der Wert fehlt, damit ein Deployment, das fail-closed arbeitet, das nicht
-stillschweigend tut (`app/services/scope.py:247`).
+stillschweigend tut (`app/services/scope.py:340`).
 
 `issue_delegation_token()` liegt in diesem Modul, damit es vom Wire-Format
 genau eine Implementierung gibt, gegen die beide Seiten byte-kompatibel
@@ -297,7 +306,7 @@ Token antwortet Weave-API mit `{"active": false}` und HTTP 200, woraus dieser
 Dienst dieselbe generische Ablehnung macht wie aus allem anderen. Ein nicht
 erreichbares Weave-API wird mit der tatsächlichen Exception geloggt, erreicht
 den Aufrufer aber trotzdem als dieselbe generische Meldung
-(`app/services/scope.py:410`).
+(`app/services/scope.py:645`).
 
 **Technische Identität (Schritt 5).** Ein `wti_...`-Token, das eine
 eigenständige Integration oder ein externer KI-Agent von Weave-Ingests
@@ -469,7 +478,8 @@ docker run ... weave-tools uvicorn app.mcp_server:mcp_app --host 0.0.0.0 --port 
 ```
 
 In `deploy/docker-compose.weave.yml` läuft der REST-Spiegel als
-`weave-tools-backend`, veröffentlicht auf `${TOOLS_PORT:-8005}`, mit einem
+`weave-tools-backend`, ohne Host-Port (nur in den Compose-Netzen
+erreichbar, intern unter `http://weave-tools-backend:8000`), mit einem
 Healthcheck gegen `/health` und `depends_on`-Bedingungen auf ein gesundes
 `weave-api`, `weave-retrieval` und (seit Schritt 5) `weave-ingest-backend`.
 Der MCP-Server läuft dort seit Schritt 5 als eigener Dienst

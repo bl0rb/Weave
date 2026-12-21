@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://weave.local/contracts/frontmatter/v1",
   "title": "Weave Ingest Frontmatter v1",
-  "description": "Datenvertrag für YAML-Frontmatter in Markdown-Dokumenten, die von Weave-Ingest erzeugt werden",
+  "description": "Datenvertrag für YAML-Frontmatter in Markdown-Dokumenten, die von Weave-Ingest erzeugt werden. Die Pflichtfelder gelten für Dokumente der Konvertierungs-Pipeline; importierte Seiten (Confluence, Website, API) tragen die OCR-Felder nicht, und die Freigabeprüfung erzwingt sie nicht. Weitere freie Schlüssel sind erlaubt (z. B. valid_from, valid_until, valid_to, document_status, answer_hint, document_type, language)",
   "type": "object",
   "additionalProperties": true,
   "required": [
@@ -46,7 +46,7 @@
         "collection",
         "import"
       ],
-      "description": "Verarbeitungsmodus: 'single' für Einzeldokument-Upload, 'collection' für einen über POST /collections/{id}/start gestarteten Sammel-Upload, 'import' für Confluence- und Website-Import"
+      "description": "Verarbeitungsmodus: 'single' für Einzeldokument-Upload, 'collection' für einen Upload in einen Wissensbereich (POST /collections/{id}/upload bzw. /start), 'import' für Anhänge eines Imports; importierte Seiten selbst (Confluence, Website, API) tragen kein mode"
     },
     "email": {
       "type": "string",
@@ -83,7 +83,7 @@
     },
     "uploaded_by": {
       "type": "string",
-      "description": "Benutzername des Dokumentuploader"
+      "description": "Benutzername des Dokumentuploaders; im freigegebenen Snapshot bei Uploads einer technischen Identität deren Name (von Weave-Ingest aus den eigenen Datensätzen gesetzt)"
     },
     "uploaded_at": {
       "type": "string",
@@ -113,7 +113,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Array von Verschlagwortungen/Markierungen für das Dokument"
+      "description": "Tags des Jobs (alphabetisch sortiert), nur in Frontmatter der Konvertierungs-Pipeline: aus dem Upload-Formularfeld tags (kleingeschrieben) bzw. den Lauf-Tags eines Imports bei dessen Anhängen. Importierte Seiten tragen keine; ein tags-Schlüssel im Frontmatter einer hochgeladenen .md wird verworfen. Im Portal-Editor lässt sich der Wert ändern. Weave-Knowledge übernimmt den Wert des freigegebenen Snapshots nach documents.tags und chunks.meta.tags (Suchfilter tags)"
     },
     "processed_at": {
       "type": "string",
@@ -229,7 +229,7 @@
           "type": "string"
         }
       },
-      "description": "Objekt, das pro Child-Seite eine Liste ihrer Titel enthält (nur bei Confluence-Parents)"
+      "description": "Objekt, das pro Child-Seite eine Liste ihrer Titel enthält (nur bei Confluence-Parents). Abweichung: der Confluence-Import schreibt tatsächlich eine einfache Liste der Child-Titel, und die Freigabeprüfung folgt diesem Erzeuger"
     }
   }
 }

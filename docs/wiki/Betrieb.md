@@ -15,8 +15,8 @@ Sechs Anwendungsdienste, jeder ein eigener Prozess mit eigenem Image:
   Identitätsanbieter der Plattform.
 - **Knowledge** — Indexierung: Chunking, Embeddings, Chunk-Store; optional
   das Wissensgedächtnis (Zusammenfassungen je Dokument und Bereich).
-- **Retrieval** — hybride Suche. Einziger Dienst ohne eigene Datenbank; er
-  liest Knowledges Datenbank über eine reine `SELECT`-Rolle mit.
+- **Retrieval** — hybride Suche. Ohne eigene Datenbank; er liest
+  Knowledges Datenbank über eine reine `SELECT`-Rolle mit.
 - **Runtime** — Bots, LLM-Aufrufe, Delegation an n8n.
 - **Weave-API** — Gateway für Tokens, Sitzungen, Gespräche.
 - **Tools** — MCP-Dienst und REST-Spiegel für rechtegebundene Suche.
@@ -32,10 +32,12 @@ bedeutungslosen Vektoren und Platzhaltertext. Das ist die Voreinstellung und
 Absicht — ohne Zutun geht kein Modellaufruf an einen externen Dienst, der Stack
 lässt sich also bewerten, bevor Daten oder Budget das Haus verlassen.
 
-Alle Container laufen in einem flachen Bridge-Netz. Getrennt
-werden die Dienste nicht durch das Netz, sondern durch den Bearer-Token, den
-jeder von ihnen verlangt; ein nicht gesetzter Token führt zu `503`, nicht zu
-einer offenen Tür. Die Details dazu stehen im Abschnitt
+Die Anwendungscontainer teilen sich ein Bridge-Netz (`weave_netbridge`);
+PostgreSQL und Redis liegen nur in einem zweiten, internen Netz
+(`weave_data`) mit den Diensten, die Daten halten. Getrennt werden die
+Anwendungsdienste untereinander also nicht durch das Netz, sondern durch den
+Bearer-Token, den jeder von ihnen verlangt; ein nicht gesetzter Token führt
+zu `503`, nicht zu einer offenen Tür. Die Details dazu stehen im Abschnitt
 [Network design](https://github.com/bl0rb/Weave#network-design) der
 Wurzel-README.
 
@@ -75,19 +77,19 @@ der Wurzel-README belegt.
 
 ### Alle veröffentlichten Host-Ports binden an 0.0.0.0
 
-Der Compose-Stack veröffentlicht zehn Host-Ports, und keiner der
-`ports:`-Einträge trägt eine Bind-Adresse. Auf einem erreichbaren Host sind
-damit alle zehn im Netz — auch die fünf, die niemand von außen ansprechen soll:
-Knowledge, Retrieval, Runtime, Embeddings und Reranker. Für den Betrieb
-gedacht sind nur Wissensportal-Oberfläche, Ingest-API, Chat-Oberfläche, das
-Gateway und, falls n8n oder ein MCP-Client außerhalb des Stacks läuft, die
-Tools-REST-Schnittstelle. Nur PostgreSQL und Redis haben überhaupt keinen
-Host-Port.
+Der Compose-Stack veröffentlicht fünf Host-Ports, je einen für einen Dienst,
+den ein Client außerhalb des Stacks braucht: Wissensportal-Oberfläche (3000),
+Ingest-API (8000), Chat-Oberfläche (3001), das Gateway Weave-API (8004) und
+den MCP-Server von Tools (8008). Keiner der `ports:`-Einträge trägt eine
+Bind-Adresse; auf einem erreichbaren Host sind damit alle fünf im Netz.
+Knowledge, Retrieval, Runtime, Tools-REST, Embeddings, Reranker, PostgreSQL
+und Redis haben keinen Host-Port; ein n8n, das die Tools-REST-Schnittstelle
+ruft, tritt dem Netz `weave_netbridge` bei.
 
-Wer den Stack nicht auf einem isolierten Host betreibt, setzt den betroffenen
-Einträgen ein `127.0.0.1:` voran oder stellt eine Firewall davor. Dass die
-Dienste ihrerseits fail-closed einen Token verlangen, ist die zweite Linie,
-nicht die erste.
+Wer den Stack nicht auf einem isolierten Host betreibt, setzt den Einträgen,
+die nur lokal erreichbar sein müssen, ein `127.0.0.1:` voran oder stellt eine
+Firewall davor. Dass die Dienste ihrerseits fail-closed einen Token
+verlangen, ist die zweite Linie, nicht die erste.
 
 Dass Ingest-API und Wissensportal **beide** für Nutzer erreichbar sein müssen,
 ist kein Versehen: die Portal-Oberfläche proxyt nicht, der Browser ruft die API
@@ -95,9 +97,11 @@ direkt auf.
 
 ### Es gibt nirgends TLS oder einen Reverse Proxy
 
-Das Verzeichnis `deploy/` enthält keinen Reverse Proxy, kein Ingress und keine
+Der Compose-Stack enthält keinen Reverse Proxy, kein Ingress und keine
 Zertifikatsbehandlung. Jeder veröffentlichte Port und jeder interne Sprung ist
-einfaches HTTP. TLS vor dem Stack zu terminieren, ist Aufgabe des Betreibers;
+einfaches HTTP. (Das Helm-Chart unter `deploy/charts/weave` rendert zwar
+Ingresses, bringt aber weder Hostnamen noch Zertifikate mit; jeder Ingress
+ist ab Werk aus.) TLS vor dem Stack zu terminieren, ist Aufgabe des Betreibers;
 [deploy/README.md](https://github.com/bl0rb/Weave/blob/main/deploy/README.md)
 führt das unter „Production Notes“ als einen der Schritte auf.
 
@@ -242,14 +246,41 @@ die fachliche Seite auf [[Was-ist-neu]].
   Geheimnisse und Freigaben, für Versionierung und Übertragung zwischen
   Umgebungen
   ([Abschnitt 9.1](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#91-bots-exportieren-und-importieren)).
+- **Getrennte Signaturschlüssel für Delegation und n8n** (v0.7.37, harter
+  Schnitt): `WEAVE_DELEGATION_SECRET` signiert nur noch Delegations-Tokens,
+  Aufrufe an n8n signiert der neue `WEAVE_N8N_WEBHOOK_SECRET`
+  ([Abschnitt 9.0](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#90-schlüsseltrennung-n8n-harter-schnitt)).
+- **Versionsübersicht** (v0.7.39): jeder Dienst meldet sein Release
+  (`WEAVE_VERSION`) im Health-Check; **Administration → Systemstatus** listet
+  sie, und das Portal warnt, wenn eine Installation gemischte Versionen
+  fährt.
+- **LLM-Zugang je Wissensbereich** (v0.7.40, harter Schnitt): nach dem Update
+  ist kein Bereich für ein Sprachmodell genehmigt, der Chat durchsucht keinen,
+  bis ein Administrator unter **Administration → Bots & KI → LLM-Zugänge**
+  genehmigt
+  ([Abschnitt 3.5](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#35-upgrade-hinweis-llm-zugang-je-wissensbereich-harter-schnitt)).
+- **Technische Identitäten für Chat und Dokumente** (v0.7.41): `wti_…`-Tokens
+  bekommen Befugnisse (`search`, `chat`, `documents:read`, `documents:write`)
+  und Bots; bestehende behalten nur `search`
+  ([Abschnitt 3.6](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#36-upgrade-hinweis-technische-identitäten-für-chat-und-dokumente)).
+  mTLS für externe MCP-Anbindungen gibt es seit v0.7.38
+  ([Abschnitt 9.2](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#92-mtls-für-externe-mcp-anbindungen)).
+- **Such-API, Einstufung und Such-Statistik** (v0.7.42): `POST /v1/search`
+  lässt laut Frontmatter ungültige Dokumente weg, jeder Wissensbereich startet
+  als „Nur intern“, und zwei Knowledge-Migrationen sperren beim Start kurz
+  bzw. bauen Volltext-Indexe
+  ([Abschnitt 3.7](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#37-upgrade-hinweis-such-api-einstufung-und-such-statistik)).
 - **Lizenz:** ab v0.7.9 MIT mit Commons Clause. Nutzen, ändern und selbst
   betreiben, auch innerhalb der Organisation, bleibt frei; verkaufen oder als
   Hosting-, Beratungs- oder Supportleistung anbieten nicht. Versionen bis
   v0.7.8 bleiben unter reiner MIT-Lizenz
   ([LICENSE](https://github.com/bl0rb/Weave/blob/main/LICENSE)).
 
-Migrationen laufen wie immer beim Update automatisch mit. Reihenfolge beim
-Ausrollen: zuerst Knowledge, dann Ingest-API, -Worker und -Frontend.
+Migrationen laufen wie immer beim Update automatisch mit. Die Reihenfolge beim
+Ausrollen hängt am Release und steht in dessen Upgrade-Hinweis im
+Betriebshandbuch; für v0.7.42 zuerst Knowledge (Index-Worker vorher
+anhalten), dann Ingest, Retrieval samt Reranker und Runtime, Weave-API
+zuletzt (Abschnitt 3.7).
 
 ## Nach dem Update auf v0.7.1
 
@@ -287,10 +318,10 @@ automatisch mit; dafür ist nichts zu tun.
 | Wie schalte ich das Wissensgedächtnis ein, und was kostet es? | [ADR-0009](https://github.com/bl0rb/Weave/blob/main/docs/adr/0009-wissensgedaechtnis.md); Einstellungen und Kennzahlen unter Administration → Bots & KI → Wissensgedächtnis |
 | Was braucht die Desktop-App vom Server? | [README von bl0rb/WeaveDesktop](https://github.com/bl0rb/WeaveDesktop#readme) und der Abschnitt oben |
 | Wie betreibe ich mehrere Repliken im Cluster? | betrieb.md, [Abschnitt 13](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#13-skalierung-im-cluster-helm) |
-| Wie messe ich Wartezeiten, Fehler und Speicher ohne Monitoring-Stack? | Administration → Benchmark → Gates misst, was Ingest erreicht; alle Abfragen und Befehle in betrieb.md, [Abschnitt 13.1](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#131-messen-ohne-monitoring-stack); den Skalierungstest mit `scripts/scale_test.py` beschreibt [Abschnitt 13.2](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#132-skalierungstest) |
+| Wie messe ich Wartezeiten, Fehler und Speicher ohne Monitoring-Stack? | Administration → Benchmark → Messungen misst, was Ingest erreicht; alle Abfragen und Befehle in betrieb.md, [Abschnitt 13.1](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#131-messen-ohne-monitoring-stack); den Skalierungstest mit `scripts/scale_test.py` beschreibt [Abschnitt 13.2](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#132-skalierungstest) |
 | Läuft die Kette wirklich durch? | betrieb.md, [Abschnitt 10 „Selbsttest“](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#10-selbsttest) |
 | Welche Verbindungen muss die Firewall zulassen? | Zuerst [Network design](https://github.com/bl0rb/Weave#network-design) in der Wurzel-README — das ist das plattformweite Bild. [docs/firewall-requirements.md](https://github.com/bl0rb/Weave/blob/main/docs/firewall-requirements.md) hat die feinere Verbindungsmatrix, **aber** einen engeren Geltungsbereich: sie stammt aus der Zeit vor dem Monorepo und beschreibt nur den Ingest-Dienst mit seinen eigenen Compose-Dateien, nicht den Plattform-Stack unter `deploy/` |
-| Warum ist die Architektur so? | [docs/adr/](https://github.com/bl0rb/Weave/tree/main/docs/adr) — Queue-Topologie (0001), Auth (0002), Secrets (0003), Datenhaltung (0004), das geteilte Read-Model von Retrieval (0005), Ingest als Identitätsanbieter (0006), zentrale Chat- und Bot-Konfiguration (0007), Besitz und Freigaben (0008), Wissensgedächtnis (0009), S3 Vectors als optionaler Vektorindex (0010) |
+| Warum ist die Architektur so? | [docs/adr/](https://github.com/bl0rb/Weave/tree/main/docs/adr) — Queue-Topologie (0001), Auth (0002), Secrets (0003), Datenhaltung (0004), das geteilte Read-Model von Retrieval (0005), Ingest als Identitätsanbieter (0006), zentrale Chat- und Bot-Konfiguration (0007), Besitz und Freigaben (0008), Wissensgedächtnis (0009), S3 Vectors als optionaler Vektorindex (0010), LLM-Zugang je Wissensbereich (0011), technische Identitäten als eigener Principal (0012), Such-Statistik (0013) |
 | Was gilt als Sicherheitslücke, und wie melde ich sie? | [SECURITY.md](https://github.com/bl0rb/Weave/blob/main/SECURITY.md) — dort auch das kurz gefasste Sicherheitsmodell und der Geltungsbereich |
 | Welches Schema darf sich nicht ändern? | [contracts/](https://github.com/bl0rb/Weave/tree/main/contracts), insbesondere [chunk-store.md](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md) — weil Retrieval direkt auf Knowledges Tabellen liest, ist das Schema ein Vertrag zwischen zwei Diensten |
 

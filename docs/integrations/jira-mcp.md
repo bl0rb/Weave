@@ -34,7 +34,7 @@ Jira-Zugang eingeplant.
 | Bot-Verwaltung | `ManagedBotWrite` kennt `kind: n8n` und `kind: llm`, aber keine MCP-Verbindungen/Tool-Zuordnungen. | Externe Tools sind noch kein natives Verwaltungsobjekt. |
 | n8n-Provider | Runtime delegiert Arbeitsaufträge an einen konfigurierten Webhook. | Geeigneter vorhandener Einstieg für den Helpdesk-Bot. |
 | Übergabe an n8n | Nachricht, Verlauf, Benutzer, Bot-ID, Collection-Scope und Delegationstoken. | Identität ist vorhanden; Jira-Anmeldedaten und Jira-Berechtigungsmodell fehlen. |
-| Webhook-Authentifizierung | Der aktuelle lokale `n8n_client.py` sendet zusätzlich zur HMAC-Signatur das konfigurierte Bearer-Token. | Deploymentstand separat prüfen. |
+| Webhook-Authentifizierung | `n8n_client.py` signiert jeden Aufruf mit `X-Weave-Signature: v3=…` (Zeitstempel, Event-ID, Bot-ID, Body) und sendet zusätzlich das Bearer-Token, wenn am Bot `n8n.auth_token` gesetzt ist. | Deploymentstand separat prüfen. |
 | n8n-Antwort | Ein JSON-Ergebnis wird erwartet; seit dem n8n-Vertrag v2 (`run_flow_stream` in `n8n_client.py`) wird `streaming` bei `bot.n8n.streaming=True` ausgewertet (siehe `_stream_deferred_n8n` in `chat.py`). | Für den ersten Flow reicht JSON. Streaming ist bereits verfügbar, muss aber für den Helpdesk-Bot separat aktiviert und geprüft werden. |
 
 Quellen im Repository:
@@ -67,8 +67,12 @@ SSE-Endpunkt verwenden. Keine automatische Austauschbarkeit unterstellen.
 
 Ein konkreter Flow besteht aus:
 
-1. Webhook empfangen; Bearer-Zugang und HMAC über die unveränderten Body-Bytes
-   prüfen. Erst danach Benutzer- und Botangaben verwenden.
+1. Webhook empfangen; den Bearer-Zugang (falls `n8n.auth_token` gesetzt) und
+   die Signatur `X-Weave-Signature: v3=…` über Zeitstempel (±60 s), Event-ID,
+   Bot-ID und die unveränderten Body-Bytes prüfen, dann die Event-ID atomar
+   reservieren (n8n-Vertrag, „Signatur-Pruefung“; Vorlage:
+   [n8n-rag-openai.md](n8n-rag-openai.md)). Erst danach Benutzer- und
+   Botangaben verwenden.
 2. Aus der verifizierten Identität die erlaubte Jira-Verbindung und Projekte
    bestimmen. Diese Zuordnung erfolgt serverseitig.
 3. Agent mit Helpdesk-Auftrag und ausgewählten Lesewerkzeugen ausführen.
@@ -199,7 +203,8 @@ erweitern und den Guard nach Antwortart entscheiden lassen.
 ### Doppelanlagen und längere Aktionen
 
 Der vorhandene Webhook-Vertrag überträgt noch keine stabile Conversation-,
-Turn- oder Action-ID. Für Erstellung eine serverseitige `action_id` mit
+Turn- oder Action-ID; die Event-ID (`X-Weave-Event-Id`) ist je Aufruf neu und
+dient nur dem Replay-Schutz. Für Erstellung eine serverseitige `action_id` mit
 Benutzer, Bot, validiertem Payload und Ergebnis persistieren. Wiederholte
 Requests liefern das gespeicherte Ergebnis statt ein zweites Ticket.
 Nach einem Timeout kann die Erstellung bereits erfolgt sein: Status als

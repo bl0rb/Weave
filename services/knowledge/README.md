@@ -8,7 +8,7 @@ Weave-Knowledge ist die **Index-Pipeline** des Weave-Systems. Sie konsumiert fre
 
 - Strukturbewusstes Chunking von Dokumenten (ATX-Headings, `<!-- page:N -->`-Marker, GFM-Tabellen, Confluence-Breadcrumbs)
 - Idempotente Verarbeitung des `document.released`-Events von Weave-Ingest (Deduplication über `release_id`); `document.processed` wird authentifiziert mit `awaiting_release` bestätigt und indexiert nichts.
-- Metadata-Enrichment aus YAML-Frontmatter
+- Metadata-Enrichment aus YAML-Frontmatter: Maßgeblich ist das Frontmatter des heruntergeladenen, hash-geprüften Release-Snapshots, nicht das Event (`app/workers/tasks.py`). Daraus kommen `documents.team`, `department`, `tags` (Liste, leer wenn fehlend), `valid_from`/`valid_until` und das ganze Frontmatter als `documents.frontmatter`; je Chunk schreibt `app/services/enrichment.py` `source`, `original_filename`, `team`, `department`, `document_version`, `engine`, `collection`, Herkunft (`source_kind`, `source_url`, `uploaded_by`, `uploaded_at`, `fetched_at`, `legal_status`), nicht-leere `tags`, Seiten, `heading_path` und die Confluence-Felder in `chunks.meta`. `language` und `document_type` landen nur in `documents.frontmatter` (Weave-Retrieval liest sie dort nach). Nennt der Snapshot einen anderen Wissensbereich als das Event, schlägt der Index-Lauf fehl.
 - Abstraktion von Embedding-Providern
 - Persistierung in PostgreSQL mit pgvector für Vektorsuche und tsvector-Indizes für Fulltext-Matching
 
@@ -32,7 +32,11 @@ Weave-Knowledge ist die **Index-Pipeline** des Weave-Systems. Sie konsumiert fre
 ## Schnittstellen
 
 **Input:**
-- Signierter interner Event-Endpunkt für Weave-Ingest: `document.released` wird indexiert, `document.processed` nur mit `awaiting_release` quittiert; [`document.metadata`](../../contracts/events/document.metadata.md) ändert Einstufung und Prüftermine eines Dokuments ohne Index-Lauf (`404`: Dokument noch nicht bekannt, `503`: gerade von einem Index-Lauf gesperrt; Ingest wiederholt beides); der dedizierte `collection.updated`-Hinweis löst einen vollständigen Registry-Abruf aus und enthält selbst keine ACL.
+- Signierter interner Event-Endpunkt für Weave-Ingest (`POST /api/v1/events/ingest`, Header `X-Weave-Ingest-Signature`/`-Timestamp`/`-Event-Id`, Secret `WEAVE_INGEST_WEBHOOK_SECRET`, ohne Secret `503`): `document.released` wird indexiert, `document.withdrawn` zieht ein Dokument zurück (Vektoren löscht danach der Task `weave.knowledge.delete_vectors`), `document.processed` nur mit `awaiting_release` quittiert; [`document.metadata`](../../contracts/events/document.metadata.md) ändert Einstufung und Prüftermine eines Dokuments ohne Index-Lauf (`404`: Dokument noch nicht bekannt, `503`: gerade von einem Index-Lauf gesperrt; Ingest wiederholt beides); der dedizierte `collection.updated`-Hinweis löst einen vollständigen Registry-Abruf aus und enthält selbst keine ACL; jeder andere Event-Typ (z. B. `document.review_due`) wird mit `204` ignoriert (`app/api/events.py`).
+- `GET /api/v1/documents` (Filter `status`, `team`, `limit` ≤ 200), `GET /api/v1/documents/{id}`, `GET /api/v1/collections`: Betriebs-/Debug-Sicht mit `KNOWLEDGE_API_TOKEN` (`app/api/routes.py`)
+- `POST /api/v1/indexing/status` und `/api/v1/indexing/diagnostics`: von Weave-Ingest signierte Index-Status-Abfragen (`app/api/indexing.py`, `contracts/indexing-status.md`)
+- Admin-Routen mit `KNOWLEDGE_ADMIN_TOKEN`: `GET /workers`, `GET /api/v1/internal/documents`, `POST /api/v1/internal/reindex`, `GET /api/v1/internal/reindex/status`, `GET /api/v1/internal/stats`, `GET /api/v1/internal/memory/status`, `POST /api/v1/internal/memory/rebuild` (siehe „Status“ unten)
+- `GET /health` (ohne I/O, Liveness) und `GET /ready` (`SELECT 1`, Readiness)
 
 **Output:**
 - PostgreSQL + pgvector: Persistierte Embeddings mit Metadaten
@@ -40,7 +44,9 @@ Weave-Knowledge ist die **Index-Pipeline** des Weave-Systems. Sie konsumiert fre
 - Interner Zustand: Content-SHA256 für Idempotenz-Tracking
 
 **Abhängigkeiten:**
-- Embedding-Provider (OpenAI, Local, etc.)
+- Embedding-Provider über `EMBEDDING_PROVIDER`: `fake` (Default, Tests) oder `openai` (OpenAI-kompatibler Endpunkt, z. B. Weave-Embeddings)
+- Weave-Ingest: Release-Snapshot, Collection-Registry, Qualitätsmeldungen (Widersprüche)
+- Redis als Celery-Broker
 - PostgreSQL 14+ mit pgvector Extension
 
 ## Entwicklung
@@ -103,7 +109,8 @@ cd backend
 ../.venv/bin/celery -A app.workers.tasks worker --loglevel=info -Q weave.knowledge.index
 ```
 
-`GET /health` prüft dabei per `SELECT 1` aktiv die Datenbankverbindung.
+`GET /health` antwortet ohne Datenbankzugriff (Liveness); `GET /ready` prüft per
+`SELECT 1` aktiv die Datenbankverbindung (`app/main.py`).
 
 Incident 2026-09-22: ohne explizites `--concurrency` startet Celery mit der
 Prozessanzahl des Hosts (in Kubernetes also der Node-CPU-Zahl) -- bei vielen

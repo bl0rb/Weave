@@ -26,19 +26,26 @@ folgen daraus und erklären das meiste:
 
 - Der **Slug** ist die stabile Kennung. Er wandert bis in die Metadaten jedes
   einzelnen Textabschnitts, damit die Suche danach filtern kann.
-- Die **Leseberechtigung** (`read_teams`, die IDs der berechtigten Gruppen)
-  wandert bewusst *nicht* mit in den Index. Sie liegt in einer Registry, die Weave-Knowledge von Weave-Ingest
+- Die **Leseberechtigung** (`visibility` sowie `read_teams` und `read_users`,
+  die IDs der berechtigten Gruppen und Personen) wandert bewusst *nicht* mit
+  in den Index. Sie liegt in einer Registry, die Weave-Knowledge von Weave-Ingest
   spiegelt. Deshalb kostet ein Rechteentzug kein Neuindizieren und wirkt sofort.
   Details dazu in [[Rechte-und-Sichtbarkeit]] sowie im Vertrag
   [collection.updated](https://github.com/bl0rb/Weave/blob/main/contracts/events/collection.updated.md).
 
-Beim Anlegen sind die Mitglieder der eigenen Gruppe als Berechtigte
-vorausgewählt. Zugriff für alle Gruppen ist möglich, verlangt aber eine
-ausdrückliche Bestätigung — eine bewusste Reibung an genau der Stelle, an der
-ein Klick den Kreis der Mitlesenden am stärksten vergrößert. Seit ADR-0008 hat
-ein Wissensbereich außerdem einen Eigentümer, der ihn pflegt, und Bots können
-ihrerseits an Personen und Gruppen freigegeben sein
+Beim Anlegen wird man selbst **Besitzer**, und die erste eigene Gruppe ist als
+**Mitglied** vorausgewählt. Neben Gruppen lassen sich einzelne Personen
+eintragen, jeweils mit einer Rolle: Besitzer verwalten Bereich und Freigaben,
+Mitglieder pflegen die Dokumente, Leser nutzen das Wissen im Chat. Die
+Zugriffsart **Öffentlich** (alle Mitarbeitenden dürfen lesen) ist möglich,
+verlangt beim Anlegen aber eine ausdrückliche Bestätigung — eine bewusste
+Reibung an genau der Stelle, an der ein Klick den Kreis der Mitlesenden am
+stärksten vergrößert. Bots können ihrerseits an Personen und Gruppen
+freigegeben sein
 ([ADR-0008](https://github.com/bl0rb/Weave/blob/main/docs/adr/0008-besitz-freigaben-metadaten.md)).
+Seit v0.7.39 können Besitzer außerdem **Einladungslinks** erzeugen (Rolle Leser
+oder Mitglied, optional befristet); ein Link erzeugt nur eine
+Beitrittsanfrage, Zugriff gibt es erst, wenn ein Besitzer sie bestätigt.
 
 Der geöffnete Wissensbereich ist seit v0.7.14 eine Verwaltungsseite: seine
 Quellen mit Herkunft, Umfang, Zeitplan und letztem erfolgreichen Abruf, ein
@@ -103,9 +110,10 @@ Weave-Ingest; dafür ist keine Webhook-Verbindung in der Oberfläche nötig.
 ## Was bei einer Freigabe passiert
 
 Eine Freigabe ist ein unveränderlicher Snapshot. Pro Auftrag gibt es genau eine.
-Auslösen darf sie nur der Dokument- oder Wissensbereichseigentümer oder ein
-Administrator; ein Qualitätsblock verweigert sie; bei Confluence muss der gesamte
-Import abgeschlossen sein, damit Links und Hierarchiemetadaten vollständig sind.
+Auslösen darf sie nur, wer das Dokument hochgeladen hat, wer im Wissensbereich
+Besitzer oder Mitglied ist, oder ein Administrator; ein Qualitätsblock
+verweigert sie; bei Confluence muss der gesamte Import abgeschlossen sein,
+damit Links und Hierarchiemetadaten vollständig sind.
 
 **Ausnahme: automatische Freigabe.** Ein Import (Confluence, Website oder
 REST-API) kann ausdrücklich mit automatischer Freigabe gestartet werden
@@ -143,7 +151,11 @@ Aus der Unveränderlichkeit folgt der Rest des Verhaltens, das im Alltag
 gelegentlich überrascht:
 
 - Ein freigegebener Auftrag lässt sich nicht mehr bearbeiten oder neu verarbeiten
-  (HTTP 409). Geänderter Inhalt braucht eine neue Dokumentversion.
+  (HTTP 409). Geänderter Inhalt braucht eine neue Dokumentversion. Diese legt
+  das Portal selbst an: **Bearbeiten** in der Prüfansicht und dann
+  **Speichern & freigeben** macht aus dem geänderten Markdown eine neue
+  Version und gibt sie sofort frei; sie gilt, bis ein geändertes Original
+  (neuer Upload oder Sync) freigegeben wird.
 - Ein freigegebener Auftrag lässt sich auch nicht einfach löschen (ebenfalls
   409). Den Weg zurück gibt es nur als nachvollziehbare **Rücknahme**: Seiten,
   die ein Confluence- oder Website-Sync nicht mehr findet, kann der Eigentümer
@@ -229,6 +241,63 @@ stabilen Zuständen alle 30 Sekunden; Hintergrund-Tabs pausieren und prüfen bei
 Öffnen erneut. Die einzelnen Zustände, die Weave-Knowledge zurückmeldet, und ihre
 Abbildung im Portal stehen vollständig im Vertrag
 [indexing-status.md](https://github.com/bl0rb/Weave/blob/main/contracts/indexing-status.md).
+
+## Schlagwörter, Einstufung und weitere Metadaten
+
+Jedes verarbeitete Dokument trägt einen Frontmatter-Kopf mit Metadaten; mit
+der Freigabe wandern sie in den Snapshot und von dort zu Weave-Knowledge, wo
+Suche und Bots danach filtern können. Die Felder im Einzelnen stehen in
+[contracts/frontmatter.schema.json](https://github.com/bl0rb/Weave/blob/main/contracts/frontmatter.schema.json)
+und im
+[Chunk-Store-Vertrag](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md#vertraulichkeit-pruefstand-und-gueltigkeit);
+hier nur, woher sie kommen.
+
+**Schlagwörter (Tags)** hängen am Auftrag:
+
+- Beim **Confluence-Import** über das Feld „Tags, kommagetrennt“ für alle
+  Seiten des Imports; mit **Hierarchie als Tags verwenden** kommen die Titel
+  der übergeordneten Seiten hinzu.
+- Bei **API-Quellen** aus dem Feldpfad für Schlagwörter (`tags_path`) je
+  Datensatz, höchstens 30 je Datensatz und je 64 Zeichen.
+- Beim **Upload über die Ingest-API** (`POST /api/v1/upload`,
+  `POST /api/v1/collections/{id}/upload`) über das Formularfeld `tags`,
+  komma- oder zeilengetrennt; diese Tags werden kleingeschrieben. Das
+  Upload-Formular im Portal hat kein Tag-Feld.
+
+In den Frontmatter-Kopf — und damit zur Suche — schreibt Weave-Ingest diese
+Tags nur bei verarbeiteten Dateien: Uploads und die OCR-Anhänge eines Imports
+(diese mit den Tags des Laufs). Confluence-Seiten, Webseiten und
+API-Datensätze tragen ihre Tags nur am Auftrag; dort sind sie in der
+Auftragsliste filterbar, erreichen aber den Tag-Filter der Suche nicht
+([wissensportal.md, „Tags und Metadaten“](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#tags-und-metadaten)).
+
+Ein `tags`-Eintrag im eigenen Frontmatter einer hochgeladenen `.md`-Datei wird
+**nicht** übernommen. Seit v0.7.42 bleiben aus diesem Frontmatter genau
+`valid_from`, `valid_until`, `valid_to`, `document_status`, `answer_hint`,
+`document_type` und `language` erhalten, alles andere schreibt die Pipeline
+selbst. Im Editor der Prüfansicht (**Bearbeiten**, Speichern gibt sofort
+frei) lässt sich der Frontmatter-Kopf samt `tags` mit ändern; Herkunft,
+Wissensbereich, Hochladende und Gruppe setzt Weave-Ingest bei der Freigabe
+aber immer aus den eigenen Daten.
+Der Suchfilter `tags` trifft ein Dokument, das mindestens eines der
+genannten Schlagwörter exakt trägt.
+
+**Einstufung „Weitergabe an Kunden“** (seit v0.7.42): *Darf Kunden gesagt
+werden* (`public`), *Nur intern* (`internal`) oder *Vertraulich*
+(`confidential`). Besitzer legen sie für den Wissensbereich fest und können
+je Dokument eine Ausnahme für alle seine Versionen setzen. Sie erreicht die
+Suche ohne neue Indexierung (Ereignis
+[document.metadata](https://github.com/bl0rb/Weave/blob/main/contracts/events/document.metadata.md))
+und ändert an den Leserechten nichts — `public` hat mit der Zugriffsart
+„Öffentlich“ nichts zu tun. Jeder bestehende Bereich startet als *Nur
+intern*. Begrenzen lässt sich darauf nur die Such-API von Weave-API
+(`filters.max_classification`; bei einer technischen Identität auch als feste
+Obergrenze in ihren Such-Vorgaben).
+
+**Gültigkeit:** Dokumente mit `valid_from`, `valid_until` oder `valid_to`
+außerhalb des heutigen Tages lässt `POST /v1/search` der Weave-API seit
+v0.7.42 weg (abschaltbar mit `"filters": {"valid_at": null}`). Chat, Agenten
+und Weave-Tools suchen wie bisher ohne diese Prüfung.
 
 ## Dokumente ohne Wissensbereich (Altbestand)
 

@@ -152,27 +152,22 @@ MCP_OAUTH_REQUIRED_SCOPES  = ["mcp.read"]
 For Helm, `python scripts/weave_config.py helm-values` carries the values into
 `config.tools` and `config.ingest`.
 
-**Step 10 — Expose the ingress.** Enable `ingress.toolsMcp` in the Helm chart.
-Whether on its own host or the portal's host — what matters is that these
-paths reach the MCP service and not the portal:
+**Step 10 — Expose the ingress.** Enable `ingress.toolsMcp` in the Helm chart,
+on a **host name of its own**: since v0.7.37 every public service needs its
+own host, because browsers separate cookies by host only, and the chart
+refuses to render when two ingresses name the same host. So `<weave-host>` is
+not the portal's host. The default `path: /` passes these paths to the MCP
+service; if you restrict the paths, keep them:
 
 - `/mcp`
 - `/.well-known/oauth-protected-resource` (also covers `…/mcp`)
-
-On a **dedicated host** the default `path: /` is enough. If MCP shares the host
-with the portal, `/` belongs to the portal; then list only the two paths above:
 
 ```yaml
 ingress:
   toolsMcp:
     enabled: true
     hosts:
-      - host: <weave-host>
-        paths:
-          - path: /mcp
-            pathType: Prefix
-          - path: /.well-known/oauth-protected-resource
-            pathType: Prefix
+      - host: <weave-host>   # no paths: default "/"
     tls: [...]   # as for the other ingresses
 ```
 
@@ -271,6 +266,7 @@ The server then shows "connected", and the tools `list_collections` and
 | Sign-in works, then always `401` | v1 token, wrong issuer or wrong audience | Step 4 and step 9 (`v2.0`, bare GUID) |
 | `403 insufficient_scope` | Token without `mcp.read` | Scope in the client (part 4) and step 7 |
 | `401` although everything looks right | User unknown, deactivated or never signed in to the portal via Entra | Step 13 |
+| `401`, Administration → Verarbeitung & Quellen → Worker-Logs shows `mcp token denied` | The sign-in provider from step 8 has an access group (*Zugriffsgruppe*), but the API app's access token carries no `groups` claim (or the person is not a member) | Have the groups claim issued for the API app too |
 
 ## See also
 

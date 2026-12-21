@@ -33,7 +33,7 @@ both ingress hosts).
 | Outbound | PostgreSQL | 5432 | Jobs, users, sessions, results | Required |
 | Outbound | Redis | 6379 | Celery broker/results, runtime settings | Required |
 | Outbound | OIDC identity provider (e.g. `login.microsoftonline.com` for Entra ID, or your Keycloak host) | 443 | OIDC discovery, JWKS, token exchange | Optional — only when OIDC login is configured |
-| Outbound | Confluence (`*.atlassian.net` for Cloud, or internal Server/DC `host:port`) | 443 / custom | Import source validation and synchronous test probes | Optional — Confluence import |
+| Outbound | Import sources: Confluence (`*.atlassian.net` for Cloud, or internal Server/DC `host:port`), websites, REST APIs | 443 / custom | Import source validation and synchronous test probes | Optional — imports |
 
 ## Worker (Celery)
 
@@ -44,7 +44,7 @@ No inbound connections — the worker listens on no port.
 | Outbound | Redis | 6379 | Celery broker/results, runtime settings | Required |
 | Outbound | PostgreSQL | 5432 | Job state, results | Required |
 | Outbound | PaddleOCR model hosts: `*.bcebos.com` (default BOS source, e.g. `paddle-model-ecology.bj.bcebos.com`); `huggingface.co` + `cdn-lfs*.huggingface.co` when `PADDLE_PDX_MODEL_SOURCE=HuggingFace` | 443 | Runtime download of OCR model weights on first use / cold cache | Required for `ppocrv6_*`/`paddlevl` profiles unless the model cache is pre-warmed (persistent PVC / compose volume) or models are baked into the image. In the Helm chart the OCR pod's init container `model-warmup` (`ingestWorker.modelWarmup`, P3-23) downloads them (including the local `paddlevl` model) before the worker starts; without egress it logs an ERROR per profile and, unless `required: true`, the pod still starts: PDF/XLS(X) jobs then fall back to text extraction without OCR (empty for scans) with a WARNING, image jobs fail. |
-| Outbound | Confluence (`*.atlassian.net` for Cloud, or internal Server/DC `host:port`) | 443 / custom | Import crawl: page + attachment downloads run on the worker | Optional — Confluence import |
+| Outbound | Import sources: Confluence (`*.atlassian.net` for Cloud, or internal Server/DC `host:port`), websites, REST APIs | 443 / custom | Import crawl: page + attachment downloads run on the worker | Optional — imports |
 | Outbound | OpenAI-compatible vision endpoint (host from `OPENAI_API_BASE_URL`) | 443 / custom | `openai_vision` profile sends page images for OCR | Optional — only with the `openai_vision` profile |
 
 ## PostgreSQL
@@ -76,9 +76,14 @@ a bare `host` entry matches any port, `host:port` pins the port):
 
 | Integration | Env var | Helm value |
 |---|---|---|
-| Confluence import | `IMPORT_PRIVATE_HOST_ALLOWLIST` | `importer.privateHostAllowlist` |
+| Confluence, website and REST-API imports | `IMPORT_PRIVATE_HOST_ALLOWLIST` | `importer.privateHostAllowlist` |
 | Generic export webhook | `WEBHOOK_PRIVATE_HOST_ALLOWLIST` | `webhooks.privateHostAllowlist` |
 | Vision-language endpoint | `VL_PRIVATE_HOST_ALLOWLIST` | `vl.privateHostAllowlist` |
+| Chat LLM endpoints (central and per knowledge space: connection test, document analysis, transcript clean-up, contradiction check) | `CHAT_LLM_PRIVATE_HOST_ALLOWLIST` | not wired in this chart; platform chart `config.ingest.CHAT_LLM_PRIVATE_HOST_ALLOWLIST` |
+
+A website or REST-API connection can instead be released for its own internal
+target by an administrator; that adds exactly the connection's `host:port`,
+never the whole host.
 
 The env values are JSON lists (`["wiki.corp.internal"]`); the Helm values are
 YAML lists rendered into them. Set them for **both** the backend and the worker
@@ -122,13 +127,14 @@ Cloud-metadata addresses stay blocked unconditionally and cannot be allowlisted.
 
 - Published host ports: `3000` (frontend) and `8000` (backend) only. PostgreSQL
   and Redis stay on the internal compose network and must not be exposed.
-- The worker persists models in the `weave_ingest_paddlex_models` volume, so
+- The worker persists models in the `weave-ingest_paddlex_models` volume, so
   model-host egress is only needed until the cache is populated. The
-  `docker-compose.nas.example.yml` overlay only moves that volume to a host
-  path; it changes no ports and no egress.
+  `docker-compose.nas.example.yml` overlay moves the PostgreSQL, Redis,
+  storage and model-cache volumes to host paths; it changes no ports and no
+  egress.
 
 **Docker Compose (development: `docker-compose.dev.yml`)**
 
-- Additionally publishes `5432` and `6379` to the host for local development
-  convenience. Do not use this file on a reachable network without firewalling
-  those ports.
+- Additionally publishes `5432` and `6379` on the host's loopback interface
+  (`127.0.0.1`) for local development convenience; `3000` and `8000` bind all
+  interfaces as in the standard file. Use this file for development only.

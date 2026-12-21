@@ -60,7 +60,16 @@ claude.ai werden aus genau diesen Dateien neu veröffentlicht.
   Zugriffswege auf die Wissenssuche und ihre gemeinsame Rechteschnittmenge;
   `platform-coding-agent` (deutsch, `-en` englisch, zusätzlich als PNG) zeigt
   alle Komponenten mit Fachbereichen, Confluence und einem Coding Agent als
-  MCP-Client per Entra-SSO.
+  MCP-Client per Entra-SSO; `user-flow` zeigt drei Wege zur Frage (VS Code
+  per MCP, Weave-Desktop-App, Browser-Chat), alle über das SSO der
+  Organisation, und den gemeinsamen Weg zur Antwort.
+- **[screenshots/ui-review/](screenshots/ui-review/)** — Aufnahmen aller
+  Menüpunkte von Portal, Administration und Chat für UI-Reviews, mit
+  `manifest.json`.
+- **[ui-konzept-2026-09-23.html](ui-konzept-2026-09-23.html)** (Text:
+  [ui-konzept-2026-09-23.txt](ui-konzept-2026-09-23.txt)) — klickbarer
+  Gestaltungsvorschlag vom 23.09.2026 für einen Arbeitsplatz im Alltag und
+  einen gegliederten Admin-Modus, mit Beispieldaten.
 - **[integrations/mail-ingestion.md](integrations/mail-ingestion.md)** — wie
   Dokumente per Mail hereinkommen und warum die frühere separate Mail-API
   entfernt wurde.

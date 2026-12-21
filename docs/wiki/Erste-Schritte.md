@@ -62,12 +62,9 @@ oder 503 an einer Dienstgrenze auftauchen — geteilte Werte, die auseinander
 laufen, fehlende Pflichtwerte, unpassende Embedding-Dimensionen. Führen Sie
 ihn nach jeder Änderung an einem Geheimnis oder einer Adresse erneut aus.
 
-Hinweis zur Lesereihenfolge:
-[Abschnitt 2](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#2-lokal-starten)
-des Betriebshandbuchs zeigt noch den älteren Weg über `cp .env.example .env`.
+Hintergrund zu `weave.yaml` und `render`/`check` steht in
 [Abschnitt 11](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#11-deklarative-konfiguration-weaveyaml)
-derselben Datei hält fest, dass Handarbeit an der `.env` vollständig entfällt —
-dieser Weg ist der aktuelle.
+des Betriebshandbuchs: `deploy/.env` wird nie von Hand gepflegt.
 
 ## 2. Stack starten
 
@@ -173,6 +170,13 @@ Zustellstatus eines Webhooks sagt nichts über den Abschluss der Indexierung.
 Die Details zu Zuständen, Berechtigungen und Sonderfällen wie Confluence
 stehen in [[Wissensbereiche-und-Freigaben]].
 
+Seit v0.7.40 braucht ein Wissensbereich außerdem einen **LLM-Zugang**, bevor
+der Chat ihn durchsucht; ein neuer Bereich hat keinen. Genehmigen Sie als
+Administrator unter **Administration → Bots & KI → LLM-Zugänge** den
+zentralen Zugang für den Bereich, oder der Besitzer trägt auf der Seite des
+Bereichs einen eigenen ein
+([betrieb.md, Abschnitt 3.5](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#35-upgrade-hinweis-llm-zugang-je-wissensbereich-harter-schnitt)).
+
 ## 7. Die erste Frage stellen
 
 Der Chat ist eine eigene Oberfläche, die aus dem Portal heraus verlinkt ist,
@@ -188,8 +192,8 @@ Zwei Erwartungen sind hier wichtig:
 
 - **Findet die Suche nichts, sagt der Bot das.** Er formuliert keine flüssige,
   unbelegte Antwort. Eine leere Antwort ist bei frisch aufgesetztem Stack fast
-  immer ein Hinweis auf eine fehlende Freigabe oder eine fehlende Gruppe,
-  nicht auf einen Defekt.
+  immer ein Hinweis auf eine fehlende Freigabe, eine fehlende Gruppe oder
+  einen fehlenden LLM-Zugang des Bereichs, nicht auf einen Defekt.
 - **Antworten, die mit `[fake-llm]` beginnen, sind korrekt und erwartbar.**
   `LLM_PROVIDER` steht bis zur Umstellung auf `fake`, ebenso arbeiten
   Embeddings zunächst mit einer Attrappe; Reranking ist aus
@@ -233,11 +237,12 @@ Der oben beschriebene Stand ist eine lauffähige Bewertungsumgebung, kein
 Betriebszustand. Drei Dinge sind vorher zu klären, und alle drei sind in der
 ausgelieferten Konfiguration bewusst offen gelassen:
 
-- Der Stack veröffentlicht zehn Host-Ports, aber nur fünf davon sind für
-  jemanden außerhalb des Stacks gedacht. Kein Eintrag bindet an eine bestimmte
-  Adresse.
-- Es gibt an keiner Stelle TLS — weder Reverse Proxy noch Ingress noch
-  Zertifikatsverwaltung liegen bei.
+- Der Stack veröffentlicht fünf Host-Ports (Portal, Ingest-API, Chat,
+  Weave-API und MCP), und kein Eintrag bindet an eine bestimmte Adresse — auf
+  einem erreichbaren Host stehen alle fünf im Netz.
+- Es gibt im Compose-Stack an keiner Stelle TLS — weder Reverse Proxy noch
+  Ingress noch Zertifikatsverwaltung liegen bei; das Helm-Chart hat
+  Ingresses, aber ab Werk ausgeschaltet und ohne Hostnamen und Zertifikate.
 - Die Modelle sind Attrappen, solange sie nicht umgestellt sind.
 
 Welche Ports das im Einzelnen sind, welcher Dienst welchen Token verlangt und

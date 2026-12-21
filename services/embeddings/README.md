@@ -79,7 +79,7 @@ curl -s http://localhost:8000/v1/embeddings \
 }
 ```
 
-`input` akzeptiert einen einzelnen String oder eine Liste (Antwort hat dann entsprechend 1 bzw. N Eintraege in `data`, `index` immer gleich der Position im Request). Mehr als `EMBEDDINGS_MAX_INPUTS` Eintraege in der Liste -> `413`. Ein `model`, das nicht dem geladenen Modell entspricht -> `404`.
+`input` akzeptiert einen einzelnen String oder eine Liste (Antwort hat dann entsprechend 1 bzw. N Eintraege in `data`, `index` immer gleich der Position im Request). Mehr als `EMBEDDINGS_MAX_INPUTS` Eintraege in der Liste -> `413`, ebenso ein Request-Body ueber 16 MiB (`app/core/body_limit.py`). Ein `model`, das nicht dem geladenen Modell entspricht -> `404`.
 
 ### `GET /v1/models`
 
@@ -90,16 +90,20 @@ curl -s http://localhost:8000/v1/embeddings \
 ### `GET /health` (kein Auth-Header noetig)
 
 ```json
-{"status": "ok", "model": "intfloat/multilingual-e5-small", "dimension": 384, "threads": 10, "warm": true}
+{"status": "ok", "model": "intfloat/multilingual-e5-small", "dimension": 384, "threads": 10, "warm": true, "version": "..."}
 ```
 
-**`dimension: 384` ist der Wert, den Weave-Knowledge und Weave-Retrieval als `EMBEDDING_DIMENSION` (bzw. die Spaltenbreite ihrer `vector`-Spalte) brauchen.** Vor dem ersten erfolgreichen Laden ist `dimension: null` und `warm: false`, `status: "starting"` -- die HTTP-Antwort selbst ist trotzdem immer `200` (siehe naechster Abschnitt).
+**`dimension: 384` ist der Wert, den Weave-Knowledge und Weave-Retrieval als `EMBEDDING_DIMENSION` (bzw. die Spaltenbreite ihrer `vector`-Spalte) brauchen.** Vor dem ersten erfolgreichen Laden ist `dimension: null` und `warm: false`, `status: "starting"`; ist das Laden im Hintergrund gescheitert, `status: "error"` (der Prozess wird von selbst nie warm) -- die HTTP-Antwort selbst ist trotzdem immer `200` (siehe naechster Abschnitt).
+
+### `GET /ready` (kein Auth-Header noetig)
+
+`503 {"status": "starting", ...}`, bis das Modell geladen ist, danach `200 {"status": "ready", ...}` -- die Readiness-Probe, die `/health` bewusst nicht ist (`app/main.py`).
 
 ## Erster Start / Startverhalten
 
 Der erste Start eines frischen Deployments laedt das ONNX-Modell (~448 MiB) von HuggingFace herunter -- je nach Netzwerk Sekunden bis wenige Minuten. Das passiert NICHT blockierend: `app/main.py`s `lifespan` startet einen Hintergrund-Thread fuer `build_embedder()` und laesst uvicorn sofort Verbindungen annehmen. `GET /health` antwortet die ganze Zeit sofort mit `200` (`warm: false`, `status: "starting"`), `POST /v1/embeddings` antwortet in diesem Fenster mit `503`.
 
-**Das ist bewusst so gebaut, damit ein Healthcheck keine Neustart-Schleife ausloest:** Ein Healthcheck (Docker `HEALTHCHECK`, Kubernetes-Readiness-/Liveness-Probe), der nur pruefen soll "antwortet der Prozess ueberhaupt", sieht nie einen blockierten Port -- auch nicht waehrend eines langsamen Erst-Downloads. Braucht eine Bereitstellung tatsaechliche Bereitschaft (nicht nur Liveness), pollt sie `warm`/`status` aus der `/health`-Antwort selbst, statt sich auf den HTTP-Statuscode zu verlassen. Das mitgelieferte `Dockerfile` setzt zusaetzlich eine grosszuegige `--start-period=300s` als weitere Absicherung.
+**Das ist bewusst so gebaut, damit ein Healthcheck keine Neustart-Schleife ausloest:** Ein Healthcheck (Docker `HEALTHCHECK`, Kubernetes-Readiness-/Liveness-Probe), der nur pruefen soll "antwortet der Prozess ueberhaupt", sieht nie einen blockierten Port -- auch nicht waehrend eines langsamen Erst-Downloads. Braucht eine Bereitstellung tatsaechliche Bereitschaft (nicht nur Liveness), nutzt sie `GET /ready` oder pollt `warm`/`status` aus der `/health`-Antwort selbst, statt sich auf deren HTTP-Statuscode zu verlassen. Das mitgelieferte `Dockerfile` setzt zusaetzlich eine grosszuegige `--start-period=300s` als weitere Absicherung.
 
 Modell-Cache ueberlebt einen Container-Neustart nur, wenn `EMBEDDINGS_CACHE_DIR` (Default im Image: `/models`) als Volume gemountet ist -- das Modell wird NIE ins Image selbst gebacken.
 
@@ -158,4 +162,4 @@ RUN_REAL_MODEL_TESTS=1 .venv/bin/python -m pytest tests/test_real_model.py -v
 
 `tests/conftest.py`s `FakeEmbedder` ist Weave-Knowledges eigenem `FakeEmbeddingProvider` nachgebaut (sha256-geseedete Zufallsvektoren, deterministisch, kein Netzwerk). `intfloat/multilingual-e5-small` ist bereits das kleinste sinnvolle Modell seiner Familie -- es gibt keine noch kleinere Variante, auf die man fuer Tests eigenmaechtig ausweichen duerfte, ohne die "kein anderes Modell"-Vorgabe zu verletzen. Es bei jedem Testlauf herunterzuladen und durch echtes ONNX-Inferencing zu schicken waere langsam, netzwerkabhaengig und in CI nicht hermetisch. Die Standard-Suite (`tests/test_*.py`, ausgenommen `test_real_model.py`) prueft deshalb den kompletten HTTP-Vertrag (Formfelder, Auth, Reihenfolge/Index ueber Batch-Grenzen, Limits, `input_type`-Weiterleitung) gegen den Fake; `tests/test_real_model.py` (opt-in per `RUN_REAL_MODEL_TESTS=1`) verifiziert einmalig gegen das echte Modell: Dimension 384, dass `query`- und `passage`-Praefixe tatsaechlich unterschiedliche Vektoren erzeugen, dass normalisierte Vektoren Norm 1 haben, und dass Padding das Ergebnis nicht veraendert (Mean-Pooling ueber die Attention-Maske).
 
-**Layout** (`app/`): `core` (Settings, Auth-Dependency), `services` (`encoder.py` -- ONNX-Laden + Inferenz, `state.py` -- Prozessweiter warm/embedder-Zustand), `schemas` (Pydantic-Request-/Response-Modelle), `main.py` (FastAPI-App, `/health`, `/v1/models`, `/v1/embeddings`).
+**Layout** (`app/`): `core` (Settings, Auth-Dependency), `services` (`encoder.py` -- ONNX-Laden + Inferenz, `state.py` -- Prozessweiter warm/embedder-Zustand), `schemas` (Pydantic-Request-/Response-Modelle), `main.py` (FastAPI-App, `/health`, `/ready`, `/v1/models`, `/v1/embeddings`; keine `/docs`/OpenAPI-Seite).

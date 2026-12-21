@@ -81,14 +81,18 @@ Collections, anschließend eingeschränkt durch Bot- und Anfragefilter.
 
 | Feld | Typ | Bedeutung |
 |---|---|---|
-| `source` | `string` | Herkunftssystem (z. B. `confluence`); `""` falls Weave-Retrieval keins gemeldet hat. |
+| `source` | `string` | Frontmatter-Feld `source` des Dokuments (Dateiname bzw. URL der Quelle, über Weave-Retrievals `SearchResult.source`); die Herkunftsart steht in `source_kind`. `""` falls Weave-Retrieval keins gemeldet hat. |
 | `original_filename` | `string \| null` | |
 | `page_start` | `int \| null` | |
 | `page_end` | `int \| null` | |
 | `document_version` | `int \| null` | |
 | `document_id` | `string` | |
 | `chunk_id` | `int` | |
-| `score` | `float \| null` | `rerank`-Score falls vorhanden, sonst `rrf` — siehe `backend/app/services/chat.py:_score_for`. |
+| `score` | `float \| null` | `rerank`-Score falls vorhanden, sonst `rrf` — siehe `backend/app/services/chat_common.py:_score_for`. |
+| `score_kind` | `"rerank" \| "rrf" \| null` | Welches Signal `score` ist: `rerank` (0..1, als Prozent darstellbar) oder `rrf` (kleiner Rangfusionswert, kein Prozent). `null` bei n8n-Quellen. |
+| `collection` | `string \| null` | Slug des Wissensbereichs (Weave-Retrievals `SearchResult.collection`); `null` bei Dokumenten ohne Wissensbereich. Bei n8n-Quellen eine Behauptung des Flows, die gegen den Scope des Delegations-Tokens geprüft wird (`n8n-flow.md`). |
+| `notice` | `string \| null` | Hinweistext des Bots für den Wissensbereich dieser Quelle (`collection_notices`, z. B. „Nur intern“), sonst `null`. |
+| `images` | `list[string]` | Bilder aus dem Markdown dieses Chunks, nur als hostlose Release-Artefakt-Pfade `/api/v1/portal/releases/{id}/artifacts/{file}`; dedupliziert, höchstens 8, sonst `[]`. |
 | `source_kind` | `string \| null` | Herkunft: `upload`, `confluence`, `website`, `api` oder `mail` (Frontmatter von Weave-Ingest). `null` bei Dokumenten, die vor Einführung der Herkunftsangaben freigegeben wurden. |
 | `source_url` | `string \| null` | Exakter Link auf die Quelle, bei Confluence die Seite, bei `website` die abgerufene Seite, bei `api` die aus der Link-Vorlage der Quelle gebildete Adresse des Datensatzes (fehlt ohne Link-Vorlage). Nur `http(s)`; alles andere wird zu `null` (gilt auch für von n8n gemeldete Quellen). |
 | `uploaded_by` | `string \| null` | Benutzername der Person, die das Dokument hochgeladen bzw. importiert hat. |
