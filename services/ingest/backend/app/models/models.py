@@ -473,11 +473,21 @@ class Chunk(Base):
     document: Mapped[Document] = relationship(back_populates='chunks')
 
 
+# Width of tags.name. PostgreSQL rejects a longer value and aborts the whole
+# transaction (the upload, the imported page), so every writer cuts a tag
+# with clip_tag_name before it reaches Tag(name=...).
+TAG_NAME_MAX_CHARS = 64
+
+
+def clip_tag_name(name: str) -> str:
+    return name[:TAG_NAME_MAX_CHARS].strip()
+
+
 class Tag(Base):
     __tablename__ = 'tags'
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    name: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(TAG_NAME_MAX_CHARS), nullable=False, unique=True, index=True)
 
     jobs: Mapped[list[Job]] = relationship(secondary=job_tags, back_populates='tags')
 

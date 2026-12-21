@@ -52,6 +52,7 @@ from app.models.models import (
     user_teams,
     VlConnection,
     WebhookConnection,
+    clip_tag_name,
 )
 from app.schemas.jobs import (
     ContainerState,
@@ -154,10 +155,12 @@ def _count_active_process_jobs(db: Session) -> int:
 
 
 def _parse_tags(raw_tags: str) -> list[str]:
+    # Upload form field and an import run's `tags`: trimmed, lowercased, cut
+    # to the column width (tags.name), then deduplicated.
     tags: list[str] = []
     seen: set[str] = set()
     for token in raw_tags.replace('\n', ',').split(','):
-        cleaned = token.strip().lower()
+        cleaned = clip_tag_name(token.strip().lower())
         if cleaned and cleaned not in seen:
             seen.add(cleaned)
             tags.append(cleaned)
