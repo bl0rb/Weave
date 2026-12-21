@@ -414,6 +414,32 @@ def test_upload_allows_missing_email(monkeypatch, tmp_path):
     assert called['email'] == ''
 
 
+def test_upload_cuts_overlong_tags_to_the_column_width(monkeypatch, tmp_path):
+    # tags.name is VARCHAR(64): PostgreSQL rejects a longer value and the
+    # whole upload with it (tests/test_postgres_tag_length.py). Two tags
+    # that only differ after the cut become one.
+    from app.api import routes
+    from app.core.config import settings
+
+    settings.worker_tmp_dir = tmp_path / 'work'
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args, **kwargs: None)
+    long_tag = 'Vertrag-' + 'x' * 70
+
+    response = client.post(
+        '/api/v1/upload',
+        files={'file': ('document-long-tag.pdf', b'%PDF-long-tag', 'application/pdf')},
+        data={'profile_id': 'ppocrv6_tiny', 'tags': f'{long_tag}a, {long_tag}b, kurz'},
+    )
+    assert response.status_code == 200
+
+    db = TestingSessionLocal()
+    try:
+        job = db.get(Job, response.json()['job_id'])
+        assert sorted(tag.name for tag in job.tags) == sorted([long_tag.lower()[:64], 'kurz'])
+    finally:
+        db.close()
+
+
 @pytest.mark.parametrize(
     ('filename', 'content_type', 'content'),
     [

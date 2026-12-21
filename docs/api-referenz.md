@@ -1297,6 +1297,8 @@ Welche Profile eine Installation anbietet, nennt `GET /api/v1/paddle/capabilitie
 
 Als Urheber erscheint dann die Identität. Das Dokument durchläuft denselben Prüf- und Freigabe-Workflow wie jedes andere; freigeben kann es nur eine Person.
 
+Das optionale Feld `tags` nimmt Tags durch Komma oder Zeilenumbruch getrennt entgegen. Weave entfernt Leerzeichen am Rand, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen und entfernt danach Doppelte; leere Einträge entfallen. Ein längerer Tag führt also nicht zu einem Fehler, sondern wird gekürzt gespeichert.
+
 ```bash
 curl -s -X POST https://ingest.example.com/api/v1/collections/coll_7a1c.../upload \
   -H "Authorization: Bearer $INGEST_TOKEN" \

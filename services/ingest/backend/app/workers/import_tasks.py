@@ -60,6 +60,7 @@ from app.models.models import (
     JobStatus,
     Tag,
     User,
+    clip_tag_name,
 )
 from app.schemas.import_ import ApiEndpointConfig
 from app.services import job_attempts, object_store, security
@@ -187,8 +188,12 @@ def _dedupe_filename(name: str, used: set[str]) -> str:
 
 def _attach_tags(db, job: Job, tags: list[str]) -> None:
     # Minimal local copy of routes._attach_tags: the worker must not import
-    # the API module.
-    names = [tag for tag in tags if isinstance(tag, str) and tag]
+    # the API module. Cut here as well as in _parse_tags: path tags, API
+    # record tags and run tags a sync saved before the cut existed all land
+    # here, and a longer name aborts the page's transaction on PostgreSQL.
+    names = list(dict.fromkeys(
+        name for name in (clip_tag_name(tag) for tag in tags if isinstance(tag, str)) if name
+    ))
     if not names:
         return
     existing = {tag.name: tag for tag in db.scalars(select(Tag).where(Tag.name.in_(names))).all()}
@@ -1375,11 +1380,14 @@ _API_UPLOAD_TYPES = {
 def _job_tags(options: dict, path_titles: list[str] | None) -> list[str]:
     """Run tags (options.tags) plus, when options.path_tags is set, the
     page's ancestor titles (spec AUFGABE 1) -- deduplicated, order not
-    significant beyond "run tags first"."""
+    significant beyond "run tags first". Titles are trimmed and lowercased
+    like run tags (routes._parse_tags); _attach_tags cuts them to the
+    column width."""
     tags = list(options.get('tags') or [])
     if options.get('path_tags') and path_titles:
         seen = set(tags)
         for title in path_titles:
+            title = title.strip().lower() if isinstance(title, str) else ''
             if title and title not in seen:
                 seen.add(title)
                 tags.append(title)

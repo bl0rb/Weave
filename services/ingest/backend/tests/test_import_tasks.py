@@ -1186,8 +1186,33 @@ def test_path_tags_option_adds_ancestor_titles_to_job_tags(sent, client_holder) 
 
     jobs = _run_jobs(run_id)
     by_page = {j.processing_info['settings']['import']['source_page_id']: j for j in jobs}
-    assert _job_tag_names(by_page['100'].id) == {'imported', 'Space Home'}
-    assert _job_tag_names(by_page['101'].id) == {'imported', 'Space Home', 'Root Page'}
+    # Lowercased like run and upload tags (routes._parse_tags).
+    assert _job_tag_names(by_page['100'].id) == {'imported', 'space home'}
+    assert _job_tag_names(by_page['101'].id) == {'imported', 'space home', 'root page'}
+
+
+def test_path_tags_are_cut_to_the_column_width_and_deduplicated(sent, client_holder) -> None:
+    # tags.name is VARCHAR(64): on PostgreSQL a longer ancestor title would
+    # abort the page's transaction (tests/test_postgres_tag_length.py).
+    long_title = 'Abteilung Personal und Organisation ' + 'Ü' * 60
+    client = _three_page_tree()
+    client.contexts = {'100': PageContext(space_key='DOCS', ancestor_titles=[long_title, 'IMPORTED'])}
+    client_holder['client'] = client
+    owner = _make_owner()
+    # A run tag saved before run tags were cut (a sync's stored options).
+    legacy_run_tag = 'r' * 80
+    run_id = _make_run(
+        owner.id, _make_source(owner.id), options={'tags': ['imported', legacy_run_tag], 'path_tags': True}
+    )
+
+    import_confluence(run_id, 0)
+    _drain_continuations(sent)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    jobs = _run_jobs(run_id)
+    by_page = {j.processing_info['settings']['import']['source_page_id']: j for j in jobs}
+    assert _job_tag_names(by_page['100'].id) == {'imported', 'r' * 64, long_title.lower()[:64]}
 
 
 def test_path_tags_default_off_leaves_only_run_tags(sent, client_holder) -> None:
