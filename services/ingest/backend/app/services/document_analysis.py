@@ -137,6 +137,7 @@ def analyze_document(
     target = llm_access.target_for(db, collection_id)
     if target is None:
         raise AnalysisNotConfigured
+    db.rollback()
     payload: dict[str, object] = {
         'model': target.model,
         'messages': [

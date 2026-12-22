@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { ApiError, apiFetch } from '@/lib/api';
@@ -59,21 +59,36 @@ export function JoinInvite() {
   const [error, setError] = useState<string | null>(null);
 
   const [attempt, setAttempt] = useState(0);
+  const activeToken = useRef<string | null>(null);
+
+  useEffect(() => {
+    const onHashChange = () => {
+      if (!window.location.hash.slice(1).trim()) return;
+      setState({ kind: 'checking' });
+      setError(null);
+      setPending(false);
+      setAttempt(value => value + 1);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       const token = takeToken();
+      activeToken.current = token;
       if (!token) { if (!cancelled) setState({ kind: 'invalid' }); return; }
       try {
         const [preview, me] = await Promise.all([inspectInvite(token), currentUser()]);
         if (!cancelled) setState({ kind: 'offer', token, preview, me });
       } catch (err) {
         // Only a 404 means the link is unusable; rate limits and outages keep the token for a retry.
+        if (cancelled) return;
         if (err instanceof ApiError && err.status === 404) {
           forgetToken();
-          if (!cancelled) setState({ kind: 'invalid' });
-        } else if (!cancelled) {
+          setState({ kind: 'invalid' });
+        } else {
           setState({ kind: 'unavailable', token });
         }
       }
@@ -96,9 +111,11 @@ export function JoinInvite() {
     setError(null);
     try {
       const result = await action();
+      if (activeToken.current !== state.token) return;
       forgetToken();
       setState({ kind: 'done', preview: state.preview, result });
     } catch (err) {
+      if (activeToken.current !== state.token) return;
       if (err instanceof ApiError && err.status === 404) {
         forgetToken();
         setState({ kind: 'invalid' });

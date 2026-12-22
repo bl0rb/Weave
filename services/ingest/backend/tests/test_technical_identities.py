@@ -5,15 +5,17 @@ last_used_at touch, denied-attempt auditing).
 """
 
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import delete
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api import technical_identities as technical_identities_api
 from app.core.config import settings
 from app.main import app
-from app.models.models import BotTombstone, Collection, ManagedBot, TechnicalIdentity, UserRole
+from app.models.models import BotTombstone, Collection, ManagedBot, TechnicalIdentity, TechnicalIdentityAudit, UserRole
 from app.services.security import rate_limiter
 from conftest import TestingSessionLocal, create_test_user, login_as
 
@@ -274,6 +276,60 @@ def test_audit_rows_recorded_for_create_rotate_revoke():
     assert events == {'created', 'rotated', 'revoked'}
     for row in audit:
         assert 'token' not in str(row['details']).lower() or 'wti_' not in str(row['details'])
+
+
+def test_repeated_denials_are_counted_per_reason_and_hour(monkeypatch):
+    clock = {'now': datetime(2026, 12, 22, 10, 5, tzinfo=timezone.utc)}
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return clock['now']
+
+    monkeypatch.setattr(technical_identities_api, 'datetime', Clock)
+    client = admin_client('denial-count')
+    created = client.post(IDENTITIES_URL, json={'name': 'denied'}).json()
+    url = f"{IDENTITIES_URL}/{created['id']}"
+    client.put(url, json={'enabled': False})
+
+    for minute in range(5, 55):
+        clock['now'] = clock['now'].replace(minute=minute)
+        assert introspect(client, created['token'])['active'] is False
+    client.post(f'{url}/revoke')
+    introspect(client, created['token'])
+    clock['now'] = clock['now'].replace(hour=11, minute=0)
+    introspect(client, created['token'])
+
+    denied = client.get(f'{url}/audit', params={'events': 'denied'}).json()['items']
+    assert [(row['details']['revoked'], row['details']['count'], row['details']['last_seen_at']) for row in denied] == [
+        (True, 1, '2026-12-22T11:00:00+00:00'),
+        (True, 1, '2026-12-22T10:54:00+00:00'),
+        (False, 50, '2026-12-22T10:54:00+00:00'),
+    ]
+    assert denied[2]['created_at'].startswith('2026-12-22T10:05:00')
+
+
+def test_audit_list_is_bounded_and_keeps_administration_reachable():
+    client = admin_client('audit-limit')
+    created = client.post(IDENTITIES_URL, json={'name': 'busy'}).json()
+    url = f"{IDENTITIES_URL}/{created['id']}/audit"
+    start = datetime.now(timezone.utc) + timedelta(hours=1)
+    with TestingSessionLocal() as db:
+        db.add_all([
+            TechnicalIdentityAudit(
+                identity_id=created['id'], event='introspected_denied', details={'number': number},
+                created_at=start + timedelta(hours=number),
+            )
+            for number in range(210)
+        ])
+        db.commit()
+
+    items = client.get(url).json()['items']
+    assert [row['details']['number'] for row in items] == list(range(209, 9, -1))
+    assert len(client.get(url, params={'limit': 3}).json()['items']) == 3
+    assert [row['event'] for row in client.get(url, params={'events': 'administration'}).json()['items']] == ['created']
+    for params in ({'limit': 0}, {'limit': 501}, {'events': 'other'}):
+        assert client.get(url, params=params).status_code == 422
 
 
 # --- scopes and allowed bots ---------------------------------------------------

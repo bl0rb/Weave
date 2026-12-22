@@ -2309,11 +2309,12 @@ class ClientCertificate(Base):
 
 
 class TechnicalIdentityAudit(Base):
-    """Append-only audit trail for TechnicalIdentity administration and
+    """Audit trail for TechnicalIdentity administration and
     introspection, per Step 5's "Administration, Tokenausgabe, Ablauf,
-    Widerruf und Audit-Logging". One row per create/rotate/revoke/update and
-    per DENIED introspection attempt (a successful introspection is not
-    audited here -- that would be one row per tool call; see
+    Widerruf und Audit-Logging". One row per create/rotate/revoke/update;
+    DENIED introspection attempts share one row per identity, reasons and
+    hour, with `count` and `last_seen_at` in `details` (a successful
+    introspection is not audited -- that would be one row per tool call; see
     TechnicalIdentity.last_used_at for "was this identity used recently").
 
     SET NULL on the identity FK (mirrors WebhookDelivery.connection_id):

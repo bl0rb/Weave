@@ -318,6 +318,7 @@ def update_collection_glossary(
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Only approved glossary entries can be selected'
             )
+    db.execute(select(Collection.id).where(Collection.id == collection.id).with_for_update())
     current = {
         selection.entry_id: selection
         for selection in db.scalars(

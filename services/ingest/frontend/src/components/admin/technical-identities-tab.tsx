@@ -60,6 +60,9 @@ type BotList = { items: BotOption[]; loading: boolean; error: string | null };
 
 type TechnicalIdentityCreateResponse = TechnicalIdentity & { token: string };
 
+const AUDIT_LIMIT = 200;
+const AUDIT_EVENTS = ['all', 'administration', 'denied'] as const;
+type AuditEvents = (typeof AUDIT_EVENTS)[number];
 type AuditEntry = { id: string; event: string; actor: string | null; details: Record<string, unknown>; created_at: string };
 
 const BASE_PATH = '/api/v1/auth/admin/technical-identities';
@@ -588,14 +591,24 @@ function TokenDisplay({ identity, onClose }: { identity: TechnicalIdentityCreate
 
 function AuditList({ identityId }: { identityId: string }) {
   const { t, formatDate } = useI18n();
-  const audit = useAdminList<AuditEntry>(`${BASE_PATH}/${encodeURIComponent(identityId)}/audit`);
+  const [events, setEvents] = useState<AuditEvents>('all');
+  const audit = useAdminList<AuditEntry>(`${BASE_PATH}/${encodeURIComponent(identityId)}/audit?events=${events}&limit=${AUDIT_LIMIT}`);
   if (audit.loading) return <p className="mt-2 pl-6 text-xs text-slate-400">{t('admin.identities.auditLoading')}</p>;
-  if (!audit.items.length) return <p className="mt-2 pl-6 text-xs text-slate-400">{t('admin.identities.auditEmpty')}</p>;
-  return <ul className="mt-3 space-y-1 border-t border-slate-100 pl-6 pt-3 text-xs text-slate-500">
-    {audit.items.map(entry => <li key={entry.id}>
-      <span className="font-medium text-slate-700">{entry.event}</span>
-      {entry.actor && <span> · {entry.actor}</span>}
-      <span> · {formatDate(entry.created_at, { dateStyle: 'medium', timeStyle: 'short' })}</span>
-    </li>)}
-  </ul>;
+  const date = (value: string) => formatDate(value, { dateStyle: 'medium', timeStyle: 'short' });
+  return <div className="mt-3 border-t border-slate-100 pl-6 pt-3 text-xs text-slate-500">
+    <select aria-label={t('admin.identities.auditFilter')} className={`${inputClass} mb-2 max-w-xs`} value={events} onChange={event => setEvents(event.target.value as AuditEvents)}>
+      {AUDIT_EVENTS.map(value => <option key={value} value={value}>{t(`admin.identities.auditFilter.${value}`)}</option>)}
+    </select>
+    {!audit.items.length && <p className="text-slate-400">{t('admin.identities.auditEmpty')}</p>}
+    <ul className="space-y-1">
+      {audit.items.map(entry => <li key={entry.id}>
+        <span className="font-medium text-slate-700">{entry.event}</span>
+        {entry.actor && <span> · {entry.actor}</span>}
+        <span> · {date(entry.created_at)}</span>
+        {typeof entry.details.count === 'number' && entry.details.count > 1 && typeof entry.details.last_seen_at === 'string' &&
+          <span> · {t('admin.identities.auditAttempts', { count: entry.details.count, date: date(entry.details.last_seen_at) })}</span>}
+      </li>)}
+    </ul>
+    {audit.items.length === AUDIT_LIMIT && <p className="mt-2 text-slate-400">{t('admin.identities.auditLimited', { count: AUDIT_LIMIT })}</p>}
+  </div>;
 }

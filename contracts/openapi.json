@@ -17616,7 +17616,8 @@
                 "search",
                 "chat",
                 "documents:read",
-                "documents:write"
+                "documents:write",
+                "benchmark"
               ],
               "type": "string"
             },
@@ -17786,7 +17787,8 @@
                 "search",
                 "chat",
                 "documents:read",
-                "documents:write"
+                "documents:write",
+                "benchmark"
               ],
               "type": "string"
             },
@@ -17978,7 +17980,8 @@
                     "search",
                     "chat",
                     "documents:read",
-                    "documents:write"
+                    "documents:write",
+                    "benchmark"
                   ],
                   "type": "string"
                 },
@@ -18170,7 +18173,8 @@
                 "search",
                 "chat",
                 "documents:read",
-                "documents:write"
+                "documents:write",
+                "benchmark"
               ],
               "type": "string"
             },
@@ -18357,7 +18361,8 @@
                     "search",
                     "chat",
                     "documents:read",
-                    "documents:write"
+                    "documents:write",
+                    "benchmark"
                   ],
                   "type": "string"
                 },
@@ -22337,6 +22342,33 @@
             "schema": {
               "title": "Identity Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "events",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "administration",
+                "denied"
+              ],
+              "title": "Events",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],

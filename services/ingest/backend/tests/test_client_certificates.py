@@ -273,8 +273,7 @@ def test_bearer_mtls_needs_token_and_matching_certificate():
 
     audit = client.get(f"{IDENTITIES_URL}/{created['id']}/audit").json()['items']
     denied = [row['details'] for row in audit if row['event'] == 'introspected_denied']
-    assert len(denied) == 2
-    assert all(details['certificate_mismatch'] for details in denied)
+    assert [(details['certificate_mismatch'], details['count']) for details in denied] == [(True, 2)]
 
 
 def test_mtls_only_resolves_by_certificate_and_rejects_its_token():

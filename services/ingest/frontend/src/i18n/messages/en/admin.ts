@@ -527,6 +527,12 @@ export const admin: Record<keyof typeof de, string> = {
   'identities.rotateBodySuffix': '? The current token becomes invalid immediately and irreversibly — any integration still using it will lose access.',
   'identities.auditLoading': 'Loading audit history…',
   'identities.auditEmpty': 'No audit entries yet.',
+  'identities.auditFilter': 'Audit Entries',
+  'identities.auditFilter.all': 'All entries',
+  'identities.auditFilter.administration': 'Administration only',
+  'identities.auditFilter.denied': 'Denied access only',
+  'identities.auditAttempts': '{count} attempts, most recently {date}',
+  'identities.auditLimited': 'Showing the {count} most recent entries.',
 
   // --- Permissions and bots of technical identities (technical-identities-tab.tsx) ---
   'identities.scopesLegend': 'Permissions',

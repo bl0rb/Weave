@@ -2160,7 +2160,13 @@ def test_0075_mcp_client_certificates_round_trip(tmp_path, monkeypatch):
         command.downgrade(cfg, '0074_benchmark_document_source')
     with engine.begin() as conn:
         conn.execute(text("UPDATE technical_identities SET auth_mode = 'bearer', client_certificate_id = NULL"))
+        conn.execute(text(
+            "INSERT INTO technical_identities (id, name, token_hash, token_prefix, auth_mode, client_certificate_id, revoked_at) "
+            "VALUES ('t4', 'Revoked', 'hash-4', 'wti_r', 'mtls', 'c1', CURRENT_TIMESTAMP)"
+        ))
     command.downgrade(cfg, '0074_benchmark_document_source')
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT id FROM technical_identities WHERE revoked_at IS NOT NULL")).scalars().all() == ['t4']
     inspector = inspect(engine)
     assert 'client_certificates' not in inspector.get_table_names()
     assert {'auth_mode', 'client_certificate_id'}.isdisjoint(
