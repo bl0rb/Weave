@@ -11,8 +11,9 @@ easy to call from a route handler or a test without any extra wiring.
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 
 from app.core.config import settings
 from app.models.models import Conversation, Message, MessageRole, User
@@ -44,6 +45,15 @@ class ConversationBotMismatch(ConversationError):
         self.requested_bot_id = requested_bot_id
 
 
+def _flush_turn(db: Session, conversation: Conversation) -> None:
+    conversation_id = conversation.id
+    try:
+        db.flush()
+    except StaleDataError as exc:
+        db.rollback()
+        raise ConversationNotFound(f'Conversation {conversation_id} not found') from exc
+
+
 def get_or_create_conversation(
     db: Session,
     *,
@@ -66,8 +76,9 @@ def get_or_create_conversation(
     if conversation_id is None:
         conversation = Conversation(user_id=user.id, bot_id=bot_id, chat_channel=chat_channel)
         db.add(conversation)
-        db.commit()
+        db.flush()
         db.refresh(conversation)
+        db.commit()
         return conversation
 
     conversation = db.scalar(
@@ -83,6 +94,7 @@ def get_or_create_conversation(
         )
     if chat_channel and not conversation.chat_channel:
         conversation.chat_channel = True
+        _flush_turn(db, conversation)
         db.commit()
     return conversation
 
@@ -130,8 +142,9 @@ def append_message(
     conversation.updated_at = datetime.now(timezone.utc)
     db.add(conversation)
 
-    db.commit()
+    _flush_turn(db, conversation)
     db.refresh(message)
+    db.commit()
     return message
 
 
@@ -154,6 +167,7 @@ def append_user_message_once(db: Session, conversation: Conversation, content: s
         return append_message(db, conversation, role=MessageRole.USER, content=content)
     conversation.updated_at = datetime.now(timezone.utc)
     db.add(conversation)
+    _flush_turn(db, conversation)
     db.commit()
     return last
 
@@ -175,13 +189,15 @@ def _title_from_first_message(content: str) -> str:
     return first_line[: _TITLE_MAX_LENGTH - 1].rstrip() + '…'
 
 
-def replace_title(db: Session, conversation: Conversation, title: str) -> None:
+def replace_title(db: Session, conversation: Conversation, title: str) -> bool:
     normalized = ' '.join(title.strip().split())
     if not normalized:
-        return
-    conversation.title = normalized[:_TITLE_MAX_LENGTH]
-    db.add(conversation)
+        return False
+    replaced = db.execute(
+        update(Conversation).where(Conversation.id == conversation.id).values(title=normalized[:_TITLE_MAX_LENGTH])
+    ).rowcount
     db.commit()
+    return replaced > 0
 
 
 # Weave-Runtime's NO_COLLECTION_SENTINEL: documents without a knowledge space.

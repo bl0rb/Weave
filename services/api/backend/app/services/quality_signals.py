@@ -216,6 +216,8 @@ def enqueue_unanswered_signal(db: Session, *, message: Message, conversation: Co
     queued; Weave-Ingest then has nothing to attribute it to and drops it."""
     if not settings.quality_signals_enabled or not is_unanswered(message.trace):
         return False
+    if db.scalar(select(Message.id).where(Message.id == message.id).with_for_update()) is None:
+        return False
     rewritten_query = _retrieval(message.trace).get('rewritten_query')
     payload = {
         'kind': 'unanswered',

@@ -61,11 +61,11 @@ logger = logging.getLogger(__name__)
 def _release_db_connection(db: Session) -> None:
     """End the request session's open read transaction so its pooled
     connection goes back to the pool BEFORE a call to Weave-Runtime.
-    append_message()'s refresh() and build_history()'s lazy load each
-    start a new transaction after the last commit, and that transaction
-    would otherwise stay open (idle in transaction) for the whole upstream
-    call -- up to `chat_read_timeout_seconds` for a blocking turn, the whole
-    answer for a stream -- so a few slow chats would drain the pool and fail
+    build_history()'s lazy load starts a new transaction after the last
+    commit, and that transaction would otherwise stay open (idle in
+    transaction) for the whole upstream call -- up to
+    `chat_read_timeout_seconds` for a blocking turn, the whole answer for a
+    stream -- so a few slow chats would drain the pool and fail
     every other request. Nothing is pending at these points, so this commit
     writes nothing; SessionLocal's `expire_on_commit=False` keeps every
     loaded object (conversation, its messages, user) usable afterwards, and
@@ -99,11 +99,12 @@ def _queue_unanswered_signal(
     schedule the best-effort forward to Weave-Ingest after the response.
     The answer itself is already committed: a failure here is logged and
     rolled back, never surfaced to the caller."""
+    message_id = message.id
     try:
         queued = quality_signals.enqueue_unanswered_signal(db, message=message, conversation=conversation)
         db.commit()
     except Exception:  # noqa: BLE001 -- the turn must not fail over a quality signal
-        logger.exception('Queueing the unanswered-question signal for message %s failed', message.id)
+        logger.exception('Queueing the unanswered-question signal for message %s failed', message_id)
         db.rollback()
         return
     if queued:
@@ -161,12 +162,11 @@ def chat(
             db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id,
             chat_channel=authenticated_by_session(request),
         )
+        user_message = conversations_service.append_user_message_once(db, conversation, body.message)
     except conversations_service.ConversationNotFound as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except conversations_service.ConversationBotMismatch as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-
-    user_message = conversations_service.append_user_message_once(db, conversation, body.message)
 
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
@@ -220,12 +220,17 @@ def chat(
                     answer_id=answer_id,
                     **_marker_columns(benchmark),
                 )
-            except Exception:
+            except Exception as exc:
                 db.rollback()
                 _record_failed(
                     db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, None, stage='persistence',
                     trace=result.get('trace'), fallback_scope=fallback_scope, benchmark=benchmark,
                 )
+                if isinstance(exc, conversations_service.ConversationNotFound):
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND, detail=str(exc),
+                        headers={answer_events.ANSWER_ID_HEADER: str(answer_id)},
+                    ) from exc
                 raise
             answer_events.record_answer_completed(
                 db,
@@ -428,11 +433,12 @@ def _stream_and_persist(
                             question=conversation.messages[0].content,
                             answer=''.join(answer_parts),
                         )
-                        conversations_service.replace_title(db, conversation, title)
+                        titled = conversations_service.replace_title(db, conversation, title)
                     except runtime_client.RuntimeClientError:
                         pass
                     else:
-                        yield _sse_line({'type': 'title', 'title': conversation.title})
+                        if titled:
+                            yield _sse_line({'type': 'title', 'title': conversation.title})
                 return
 
             if event_type == 'delta' and ttft_ms is None:
@@ -450,6 +456,9 @@ def _stream_and_persist(
         # longer change, so the failure goes out as one more in-band event
         # instead, then the generator ends. Nothing is persisted.
         record_failed(answer_events.error_code_for(exc, mid_stream=True), 'stream')
+        yield _sse_line({'type': 'error', 'detail': str(exc)})
+        return
+    except conversations_service.ConversationNotFound as exc:
         yield _sse_line({'type': 'error', 'detail': str(exc)})
         return
     except GeneratorExit:
@@ -516,12 +525,12 @@ def chat_stream(
             db, user=user, conversation_id=body.conversation_id, bot_id=body.bot_id,
             chat_channel=authenticated_by_session(request),
         )
+        user_message = conversations_service.append_user_message_once(db, conversation, body.message)
     except conversations_service.ConversationNotFound as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except conversations_service.ConversationBotMismatch as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
-    user_message = conversations_service.append_user_message_once(db, conversation, body.message)
     history = conversations_service.build_history(conversation, exclude_message_id=user_message.id)
 
     # "Nur im Chat" spaces only for the browser chat session, never for an API token.
