@@ -66,6 +66,8 @@ jobs:
           filters: |
             ingest:
               - 'services/ingest/**'
+              - 'docs/betrieb.md'
+              - 'deploy/charts/weave/templates/_helpers.tpl'
               - 'contracts/**'
               - '.github/workflows/**'
             knowledge:
@@ -81,10 +83,12 @@ jobs:
               # the runtime suite runs the reference flow's v3 verifier
               - 'docs/integrations/n8n-rag-openai.workflow.json'
               - 'scripts/weave_config.py'
+              - 'services/retrieval/backend/eval/golden.example.yaml'
               - 'contracts/**'
               - '.github/workflows/**'
             api:
               - 'services/api/**'
+              - 'services/ingest/backend/app/schemas/technical_identities.py'
               - 'contracts/**'
               - '.github/workflows/**'
             tools:
@@ -112,6 +116,9 @@ jobs:
               - 'contracts/**'
               - '.github/workflows/**'
               - 'services/ingest/charts/**'
+              - 'services/ingest/backend/worker.Dockerfile'
+              - 'services/knowledge/backend/alembic/versions/0014_retrieval_read_grants.py'
+              - 'docs/betrieb.md'
               # scripts/check_weave_mark.py compares these copies with
               # packages/weave-mark (scripts/tests/test_weave_mark_sync.py)
               - 'packages/**'
@@ -120,6 +127,7 @@ jobs:
               - 'services/ingest/frontend/src/components/weave-ingest-logo.tsx'
               - 'services/ingest/frontend/src/app/globals.css'
               - 'services/*/backend/app/core/telemetry*.py'
+              - 'services/*/backend/app/core/public_transport.py'
               - 'services/api/backend/app/services/answer_events.py'
               - 'services/runtime/backend/app/services/bot_graph.py'
               - 'services/runtime/backend/app/schemas/chat.py'

@@ -39,6 +39,7 @@ config:
   api:
     API_DOCS_ENABLED: "false"
     API_PORT: "8004"
+    CHAT_MAX_CONCURRENT: "64"
     CHAT_PUBLIC_URL: "http://localhost:3001"
     HISTORY_MAX_MESSAGES: "20"
     INGEST_API_URL: "http://weave-ingest-backend:8000"
@@ -212,6 +213,7 @@ config:
     CHAT_CONFIG_BASE_URL: "http://weave-ingest-backend:8000"
     CHAT_CONFIG_TIMEOUT_SECONDS: "5"
     CHAT_SUGGESTIONS_DEFAULT: "false"
+    CHAT_SUGGESTIONS_TIMEOUT_SECONDS: "12"
     DELEGATION_TOKEN_TTL_SECONDS: "300"
     KNOWLEDGE_MEMORY_MODE: "off"
     LLM_BASE_URL: ""
@@ -224,6 +226,7 @@ config:
     OTEL_EXPORTER_OTLP_ENDPOINT: ""
     OTEL_SDK_DISABLED: "false"
     OTEL_TRACES_SAMPLER_ARG: "1.0"
+    RETRIEVAL_QUERY_REWRITE_DEFAULT: "true"
     RETRIEVAL_TIMEOUT_SECONDS: "10"
     ROUTER_MODE: "rules"
     TOOLS_BASE_URL: "http://weave-tools-backend:8000"

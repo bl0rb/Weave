@@ -19,9 +19,8 @@ Start), bleiben liegen. Sofort geht es ueber POST
 Auftrag, auch die wartenden Collection-Uploads, mit dem Standardprofil. Einen laufenden Auftrag, dessen Worker weg ist, holt der Reaper
 zurueck. Reaper und Sweep laufen in der Tick-Kette, die selbst in Redis
 liegt; nach einem Broker-Verlust startet der Watchdog jedes Ingest-Workers
-sie binnen etwa 2 bis 4 Minuten neu. Weave-Knowledge hat keinen Watchdog:
-seine Tick-Kette laeuft erst wieder, wenn der knowledge-worker neu
-startet. Fuer den
+sie binnen etwa 2 bis 4 Minuten neu, die Tick-Kette von Weave-Knowledge
+ebenso der Watchdog jedes knowledge-workers. Fuer den
 Produktivbetrieb gehoert redis.mode deshalb auf external, mit einer
 Instanz, die jemand anders betreibt und ueberwacht.
 

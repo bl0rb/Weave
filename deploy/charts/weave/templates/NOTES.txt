@@ -122,9 +122,9 @@ Weave {{ .Chart.AppVersion }} -- Release {{ .Release.Name }} im Namespace {{ $ns
    nach etwa 10 Minuten erneut ab (sobald die OCR-Queue leer ist, sonst
    nach 2 Stunden), verlorene Webhook-Zustellungen nach etwa 3,5 Minuten,
    laufende Auftraege holt der Reaper zurueck. Collection-Uploads, die auf
-   einen Start von Hand warten, bleiben liegen. Weave-Knowledge hat keinen
-   Watchdog: danach den knowledge-worker neu starten (kubectl rollout
-   restart). Fuer den Produktivbetrieb redis.mode=external oder
+   einen Start von Hand warten, bleiben liegen. Die Tick-Kette
+   von Weave-Knowledge laeuft ebenfalls nach 2 bis 4 Minuten von selbst
+   wieder. Fuer den Produktivbetrieb redis.mode=external oder
    redis.bundled.persistence.enabled=true setzen.
 {{- end }}
 

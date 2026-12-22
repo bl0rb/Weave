@@ -1057,6 +1057,18 @@ def test_compose_passes_the_webhook_key_only_to_runtime():
     assert "WEAVE_DELEGATION_SECRET" in tools_env and "WEAVE_DELEGATION_SECRET" in mcp_env
 
 
+@pytest.mark.parametrize("compose_service, service, var, default", [
+    ("weave-runtime", "runtime", "RETRIEVAL_QUERY_REWRITE_DEFAULT", "true"),
+    ("weave-runtime", "runtime", "CHAT_SUGGESTIONS_TIMEOUT_SECONDS", "12"),
+    ("weave-api", "api", "CHAT_MAX_CONCURRENT", "64"),
+])
+def test_setting_reaches_compose_and_the_chart(tmp_path, compose_service, service, var, default):
+    compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text(encoding="utf-8"))
+    environment = compose["services"][compose_service]["environment"]
+    assert environment.get(var) == f"${{{var}:-{default}}}"
+    assert _helm_doc(tmp_path, REPO_ROOT / "weave.yaml")["config"][service].get(var) == default
+
+
 def test_compose_hands_each_service_token_only_to_its_caller_and_target():
     """Each deploy/.env key of the service-token matrix reaches
     exactly the caller and the target of its pair, always required (`:?`).

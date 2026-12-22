@@ -126,6 +126,7 @@ secrets:
   # false setzen, wenn der Pod lieber gar nicht erst starten soll.
   # POSTGRES_PASSWORD und REDIS_PASSWORD sind unabhaengig davon nie
   # optional: ohne sie liefe Redis mit einem bekannten Passwort.
+  # OTEL_EXPORTER_OTLP_HEADERS und QUALITY_EXPORT_TOKEN sind immer optional.
   optional: true
 
 # Variablen aus values.generated.yaml, die in einem Cluster keine Bedeutung
@@ -1232,9 +1233,9 @@ postgresql:
   # plus reservedConnections darf ihn nicht ueberschreiten, sonst bricht
   # das Rendern ab. Mehr Repliken: Wert erhoehen oder einen Pooler
   # vorschalten (PgBouncer, CNPG-Pooler, RDS Proxy).
-  # 270: die Pruefung zaehlt mit allen Autoscalern am Maximum 196; dazu
+  # 270: die Pruefung zaehlt mit allen Autoscalern am Maximum 199; dazu
   # kommen bei einem Upgrade, ungezaehlt, drainende api-Pods (bis 15) und
-  # die Surge-Pods der uebrigen HTTP-Dienste (rund 18), zusammen rund 229.
+  # die Surge-Pods der uebrigen HTTP-Dienste (rund 18), zusammen rund 232.
   # Der Rest ist Puffer. Eine Aenderung startet Postgres neu (bundled: kurzer
   # Ausfall; cnpg: Instanzen nacheinander, der Primary per primaryUpdateMethod).
   maxConnections: 270
@@ -1604,8 +1605,7 @@ redis:
     # Webhook-Zustellungen nach etwa 3,5 min, laufende Auftraege ueber den
     # Reaper; Details in templates/redis-deployment.yaml und
     # docs/betrieb.md); Collection-Uploads ohne Start bleiben liegen.
-    # Weave-Knowledge hat keinen Watchdog: knowledge-worker danach neu
-    # starten.
+    # Die Tick-Kette von Weave-Knowledge startet sein Watchdog ebenso neu.
     # NOTES.txt warnt bei dieser Vorgabe. Die Vorgabe bleibt aus, weil
     # bundled ein Evaluierungspfad ist.
     image:
@@ -1692,7 +1692,7 @@ podDisruptionBudgets:
 #
 # maxReplicas zaehlt fuer die Verbindungsbudget-Pruefung (siehe
 # postgresql.maxConnections), samt Ueberlappung drainender Worker-Pods: die
-# Vorgaben unten zaehlen mit allen Autoscalern an 196 Verbindungen; die
+# Vorgaben unten zaehlen mit allen Autoscalern an 199 Verbindungen; die
 # Vorgabe 270 laesst Platz fuer das, was die Pruefung nicht zaehlt (Surge,
 # drainende api-Pods, siehe dort). Wer hier erhoeht, rechnet nach -- das
 # Rendern bricht sonst mit der Aufstellung ab.

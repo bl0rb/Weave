@@ -1091,9 +1091,11 @@ services:
       # 'rules': deterministic keyword/heuristic intent router. 'llm':
       # delegates classification to LLM_PROVIDER above.
       ROUTER_MODE: ${ROUTER_MODE:-rules}
+      RETRIEVAL_QUERY_REWRITE_DEFAULT: ${RETRIEVAL_QUERY_REWRITE_DEFAULT:-true}
       # Default for bots that leave `suggestions` unset: grounded follow-up
       # questions after a sourced answer (one extra LLM call). Off by default.
       CHAT_SUGGESTIONS_DEFAULT: ${CHAT_SUGGESTIONS_DEFAULT:-false}
+      CHAT_SUGGESTIONS_TIMEOUT_SECONDS: ${CHAT_SUGGESTIONS_TIMEOUT_SECONDS:-12}
       # Answer-format guidance appended to every non-n8n bot's system prompt.
       CHAT_ANSWER_FORMAT_DEFAULT: ${CHAT_ANSWER_FORMAT_DEFAULT:-true}
       # ADR-0009: anything but 'off' answers overview questions from the
@@ -1186,6 +1188,7 @@ services:
       WEAVE_API_PUBLIC_BASE_URL: ${WEAVE_API_PUBLIC_BASE_URL:-}
       HISTORY_MAX_MESSAGES: ${HISTORY_MAX_MESSAGES:-20}
       MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-1048576}
+      CHAT_MAX_CONCURRENT: ${CHAT_MAX_CONCURRENT:-64}
       # Swagger UI /docs, /redoc, /openapi.json -- see weave.yaml.
       API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
       # --- OIDC browser-session login (OPTIONAL, additive -- see
@@ -1455,6 +1458,7 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-tools-frontend:${WEAVE_TOOLS_FRONTEND_TAG:-latest}
     restart: always
+    stop_grace_period: 240s
     container_name: weave_tools_frontend
     ports:
       - ${TOOLS_FRONTEND_PORT:-3001}:3000

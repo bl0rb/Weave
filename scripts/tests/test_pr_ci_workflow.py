@@ -52,6 +52,22 @@ def test_service_filters_include_the_workflow_and_the_contracts() -> None:
     assert "docs/betrieb.md" in filters["tools"]
 
 
+def test_filters_cover_the_foreign_files_the_suites_read() -> None:
+    filters = _filters()
+    for name, paths in {
+        "ingest": ["docs/betrieb.md", "deploy/charts/weave/templates/_helpers.tpl"],
+        "api": ["services/ingest/backend/app/schemas/technical_identities.py"],
+        "runtime": ["services/retrieval/backend/eval/golden.example.yaml"],
+        "platform": [
+            "docs/betrieb.md", "services/ingest/backend/worker.Dockerfile",
+            "services/knowledge/backend/alembic/versions/0014_retrieval_read_grants.py",
+        ],
+    }.items():
+        for path in paths:
+            assert (REPO_ROOT / path).is_file(), path
+            assert path in filters[name], (name, path)
+
+
 def test_platform_filter_covers_the_weave_mark_copies() -> None:
     platform = _filters()["platform"]
     assert "packages/**" in platform
