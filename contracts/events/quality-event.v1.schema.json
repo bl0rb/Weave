@@ -1,0 +1,626 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://weave.local/contracts/events/quality-event/v1",
+  "title": "Weave quality event v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "event_id",
+    "event_name",
+    "occurred_at",
+    "installation_id",
+    "tenant_id",
+    "answer_id",
+    "purpose",
+    "profile",
+    "collection_scope",
+    "data"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$"
+    },
+    "event_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "event_name": {
+      "enum": [
+        "weave.answer.completed",
+        "weave.answer.failed",
+        "weave.answer.cancelled",
+        "weave.feedback.upserted",
+        "weave.feedback.deleted",
+        "weave.data.erasure_requested"
+      ]
+    },
+    "occurred_at": {
+      "$ref": "#/$defs/utc_timestamp"
+    },
+    "installation_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "tenant_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "answer_id": {
+      "$ref": "#/$defs/uuid"
+    },
+    "trace_id": {
+      "oneOf": [
+        {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "purpose": {
+      "enum": [
+        "production",
+        "benchmark"
+      ]
+    },
+    "profile": {
+      "enum": [
+        "quality",
+        "full"
+      ]
+    },
+    "collection_scope": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 200
+      },
+      "uniqueItems": true
+    },
+    "run_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "query_id": {
+      "$ref": "#/$defs/opaque_id"
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "purpose": {
+            "const": "benchmark"
+          }
+        },
+        "required": [
+          "purpose"
+        ]
+      },
+      "then": {
+        "required": [
+          "run_id",
+          "query_id"
+        ]
+      },
+      "else": {
+        "not": {
+          "anyOf": [
+            {
+              "required": [
+                "run_id"
+              ]
+            },
+            {
+              "required": [
+                "query_id"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "weave.answer.completed"
+          }
+        },
+        "required": [
+          "event_name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/answer_completed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "weave.answer.failed"
+          }
+        },
+        "required": [
+          "event_name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/answer_failed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "weave.answer.cancelled"
+          }
+        },
+        "required": [
+          "event_name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/answer_cancelled"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "weave.feedback.upserted"
+          }
+        },
+        "required": [
+          "event_name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/feedback_upserted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "weave.feedback.deleted"
+          }
+        },
+        "required": [
+          "event_name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/feedback_deleted"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "event_name": {
+            "const": "weave.data.erasure_requested"
+          }
+        },
+        "required": [
+          "event_name"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "$ref": "#/$defs/erasure_requested"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "const": "quality"
+          }
+        },
+        "required": [
+          "profile"
+        ]
+      },
+      "then": {
+        "properties": {
+          "data": {
+            "not": {
+              "required": [
+                "content"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "opaque_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "utc_timestamp": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]{1,9})?Z$"
+    },
+    "nullable_string": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 500
+    },
+    "nullable_count": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 0
+    },
+    "channel": {
+      "enum": [
+        "chat",
+        "chat_stream",
+        "openai",
+        "openai_stream"
+      ]
+    },
+    "stage": {
+      "enum": [
+        "retrieval",
+        "generation",
+        "stream",
+        "persistence",
+        "unknown"
+      ]
+    },
+    "metadata_value": {
+      "oneOf": [
+        {
+          "type": "string",
+          "maxLength": 500
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 500
+          }
+        }
+      ]
+    },
+    "source": {
+      "type": "object",
+      "properties": {
+        "lineage_id": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "source_job_id": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "document_version": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "citation_id": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "collection": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "rank": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1
+        },
+        "score_type": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "score": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "used": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cited": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/metadata_value"
+          }
+        }
+      }
+    },
+    "content": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "passages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "citation_id",
+              "text"
+            ],
+            "properties": {
+              "citation_id": {
+                "type": "string"
+              },
+              "source_job_id": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "feedback_text": {
+          "type": "string"
+        }
+      }
+    },
+    "answer_completed": {
+      "type": "object",
+      "required": [
+        "channel",
+        "bot_id",
+        "bot_version",
+        "model",
+        "index_version",
+        "outcome",
+        "guard_reason",
+        "duration_ms",
+        "ttft_ms",
+        "input_tokens",
+        "output_tokens",
+        "retrieval",
+        "sources"
+      ],
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/channel"
+        },
+        "bot_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "bot_version": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "model": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "index_version": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "outcome": {
+          "enum": [
+            "answered",
+            "clarify",
+            "no_context",
+            "refused",
+            "other"
+          ]
+        },
+        "guard_reason": {
+          "$ref": "#/$defs/nullable_string"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/nullable_count"
+        },
+        "ttft_ms": {
+          "$ref": "#/$defs/nullable_count"
+        },
+        "input_tokens": {
+          "$ref": "#/$defs/nullable_count"
+        },
+        "output_tokens": {
+          "$ref": "#/$defs/nullable_count"
+        },
+        "retrieval": {
+          "type": "object",
+          "required": [
+            "result_count",
+            "scorer"
+          ],
+          "properties": {
+            "result_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "scorer": {
+              "$ref": "#/$defs/nullable_string"
+            }
+          }
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/source"
+          }
+        },
+        "content": {
+          "$ref": "#/$defs/content"
+        }
+      }
+    },
+    "answer_failed": {
+      "type": "object",
+      "required": [
+        "channel",
+        "bot_id",
+        "duration_ms",
+        "error_code",
+        "stage"
+      ],
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/channel"
+        },
+        "bot_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/nullable_count"
+        },
+        "error_code": {
+          "enum": [
+            "runtime_unavailable",
+            "runtime_rejected",
+            "llm_unavailable",
+            "llm_failed",
+            "upstream_interrupted",
+            "timeout",
+            "internal"
+          ]
+        },
+        "stage": {
+          "$ref": "#/$defs/stage"
+        }
+      }
+    },
+    "answer_cancelled": {
+      "type": "object",
+      "required": [
+        "channel",
+        "bot_id",
+        "duration_ms",
+        "stage"
+      ],
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/channel"
+        },
+        "bot_id": {
+          "$ref": "#/$defs/opaque_id"
+        },
+        "duration_ms": {
+          "$ref": "#/$defs/nullable_count"
+        },
+        "stage": {
+          "$ref": "#/$defs/stage"
+        }
+      }
+    },
+    "feedback_upserted": {
+      "type": "object",
+      "required": [
+        "revision",
+        "rating"
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "rating": {
+          "enum": [
+            "helpful",
+            "wrong",
+            "outdated"
+          ]
+        },
+        "reason_code": {
+          "enum": [
+            null,
+            "incorrect",
+            "incomplete",
+            "outdated_source",
+            "missing_source",
+            "irrelevant",
+            "other"
+          ]
+        },
+        "content": {
+          "$ref": "#/$defs/content"
+        }
+      }
+    },
+    "feedback_deleted": {
+      "type": "object",
+      "required": [
+        "revision"
+      ],
+      "properties": {
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "erasure_requested": {
+      "type": "object",
+      "required": [
+        "scope"
+      ],
+      "properties": {
+        "scope": {
+          "enum": [
+            "content",
+            "all"
+          ]
+        }
+      }
+    }
+  }
+}

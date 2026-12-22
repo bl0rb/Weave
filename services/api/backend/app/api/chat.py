@@ -36,6 +36,7 @@ persistence and streaming interact.
 
 import json
 import logging
+import uuid
 from collections.abc import Iterator
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
@@ -48,7 +49,7 @@ from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageRole, User
 from app.schemas.chat import ChatRequest, ChatResponse
 from app.services import conversations as conversations_service
-from app.services import quality_signals, runtime_client
+from app.services import answer_events, quality_signals, runtime_client
 from app.services.notices import answer_knowledge_spaces, answer_metadata, answer_notices
 
 router = APIRouter(prefix='/v1', tags=['chat'])
@@ -80,6 +81,13 @@ def _conversation_header(conversation) -> dict[str, str]:
     return {'X-Conversation-Id': str(conversation.id)}
 
 
+def _failure_headers(conversation, answer_id: uuid.UUID, exc: Exception) -> dict[str, str]:
+    headers = _conversation_header(conversation)
+    if not answer_events.unknown_bot(exc):
+        headers[answer_events.ANSWER_ID_HEADER] = str(answer_id)
+    return headers
+
+
 def _queue_unanswered_signal(
     db: Session, conversation: Conversation, message: Message, background_tasks: BackgroundTasks
 ) -> None:
@@ -98,6 +106,33 @@ def _queue_unanswered_signal(
         return
     if queued:
         background_tasks.add_task(quality_signals.flush_outbox_in_background)
+
+
+def _record_failed(
+    db: Session,
+    request: Request,
+    answer_id: uuid.UUID,
+    channel: str,
+    bot_id: str,
+    exc: Exception | None,
+    *,
+    stage: str = 'unknown',
+    trace: object = None,
+    fallback_scope: list[str] | None = None,
+) -> None:
+    if answer_events.unknown_bot(exc):
+        return
+    answer_events.record_answer_failed(
+        db,
+        answer_id=answer_id,
+        channel=channel,
+        bot_id=bot_id,
+        duration_ms=answer_events.elapsed(request),
+        error_code=answer_events.error_code_for(exc) if exc is not None else 'internal',
+        stage=stage,
+        trace=trace,
+        fallback_scope=fallback_scope,
+    )
 
 
 @router.post('/chat', response_model=ChatResponse)
@@ -126,6 +161,8 @@ def chat(
     # "Nur im Chat" spaces only for the browser chat session, never for an API token.
     runtime_user = runtime_client.runtime_user(user, chat_channel=authenticated_by_session(request))
     _release_db_connection(db)
+    answer_id = uuid.uuid4()
+    fallback_scope = answer_events.authorised_scope(user, body.collections)
 
     try:
         result = runtime_client.chat(
@@ -138,22 +175,49 @@ def chat(
             continue_search=body.continue_search,
         )
     except runtime_client.RuntimeUnavailable as exc:
+        _record_failed(
+            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope
+        )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=_conversation_header(conversation),
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
+            headers=_failure_headers(conversation, answer_id, exc),
         ) from exc
     except runtime_client.RuntimeRejected as exc:
+        _record_failed(
+            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope
+        )
         raise HTTPException(
-            status_code=exc.status_code, detail=exc.detail or str(exc), headers=_conversation_header(conversation),
+            status_code=exc.status_code, detail=exc.detail or str(exc),
+            headers=_failure_headers(conversation, answer_id, exc),
         ) from exc
 
     is_first_assistant = len(conversation.messages) == 1
-    assistant_message = conversations_service.append_message(
+    try:
+        assistant_message = conversations_service.append_message(
+            db,
+            conversation,
+            role=MessageRole.ASSISTANT,
+            content=result.get('answer', ''),
+            sources=result.get('sources'),
+            trace=result.get('trace'),
+            answer_id=answer_id,
+        )
+    except Exception:
+        db.rollback()
+        _record_failed(
+            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, None,
+            stage='persistence', trace=result.get('trace'), fallback_scope=fallback_scope,
+        )
+        raise
+    answer_events.record_answer_completed(
         db,
-        conversation,
-        role=MessageRole.ASSISTANT,
-        content=result.get('answer', ''),
-        sources=result.get('sources'),
-        trace=result.get('trace'),
+        answer_id=answer_id,
+        channel=answer_events.CHANNEL_CHAT,
+        bot_id=body.bot_id,
+        trace=assistant_message.trace,
+        sources=assistant_message.sources,
+        duration_ms=answer_events.elapsed(request),
+        ttft_ms=None,
     )
     _queue_unanswered_signal(db, conversation, assistant_message, background_tasks)
     if is_first_assistant:
@@ -167,6 +231,7 @@ def chat(
     return ChatResponse(
         conversation_id=conversation.id,
         message_id=assistant_message.id,
+        answer_id=answer_id,
         answer=assistant_message.content,
         sources=assistant_message.sources,
         trace=assistant_message.trace,
@@ -185,7 +250,14 @@ def _sse_line(event: dict) -> str:
 
 
 def _stream_and_persist(
-    db, conversation: Conversation, events: Iterator[dict], background_tasks: BackgroundTasks | None = None
+    db,
+    conversation: Conversation,
+    events: Iterator[dict],
+    background_tasks: BackgroundTasks | None = None,
+    *,
+    request: Request,
+    answer_id: uuid.UUID,
+    fallback_scope: list[str] | None = None,
 ) -> Iterator[str]:
     """The actual StreamingResponse body for POST /v1/chat/stream below --
     forwards every runtime_client.chat_stream() event to OUR OWN caller
@@ -234,6 +306,24 @@ def _stream_and_persist(
     answer_parts: list[str] = []
     sources: list | dict | None = None
     trace: dict | None = None
+    ttft_ms: float | None = None
+    terminal_recorded = False
+
+    def record_failed(error_code: str, stage: str) -> None:
+        nonlocal terminal_recorded
+        terminal_recorded = True
+        answer_events.record_answer_failed(
+            db,
+            answer_id=answer_id,
+            channel=answer_events.CHANNEL_CHAT_STREAM,
+            bot_id=conversation.bot_id,
+            duration_ms=answer_events.elapsed(request),
+            error_code=error_code,
+            stage=stage,
+            trace=trace,
+            fallback_scope=fallback_scope,
+        )
+
     try:
         for event in events:
             event_type = event.get('type')
@@ -266,17 +356,34 @@ def _stream_and_persist(
                 # itself somehow fails, our caller must never see a `done`
                 # for a turn that was never actually written to disk.
                 is_first_assistant = len(conversation.messages) == 1
-                assistant_message = conversations_service.append_message(
+                try:
+                    assistant_message = conversations_service.append_message(
+                        db,
+                        conversation,
+                        role=MessageRole.ASSISTANT,
+                        content=''.join(answer_parts),
+                        sources=sources,
+                        trace=trace,
+                        answer_id=answer_id,
+                    )
+                except Exception:
+                    db.rollback()
+                    record_failed('internal', 'persistence')
+                    raise
+                terminal_recorded = True
+                answer_events.record_answer_completed(
                     db,
-                    conversation,
-                    role=MessageRole.ASSISTANT,
-                    content=''.join(answer_parts),
-                    sources=sources,
+                    answer_id=answer_id,
+                    channel=answer_events.CHANNEL_CHAT_STREAM,
+                    bot_id=conversation.bot_id,
                     trace=trace,
+                    sources=sources,
+                    duration_ms=answer_events.elapsed(request),
+                    ttft_ms=ttft_ms,
                 )
                 # The persisted message's id rides on `done` (additive
                 # field) -- the handle for answer feedback.
-                event = {**event, 'message_id': assistant_message.id}
+                event = {**event, 'message_id': assistant_message.id, 'answer_id': str(answer_id)}
                 if background_tasks is not None:
                     # Tasks added here still run: Starlette executes the
                     # response's BackgroundTasks after the whole stream.
@@ -302,6 +409,11 @@ def _stream_and_persist(
                         yield _sse_line({'type': 'title', 'title': conversation.title})
                 return
 
+            if event_type == 'delta' and ttft_ms is None:
+                ttft_ms = answer_events.elapsed(request)
+            if event_type == 'error':
+                record_failed(*answer_events.stream_error(event))
+
             yield _sse_line(event)
 
             if event_type == 'error':
@@ -311,11 +423,29 @@ def _stream_and_persist(
         # already committed to text/event-stream -- an HTTP status can no
         # longer change, so the failure goes out as one more in-band event
         # instead, then the generator ends. Nothing is persisted.
+        record_failed(answer_events.error_code_for(exc, mid_stream=True), 'stream')
         yield _sse_line({'type': 'error', 'detail': str(exc)})
+        return
+    except GeneratorExit:
+        if not terminal_recorded:
+            terminal_recorded = True
+            answer_events.record_in_background(
+                answer_events.record_answer_cancelled,
+                answer_id=answer_id,
+                channel=answer_events.CHANNEL_CHAT_STREAM,
+                bot_id=conversation.bot_id,
+                duration_ms=answer_events.elapsed(request),
+                stage='generation' if ttft_ms is None else 'stream',
+                trace=trace,
+                fallback_scope=fallback_scope,
+            )
+        raise
     # Falling off the end of the loop with neither `done` nor `error` seen,
     # and no exception raised either, is case 3 above -- the generator
     # simply ends here too, exactly as silently as the dropped connection
     # that caused it.
+    if not terminal_recorded:
+        record_failed('upstream_interrupted', 'stream')
 
 
 @router.post('/chat/stream')
@@ -371,6 +501,8 @@ def chat_stream(
     # Also covers the whole stream: `_stream_and_persist` touches the
     # session again only once `done` arrives.
     _release_db_connection(db)
+    answer_id = uuid.uuid4()
+    fallback_scope = answer_events.authorised_scope(user, body.collections)
 
     try:
         events = runtime_client.chat_stream(
@@ -383,16 +515,40 @@ def chat_stream(
             continue_search=body.continue_search,
         )
     except runtime_client.RuntimeUnavailable as exc:
+        _record_failed(
+            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc, fallback_scope=fallback_scope
+        )
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=_conversation_header(conversation),
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
+            headers=_failure_headers(conversation, answer_id, exc),
         ) from exc
     except runtime_client.RuntimeRejected as exc:
+        _record_failed(
+            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc, fallback_scope=fallback_scope
+        )
         raise HTTPException(
-            status_code=exc.status_code, detail=exc.detail or str(exc), headers=_conversation_header(conversation),
+            status_code=exc.status_code, detail=exc.detail or str(exc),
+            headers=_failure_headers(conversation, answer_id, exc),
         ) from exc
 
-    response = StreamingResponse(
-        _stream_and_persist(db, conversation, events, background_tasks),
+    def abandoned() -> None:
+        answer_events.record_in_background(
+            answer_events.record_answer_cancelled,
+            answer_id=answer_id,
+            channel=answer_events.CHANNEL_CHAT_STREAM,
+            bot_id=conversation.bot_id,
+            duration_ms=answer_events.elapsed(request),
+            stage='generation',
+            fallback_scope=fallback_scope,
+        )
+
+    response = answer_events.AnswerStreamingResponse(
+        _stream_and_persist(
+            db, conversation, events, background_tasks, request=request, answer_id=answer_id,
+            fallback_scope=fallback_scope,
+        ),
+        upstream=events,
+        on_abandoned=abandoned,
         media_type='text/event-stream',
         background=background_tasks,
     )

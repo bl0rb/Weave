@@ -1539,6 +1539,50 @@ services:
           edited technical identity can remain effective for up to this long
           afterwards. Same variable as tools', its own cache: compose reads
           ONE line for both, so keep the two values equal here.
+      QUALITY_EXPORT_ENABLED:
+        secret: false
+        value: false
+        type: bool
+        required: false
+      QUALITY_EXPORT_PROFILE:
+        secret: false
+        value: "quality"
+        type: string
+        required: false
+      QUALITY_EXPORT_ENDPOINT:
+        secret: false
+        value: ""
+        type: string
+        required: false
+      QUALITY_EXPORT_TOKEN:
+        secret: true
+        env_var: WEAVE_API_QUALITY_EXPORT_TOKEN
+        required: false
+      QUALITY_EXPORT_TENANT_ID:
+        secret: false
+        value: ""
+        type: string
+        required: false
+      QUALITY_EXPORT_INSTALLATION_ID:
+        secret: false
+        value: ""
+        type: string
+        required: false
+      QUALITY_EXPORT_COLLECTIONS:
+        secret: false
+        value: []
+        type: json_list
+        required: false
+      QUALITY_EXPORT_METADATA_ALLOWLIST:
+        secret: false
+        value: []
+        type: json_list
+        required: false
+      QUALITY_EXPORT_OUTBOX_MAX_AGE_HOURS:
+        secret: false
+        value: 24
+        type: int
+        required: false
       API_PORT:
         secret: false
         value: 8004

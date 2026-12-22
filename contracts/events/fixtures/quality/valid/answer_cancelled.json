@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "7f3e9c20-4b9d-4165-a14e-8d106e3f4c32",
+  "purpose": "production",
+  "profile": "quality",
+  "collection_scope": [
+    "service"
+  ],
+  "event_id": "4c5d6e7f-8091-4a23-bc4d-5e6f708192a3",
+  "event_name": "weave.answer.cancelled",
+  "occurred_at": "2026-12-21T10:35:00Z",
+  "data": {
+    "channel": "chat_stream",
+    "bot_id": "service-assistant",
+    "duration_ms": 900,
+    "stage": "stream"
+  }
+}

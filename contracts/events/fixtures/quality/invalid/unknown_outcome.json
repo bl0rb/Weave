@@ -1,0 +1,52 @@
+{
+  "schema_version": "1.0",
+  "event_id": "732a19a1-6ba2-45d7-94f4-f6ee6ac25de0",
+  "event_name": "weave.answer.completed",
+  "occurred_at": "2026-12-21T10:30:00Z",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "857f90ed-11df-45a3-bdb7-2e961106d318",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "purpose": "production",
+  "profile": "quality",
+  "collection_scope": [
+    "service"
+  ],
+  "data": {
+    "channel": "chat_stream",
+    "bot_id": "service-assistant",
+    "bot_version": null,
+    "model": "local/model-a",
+    "index_version": "idx-42",
+    "outcome": "maybe",
+    "guard_reason": null,
+    "duration_ms": 1842,
+    "ttft_ms": 348,
+    "input_tokens": null,
+    "output_tokens": null,
+    "retrieval": {
+      "result_count": 1,
+      "scorer": "reranker-a"
+    },
+    "sources": [
+      {
+        "lineage_id": "line-17",
+        "source_job_id": "job-42",
+        "document_version": "3",
+        "citation_id": "c-3",
+        "collection": "service",
+        "rank": 1,
+        "score_type": "rerank",
+        "score": 0.91,
+        "used": true,
+        "cited": true,
+        "metadata": {
+          "document_type": "faq",
+          "tags": [
+            "premium"
+          ]
+        }
+      }
+    ]
+  }
+}

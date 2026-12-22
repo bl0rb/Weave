@@ -282,7 +282,7 @@ def test_flow_reported_error_becomes_a_terminal_stream_error_event(monkeypatch):
     resp = _post_stream('n8n-stream-open')
     assert resp.status_code == 200  # already committed -- never a 5xx this late
     events = _events(resp.text)
-    assert events[-1] == {'type': 'error', 'detail': 'agent crashed'}
+    assert events[-1] == {'type': 'error', 'detail': 'agent crashed', 'code': 'llm_failed', 'stage': 'generation'}
     assert not any(event['type'] in ('sources', 'done') for event in events)
 
 
@@ -302,6 +302,7 @@ def test_transport_failure_during_the_deferred_call_becomes_a_terminal_stream_er
     # error stay in the server log only (this detail reaches the browser
     # verbatim via Weave-API's stream passthrough).
     assert events[-1]['detail'] == 'Der n8n-Agentenflow ist derzeit nicht erreichbar oder hat nicht rechtzeitig geantwortet.'
+    assert (events[-1]['code'], events[-1]['stage']) == ('llm_unavailable', 'generation')
     assert _WEBHOOK_URL not in resp.text and 'connection refused' not in resp.text
 
 

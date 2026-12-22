@@ -18,7 +18,7 @@ from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, MessageFeedback, User
 from app.schemas.conversations import ConversationListResponse, ConversationResponse, MessageResponse
 from app.schemas.feedback import FeedbackState
-from app.services import quality_signals
+from app.services import answer_events, quality_signals
 
 router = APIRouter(prefix='/v1', tags=['conversations'])
 
@@ -61,6 +61,7 @@ def delete_all_conversations(
     # deletes only the threads it can see.
     conversation_ids = list(db.scalars(select(Conversation.id).where(*_visible_conversations(request, user))))
     retracted = quality_signals.retract_conversation_signals(db, conversation_ids)
+    answer_events.enqueue_erasures(db, conversation_ids)
     if conversation_ids:
         db.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
     db.commit()
@@ -156,6 +157,7 @@ def delete_conversation(
     # (app/services/quality_signals.py) -- the question must not reach
     # Weave-Ingest after the user deleted it.
     retracted = quality_signals.retract_conversation_signals(db, [conversation.id])
+    answer_events.enqueue_erasures(db, [conversation.id])
     # Messages cascade-delete with the conversation (Conversation.messages'
     # own `cascade='all, delete-orphan'`, app/models/models.py).
     db.delete(conversation)

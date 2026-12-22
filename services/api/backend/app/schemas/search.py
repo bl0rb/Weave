@@ -144,6 +144,7 @@ class SearchSource(BaseModel):
     # The same passage keeps it when the document is indexed again (unlike
     # `chunk_id`); changed text gets another one.
     citation_id: str | None = None
+    lineage_id: str | None = None
     page: str | None = None
     collection: str | None = None
     source_url: str | None = None

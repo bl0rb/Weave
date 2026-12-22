@@ -333,6 +333,7 @@ def _search(payload: SearchRequest, request: Request, user: User, record: Search
                 document_id=hit['document_id'],
                 chunk_id=hit['chunk_id'],
                 citation_id=hit.get('citation_id'),
+                lineage_id=hit.get('lineage_id'),
                 page=_format_page(hit.get('page_start'), hit.get('page_end')),
                 collection=hit.get('collection'),
                 source_url=hit.get('source_url'),

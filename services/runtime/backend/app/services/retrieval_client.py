@@ -148,6 +148,9 @@ class RetrievedChunk:
     # `SearchResult.source_job_id`, i.e. `Document.source_job_id`) -- the
     # stable document identity golden sets and quality signals refer to.
     source_job_id: str | None = None
+    lineage_id: str | None = None
+    citation_id: str | None = None
+    classification: str | None = None
 
 
 class SearchHits(list):
@@ -194,6 +197,10 @@ def _error_detail(response: httpx.Response) -> str | None:
     return response.text[:500] or None
 
 
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _parse_chunk(item: dict) -> RetrievedChunk:
     scores_raw = item.get('scores') or {}
     return RetrievedChunk(
@@ -221,6 +228,9 @@ def _parse_chunk(item: dict) -> RetrievedChunk:
         tags=list(item.get('tags') or []),
         quality_grade=item.get('quality_grade'),
         source_job_id=item.get('source_job_id') if isinstance(item.get('source_job_id'), str) else None,
+        lineage_id=_optional_str(item.get('lineage_id')),
+        citation_id=_optional_str(item.get('citation_id')),
+        classification=_optional_str(item.get('classification')),
         scores=RetrievedChunkScores(
             vector=scores_raw.get('vector'),
             fulltext=scores_raw.get('fulltext'),

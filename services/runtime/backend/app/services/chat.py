@@ -1410,6 +1410,8 @@ def _search_trace_fields(
             document_id=chunk.document_id,
             chunk_id=chunk.chunk_id,
             source_job_id=getattr(chunk, 'source_job_id', None),
+            lineage_id=getattr(chunk, 'lineage_id', None),
+            citation_id=getattr(chunk, 'citation_id', None),
             original_filename=chunk.original_filename,
             title=getattr(chunk, 'title', None),
             collection=chunk.collection,
@@ -1421,6 +1423,8 @@ def _search_trace_fields(
             language=getattr(chunk, 'language', None),
             document_type=getattr(chunk, 'document_type', None),
             quality_grade=getattr(chunk, 'quality_grade', None),
+            tags=list(getattr(chunk, 'tags', None) or []),
+            classification=getattr(chunk, 'classification', None),
             scores=RetrievalHitScores(
                 vector=chunk.scores.vector, fulltext=chunk.scores.fulltext,
                 rrf=chunk.scores.rrf, rerank=chunk.scores.rerank,

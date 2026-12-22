@@ -78,6 +78,7 @@ from app.services import llm as llm_service
 from app.services import n8n_client
 from app.services import router as router_service
 from app.services.chat_common import _elapsed_ms
+from app.services.stream_bridge import stream_error
 
 
 @dataclass(frozen=True)
@@ -529,6 +530,34 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 # --- trace --------------------------------------------------------------------
 
 
+_GUARD_OUTCOMES = {
+    'clarify': 'clarify',
+    'intake': 'clarify',
+    'no_context': 'no_context',
+    'no_collections': 'no_context',
+    'blocked_topic': 'refused',
+    'filter_excluded_all': 'other',
+}
+_FIXED_REPLY_BRANCHES = frozenset({'unsupported', 'n8n_smalltalk'})
+_NUMBERED_SOURCE_BRANCHES = frozenset({'knowledge', 'overview'})
+
+
+def turn_outcome(state: TurnState) -> str:
+    guard = state.get('guard')
+    if guard is not None and guard.triggered:
+        return _GUARD_OUTCOMES.get(guard.reason or '', 'other')
+    if state.get('branch') in _FIXED_REPLY_BRANCHES:
+        return 'other'
+    return 'answered'
+
+
+def _with_cited_hits(retrieval: RetrievalTrace, sources: list[Source]) -> RetrievalTrace:
+    cited = {(source.document_id, source.chunk_id) for source in sources if not source.uncited}
+    return retrieval.model_copy(update={'hits': [
+        hit.model_copy(update={'cited': (hit.document_id, hit.chunk_id) in cited}) for hit in retrieval.hits
+    ]})
+
+
 def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> ChatTrace:
     decision = state['decision']
     retrieval = state.get('retrieval_trace')
@@ -537,6 +566,8 @@ def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> Ch
         retrieval = retrieval.model_copy(update={
             'collections': list(dict.fromkeys([*retrieval.collections, *ctx.searched])),
         })
+    if retrieval is not None and retrieval.hits and state.get('branch') in _NUMBERED_SOURCE_BRANCHES:
+        retrieval = _with_cited_hits(retrieval, state.get('sources') or [])
     return ChatTrace(
         intent=decision.intent,
         confidence=decision.confidence,
@@ -553,6 +584,7 @@ def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> Ch
         agent=state.get('agent_trace'),
         spaces_without_llm=list(ctx.spaces_without_llm),
         content_spaces=list(dict.fromkeys(content_spaces)),
+        outcome=turn_outcome(state),
     )
 
 
@@ -567,7 +599,7 @@ def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             if state.get('final_answer') is None and state['branch'] in _DIRECT_BRANCHES
             else None
         )
-        opening = _build_trace(state, runtime.context, model=model)
+        opening = _build_trace(state, runtime.context, model=model).model_copy(update={'outcome': None})
         if opening.retrieval is not None and opening.retrieval.hits:
             # The hit list goes out once, with the closing trace (`_finish`).
             opening = opening.model_copy(update={'retrieval': opening.retrieval.model_copy(update={'hits': []})})
@@ -619,6 +651,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     buffered: list[str] = []
     sources: list[Source] = []
     error_detail: str | None = None
+    error_code = 'llm_failed'
     n8n_start = time.perf_counter()
     try:
         if bot.n8n.streaming:
@@ -654,6 +687,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         # The exception text names the webhook_url and may quote raw n8n
         # response fragments -- fine for the server log, never for a browser.
         chat_service.logger.warning('n8n stream turn failed for bot %s: %s', bot.id, exc)
+        error_code = stream_error(exc)['code']
         if isinstance(exc, n8n_client.N8nUnavailable):
             error_detail = 'Der n8n-Agentenflow ist derzeit nicht erreichbar oder hat nicht rechtzeitig geantwortet.'
         elif isinstance(exc, n8n_client.N8nError):
@@ -663,7 +697,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
     timings = _timing(state, 'n8n_ms', n8n_start)
     if error_detail is not None:
-        writer(ChatStreamErrorEvent(detail=error_detail))
+        writer(ChatStreamErrorEvent(detail=error_detail, code=error_code, stage='generation'))
         return {'errored': True, 'streamed': True, 'timings_ms': timings}
 
     kept_sources, dropped_count = chat_service._filter_n8n_sources_by_scope(sources, scope, bot_id=bot.id)
@@ -840,7 +874,7 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
                 detail = 'Das Sprachmodell ist derzeit nicht erreichbar. Bitte versuche es später erneut.'
             else:
                 detail = 'Das Sprachmodell hat die Anfrage nicht beantwortet.'
-            writer(ChatStreamErrorEvent(detail=detail))
+            writer(ChatStreamErrorEvent(detail=detail, **stream_error(exc)))
             return {'errored': True, 'streamed': True}
         if ctx.cancel.is_set():
             # The client is gone and the LLM stream was closed early: no

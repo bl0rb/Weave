@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "857f90ed-11df-45a3-bdb7-2e961106d318",
+  "purpose": "production",
+  "profile": "full",
+  "collection_scope": [
+    "service"
+  ],
+  "event_id": "7f8091a2-b3c4-4d56-af70-8192a3b4c5d6",
+  "event_name": "weave.feedback.upserted",
+  "occurred_at": "2026-12-21T10:35:00Z",
+  "data": {
+    "revision": 1,
+    "rating": "helpful",
+    "reason_code": null,
+    "content": {
+      "feedback_text": "Adresse fehlt"
+    }
+  }
+}

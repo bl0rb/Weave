@@ -30,7 +30,7 @@ from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageFeedback, MessageRole, User
 from app.schemas.feedback import FeedbackRequest, FeedbackResponse
-from app.services import quality_signals
+from app.services import answer_events, quality_signals
 
 router = APIRouter(prefix='/v1', tags=['feedback'])
 
@@ -108,6 +108,7 @@ def put_feedback(
     queued = quality_signals.enqueue_feedback_signal(
         db, feedback=feedback, message=message, conversation=conversation
     )
+    answer_events.enqueue_feedback_event(db, message=message, rating=feedback.rating)
     db.commit()
     if queued:
         background_tasks.add_task(quality_signals.flush_outbox_in_background)
@@ -135,6 +136,7 @@ def delete_feedback(
     queued = quality_signals.enqueue_feedback_signal(
         db, feedback=feedback, message=message, conversation=conversation, retracted=True
     )
+    answer_events.enqueue_feedback_event(db, message=message, rating=None, deleted=True)
     db.delete(feedback)
     db.commit()
     if queued:

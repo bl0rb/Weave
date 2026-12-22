@@ -23,13 +23,14 @@ from app.api.portal_artifacts import router as portal_artifacts_router
 from app.api.search import router as search_router
 from app.api.search_statistics import router as search_statistics_router
 from app.api.sources import router as sources_router
-from app.core.config import insecure_secret_key_reason, settings
+from app.core.config import insecure_secret_key_reason, quality_export_config_problem, settings
 from app.core.db import get_db
 from app.core.request_id import RequestIdMiddleware
 from app.core.technical_audit import TechnicalAuditMiddleware
 from app.core.version import weave_version
 from app.schemas.health import DeepHealthResponse, HealthResponse
 from app.services.deep_health import search_health
+from app.services.quality_event_relay import start_relay
 from app.services.search_statistics import SearchStatisticsMiddleware, start_cleanup
 
 # Fail at startup, not at the first forged login state: SECRET_KEY signs
@@ -41,6 +42,10 @@ if _secret_key_problem:
         'characters (e.g. `openssl rand -hex 32`), or ALLOW_INSECURE_DEV_SECRET_KEY=true for a local '
         'dev server only.'
     )
+
+_quality_export_problem = quality_export_config_problem(settings)
+if _quality_export_problem:
+    raise RuntimeError(f'{_quality_export_problem} -- refusing to start.')
 
 
 class _BodyTooLarge(HTTPException):
@@ -118,8 +123,11 @@ def api_docs_urls(enabled: bool) -> dict[str, str | None]:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     cleanup = start_cleanup()
+    relay = start_relay()
     yield
     cleanup.set()
+    if relay is not None:
+        relay.set()
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan, **api_docs_urls(settings.api_docs_enabled))

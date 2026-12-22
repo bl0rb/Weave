@@ -10,10 +10,12 @@ from dataclasses import replace
 import pytest
 
 from app.schemas.bot import BotConfig
-from app.schemas.chat import ChatUser, Source
+from app.schemas.chat import ChatUser, GuardTrace, RetrievalHit, RetrievalTrace, Source
 from app.services import bot_graph
 from app.services import router as router_service
+from app.services.chat_common import _to_source
 from app.services.llm import FakeLLM
+from app.services.retrieval_client import RetrievedChunk, RetrievedChunkScores
 
 
 def _bot(**overrides) -> BotConfig:
@@ -353,3 +355,105 @@ def test_generate_streams_every_delta_without_cancel():
     assert result['streamed'] is True
     assert 'errored' not in result
     assert 'llm_ms' in result['timings_ms']
+
+
+@pytest.mark.parametrize(('branch', 'reason', 'outcome'), [
+    ('knowledge', None, 'answered'),
+    ('conversational', None, 'answered'),
+    ('overview', None, 'answered'),
+    ('agent', None, 'answered'),
+    ('multi_agent', None, 'answered'),
+    ('n8n', None, 'answered'),
+    ('knowledge', 'clarify', 'clarify'),
+    ('intake', 'intake', 'clarify'),
+    ('knowledge', 'no_context', 'no_context'),
+    ('n8n', 'no_context', 'no_context'),
+    ('agent', 'no_context', 'no_context'),
+    ('knowledge', 'no_collections', 'no_context'),
+    ('blocked', 'blocked_topic', 'refused'),
+    ('knowledge', 'filter_excluded_all', 'other'),
+    ('unsupported', None, 'other'),
+    ('n8n_smalltalk', None, 'other'),
+])
+def test_turn_outcome_maps_branch_and_guard(branch, reason, outcome):
+    state = {'branch': branch, 'guard': GuardTrace(triggered=True, reason=reason) if reason else None}
+    assert bot_graph.turn_outcome(state) == outcome
+
+
+def test_turn_outcome_of_an_unknown_guard_reason_is_other():
+    assert bot_graph.turn_outcome({'branch': 'knowledge', 'guard': GuardTrace(triggered=True, reason='new')}) == 'other'
+
+
+def test_opening_trace_has_no_outcome_and_the_closing_trace_has_it():
+    written = []
+    runtime = _runtime(written)
+    state = {
+        'timings_ms': {}, 'total_start': 0.0, 'branch': 'blocked',
+        'decision': _decision('knowledge', needs_retrieval=True),
+        'guard': GuardTrace(triggered=True, reason='blocked_topic', topic='Politik'), 'final_answer': 'Nein.',
+    }
+    bot_graph._trace(state, runtime)
+    bot_graph._finish({**state, 'streamed': True}, runtime)
+    traces = [event.trace for event in written if event.type == 'trace']
+    assert [trace.outcome for trace in traces] == [None, 'refused']
+
+
+def _chunk(chunk_id: int, **overrides) -> RetrievedChunk:
+    data = {
+        'chunk_id': chunk_id, 'document_id': f'doc-{chunk_id}', 'text': f'Text {chunk_id}', 'source': 'upload',
+        'original_filename': f'{chunk_id}.pdf', 'page_start': 1, 'page_end': 1, 'document_version': 1,
+        'heading_path': [], 'scores': RetrievedChunkScores(rrf=0.5),
+        'source_job_id': f'job-{chunk_id}', 'lineage_id': f'lineage-{chunk_id}', 'citation_id': f'job-{chunk_id}:h',
+    }
+    data.update(overrides)
+    return RetrievedChunk(**data)
+
+
+def test_sources_carry_lineage_and_citation_ids():
+    source = _to_source(_chunk(3))
+    assert (source.lineage_id, source.citation_id) == ('lineage-3', 'job-3:h')
+    assert (_to_source(_chunk(4, lineage_id=None, citation_id=None)).lineage_id) is None
+
+
+def _hits_state(branch: str, sources: list[Source]) -> dict:
+    hits = [
+        RetrievalHit(rank=rank, document_id=f'doc-{rank}', chunk_id=rank, lineage_id=f'lineage-{rank}', used=True)
+        for rank in (1, 2, 3)
+    ]
+    return {
+        'timings_ms': {}, 'branch': branch, 'decision': _decision('knowledge', needs_retrieval=True),
+        'retrieval_trace': RetrievalTrace(candidates=3, used=3, hits=hits), 'sources': sources,
+    }
+
+
+def _context() -> bot_graph.TurnContext:
+    return _runtime([]).context
+
+
+def test_knowledge_hits_are_cited_exactly_when_the_answer_cites_their_source():
+    sources = [_to_source(_chunk(rank)) for rank in (1, 2, 3)]
+    cited = bot_graph._cited({'branch': 'knowledge', 'sources': sources}, 'Laut [1] und [3].')['sources']
+    trace = bot_graph._build_trace(_hits_state('knowledge', cited), _context(), model=None)
+    assert [hit.cited for hit in trace.retrieval.hits] == [True, False, True]
+    assert [hit.lineage_id for hit in trace.retrieval.hits] == ['lineage-1', 'lineage-2', 'lineage-3']
+
+
+def test_knowledge_hits_are_not_cited_when_the_answer_cites_nothing():
+    sources = [_to_source(_chunk(rank)) for rank in (1, 2, 3)]
+    uncited = bot_graph._cited({'branch': 'overview', 'sources': sources}, 'Ohne Verweis.')['sources']
+    trace = bot_graph._build_trace(_hits_state('overview', uncited), _context(), model=None)
+    assert [hit.cited for hit in trace.retrieval.hits] == [False, False, False]
+
+
+@pytest.mark.parametrize('reason', ['clarify', 'no_context'])
+def test_knowledge_hits_are_not_cited_when_the_guard_answered(reason):
+    state = {**_hits_state('knowledge', []), 'guard': GuardTrace(triggered=True, reason=reason)}
+    guarded = bot_graph._build_trace(state, _context(), model=None)
+    assert [hit.cited for hit in guarded.retrieval.hits] == [False, False, False]
+
+
+@pytest.mark.parametrize('branch', ['agent', 'multi_agent'])
+def test_agent_hits_leave_cited_unknown(branch):
+    sources = [_to_source(_chunk(1))]
+    trace = bot_graph._build_trace(_hits_state(branch, sources), _context(), model=None)
+    assert [hit.cited for hit in trace.retrieval.hits] == [None, None, None]

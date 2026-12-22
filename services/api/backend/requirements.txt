@@ -9,6 +9,7 @@ alembic==1.20.1
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.14.2
+attrs==26.1.0
 authlib==1.9.12
 certifi==2026.10.19
 cffi==2.1.1
@@ -22,6 +23,8 @@ httpx==0.29.0
 idna==3.19
 iniconfig==2.3.0
 joserfc==1.8.0
+jsonschema==4.26.0
+jsonschema-specifications==2025.9.1
 mako==1.4.2
 markupsafe==3.0.3
 opentelemetry-api==1.45.2
@@ -37,6 +40,8 @@ pygments==2.21.0
 pytest==9.2.0
 python-dotenv==1.2.3
 pyyaml==6.0.5
+referencing==0.37.0
+rpds-py==2026.9.1
 sqlalchemy==2.1.10
 starlette==1.6.0
 typing-extensions==4.16.0

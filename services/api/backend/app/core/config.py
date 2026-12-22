@@ -288,6 +288,60 @@ class Settings(BaseSettings):
     # feedback is still stored for the user, but nothing is queued at all.
     quality_signals_enabled: bool = True
 
+    quality_export_enabled: bool = False
+    quality_export_profile: str = 'quality'
+    quality_export_endpoint: str = ''
+    quality_export_token: str = ''
+    quality_export_tenant_id: str = ''
+    quality_export_installation_id: str = ''
+    quality_export_collections: list[str] = []
+    quality_export_metadata_allowlist: list[str] = []
+    quality_export_outbox_max_age_hours: int = Field(24, ge=1)
+
+
+QUALITY_EXPORT_PROFILES = ('quality',)
+QUALITY_EXPORT_METADATA_FIELDS = ('document_type', 'language', 'tags', 'classification')
+QUALITY_EXPORT_ID_MAX_LENGTH = 200
+
+
+def quality_export_config_problem(config: Settings) -> str | None:
+    if config.quality_export_profile == 'full':
+        return 'QUALITY_EXPORT_PROFILE=full is not supported yet; use quality'
+    if config.quality_export_profile not in QUALITY_EXPORT_PROFILES:
+        return f'QUALITY_EXPORT_PROFILE must be one of: {", ".join(QUALITY_EXPORT_PROFILES)}'
+    unknown_fields = sorted(set(config.quality_export_metadata_allowlist) - set(QUALITY_EXPORT_METADATA_FIELDS))
+    if unknown_fields:
+        return (
+            f'QUALITY_EXPORT_METADATA_ALLOWLIST names unknown fields {unknown_fields}; '
+            f'allowed: {", ".join(QUALITY_EXPORT_METADATA_FIELDS)}'
+        )
+    for slug in config.quality_export_collections:
+        if not slug.strip() or slug != slug.strip() or len(slug) > QUALITY_EXPORT_ID_MAX_LENGTH or slug == '*':
+            return 'QUALITY_EXPORT_COLLECTIONS must list collection slugs (no blanks, no wildcard, at most 200 characters)'
+    if not config.quality_export_enabled:
+        return None
+    missing = [
+        name
+        for name, value in (
+            ('QUALITY_EXPORT_ENDPOINT', config.quality_export_endpoint),
+            ('QUALITY_EXPORT_TOKEN', config.quality_export_token),
+            ('QUALITY_EXPORT_TENANT_ID', config.quality_export_tenant_id),
+            ('QUALITY_EXPORT_INSTALLATION_ID', config.quality_export_installation_id),
+        )
+        if not value.strip()
+    ]
+    if missing:
+        return f'QUALITY_EXPORT_ENABLED=true requires {", ".join(missing)}'
+    if not config.quality_export_endpoint.startswith(('https://', 'http://')):
+        return 'QUALITY_EXPORT_ENDPOINT must be an http(s) URL'
+    for name, value in (
+        ('QUALITY_EXPORT_TENANT_ID', config.quality_export_tenant_id),
+        ('QUALITY_EXPORT_INSTALLATION_ID', config.quality_export_installation_id),
+    ):
+        if len(value) > QUALITY_EXPORT_ID_MAX_LENGTH:
+            return f'{name} must be at most {QUALITY_EXPORT_ID_MAX_LENGTH} characters'
+    return None
+
 
 def insecure_secret_key_reason(config: Settings) -> str | None:
     """Why `config.secret_key` must not be used, or None if it is fine

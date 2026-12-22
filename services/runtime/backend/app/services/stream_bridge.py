@@ -40,6 +40,8 @@ from langchain_core.runnables import RunnableConfig
 from app.core.answer_images import AnswerImageFilter
 from app.core.config import settings
 from app.schemas.chat import ChatStreamDeltaEvent, ChatStreamErrorEvent, ChatStreamEvent, ChatStreamStatusEvent, ChatStreamTraceEvent
+from app.services import llm as llm_service
+from app.services import n8n_client, retrieval_client
 from app.services.chat_common import KEEPALIVE, Keepalive
 
 logger = logging.getLogger(__name__)
@@ -54,6 +56,18 @@ _BRANCH_ERROR_DETAIL = {
     'multi_agent': 'Die Recherche der Agenten ist unerwartet fehlgeschlagen.',
     'n8n': 'Der n8n-Agentenflow ist unerwartet fehlgeschlagen.',
 }
+
+
+def stream_error(exc: BaseException) -> dict[str, str]:
+    if isinstance(exc, llm_service.LLMError):
+        return {'code': 'llm_unavailable' if exc.transient else 'llm_failed', 'stage': 'generation'}
+    if isinstance(exc, n8n_client.N8nUnavailable):
+        return {'code': 'llm_unavailable', 'stage': 'generation'}
+    if isinstance(exc, n8n_client.N8nError):
+        return {'code': 'llm_failed', 'stage': 'generation'}
+    if isinstance(exc, (retrieval_client.RetrievalUnavailable, retrieval_client.RetrievalError)):
+        return {'code': 'internal', 'stage': 'retrieval'}
+    return {'code': 'internal', 'stage': 'unknown'}
 
 
 class GraphStreamBridge:
@@ -152,7 +166,7 @@ class GraphStreamBridge:
                 if detail is None:
                     raise exc
                 logger.warning('%s stream turn failed for bot %s: %s', branch, self._bot_id, exc)
-                yield ChatStreamErrorEvent(detail=detail)
+                yield ChatStreamErrorEvent(detail=detail, **stream_error(exc))
                 return
         finally:
             # Best-effort cancellation on client disconnect/early close -- a

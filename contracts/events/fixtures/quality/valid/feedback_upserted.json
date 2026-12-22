@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "857f90ed-11df-45a3-bdb7-2e961106d318",
+  "purpose": "production",
+  "profile": "quality",
+  "collection_scope": [
+    "service"
+  ],
+  "event_id": "9c2b6c43-2c4e-4d0a-8f0e-3f1a2b3c4d5e",
+  "event_name": "weave.feedback.upserted",
+  "occurred_at": "2026-12-21T10:35:00Z",
+  "data": {
+    "revision": 1,
+    "rating": "helpful",
+    "reason_code": null
+  }
+}

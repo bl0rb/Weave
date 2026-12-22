@@ -419,7 +419,22 @@ def chat_stream(
             response.close()
             client.close()
 
-    return _iter_chat_stream_events(client, response)
+    return ChatStream(client, response)
+
+
+class ChatStream(Iterator[dict]):
+    def __init__(self, client: httpx.Client, response: httpx.Response) -> None:
+        self._client = client
+        self._response = response
+        self._events = _iter_chat_stream_events(client, response)
+
+    def __next__(self) -> dict:
+        return next(self._events)
+
+    def close(self) -> None:
+        self._events.close()
+        self._response.close()
+        self._client.close()
 
 
 def _iter_chat_stream_events(client: httpx.Client, response: httpx.Response) -> Iterator[dict]:

@@ -118,6 +118,7 @@ def test_search_is_scoped_to_the_callers_readable_collections(retrieval, caller)
                     'document_id': 'doc-1',
                     'chunk_id': 7,
                     'citation_id': None,
+                    'lineage_id': None,
                     'page': '2-3',
                     'collection': 'hr',
                     'source_url': 'https://wiki.example/hr',
@@ -370,7 +371,7 @@ def test_search_forwards_rerank_min_score_and_filters(retrieval, caller):
 
 def test_search_forwards_mode_dedupe_and_text_length_and_maps_the_answer(retrieval, caller):
     hit = {
-        **_HIT, 'text_truncated': True, 'citation_id': 'job-1:0123456789abcdef',
+        **_HIT, 'text_truncated': True, 'citation_id': 'job-1:0123456789abcdef', 'lineage_id': 'lineage-1',
         'section_url': 'https://wiki.example/hr#:~:text=Urlaubsantrag',
     }
     fake = retrieval([{'slug': 'hr'}], [hit, {**_HIT, 'section_url': 'javascript:alert(1)'}], {'deduplicated': 2})
@@ -388,6 +389,8 @@ def test_search_forwards_mode_dedupe_and_text_length_and_maps_the_answer(retriev
     first, second = body['results']
     assert first['text_truncated'] is True
     assert first['source']['citation_id'] == 'job-1:0123456789abcdef'
+    assert first['source']['lineage_id'] == 'lineage-1'
+    assert second['source']['lineage_id'] is None
     assert first['source']['section_url'] == 'https://wiki.example/hr#:~:text=Urlaubsantrag'
     assert first['source']['source_url'] == 'https://wiki.example/hr'
     assert second['source']['section_url'] is None

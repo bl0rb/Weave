@@ -122,6 +122,7 @@ def test_conversational_flow_answers_via_the_llm_with_no_retrieval_and_no_source
     assert trace['needs_retrieval'] is False
     assert trace['retrieval'] is None
     assert trace['guard'] is None
+    assert trace['outcome'] == 'answered'
     assert trace['model'] == 'fake-chat'
     assert trace['router_mode'] == 'rules'
     assert set(trace['timings_ms']) >= {'prepare_context_ms', 'router_ms', 'llm_ms', 'total_ms'}
@@ -277,7 +278,8 @@ def test_knowledge_flow_traces_search_settings_retrieval_stats_and_hits(monkeypa
         payload = _search_response(
             _chunk(chunk_id=1, document_id='doc-1', rank=1, chunk_index=3, title='Arbeitsvertrag', language='de',
                    document_type='contract', quality_grade='A', collection='vertraege', page_end=5,
-                   source_job_id='job-1'),
+                   source_job_id='job-1', lineage_id='lineage-1', citation_id='job-1:abc', tags=['hr'],
+                   classification='confidential'),
             _chunk(chunk_id=2, document_id='doc-2', scores={'vector': 0.5, 'fulltext': None, 'rrf': 0.031, 'rerank': None}),
         )
         payload['trace'] = {
@@ -285,38 +287,43 @@ def test_knowledge_flow_traces_search_settings_retrieval_stats_and_hits(monkeypa
             'timings_ms': {'embed_ms': 3.5, 'total_ms': 41.0}, 'top_k': 20, 'final_k': 5, 'returned': 2,
             'rrf_k': 60, 'semantic_weight': 1.0, 'lexical_weight': 1.0, 'rerank_requested': True,
             'rerank_provider': 'cohere', 'rerank_model': 'rerank-v3.5', 'embedding_model': 'bge-m3',
+            'index_version': 'a1b2c3d4e5f60718',
         }
         return _FakeResponse(200, payload)
 
     monkeypatch.setattr('app.services.retrieval_client.httpx.get', _fake_get)
     monkeypatch.setattr('app.services.retrieval_client.httpx.post', _fake_post)
 
-    retrieval = client.post('/internal/chat', json=_LEGAL_BODY, headers=AUTH_HEADERS).json()['trace']['retrieval']
+    body = client.post('/internal/chat', json=_LEGAL_BODY, headers=AUTH_HEADERS).json()
+    retrieval = body['trace']['retrieval']
 
+    assert [(source['lineage_id'], source['citation_id']) for source in body['sources']] == [
+        ('lineage-1', 'job-1:abc'), (None, None),
+    ]
     assert (retrieval['top_k'], retrieval['final_k'], retrieval['rerank']) == (20, 5, True)
     assert retrieval['search'] == {
         'vector_candidates': 20, 'fulltext_candidates': 7, 'fused': 24, 'reranked': 20, 'returned': 2,
         'rerank_error': False, 'embedding_error': False, 'rerank_provider': 'cohere', 'rerank_model': 'rerank-v3.5',
         'embedding_model': 'bge-m3', 'rrf_k': 60, 'semantic_weight': 1.0, 'lexical_weight': 1.0,
-        'timings_ms': {'embed_ms': 3.5, 'total_ms': 41.0},
+        'timings_ms': {'embed_ms': 3.5, 'total_ms': 41.0}, 'index_version': 'a1b2c3d4e5f60718',
     }
     assert retrieval['hits'] == [
         {
             'rank': 1, 'document_id': 'doc-1', 'chunk_id': 1, 'source_job_id': 'job-1',
-            'original_filename': 'arbeitsvertrag.pdf',
+            'lineage_id': 'lineage-1', 'citation_id': 'job-1:abc', 'original_filename': 'arbeitsvertrag.pdf',
             'title': 'Arbeitsvertrag', 'collection': 'vertraege', 'heading_path': ['Arbeitsvertrag', 'Kündigung'],
             'page_start': 4, 'page_end': 5, 'document_version': 1, 'chunk_index': 3, 'language': 'de',
-            'document_type': 'contract', 'quality_grade': 'A',
-            'scores': {'vector': 0.7, 'fulltext': 0.4, 'rrf': 0.6, 'rerank': 0.95}, 'used': True,
+            'document_type': 'contract', 'quality_grade': 'A', 'tags': ['hr'], 'classification': 'confidential',
+            'scores': {'vector': 0.7, 'fulltext': 0.4, 'rrf': 0.6, 'rerank': 0.95}, 'used': True, 'cited': False,
         },
         {
             # No `rank` from an older Retrieval -> the list position.
             'rank': 2, 'document_id': 'doc-2', 'chunk_id': 2, 'source_job_id': None,
-            'original_filename': 'arbeitsvertrag.pdf',
+            'lineage_id': None, 'citation_id': None, 'original_filename': 'arbeitsvertrag.pdf',
             'title': None, 'collection': None, 'heading_path': ['Arbeitsvertrag', 'Kündigung'],
             'page_start': 4, 'page_end': 4, 'document_version': 1, 'chunk_index': None, 'language': None,
-            'document_type': None, 'quality_grade': None,
-            'scores': {'vector': 0.5, 'fulltext': None, 'rrf': 0.031, 'rerank': None}, 'used': True,
+            'document_type': None, 'quality_grade': None, 'tags': [], 'classification': None,
+            'scores': {'vector': 0.5, 'fulltext': None, 'rrf': 0.031, 'rerank': None}, 'used': True, 'cited': False,
         },
     ]
     assert 'text' not in retrieval['hits'][0]  # never the chunk text
@@ -478,6 +485,7 @@ def test_guard_flow_returns_no_context_reply_when_retrieval_finds_nothing(monkey
         'candidates': 0, 'used': 0, 'collections': ['vertraege', '__none__'], 'requested_collections': None, 'rewritten_query': None, 'focus_documents': None,
     }
     assert trace['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert trace['outcome'] == 'no_context'
     assert trace['model'] is None  # the guard short-circuits before any LLM call
 
 
@@ -606,9 +614,11 @@ def test_clarify_guard_asks_instead_of_answering_when_every_hit_is_weak(monkeypa
     assert body['sources'] == []
     trace = body['trace']
     assert trace['guard'] == {'triggered': True, 'reason': 'clarify', 'topic': None}
+    assert trace['outcome'] == 'clarify'
     assert trace['retrieval']['candidates'] == 3
     assert trace['retrieval']['used'] == 0
     assert [hit['used'] for hit in trace['retrieval']['hits']] == [False, False, False]
+    assert [hit['cited'] for hit in trace['retrieval']['hits']] == [False, False, False]
     assert trace['model'] is None
     # Best score first, one entry per document, label from heading / file name.
     assert trace['clarification'] == {
@@ -673,6 +683,7 @@ def test_clarify_guard_never_fires_without_rerank_scores_or_hits(monkeypatch):
 
     empty = client.post('/internal/chat', json=_LEGAL_BODY, headers=AUTH_HEADERS).json()
     assert empty['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert empty['trace']['outcome'] == 'no_context'
     assert empty['trace']['clarification'] is None
 
 
@@ -909,6 +920,8 @@ def test_min_score_dropping_every_hit_fires_the_no_context_guard(monkeypatch):
     assert body['trace']['retrieval']['candidates'] == 1
     assert body['trace']['retrieval']['used'] == 0
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
+    assert [hit['cited'] for hit in body['trace']['retrieval']['hits']] == [False]
     assert body['trace']['model'] is None
 
 
@@ -946,6 +959,7 @@ def test_guard_flow_returns_no_collections_reply_when_the_user_cannot_read_the_b
     assert trace['intent'] == 'knowledge'
     assert trace['retrieval'] == {'candidates': 0, 'used': 0, 'collections': [], 'requested_collections': None, 'rewritten_query': None, 'focus_documents': None, 'top_k': None, 'final_k': None, 'rerank': None, 'search': None, 'hits': []}
     assert trace['guard'] == {'triggered': True, 'reason': 'no_collections', 'topic': None}
+    assert trace['outcome'] == 'no_context'
     assert trace['model'] is None
 
 
@@ -1049,6 +1063,7 @@ def test_collections_filter_naming_only_foreign_slugs_triggers_its_own_guard_rea
 
     trace = body['trace']
     assert trace['guard'] == {'triggered': True, 'reason': 'filter_excluded_all', 'topic': None}
+    assert trace['outcome'] == 'other'
     assert trace['retrieval'] == {
         'candidates': 0, 'used': 0, 'collections': [], 'requested_collections': ['geheimprojekt'], 'rewritten_query': None, 'focus_documents': None,
         'top_k': None, 'final_k': None, 'rerank': None, 'search': None, 'hits': [],
@@ -1139,6 +1154,7 @@ def test_document_intent_returns_the_polite_v1_placeholder_with_no_llm_call(monk
     assert body['sources'] == []
     trace = body['trace']
     assert trace['intent'] == 'document'
+    assert trace['outcome'] == 'other'
     assert trace['retrieval'] is None
     assert trace['model'] is None  # no LLM call was made for this turn
     assert 'llm_ms' not in trace['timings_ms']
@@ -1336,6 +1352,7 @@ def test_blocked_topic_replies_fixed_text_without_retrieval_or_llm(monkeypatch):
     assert body['answer'] == 'Zu politischen Themen gebe ich keine Auskunft.'
     assert body['sources'] == []
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'blocked_topic', 'topic': 'Politische Themen'}
+    assert body['trace']['outcome'] == 'refused'
     assert body['trace']['retrieval'] is None and body['trace']['model'] is None
 
 
@@ -1359,6 +1376,7 @@ def test_intake_is_asked_once_then_the_original_question_is_answered_with_the_an
     asked = client.post('/internal/chat', json=_LEGAL_BODY, headers=AUTH_HEADERS).json()
     assert asked['answer'] == _INTAKE_QUESTION
     assert asked['trace']['guard'] == {'triggered': True, 'reason': 'intake', 'topic': None}
+    assert asked['trace']['outcome'] == 'clarify'
     assert asked['trace']['clarification'] == {
         'question': _INTAKE_QUESTION,
         'options': [

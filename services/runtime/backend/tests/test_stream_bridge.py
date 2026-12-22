@@ -16,8 +16,10 @@ from app.schemas.chat import (
     ChatTrace,
 )
 from app.services.chat_common import KEEPALIVE
-from app.services.retrieval_client import RetrievalUnavailable
-from app.services.stream_bridge import GraphStreamBridge
+from app.services.llm import LLMError
+from app.services.n8n_client import N8nError, N8nUnavailable
+from app.services.retrieval_client import RetrievalError, RetrievalUnavailable
+from app.services.stream_bridge import GraphStreamBridge, stream_error
 
 
 def _trace_event() -> ChatStreamTraceEvent:
@@ -124,6 +126,29 @@ def test_post_trace_failure_on_a_worker_branch_becomes_a_fixed_error_event(branc
     events = list(bridge.events())
     assert [event.type for event in events] == ['trace', 'error']
     assert events[1].detail == detail  # never the raw exception text
+    assert (events[1].code, events[1].stage) == ('internal', 'unknown')
+
+
+@pytest.mark.parametrize('exc, code, stage', [
+    (LLMError('down', transient=True), 'llm_unavailable', 'generation'),
+    (LLMError('refused', transient=False), 'llm_failed', 'generation'),
+    (N8nUnavailable('down'), 'llm_unavailable', 'generation'),
+    (N8nError('bad'), 'llm_failed', 'generation'),
+    (RetrievalUnavailable('down'), 'internal', 'retrieval'),
+    (RetrievalError('bad', status_code=422), 'internal', 'retrieval'),
+    (RuntimeError('secret'), 'internal', 'unknown'),
+])
+def test_stream_errors_get_a_code_and_stage_never_the_exception_text(exc, code, stage):
+    assert stream_error(exc) == {'code': code, 'stage': stage}
+
+
+def test_an_llm_failure_on_a_worker_branch_names_the_llm():
+    bridge = _bridge([_trace_event(), {'branch': 'agent'}, LLMError('secret-url', transient=True)])
+    bridge.start()
+    bridge.wait_for_trace()
+    error = list(bridge.events())[-1]
+    assert (error.code, error.stage) == ('llm_unavailable', 'generation')
+    assert 'secret-url' not in error.model_dump_json()
 
 
 def test_post_trace_failure_on_the_direct_path_propagates():
