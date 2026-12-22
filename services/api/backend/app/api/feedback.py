@@ -105,7 +105,7 @@ def put_feedback(
     # Timestamps are set at flush; refresh once so the signal and the
     # response carry the stored values.
     db.refresh(feedback)
-    queued = quality_signals.enqueue_feedback_signal(
+    queued = message.benchmark_run_id is None and quality_signals.enqueue_feedback_signal(
         db, feedback=feedback, message=message, conversation=conversation
     )
     answer_events.enqueue_feedback_event(db, message=message, rating=feedback.rating)
@@ -133,7 +133,7 @@ def delete_feedback(
         return
     # Same signal key, now marked retracted -- Weave-Ingest takes the
     # rating out of its task counts (and dismisses a task left with none).
-    queued = quality_signals.enqueue_feedback_signal(
+    queued = message.benchmark_run_id is None and quality_signals.enqueue_feedback_signal(
         db, feedback=feedback, message=message, conversation=conversation, retracted=True
     )
     answer_events.enqueue_feedback_event(db, message=message, rating=None, deleted=True)

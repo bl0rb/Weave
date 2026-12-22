@@ -44,6 +44,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.auth import authenticated_by_session, authorize_technical_bot
+from app.core.benchmark import BenchmarkMarker, benchmark_marker
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageRole, User
@@ -119,6 +120,7 @@ def _record_failed(
     stage: str = 'unknown',
     trace: object = None,
     fallback_scope: list[str] | None = None,
+    benchmark: BenchmarkMarker | None = None,
 ) -> None:
     if answer_events.unknown_bot(exc):
         return
@@ -132,7 +134,15 @@ def _record_failed(
         stage=stage,
         trace=trace,
         fallback_scope=fallback_scope,
+        benchmark=benchmark,
     )
+
+
+def _marker_columns(benchmark: BenchmarkMarker | None) -> dict[str, str | None]:
+    return {
+        'benchmark_run_id': benchmark.run_id if benchmark else None,
+        'benchmark_query_id': benchmark.query_id if benchmark else None,
+    }
 
 
 @router.post('/chat', response_model=ChatResponse)
@@ -142,6 +152,7 @@ def chat(
     request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
+    benchmark: BenchmarkMarker | None = Depends(benchmark_marker),
 ) -> ChatResponse:
     authorize_technical_bot(request, user, body.bot_id, body.collections)
     try:
@@ -173,10 +184,12 @@ def chat(
             collections=body.collections,
             llm_endpoint=body.llm_endpoint,
             continue_search=body.continue_search,
+            benchmark=benchmark is not None,
         )
     except runtime_client.RuntimeUnavailable as exc:
         _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope
+            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope,
+            benchmark=benchmark,
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
@@ -184,7 +197,8 @@ def chat(
         ) from exc
     except runtime_client.RuntimeRejected as exc:
         _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope
+            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope,
+            benchmark=benchmark,
         )
         raise HTTPException(
             status_code=exc.status_code, detail=exc.detail or str(exc),
@@ -201,12 +215,13 @@ def chat(
             sources=result.get('sources'),
             trace=result.get('trace'),
             answer_id=answer_id,
+            **_marker_columns(benchmark),
         )
     except Exception:
         db.rollback()
         _record_failed(
             db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, None,
-            stage='persistence', trace=result.get('trace'), fallback_scope=fallback_scope,
+            stage='persistence', trace=result.get('trace'), fallback_scope=fallback_scope, benchmark=benchmark,
         )
         raise
     answer_events.record_answer_completed(
@@ -218,8 +233,10 @@ def chat(
         sources=assistant_message.sources,
         duration_ms=answer_events.elapsed(request),
         ttft_ms=None,
+        benchmark=benchmark,
     )
-    _queue_unanswered_signal(db, conversation, assistant_message, background_tasks)
+    if benchmark is None:
+        _queue_unanswered_signal(db, conversation, assistant_message, background_tasks)
     if is_first_assistant:
         _release_db_connection(db)
         try:
@@ -258,6 +275,7 @@ def _stream_and_persist(
     request: Request,
     answer_id: uuid.UUID,
     fallback_scope: list[str] | None = None,
+    benchmark: BenchmarkMarker | None = None,
 ) -> Iterator[str]:
     """The actual StreamingResponse body for POST /v1/chat/stream below --
     forwards every runtime_client.chat_stream() event to OUR OWN caller
@@ -322,6 +340,7 @@ def _stream_and_persist(
             stage=stage,
             trace=trace,
             fallback_scope=fallback_scope,
+            benchmark=benchmark,
         )
 
     try:
@@ -365,6 +384,7 @@ def _stream_and_persist(
                         sources=sources,
                         trace=trace,
                         answer_id=answer_id,
+                        **_marker_columns(benchmark),
                     )
                 except Exception:
                     db.rollback()
@@ -380,11 +400,12 @@ def _stream_and_persist(
                     sources=sources,
                     duration_ms=answer_events.elapsed(request),
                     ttft_ms=ttft_ms,
+                    benchmark=benchmark,
                 )
                 # The persisted message's id rides on `done` (additive
                 # field) -- the handle for answer feedback.
                 event = {**event, 'message_id': assistant_message.id, 'answer_id': str(answer_id)}
-                if background_tasks is not None:
+                if background_tasks is not None and benchmark is None:
                     # Tasks added here still run: Starlette executes the
                     # response's BackgroundTasks after the whole stream.
                     _queue_unanswered_signal(db, conversation, assistant_message, background_tasks)
@@ -438,6 +459,7 @@ def _stream_and_persist(
                 stage='generation' if ttft_ms is None else 'stream',
                 trace=trace,
                 fallback_scope=fallback_scope,
+                benchmark=benchmark,
             )
         raise
     # Falling off the end of the loop with neither `done` nor `error` seen,
@@ -455,6 +477,7 @@ def chat_stream(
     request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
+    benchmark: BenchmarkMarker | None = Depends(benchmark_marker),
 ) -> StreamingResponse:
     """The streaming counterpart to POST /v1/chat above, for Weave-API's
     own UI: same request body (`ChatRequest`), same conversation
@@ -513,10 +536,12 @@ def chat_stream(
             collections=body.collections,
             llm_endpoint=body.llm_endpoint,
             continue_search=body.continue_search,
+            benchmark=benchmark is not None,
         )
     except runtime_client.RuntimeUnavailable as exc:
         _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc, fallback_scope=fallback_scope
+            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc,
+            fallback_scope=fallback_scope, benchmark=benchmark,
         )
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
@@ -524,7 +549,8 @@ def chat_stream(
         ) from exc
     except runtime_client.RuntimeRejected as exc:
         _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc, fallback_scope=fallback_scope
+            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc,
+            fallback_scope=fallback_scope, benchmark=benchmark,
         )
         raise HTTPException(
             status_code=exc.status_code, detail=exc.detail or str(exc),
@@ -540,12 +566,13 @@ def chat_stream(
             duration_ms=answer_events.elapsed(request),
             stage='generation',
             fallback_scope=fallback_scope,
+            benchmark=benchmark,
         )
 
     response = answer_events.AnswerStreamingResponse(
         _stream_and_persist(
             db, conversation, events, background_tasks, request=request, answer_id=answer_id,
-            fallback_scope=fallback_scope,
+            fallback_scope=fallback_scope, benchmark=benchmark,
         ),
         upstream=events,
         on_abandoned=abandoned,

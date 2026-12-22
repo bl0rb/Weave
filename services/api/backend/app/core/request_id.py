@@ -28,6 +28,8 @@ REQUEST_ID_HEADER = 'X-Request-Id'
 # Keys in the request's state.
 REQUEST_ID_KEY = 'request_id'
 RATE_LIMIT_HEADERS_KEY = 'rate_limit_headers'
+PURPOSE_KEY = 'purpose'
+PURPOSE_HEADER = 'X-Weave-Purpose'
 _STARTED_KEY = 'request_started'
 
 
@@ -59,6 +61,8 @@ class RequestIdMiddleware:
                 headers = MutableHeaders(scope=message)
                 headers[REQUEST_ID_HEADER] = request_id
                 headers.update(state.get(RATE_LIMIT_HEADERS_KEY) or {})
+                if purpose := state.get(PURPOSE_KEY):
+                    headers[PURPOSE_HEADER] = purpose
                 if message['status'] >= 400:
                     # The template, never the path: that is the caller's text.
                     route = getattr(scope.get('route'), 'path', None)

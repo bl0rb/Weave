@@ -50,6 +50,7 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 from app.core.auth import authorize_technical_bot
+from app.core.benchmark import BenchmarkMarker, benchmark_marker
 from app.core.config import settings
 from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
@@ -115,6 +116,7 @@ def _stream_openai_chunks(
     request: Request,
     answer_id: uuid.UUID,
     fallback_scope: list[str] | None = None,
+    benchmark: BenchmarkMarker | None = None,
 ) -> Iterator[str]:
     """The StreamingResponse body for `"stream": true` on
     POST /v1/chat/completions below -- translates runtime_client.
@@ -182,6 +184,7 @@ def _stream_openai_chunks(
             stage=stage,
             trace=trace,
             fallback_scope=fallback_scope,
+            benchmark=benchmark,
         )
 
     try:
@@ -222,6 +225,7 @@ def _stream_openai_chunks(
                     sources=sources,
                     duration_ms=answer_events.elapsed(request),
                     ttft_ms=ttft_ms,
+                    benchmark=benchmark,
                 )
                 final_delta = OpenAIChatCompletionChunkDelta(role=None if sent_role else 'assistant')
                 yield _sse_chunk(
@@ -253,6 +257,7 @@ def _stream_openai_chunks(
                 stage='generation' if ttft_ms is None else 'stream',
                 trace=trace,
                 fallback_scope=fallback_scope,
+                benchmark=benchmark,
             )
         raise
     if not terminal_recorded:
@@ -267,6 +272,7 @@ def _record_failed(
     bot_id: str,
     exc: Exception,
     fallback_scope: list[str],
+    benchmark: BenchmarkMarker | None = None,
 ) -> dict[str, str] | None:
     if answer_events.unknown_bot(exc):
         return None
@@ -279,6 +285,7 @@ def _record_failed(
         error_code=answer_events.error_code_for(exc),
         stage='unknown',
         fallback_scope=fallback_scope,
+        benchmark=benchmark,
     )
     return {answer_events.ANSWER_ID_HEADER: str(answer_id)}
 
@@ -290,6 +297,7 @@ def chat_completions(
     response: Response,
     db: Session = Depends(get_db),
     user: User = Depends(enforce_rate_limit),
+    benchmark: BenchmarkMarker | None = Depends(benchmark_marker),
 ) -> OpenAIChatCompletionResponse | StreamingResponse:
     authorize_technical_bot(request, user, body.model)
     try:
@@ -322,12 +330,15 @@ def chat_completions(
     db.commit()
     if body.stream:
         try:
-            events = runtime_client.chat_stream(bot_id=body.model, message=message, history=history, user=runtime_user)
+            events = runtime_client.chat_stream(
+                bot_id=body.model, message=message, history=history, user=runtime_user,
+                benchmark=benchmark is not None,
+            )
         except runtime_client.RuntimeUnavailable as exc:
-            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope)
+            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=headers) from exc
         except runtime_client.RuntimeRejected as exc:
-            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope)
+            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
             raise HTTPException(
                 status_code=exc.status_code, detail=exc.detail or str(exc), headers=headers
             ) from exc
@@ -341,6 +352,7 @@ def chat_completions(
                 duration_ms=answer_events.elapsed(request),
                 stage='generation',
                 fallback_scope=fallback_scope,
+                benchmark=benchmark,
             )
 
         return answer_events.AnswerStreamingResponse(
@@ -353,6 +365,7 @@ def chat_completions(
                 request=request,
                 answer_id=answer_id,
                 fallback_scope=fallback_scope,
+                benchmark=benchmark,
             ),
             upstream=events,
             on_abandoned=abandoned,
@@ -361,12 +374,14 @@ def chat_completions(
         )
 
     try:
-        result = runtime_client.chat(bot_id=body.model, message=message, history=history, user=runtime_user)
+        result = runtime_client.chat(
+            bot_id=body.model, message=message, history=history, user=runtime_user, benchmark=benchmark is not None
+        )
     except runtime_client.RuntimeUnavailable as exc:
-        headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope)
+        headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=headers) from exc
     except runtime_client.RuntimeRejected as exc:
-        headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope)
+        headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
         raise HTTPException(status_code=exc.status_code, detail=exc.detail or str(exc), headers=headers) from exc
 
     answer_events.record_answer_completed(
@@ -378,6 +393,7 @@ def chat_completions(
         sources=result.get('sources'),
         duration_ms=answer_events.elapsed(request),
         ttft_ms=None,
+        benchmark=benchmark,
     )
     response.headers[answer_events.ANSWER_ID_HEADER] = str(answer_id)
     metadata = answer_metadata(result.get('sources'))

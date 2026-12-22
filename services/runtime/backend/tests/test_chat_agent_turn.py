@@ -168,6 +168,22 @@ def test_agent_turn_searches_then_answers_with_combined_sources_and_trace(tmp_pa
     assert '[context:1]' in body['answer']
 
 
+def test_benchmark_agent_turn_uses_its_read_only_tools(tmp_path, monkeypatch):
+    _write_bot(tmp_path, monkeypatch)
+    _script_fake_llm(monkeypatch, [
+        LLMToolResult(content=None, tool_calls=[_TOOL_CALL], model='fake-chat'),
+        LLMToolResult(content=_FINAL_ANSWER_JSON, tool_calls=None, model='fake-chat'),
+    ])
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    monkeypatch.setattr('app.services.retrieval_client.httpx.post', _search_post(_search_response(_chunk())))
+
+    response = client.post('/internal/chat', json={**_BODY, 'benchmark': True}, headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    assert response.json()['trace']['agent']['subagents'][0]['searches_used'] == 1
+    assert response.json()['sources'][0]['document_id'] == 'doc-1'
+
+
 def test_agent_turn_with_memory_offers_memory_lookup_in_the_subagents_scope(tmp_path, monkeypatch):
     """ADR-0009 §10b: with the memory on, the subagent may look up the
     memory first (same scope/teams as its searches, counted in the trace)

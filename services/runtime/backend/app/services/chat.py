@@ -304,6 +304,10 @@ class LlmEndpointNotAllowed(BotPermissionDenied):
     """The request named an LLM endpoint this bot does not offer."""
 
 
+class BenchmarkSideEffects(Exception):
+    pass
+
+
 def _resolve_llm_endpoint(bot: BotConfig, requested: str | None) -> str:
     """The central endpoint id for this turn: the bot's own, or a user's
     choice among the bot's `model.endpoints` ('*' = any enabled one)."""
@@ -2464,7 +2468,7 @@ def _prepare_context(
         cancel=cancel or threading.Event(),
         intake_pending=intake_state is not None and intake_state.answer is None,
         intake_retry=intake_state is not None and intake_state.retry,
-        continue_search=request.continue_search, space_names=space_names,
+        continue_search=request.continue_search, benchmark=request.benchmark, space_names=space_names,
         spaces_without_llm=scope.spaces_without_llm, section=scope.section, source_offset=scope.source_offset,
     )
     state = bot_graph.initial_state(message, history, total_start, {'prepare_context_ms': _elapsed_ms(total_start)})

@@ -250,7 +250,11 @@ def retract_conversation_signals(db: Session, conversation_ids: list) -> int:
     messages = db.execute(
         select(Message.id, Message.trace, Conversation.bot_id)
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(Message.conversation_id.in_(conversation_ids), Message.role == MessageRole.ASSISTANT)
+        .where(
+            Message.conversation_id.in_(conversation_ids),
+            Message.role == MessageRole.ASSISTANT,
+            Message.benchmark_run_id.is_(None),
+        )
     ).all()
     if not messages:
         return 0

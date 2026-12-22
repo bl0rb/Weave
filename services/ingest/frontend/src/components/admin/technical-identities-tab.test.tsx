@@ -249,7 +249,7 @@ it('creates an identity with search only and no bots by default', async () => {
   render(<TechnicalIdentitiesTab />);
   fireEvent.click(await screen.findByRole('button', { name: 'Identität anlegen' }));
   expect(checkbox('Suche').checked).toBe(true);
-  for (const name of ['Chat', 'Dokumente lesen', 'Dokumente hochladen']) expect(checkbox(name).checked).toBe(false);
+  for (const name of ['Chat', 'Dokumente lesen', 'Dokumente hochladen', 'Benchmark-Läufe']) expect(checkbox(name).checked).toBe(false);
   fireEvent.change(screen.getByRole('textbox', { name: /^Name/ }), { target: { value: 'n8n' } });
   fireEvent.click(screen.getByRole('button', { name: 'Identität speichern' }));
   await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
@@ -309,6 +309,25 @@ it('changes permissions and bots of an existing identity, including a bot no lon
   fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
   expect(await screen.findByText(/^Berechtigungen und Bots gespeichert/)).toBeTruthy();
   expect(sentBody('PUT')).toEqual({ scopes: ['chat', 'documents:write'], allowed_bots: ['service-bot', 'yaml-bot'] });
+});
+
+it('grants and shows the benchmark permission with its hint', async () => {
+  mockIdentity({ scopes: ['search', 'chat'], allowed_bots: ['service-bot'] });
+  render(<TechnicalIdentitiesTab />);
+  await openPermissions();
+  const benchmark = checkbox('Benchmark-Läufe');
+  expect(benchmark.checked).toBe(false);
+  expect(document.getElementById(benchmark.getAttribute('aria-describedby') ?? '')?.textContent).toMatch(/^Darf Such- und Chat-Anfragen als Benchmark-Lauf kennzeichnen\./);
+  fireEvent.click(benchmark);
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern' }));
+  await screen.findByText(/^Berechtigungen und Bots gespeichert/);
+  expect(sentBody('PUT')).toEqual({ scopes: ['search', 'chat', 'benchmark'], allowed_bots: ['service-bot'] });
+});
+
+it('lists the benchmark permission of an identity', async () => {
+  mockIdentity({ scopes: ['search', 'benchmark'], allowed_bots: [] });
+  render(<TechnicalIdentitiesTab />);
+  expect(await screen.findByText('Berechtigungen: Suche, Benchmark-Läufe')).toBeTruthy();
 });
 
 it('keeps the bot selection when the chat permission is removed, and says that it has no effect', async () => {
@@ -384,19 +403,21 @@ it('explains each permission, the review of uploads and the "Nur im Chat" limit'
   expect(screen.getByText(/„Nur im Chat“ bleiben für technische Identitäten immer unlesbar/)).toBeTruthy();
 });
 
-it('warns that chat and documents need bearer authentication', async () => {
+it('warns that chat, documents and benchmark runs need bearer authentication', async () => {
   mockIdentity({ scopes: ['search', 'chat'], auth_mode: 'bearer_mtls', client_certificate_id: 'cert-1' });
   render(<TechnicalIdentitiesTab />);
   await openPermissions();
-  expect(screen.getByText(/^Chat und Dokumente funktionieren nur mit/)).toBeTruthy();
+  expect(screen.getByText(/^Chat, Dokumente und Benchmark-Läufe funktionieren nur mit/)).toBeTruthy();
   fireEvent.click(checkbox('Chat'));
-  expect(screen.queryByText(/^Chat und Dokumente funktionieren nur mit/)).toBeNull();
+  expect(screen.queryByText(/^Chat, Dokumente und Benchmark-Läufe funktionieren nur mit/)).toBeNull();
+  fireEvent.click(checkbox('Benchmark-Läufe'));
+  expect(screen.getByText(/^Chat, Dokumente und Benchmark-Läufe funktionieren nur mit/)).toBeTruthy();
   fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
 
   fireEvent.click(screen.getByRole('button', { name: 'Authentifizierung von n8n-Integration bearbeiten' }));
-  expect(screen.getByText(/^Chat und Dokumente funktionieren nur mit/)).toBeTruthy();
+  expect(screen.getByText(/^Chat, Dokumente und Benchmark-Läufe funktionieren nur mit/)).toBeTruthy();
   fireEvent.change(screen.getByRole('combobox', { name: /^Authentifizierung/ }), { target: { value: 'bearer' } });
-  expect(screen.queryByText(/^Chat und Dokumente funktionieren nur mit/)).toBeNull();
+  expect(screen.queryByText(/^Chat, Dokumente und Benchmark-Läufe funktionieren nur mit/)).toBeNull();
 });
 
 it('does not offer permissions for a revoked identity', async () => {

@@ -106,6 +106,7 @@ class TurnContext:
     # ChatRequest.continue_search: a "Weitersuchen" turn (see `_route` and
     # chat.py's `_run_knowledge_turn(clarify=...)`).
     continue_search: bool = False
+    benchmark: bool = False
     # Slug -> name of the spaces this turn may search (rights scope narrowed
     # by the request's filter); empty when unknown (Retrieval outage, n8n).
     space_names: dict[str, str] = field(default_factory=dict)
@@ -329,6 +330,8 @@ def _n8n_scope(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     # Runs BEFORE `trace` on purpose: `resolve_collection_scope` can raise
     # RetrievalUnavailable, which must still surface as a pre-stream 503.
     ctx = runtime.context
+    if ctx.benchmark:
+        raise chat_service.BenchmarkSideEffects(ctx.bot.id)
     return {'n8n_scope': chat_service.resolve_collection_scope(
         ctx.bot, ctx.user, ctx.requested_collections, readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
     )}

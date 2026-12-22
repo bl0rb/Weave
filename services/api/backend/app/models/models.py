@@ -315,6 +315,8 @@ class Message(Base):
     answer_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, unique=True, index=True)
     feedback_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
     quality_exported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    benchmark_run_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    benchmark_query_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     conversation: Mapped[Conversation] = relationship(back_populates='messages')
 

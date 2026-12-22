@@ -15,6 +15,7 @@ from starlette.concurrency import iterate_in_threadpool
 from starlette.types import Receive, Scope, Send
 
 from app.core import db as db_module
+from app.core.benchmark import BENCHMARK_PURPOSE, BenchmarkMarker, stored_marker
 from app.core.config import settings
 from app.core.request_id import elapsed_ms
 from app.models.models import Message, MessageRole, QualityEventOutbox, User
@@ -23,7 +24,7 @@ from app.services import runtime_client
 logger = logging.getLogger(__name__)
 
 SCHEMA_VERSION = '1.0'
-PURPOSE = 'production'
+PRODUCTION_PURPOSE = 'production'
 NO_COLLECTION = '__none__'
 TEXT_MAX_LENGTH = 500
 ID_MAX_LENGTH = 200
@@ -306,8 +307,10 @@ def answer_completed_data(
     }
 
 
-def envelope(*, event_name: str, answer_id: uuid.UUID, scope: list[str], data: dict) -> dict:
-    return {
+def envelope(
+    *, event_name: str, answer_id: uuid.UUID, scope: list[str], data: dict, benchmark: BenchmarkMarker | None = None
+) -> dict:
+    payload = {
         'schema_version': SCHEMA_VERSION,
         'event_id': str(uuid.uuid4()),
         'event_name': event_name,
@@ -315,15 +318,27 @@ def envelope(*, event_name: str, answer_id: uuid.UUID, scope: list[str], data: d
         'installation_id': settings.quality_export_installation_id,
         'tenant_id': settings.quality_export_tenant_id,
         'answer_id': str(answer_id),
-        'purpose': PURPOSE,
+        'purpose': PRODUCTION_PURPOSE if benchmark is None else BENCHMARK_PURPOSE,
         'profile': settings.quality_export_profile,
         'collection_scope': list(scope),
         'data': data,
     }
+    if benchmark is not None:
+        payload['run_id'] = benchmark.run_id
+        payload['query_id'] = benchmark.query_id
+    return payload
 
 
-def enqueue(db: Session, *, event_name: str, answer_id: uuid.UUID, scope: list[str], data: dict) -> QualityEventOutbox:
-    payload = envelope(event_name=event_name, answer_id=answer_id, scope=scope, data=data)
+def enqueue(
+    db: Session,
+    *,
+    event_name: str,
+    answer_id: uuid.UUID,
+    scope: list[str],
+    data: dict,
+    benchmark: BenchmarkMarker | None = None,
+) -> QualityEventOutbox:
+    payload = envelope(event_name=event_name, answer_id=answer_id, scope=scope, data=data, benchmark=benchmark)
     created_at = now()
     row = QualityEventOutbox(
         event_id=uuid.UUID(payload['event_id']),
@@ -353,7 +368,13 @@ def _mark_exported(db: Session, answer_id: uuid.UUID) -> None:
     )
 
 
-def _record(db: Session, event_name: str, answer_id: uuid.UUID, build: Callable[[], tuple[list[str], dict]]) -> bool:
+def _record(
+    db: Session,
+    event_name: str,
+    answer_id: uuid.UUID,
+    build: Callable[[], tuple[list[str], dict]],
+    benchmark: BenchmarkMarker | None = None,
+) -> bool:
     if not settings.quality_export_enabled:
         return False
     try:
@@ -364,7 +385,7 @@ def _record(db: Session, event_name: str, answer_id: uuid.UUID, build: Callable[
             logger.warning('quality export: %s for answer %s dropped, bot_id is not a valid id', event_name, answer_id)
             count('lost')
             return False
-        enqueue(db, event_name=event_name, answer_id=answer_id, scope=scope, data=data)
+        enqueue(db, event_name=event_name, answer_id=answer_id, scope=scope, data=data, benchmark=benchmark)
         _mark_exported(db, answer_id)
         db.commit()
     except Exception:  # noqa: BLE001
@@ -385,6 +406,7 @@ def record_answer_completed(
     sources: object,
     duration_ms: float | None,
     ttft_ms: float | None,
+    benchmark: BenchmarkMarker | None = None,
 ) -> bool:
     def build() -> tuple[list[str], dict]:
         data = answer_completed_data(
@@ -392,7 +414,7 @@ def record_answer_completed(
         )
         return collection_scope(trace, sources), data
 
-    return _record(db, ANSWER_COMPLETED, answer_id, build)
+    return _record(db, ANSWER_COMPLETED, answer_id, build, benchmark)
 
 
 def _scope_or_fallback(trace: object, fallback_scope: list[str] | None) -> list[str]:
@@ -410,6 +432,7 @@ def record_answer_failed(
     stage: str,
     trace: object = None,
     fallback_scope: list[str] | None = None,
+    benchmark: BenchmarkMarker | None = None,
 ) -> bool:
     def build() -> tuple[list[str], dict]:
         data = {
@@ -421,7 +444,7 @@ def record_answer_failed(
         }
         return _scope_or_fallback(trace, fallback_scope), data
 
-    return _record(db, ANSWER_FAILED, answer_id, build)
+    return _record(db, ANSWER_FAILED, answer_id, build, benchmark)
 
 
 def record_answer_cancelled(
@@ -434,6 +457,7 @@ def record_answer_cancelled(
     stage: str,
     trace: object = None,
     fallback_scope: list[str] | None = None,
+    benchmark: BenchmarkMarker | None = None,
 ) -> bool:
     def build() -> tuple[list[str], dict]:
         data = {
@@ -444,7 +468,7 @@ def record_answer_cancelled(
         }
         return _scope_or_fallback(trace, fallback_scope), data
 
-    return _record(db, ANSWER_CANCELLED, answer_id, build)
+    return _record(db, ANSWER_CANCELLED, answer_id, build, benchmark)
 
 
 def record_in_background(record: Callable[..., bool], **kwargs) -> threading.Thread:
@@ -515,8 +539,16 @@ def enqueue_feedback_event(db: Session, *, message: Message, rating: str | None,
         .execution_options(synchronize_session=False)
     )
     revision = db.scalar(select(Message.feedback_revision).where(Message.id == message.id))
+    benchmark = stored_marker(message.benchmark_run_id, message.benchmark_query_id)
     if deleted:
-        enqueue(db, event_name=FEEDBACK_DELETED, answer_id=message.answer_id, scope=scope, data={'revision': revision})
+        enqueue(
+            db,
+            event_name=FEEDBACK_DELETED,
+            answer_id=message.answer_id,
+            scope=scope,
+            data={'revision': revision},
+            benchmark=benchmark,
+        )
     else:
         enqueue(
             db,
@@ -524,6 +556,7 @@ def enqueue_feedback_event(db: Session, *, message: Message, rating: str | None,
             answer_id=message.answer_id,
             scope=scope,
             data={'revision': revision, 'rating': rating, 'reason_code': None},
+            benchmark=benchmark,
         )
     if message.quality_exported_at is None:
         message.quality_exported_at = now()
@@ -534,7 +567,14 @@ def enqueue_erasures(db: Session, conversation_ids: list) -> int:
     if not conversation_ids:
         return 0
     answers = db.execute(
-        select(Message.answer_id, Message.trace, Message.sources, Message.quality_exported_at).where(
+        select(
+            Message.answer_id,
+            Message.trace,
+            Message.sources,
+            Message.quality_exported_at,
+            Message.benchmark_run_id,
+            Message.benchmark_query_id,
+        ).where(
             Message.conversation_id.in_(conversation_ids),
             Message.role == MessageRole.ASSISTANT,
             Message.answer_id.is_not(None),
@@ -568,5 +608,6 @@ def enqueue_erasures(db: Session, conversation_ids: list) -> int:
             answer_id=answer.answer_id,
             scope=scope if allowlisted(scope) else [],
             data={'scope': 'all'},
+            benchmark=stored_marker(answer.benchmark_run_id, answer.benchmark_query_id),
         )
     return len(exported)

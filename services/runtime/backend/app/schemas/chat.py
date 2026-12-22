@@ -123,6 +123,7 @@ class ChatRequest(BaseModel):
     # answer, and a retrieval-enabled bot searches even when the router
     # would have answered without a search. Never widens the rights scope.
     continue_search: bool = False
+    benchmark: bool = False
 
 
 class Source(BaseModel):

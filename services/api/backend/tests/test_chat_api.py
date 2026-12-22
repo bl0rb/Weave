@@ -41,11 +41,11 @@ class _RecordingChat:
 
     def __call__(
         self, *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None = None,
-        llm_endpoint: str | None = None, continue_search: bool = False,
+        llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
     ) -> dict:
         self.calls.append(
             {'bot_id': bot_id, 'message': message, 'history': history, 'user': user, 'collections': collections,
-             'llm_endpoint': llm_endpoint, 'continue_search': continue_search}
+             'llm_endpoint': llm_endpoint, 'continue_search': continue_search, 'benchmark': benchmark}
         )
         if self._error is not None:
             raise self._error

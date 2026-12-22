@@ -654,3 +654,83 @@ def test_delegation_token_never_appears_in_any_log_record(monkeypatch, caplog):
     token = json.loads(captured['content'])['delegation_token']
     for record in caplog.records:
         assert token not in record.getMessage()
+
+
+def _no_side_effect_calls(monkeypatch) -> list:
+    calls = []
+
+    def _recorded(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError('a benchmark turn must never call the n8n webhook')
+
+    monkeypatch.setattr('app.services.n8n_client.httpx.post', _recorded)
+    monkeypatch.setattr('app.services.n8n_client.httpx.stream', _recorded)
+    return calls
+
+
+@pytest.mark.parametrize('route', ['/internal/chat', '/internal/chat/stream'])
+@pytest.mark.parametrize('message', [_KNOWLEDGE_MESSAGE, _ACTION_MESSAGE])
+def test_benchmark_turn_that_needs_the_n8n_flow_is_refused_before_the_webhook(monkeypatch, route, message):
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    calls = _no_side_effect_calls(monkeypatch)
+
+    resp = client.post(
+        route,
+        json={'bot_id': 'n8n-agent', 'message': message, 'user': {'id': 'u-1', 'team': 'legal'}, 'benchmark': True},
+        headers=AUTH_HEADERS,
+    )
+
+    assert resp.status_code == 422
+    assert resp.json() == {'detail': 'benchmark_side_effects'}
+    assert calls == []
+
+
+def test_benchmark_streaming_flow_bot_is_refused_before_the_webhook(monkeypatch, tmp_path):
+    (tmp_path / 'n8n-agent.yaml').write_text(
+        yaml.safe_dump({**_N8N_BOT_YAML, 'n8n': {**_N8N_BOT_YAML['n8n'], 'streaming': True}}), encoding='utf-8'
+    )
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    calls = _no_side_effect_calls(monkeypatch)
+
+    for route in ('/internal/chat', '/internal/chat/stream'):
+        resp = client.post(
+            route,
+            json={'bot_id': 'n8n-agent', 'message': _KNOWLEDGE_MESSAGE, 'benchmark': True},
+            headers=AUTH_HEADERS,
+        )
+        assert resp.status_code == 422
+        assert resp.json() == {'detail': 'benchmark_side_effects'}
+    assert calls == []
+
+
+@pytest.mark.parametrize('route', ['/internal/chat', '/internal/chat/stream'])
+def test_benchmark_small_talk_of_a_flow_bot_is_answered_without_the_flow(monkeypatch, route):
+    calls = _no_side_effect_calls(monkeypatch)
+
+    resp = client.post(
+        route, json={'bot_id': 'n8n-agent', 'message': 'Hallo!', 'benchmark': True}, headers=AUTH_HEADERS
+    )
+
+    assert resp.status_code == 200
+    assert calls == []
+    if route == '/internal/chat':
+        assert resp.json()['trace']['outcome'] == 'other'
+    else:
+        assert [event['type'] for event in _parse_sse_events(resp.text)][-1] == 'done'
+
+
+def test_without_benchmark_the_same_turn_still_reaches_the_flow(monkeypatch):
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    monkeypatch.setattr(
+        'app.services.n8n_client.httpx.post',
+        _n8n_response({'answer': 'ok', 'sources': [{'document_id': 'd', 'chunk_id': 1, 'source': 'confluence'}]}),
+    )
+
+    resp = client.post(
+        '/internal/chat',
+        json={'bot_id': 'n8n-agent', 'message': _KNOWLEDGE_MESSAGE, 'benchmark': False},
+        headers=AUTH_HEADERS,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()['answer'] == 'ok'

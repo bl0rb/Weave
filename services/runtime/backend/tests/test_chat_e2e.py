@@ -423,6 +423,26 @@ def test_knowledge_turn_reports_only_the_cited_sources_with_their_number(monkeyp
     assert sources[0]['uncited'] is False
 
 
+@pytest.mark.parametrize('stream', [False, True])
+def test_benchmark_knowledge_turn_is_answered_like_any_other(monkeypatch, stream):
+    import json
+
+    _two_chunks_and_reply(monkeypatch, 'Drei Monate zum Quartalsende [2].')
+    body = {**_LEGAL_BODY, 'benchmark': True}
+    if stream:
+        resp = client.post('/internal/chat/stream', json=body, headers=AUTH_HEADERS)
+        events = [json.loads(line[len('data: '):]) for line in resp.text.split('\n') if line.startswith('data: ')]
+        assert events[-1]['type'] == 'done'
+        sources = next(event['sources'] for event in events if event['type'] == 'sources')
+    else:
+        resp = client.post('/internal/chat', json=body, headers=AUTH_HEADERS)
+        assert resp.json()['trace']['outcome'] == 'answered'
+        sources = resp.json()['sources']
+
+    assert resp.status_code == 200
+    assert [source['document_id'] for source in sources] == ['doc-2']
+
+
 def test_knowledge_turn_keeps_every_source_when_the_answer_cites_none(monkeypatch):
     _two_chunks_and_reply(monkeypatch, 'Drei Monate zum Quartalsende.')
 

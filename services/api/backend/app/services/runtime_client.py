@@ -278,7 +278,7 @@ def search_query(*, question: str, collections: list[str], seconds: float) -> st
 
 def _chat_payload(
     *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None,
-    llm_endpoint: str | None = None, continue_search: bool = False,
+    llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
 ) -> dict:
     """Shared request-body assembly for chat() and chat_stream() below.
     `collections` is only added to the payload when it isn't `None` -- the
@@ -298,12 +298,14 @@ def _chat_payload(
         payload['llm_endpoint'] = llm_endpoint
     if continue_search:
         payload['continue_search'] = True
+    if benchmark:
+        payload['benchmark'] = True
     return payload
 
 
 def chat(
     *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None = None,
-    llm_endpoint: str | None = None, continue_search: bool = False,
+    llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
 ) -> dict:
     """POST /internal/chat -- one turn of a conversation, called by both
     POST /v1/chat (app/api/chat.py, stateful/persisted) and
@@ -344,14 +346,14 @@ def chat(
     """
     payload = _chat_payload(
         bot_id=bot_id, message=message, history=history, user=user, collections=collections, llm_endpoint=llm_endpoint,
-        continue_search=continue_search,
+        continue_search=continue_search, benchmark=benchmark,
     )
     return _post('/internal/chat', payload, read_timeout=settings.chat_read_timeout_seconds)
 
 
 def chat_stream(
     *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None = None,
-    llm_endpoint: str | None = None, continue_search: bool = False,
+    llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
 ) -> Iterator[dict]:
     """POST /internal/chat/stream -- the SSE counterpart to chat() above.
     Same request body/field mapping as chat() (see that function's own
@@ -397,7 +399,7 @@ def chat_stream(
     """
     payload = _chat_payload(
         bot_id=bot_id, message=message, history=history, user=user, collections=collections, llm_endpoint=llm_endpoint,
-        continue_search=continue_search,
+        continue_search=continue_search, benchmark=benchmark,
     )
     # Same long read timeout as chat(): Weave-Runtime holds this response's
     # headers until bot preparation and retrieval are done (see above), and

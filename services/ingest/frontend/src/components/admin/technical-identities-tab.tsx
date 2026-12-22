@@ -50,8 +50,8 @@ type TechnicalIdentity = SearchSettings & {
 export type AuthMode = 'bearer' | 'mtls' | 'bearer_mtls';
 const AUTH_MODES: AuthMode[] = ['bearer', 'mtls', 'bearer_mtls'];
 
-type Scope = 'search' | 'chat' | 'documents:read' | 'documents:write';
-const SCOPES: Scope[] = ['search', 'chat', 'documents:read', 'documents:write'];
+type Scope = 'search' | 'chat' | 'documents:read' | 'documents:write' | 'benchmark';
+const SCOPES: Scope[] = ['search', 'chat', 'documents:read', 'documents:write', 'benchmark'];
 const DEFAULT_SCOPES: Scope[] = ['search'];
 
 type BotOption = Pick<ManagedBot, 'id'> & { name?: string };

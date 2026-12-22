@@ -96,6 +96,8 @@ def append_message(
     sources: list | dict | None = None,
     trace: dict | None = None,
     answer_id: uuid.UUID | None = None,
+    benchmark_run_id: str | None = None,
+    benchmark_query_id: str | None = None,
 ) -> Message:
     """Persist one turn (user or assistant) and commit immediately -- NOT
     batched with any later write in the same request. app/api/chat.py
@@ -110,6 +112,8 @@ def append_message(
         sources=sources,
         trace=trace,
         answer_id=answer_id,
+        benchmark_run_id=benchmark_run_id,
+        benchmark_query_id=benchmark_query_id,
     )
     db.add(message)
 

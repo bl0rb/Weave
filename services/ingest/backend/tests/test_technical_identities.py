@@ -349,6 +349,23 @@ def test_unknown_scope_is_rejected():
     assert client.put(f"{IDENTITIES_URL}/{created['id']}", json={'scopes': ['documents']}).status_code == 422
 
 
+
+def test_benchmark_scope_round_trips_to_introspection_and_audit():
+    client = admin_client('scope-benchmark')
+    created = client.post(IDENTITIES_URL, json={'name': 'eval', 'scopes': ['search', 'benchmark']})
+    assert created.status_code == 201, created.text
+    created = created.json()
+    assert created['scopes'] == ['search', 'benchmark']
+    assert introspect(client, created['token'])['scopes'] == ['search', 'benchmark']
+
+    url = f"{IDENTITIES_URL}/{created['id']}"
+    updated = client.put(url, json={'scopes': ['benchmark']}).json()
+    assert updated['scopes'] == ['benchmark']
+    assert introspect(client, created['token'])['scopes'] == ['benchmark']
+    assert {'scopes': ['benchmark']} in _audit_details(client, created['id'], 'updated')
+    listed = next(i for i in client.get(IDENTITIES_URL).json()['items'] if i['id'] == created['id'])
+    assert listed['scopes'] == ['benchmark']
+
 def test_unknown_and_deleted_bots_are_rejected(bots):
     client = admin_client('bots-422')
     response = client.post(IDENTITIES_URL, json={

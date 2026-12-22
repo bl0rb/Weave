@@ -33,6 +33,7 @@ from typing import get_args
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import ValidationError
 
+from app.core.benchmark import BenchmarkMarker, benchmark_marker
 from app.core.ratelimit import enforce_rate_limit
 from app.core.request_id import elapsed_ms
 from app.core.technical_audit import note_technical_call
@@ -212,9 +213,12 @@ def _rewritten(payload: SearchRequest, spaces: list[str], request: Request) -> s
     200, {502: 'Weave-Retrieval is unreachable or failed'},
 ))
 def post_search(
-    payload: SearchRequest, request: Request, user: User = Depends(enforce_rate_limit)
+    payload: SearchRequest,
+    request: Request,
+    user: User = Depends(enforce_rate_limit),
+    benchmark: BenchmarkMarker | None = Depends(benchmark_marker),
 ) -> SearchResponse:
-    record = start_record(request, user, payload.query)
+    record = start_record(request, user, payload.query, kept=benchmark is None)
     try:
         return _search(payload, request, user, record)
     finally:
