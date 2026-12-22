@@ -30,6 +30,7 @@ PRODUCTION_PURPOSE = 'production'
 NO_COLLECTION = '__none__'
 TEXT_MAX_LENGTH = 500
 ID_MAX_LENGTH = 200
+LOAD_BLOCK_SIZE = 100
 ANSWER_ID_HEADER = 'X-Weave-Answer-Id'
 
 ANSWER_COMPLETED = 'weave.answer.completed'
@@ -654,36 +655,34 @@ def enqueue_erasures(db: Session, conversation_ids: list) -> int:
     db.execute(
         select(Message.id).where(Message.conversation_id.in_(conversation_ids)).order_by(Message.id).with_for_update()
     ).all()
+    is_answer = (
+        Message.conversation_id.in_(conversation_ids),
+        Message.role == MessageRole.ASSISTANT,
+        Message.answer_id.is_not(None),
+    )
+    db.execute(
+        delete(QualityEventOutbox)
+        .where(
+            QualityEventOutbox.answer_id.in_(select(Message.answer_id).where(*is_answer)),
+            QualityEventOutbox.event_name != ERASURE_REQUESTED,
+        )
+        .execution_options(synchronize_session=False)
+    )
     answers = db.execute(
         select(
             Message.answer_id,
             Message.trace,
             Message.sources,
-            Message.quality_exported_at,
             Message.quality_export_tenant_id,
             Message.quality_export_installation_id,
             Message.benchmark_run_id,
             Message.benchmark_query_id,
-        ).where(
-            Message.conversation_id.in_(conversation_ids),
-            Message.role == MessageRole.ASSISTANT,
-            Message.answer_id.is_not(None),
         )
-    ).all()
-    if not answers:
-        return 0
-    db.execute(
-        delete(QualityEventOutbox)
-        .where(
-            QualityEventOutbox.answer_id.in_([answer.answer_id for answer in answers]),
-            QualityEventOutbox.event_name != ERASURE_REQUESTED,
-        )
-        .execution_options(synchronize_session=False)
+        .where(*is_answer, Message.quality_exported_at.is_not(None))
+        .execution_options(yield_per=LOAD_BLOCK_SIZE)
     )
     queued = lost = 0
     for answer in answers:
-        if answer.quality_exported_at is None:
-            continue
         identity = exported_identity(answer.quality_export_tenant_id, answer.quality_export_installation_id)
         if not identity.known():
             lost += 1

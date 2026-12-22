@@ -7,6 +7,7 @@ cascade in both cases (see Conversation.messages relationship).
 """
 
 import uuid
+from itertools import batched
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
 from sqlalchemy import delete, select
@@ -21,6 +22,8 @@ from app.schemas.feedback import FeedbackState
 from app.services import answer_events, quality_signals
 
 router = APIRouter(prefix='/v1', tags=['conversations'])
+
+DELETE_BLOCK_SIZE = 500
 
 
 def _visible_conversations(request: Request, user: User):
@@ -59,12 +62,16 @@ def delete_all_conversations(
     # Queued quality signals of these conversations become text-free
     # retractions first (app/services/quality_signals.py). An API token
     # deletes only the threads it can see.
-    conversation_ids = list(db.scalars(select(Conversation.id).where(*_visible_conversations(request, user))))
-    answer_events.enqueue_erasures(db, conversation_ids)
-    retracted = quality_signals.retract_conversation_signals(db, conversation_ids)
-    if conversation_ids:
+    visible = select(Conversation.id).where(*_visible_conversations(request, user)).order_by(Conversation.id)
+    retracted = 0
+    for block in batched(db.scalars(visible).all(), DELETE_BLOCK_SIZE):
+        conversation_ids = list(db.scalars(visible.where(Conversation.id.in_(block)).with_for_update()))
+        if not conversation_ids:
+            continue
+        answer_events.enqueue_erasures(db, conversation_ids)
+        retracted += quality_signals.retract_conversation_signals(db, conversation_ids)
         db.execute(delete(Conversation).where(Conversation.id.in_(conversation_ids)))
-    db.commit()
+        db.commit()
     if retracted:
         background_tasks.add_task(quality_signals.flush_outbox_in_background)
 

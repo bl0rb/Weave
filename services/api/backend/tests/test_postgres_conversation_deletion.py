@@ -1,13 +1,23 @@
 import json
 import threading
+import tracemalloc
 import uuid
 
 import pytest
-from sqlalchemy import event, func, select
+from sqlalchemy import event, func, insert, select, text
 
 from app.core.config import settings
-from app.models.models import Conversation, Message, QualitySignalOutbox, User
-from app.services import conversations, quality_signals, runtime_client
+from app.models.models import (
+    Conversation,
+    Message,
+    MessageFeedback,
+    MessageRole,
+    QualityEventOutbox,
+    QualitySignalOutbox,
+    User,
+)
+from app.services import answer_events, conversations, quality_signals, runtime_client
+from tests.conftest import make_user_with_token
 from tests.test_postgres_quality_export import (
     ANSWER,
     _chat,
@@ -297,3 +307,177 @@ def test_a_failing_signal_does_not_break_the_answer(database, caller, monkeypatc
     monkeypatch.setattr(quality_signals, '_enqueue', failing)
 
     assert _is_answered(caller, False)
+
+
+UNANSWERED = {'guard': {'triggered': True, 'reason': 'no_context'}, 'retrieval': {'rewritten_query': 'x\x00y'}}
+
+
+def _history(database, count) -> list[tuple[uuid.UUID, bool]]:  # noqa: F811
+    with database.session() as db:
+        user = db.scalars(select(User)).one()
+        threads = [uuid.uuid4() for _ in range(count)]
+        db.execute(
+            insert(Conversation),
+            [{'id': thread, 'user_id': user.id, 'bot_id': 'b', 'chat_channel': False} for thread in threads],
+        )
+        answers = [(uuid.uuid4(), index % 3 == 0) for index in range(count)]
+        db.execute(
+            insert(Message),
+            [
+                {
+                    'conversation_id': thread,
+                    'role': MessageRole.ASSISTANT,
+                    'content': 'Antwort',
+                    'trace': UNANSWERED,
+                    'answer_id': answer_id,
+                    'quality_exported_at': answer_events.now() if exported else None,
+                    'quality_export_tenant_id': 'tenant-1' if exported else None,
+                    'quality_export_installation_id': 'installation-1' if exported else None,
+                }
+                for thread, (answer_id, exported) in zip(threads, answers)
+            ],
+        )
+        for answer_id, _exported in answers[:4]:
+            answer_events.enqueue(
+                db, event_name=answer_events.ANSWER_COMPLETED, answer_id=answer_id, scope=['hr'], data={}
+            )
+        rated = db.scalars(select(Message.id).order_by(Message.id).limit(1)).one()
+        db.add(MessageFeedback(message_id=rated, user_id=user.id, rating='wrong', comment='Geheim'))
+        db.commit()
+        return answers
+
+
+def _count(database, model) -> int:  # noqa: F811
+    with database.session() as db:
+        return db.scalar(select(func.count()).select_from(model))
+
+
+def test_a_long_history_is_deleted_in_blocks(database, caller):  # noqa: F811
+    answers = _history(database, 1100)
+    with database.session() as db:
+        other, _ = make_user_with_token(db, username='someone-else')
+        db.add(Conversation(user_id=other.id, bot_id='b', chat_channel=False))
+        db.commit()
+    parameters = []
+
+    def executed(_connection, _cursor, _statement, values, _context, executemany):
+        parameters.append(max(map(len, values)) if executemany else len(values))
+
+    event.listen(database.engine, 'before_cursor_execute', executed)
+
+    assert caller.delete('/v1/conversations').status_code == 204
+
+    assert max(parameters) <= 510
+    assert (_count(database, Conversation), _count(database, Message)) == (1, 0)
+    assert sorted(database.events()) == sorted(
+        ('weave.data.erasure_requested', str(answer_id)) for answer_id, exported in answers if exported
+    )
+    with database.session() as db:
+        keys = {row.signal_key.split(':')[0]: row.payload for row in db.scalars(select(QualitySignalOutbox))}
+        assert set(keys) == {'unanswered', 'feedback'}
+        assert all(payload['retracted'] is True and payload['bot_id'] == 'b' for payload in keys.values())
+    assert _count(database, QualitySignalOutbox) == len(answers) + 1
+
+
+def test_a_failed_deletion_keeps_erasures_consistent_and_can_be_repeated(database, caller, monkeypatch):  # noqa: F811
+    answers = _history(database, 1100)
+    retract = quality_signals.retract_conversation_signals
+    calls = []
+
+    def failing_second(db, conversation_ids):
+        calls.append(conversation_ids)
+        if len(calls) == 2:
+            raise RuntimeError('database down')
+        return retract(db, conversation_ids)
+
+    monkeypatch.setattr(quality_signals, 'retract_conversation_signals', failing_second)
+
+    assert caller.delete('/v1/conversations').status_code == 500
+
+    with database.session() as db:
+        kept = set(db.scalars(select(Message.answer_id)))
+        requested = set(
+            db.scalars(
+                select(QualityEventOutbox.answer_id).where(
+                    QualityEventOutbox.event_name == answer_events.ERASURE_REQUESTED
+                )
+            )
+        )
+    exported = {answer_id for answer_id, was_exported in answers if was_exported}
+    assert 0 < len(kept) < len(answers)
+    assert requested == exported - kept
+
+    assert caller.delete('/v1/conversations').status_code == 204
+    assert _is_empty(database)
+    assert sorted(database.events()) == sorted(
+        ('weave.data.erasure_requested', str(answer_id)) for answer_id in exported
+    )
+
+
+def test_a_thread_that_becomes_a_chat_thread_meanwhile_is_kept(database, caller, monkeypatch):  # noqa: F811
+    _history(database, 1100)
+    retract = quality_signals.retract_conversation_signals
+    chat_threads = []
+
+    def continued_in_the_chat(db, conversation_ids):
+        if not chat_threads:
+            with database.session() as other:
+                thread = other.scalars(
+                    select(Conversation).where(Conversation.id.not_in(conversation_ids)).limit(1)
+                ).one()
+                thread.chat_channel = True
+                other.commit()
+                chat_threads.append(thread.id)
+        return retract(db, conversation_ids)
+
+    monkeypatch.setattr(quality_signals, 'retract_conversation_signals', continued_in_the_chat)
+
+    assert caller.delete('/v1/conversations').status_code == 204
+
+    with database.session() as db:
+        assert db.scalars(select(Conversation.id)).all() == chat_threads
+        assert db.scalar(select(func.count()).select_from(Message)) == 1
+
+
+def test_more_conversations_than_postgres_takes_parameters_can_be_deleted(database, caller):  # noqa: F811
+    with database.session() as db:
+        db.execute(
+            text(
+                'INSERT INTO conversations (id, user_id, bot_id, chat_channel, created_at, updated_at) '
+                "SELECT gen_random_uuid(), users.id, 'b', false, now(), now() FROM users, generate_series(1, 66000)"
+            )
+        )
+        db.commit()
+
+    assert caller.delete('/v1/conversations').status_code == 204
+
+    assert _count(database, Conversation) == 0
+
+
+def test_a_deletion_does_not_load_all_traces_at_once(database, caller):  # noqa: F811
+    trace = json.dumps({'guard': None, 'hits': [{'collection': 'hr', 'text': 'x' * 50} for _ in range(400)]})
+    with database.session() as db:
+        user = db.scalars(select(User)).one()
+        thread = Conversation(user_id=user.id, bot_id='b', chat_channel=False)
+        db.add(thread)
+        db.flush()
+        db.execute(
+            text(
+                'INSERT INTO messages (conversation_id, role, content, trace, answer_id, quality_exported_at, '
+                'quality_export_tenant_id, quality_export_installation_id, created_at) '
+                "SELECT :thread, 'ASSISTANT', 'a', CAST(:trace AS json), gen_random_uuid(), now(), 't', 'i', now() "
+                'FROM generate_series(1, 1000)'
+            ),
+            {'thread': thread.id, 'trace': trace},
+        )
+        db.commit()
+        tracemalloc.start()
+        try:
+            assert answer_events.enqueue_erasures(db, [thread.id]) == 1000
+            quality_signals.retract_conversation_signals(db, [thread.id])
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        db.rollback()
+
+    assert peak < 40 * 1024 * 1024
