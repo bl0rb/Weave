@@ -4,7 +4,7 @@ import json
 import threading
 import time
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +13,7 @@ import jsonschema
 import pytest
 from sqlalchemy import select
 
+from app.cli import main as cli_main
 from app.core.config import Settings, quality_export_config_problem, settings
 from app.main import app
 from app.models.models import Conversation, Message, MessageRole, QualityEventOutbox
@@ -1059,18 +1060,25 @@ def test_an_erasure_queued_while_export_is_off_is_sent_once_export_is_on(
     pulse.respond(_accepted)
     later = answer_events.now() + timedelta(hours=settings.quality_export_outbox_max_age_hours + 1)
 
-    assert quality_event_relay.relay_once(db_session, later) == 0
+    assert quality_event_relay.relay_once(db_session, lambda: later) == 0
     monkeypatch.setattr(settings, 'quality_export_enabled', True)
-    assert quality_event_relay.relay_once(db_session, later) == 1
+    assert quality_event_relay.relay_once(db_session, lambda: later) == 1
 
     assert [json.loads(request.content)['event_name'] for request in pulse.requests] == [
         'weave.data.erasure_requested'
     ]
 
 
+def _forget_export_identity(db_session, body) -> None:
+    message = db_session.get(Message, body['message_id'], populate_existing=True)
+    message.quality_export_tenant_id = message.quality_export_installation_id = None
+    db_session.commit()
+
+
 def test_an_erasure_without_tenant_or_installation_is_counted_as_lost(db_session, runtime, export, monkeypatch):
     token = _token(db_session)
     body = _answered(db_session, runtime, token)
+    _forget_export_identity(db_session, body)
     monkeypatch.setattr(settings, 'quality_export_enabled', False)
     monkeypatch.setattr(settings, 'quality_export_installation_id', '')
 
@@ -1078,6 +1086,59 @@ def test_an_erasure_without_tenant_or_installation_is_counted_as_lost(db_session
 
     assert _payloads(db_session) == []
     assert answer_events.counters['lost'] == 1
+
+
+def _identity(payload: dict) -> tuple[str, str]:
+    return payload['tenant_id'], payload['installation_id']
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_an_exported_answer_keeps_its_export_identity(db_session, runtime, export, monkeypatch, enabled):
+    token = _token(db_session)
+    body = _answered(db_session, runtime, token)
+    url = f"/v1/messages/{body['message_id']}/feedback"
+    client.put(url, json={'rating': 'helpful'}, headers=auth_headers(token))
+    monkeypatch.setattr(settings, 'quality_export_enabled', enabled)
+    monkeypatch.setattr(settings, 'quality_export_tenant_id', 'tenant-2' if enabled else '')
+    monkeypatch.setattr(settings, 'quality_export_installation_id', 'installation-2' if enabled else '')
+
+    client.put(url, json={'rating': 'wrong'}, headers=auth_headers(token))
+    client.delete(url, headers=auth_headers(token))
+    before_deletion = _payloads(db_session)
+    client.delete(f"/v1/conversations/{body['conversation_id']}", headers=auth_headers(token))
+    [erasure] = _payloads(db_session)
+
+    assert [payload['event_name'] for payload in before_deletion].count('weave.feedback.upserted') == 1 + enabled
+    assert before_deletion[-1]['event_name'] == 'weave.feedback.deleted'
+    assert erasure['event_name'] == 'weave.data.erasure_requested'
+    for payload in [*before_deletion, erasure]:
+        _assert_valid(payload)
+        assert _identity(payload) == ('tenant-1', 'installation-1')
+
+
+def test_an_answer_first_exported_through_feedback_keeps_that_identity(db_session, runtime, export, monkeypatch):
+    token = _token(db_session)
+    monkeypatch.setattr(answer_events, 'enqueue', _failing_once(answer_events.enqueue))
+    body = _answered(db_session, runtime, token)
+    client.put(f"/v1/messages/{body['message_id']}/feedback", json={'rating': 'helpful'}, headers=auth_headers(token))
+    monkeypatch.setattr(settings, 'quality_export_installation_id', 'installation-2')
+
+    client.delete(f"/v1/conversations/{body['conversation_id']}", headers=auth_headers(token))
+
+    [erasure] = _payloads(db_session)
+    assert _identity(erasure) == ('tenant-1', 'installation-1')
+
+
+def test_an_erasure_without_a_stored_identity_uses_the_configured_one(db_session, runtime, export, monkeypatch):
+    token = _token(db_session)
+    body = _answered(db_session, runtime, token)
+    _forget_export_identity(db_session, body)
+    monkeypatch.setattr(settings, 'quality_export_installation_id', 'installation-2')
+
+    client.delete(f"/v1/conversations/{body['conversation_id']}", headers=auth_headers(token))
+
+    [erasure] = _payloads(db_session)
+    assert _identity(erasure) == ('tenant-1', 'installation-2')
 
 
 def test_a_never_exported_answer_gets_no_erasure(db_session, runtime, export, monkeypatch):
@@ -1282,13 +1343,105 @@ def test_relay_isolates_permanently_rejected_events(db_session, export, pulse, s
     assert answer_events.counters['isolated'] == 1
 
 
+@pytest.mark.parametrize('status', [400, 409, 413, 415, 422])
+def test_relay_keeps_a_rejected_erasure_pending(db_session, export, pulse, caplog, status):
+    [rejected] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED)
+    [following] = _queue(db_session, 1)
+    pulse.respond(httpx.Response(status, json={'code': 'x'}), _accepted)
+    current = answer_events.now()
+
+    assert quality_event_relay.relay_once(db_session, lambda: current) == 2
+
+    stored = _row(db_session, rejected.event_id)
+    assert (stored.status, stored.attempts, stored.last_error) == ('pending', 1, f'HTTP {status}')
+    assert stored.next_attempt_at.replace(tzinfo=None) > current.replace(tzinfo=None)
+    assert _row(db_session, following.event_id).status == 'delivered'
+    assert answer_events.counters['isolated'] == 0
+    assert [record.levelname for record in caplog.records if str(rejected.event_id) in record.getMessage()] == ['ERROR']
+    longest = timedelta(seconds=quality_event_relay.MAX_BACKOFF_SECONDS)
+    for _ in range(15):
+        current += longest
+        quality_event_relay.relay_once(db_session, lambda: current)
+    assert _row(db_session, rejected.event_id).status == 'delivered'
+
+
+MISMATCH = {'detail': 'tenant_id or installation_id does not match the credential', 'code': 'tenant_mismatch'}
+
+
+def test_a_token_of_another_installation_pauses_the_target(db_session, export, pulse):
+    first, second = _queue(db_session, 2)
+    [erasure] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED)
+    pulse.respond(httpx.Response(422, json=MISMATCH))
+    current = answer_events.now()
+
+    assert quality_event_relay.relay_once(db_session, lambda: current) == 1
+
+    assert quality_event_relay.paused_until() == current + quality_event_relay.AUTH_PAUSE
+    assert {_row(db_session, row.event_id).status for row in (first, second, erasure)} == {'pending'}
+    assert _row(db_session, first.event_id).last_error == 'HTTP 422 tenant_mismatch'
+    pulse.respond(_accepted)
+    assert quality_event_relay.relay_once(db_session, lambda: current + quality_event_relay.AUTH_PAUSE) == 3
+    assert {_row(db_session, row.event_id).status for row in (first, second, erasure)} == {'delivered'}
+
+
+@pytest.mark.parametrize('setting', ['quality_export_tenant_id', 'quality_export_installation_id'])
+def test_an_event_of_a_former_identity_never_pauses_the_target(db_session, export, pulse, monkeypatch, setting):
+    [erasure] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED)
+    [former] = _queue(db_session, 1)
+    monkeypatch.setattr(settings, setting, 'renamed')
+    [current_event] = _queue(db_session, 1)
+    pulse.respond(httpx.Response(422, json=MISMATCH), httpx.Response(422, json=MISMATCH), _accepted)
+
+    assert quality_event_relay.relay_once(db_session) == 3
+
+    assert quality_event_relay.paused_until() is None
+    for row in (erasure, former):
+        stored = _row(db_session, row.event_id)
+        assert (stored.status, stored.attempts) == ('pending', 1)
+    assert _row(db_session, current_event.event_id).status == 'delivered'
+
+
+def test_relay_start_requeues_isolated_erasures_once(db_session, export, pulse, monkeypatch):
+    [erasure] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED)
+    [answer] = _queue(db_session, 1)
+    for row in (erasure, answer):
+        stored = _row(db_session, row.event_id)
+        stored.status, stored.attempts = 'isolated', 7
+        stored.next_attempt_at = answer_events.now() + timedelta(hours=1)
+    db_session.commit()
+    pulse.respond(_accepted)
+    requeue = quality_event_relay.requeue_isolated_erasures
+    calls = []
+
+    def failing_first(db):
+        calls.append(db)
+        if len(calls) == 1:
+            raise RuntimeError('database down')
+        return requeue(db)
+
+    monkeypatch.setattr(quality_event_relay, 'requeue_isolated_erasures', failing_first)
+
+    class _Stopped:
+        rounds = 0
+
+        def wait(self, seconds):
+            self.rounds += 1
+            return self.rounds >= 3
+
+    quality_event_relay._relay_until(_Stopped())
+
+    assert len(calls) == 2
+    assert _row(db_session, erasure.event_id).status == 'delivered'
+    assert _row(db_session, answer.event_id).status == 'isolated'
+
+
 @pytest.mark.parametrize('status', [401, 403])
 def test_relay_pauses_the_target_on_a_refused_credential(db_session, export, pulse, status):
     first, second = _queue(db_session, 2)
     pulse.respond(httpx.Response(status))
     current = answer_events.now()
 
-    quality_event_relay.relay_once(db_session, current)
+    quality_event_relay.relay_once(db_session, lambda: current)
 
     assert len(pulse.requests) == 1
     assert quality_event_relay.paused_until() == current + quality_event_relay.AUTH_PAUSE
@@ -1298,9 +1451,9 @@ def test_relay_pauses_the_target_on_a_refused_credential(db_session, export, pul
         assert stored.next_attempt_at.replace(tzinfo=None) <= current.replace(tzinfo=None)
 
     pulse.respond(_accepted)
-    assert quality_event_relay.relay_once(db_session, current + timedelta(minutes=1)) == 0
+    assert quality_event_relay.relay_once(db_session, lambda: current + timedelta(minutes=1)) == 0
     assert len(pulse.requests) == 1
-    assert quality_event_relay.relay_once(db_session, current + quality_event_relay.AUTH_PAUSE) == 2
+    assert quality_event_relay.relay_once(db_session, lambda: current + quality_event_relay.AUTH_PAUSE) == 2
     assert _row(db_session, second.event_id).status == 'delivered'
 
 
@@ -1309,7 +1462,7 @@ def test_relay_honours_retry_after_on_429_for_the_whole_target(db_session, expor
     pulse.respond(httpx.Response(429, headers={'Retry-After': '600'}))
     current = answer_events.now()
 
-    quality_event_relay.relay_once(db_session, current)
+    quality_event_relay.relay_once(db_session, lambda: current)
 
     assert len(pulse.requests) == 1
     for row in (first, second):
@@ -1318,6 +1471,50 @@ def test_relay_honours_retry_after_on_429_for_the_whole_target(db_session, expor
         assert stored.next_attempt_at.replace(tzinfo=None) >= (current + timedelta(seconds=600)).replace(tzinfo=None)
     assert _row(db_session, first.event_id).attempts == 1
     assert _row(db_session, second.event_id).attempts == 0
+
+
+class _SlowClock:
+    def __init__(self, pulse, seconds_per_request: int) -> None:
+        self.start = answer_events.now()
+        self.pulse = pulse
+        self.step = timedelta(seconds=seconds_per_request)
+
+    def __call__(self):
+        return self.start + self.step * len(self.pulse.requests)
+
+
+def test_retry_after_counts_from_the_response_of_a_slow_batch(db_session, export, pulse):
+    rows = _queue(db_session, 42)
+    pulse.respond(*[_accepted] * 40, httpx.Response(429, headers={'Retry-After': '30'}))
+    clock = _SlowClock(pulse, 1)
+
+    assert quality_event_relay.relay_once(db_session, clock) == 41
+
+    until = clock.start + timedelta(seconds=41 + 30)
+    assert quality_event_relay.paused_until() == until
+    for row in rows[40:]:
+        assert _row(db_session, row.event_id).next_attempt_at.replace(tzinfo=None) >= until.replace(tzinfo=None)
+
+
+def test_a_credential_pause_counts_from_the_response(db_session, export, pulse):
+    _queue(db_session, 2)
+    pulse.respond(_accepted, httpx.Response(401))
+    clock = _SlowClock(pulse, 10)
+
+    quality_event_relay.relay_once(db_session, clock)
+
+    assert quality_event_relay.paused_until() == clock.start + timedelta(seconds=20) + quality_event_relay.AUTH_PAUSE
+
+
+def test_an_event_backoff_counts_from_the_response(db_session, export, pulse):
+    [foreign] = _queue(db_session, 1)
+    pulse.respond(httpx.Response(202, json={'event_id': str(uuid.uuid4())}))
+    clock = _SlowClock(pulse, 10)
+
+    quality_event_relay.relay_once(db_session, clock)
+
+    due = _row(db_session, foreign.event_id).next_attempt_at.replace(tzinfo=None)
+    assert due > (clock.start + timedelta(seconds=10)).replace(tzinfo=None)
 
 
 def test_retry_after_accepts_an_http_date():
@@ -1333,7 +1530,7 @@ def test_relay_defers_the_whole_target_on_a_server_error(db_session, export, pul
     pulse.respond(httpx.Response(503), _accepted)
     current = answer_events.now()
 
-    assert quality_event_relay.relay_once(db_session, current) == 1
+    assert quality_event_relay.relay_once(db_session, lambda: current) == 1
 
     assert len(pulse.requests) == 1
     stored = _row(db_session, failing.event_id)
@@ -1344,7 +1541,7 @@ def test_relay_defers_the_whole_target_on_a_server_error(db_session, export, pul
     assert (_row(db_session, following.event_id).status, _row(db_session, following.event_id).attempts) == (
         'pending', 0
     )
-    assert quality_event_relay.relay_once(db_session, current) == 0
+    assert quality_event_relay.relay_once(db_session, lambda: current) == 0
     assert len(pulse.requests) == 1
 
 
@@ -1360,7 +1557,7 @@ def test_an_event_that_always_fails_does_not_starve_the_others(db_session, expor
     current = answer_events.now()
 
     for _ in range(12):
-        quality_event_relay.relay_once(db_session, current)
+        quality_event_relay.relay_once(db_session, lambda: current)
         current += timedelta(seconds=quality_event_relay.BASE_BACKOFF_SECONDS)
 
     assert all(_row(db_session, row.event_id).status == 'delivered' for row in others)
@@ -1372,13 +1569,13 @@ def test_a_rate_limited_backlog_gets_one_request_until_retry_after(db_session, e
     pulse.respond(httpx.Response(429, headers={'Retry-After': '600'}), _accepted)
     current = answer_events.now()
 
-    rounds = [quality_event_relay.relay_once(db_session, current) for _ in range(4)]
+    rounds = [quality_event_relay.relay_once(db_session, lambda: current) for _ in range(4)]
 
     assert len(pulse.requests) == 1
     assert rounds == [1, 0, 0, 0]
     assert quality_event_relay.paused_until() == current + timedelta(seconds=600)
-    assert quality_event_relay.relay_once(db_session, current + timedelta(seconds=599)) == 0
-    assert quality_event_relay.relay_once(db_session, current + timedelta(seconds=600)) == quality_event_relay.BATCH_SIZE
+    assert quality_event_relay.relay_once(db_session, lambda: current + timedelta(seconds=599)) == 0
+    assert quality_event_relay.relay_once(db_session, lambda: current + timedelta(seconds=600)) == quality_event_relay.BATCH_SIZE
 
 
 def test_relay_loop_waits_after_a_deferred_round(monkeypatch):
@@ -1403,7 +1600,7 @@ def test_a_target_deferral_never_shortens_a_credential_pause(db_session, export,
     quality_event_relay._pause(current + quality_event_relay.AUTH_PAUSE)
     pulse.respond(httpx.Response(429, headers={'Retry-After': '1'}))
 
-    assert quality_event_relay.relay_once(db_session, current + quality_event_relay.AUTH_PAUSE) == 1
+    assert quality_event_relay.relay_once(db_session, lambda: current + quality_event_relay.AUTH_PAUSE) == 1
 
     assert quality_event_relay.paused_until() == current + quality_event_relay.AUTH_PAUSE + timedelta(seconds=1)
     quality_event_relay._pause(current)
@@ -1485,6 +1682,60 @@ def test_relay_prunes_delivered_rows_after_the_retention(db_session, export):
     assert [row.event_id for row in _rows(db_session)] == [rows[1].event_id]
 
 
+def _delivered_erasures(db_session, *delivered_at) -> list[QualityEventOutbox]:
+    rows = _queue(db_session, len(delivered_at), event_name=answer_events.ERASURE_REQUESTED)
+    for row, moment in zip(rows, delivered_at):
+        stored = _row(db_session, row.event_id)
+        stored.status, stored.delivered_at, stored.attempts = 'delivered', moment, 3
+    db_session.commit()
+    return rows
+
+
+def test_relay_keeps_delivered_erasures_for_the_configured_days(db_session, export, monkeypatch):
+    monkeypatch.setattr(settings, 'quality_export_erasure_retention_days', 30)
+    current = answer_events.now()
+    kept, expired = _delivered_erasures(
+        db_session, current - timedelta(days=29, hours=23), current - timedelta(days=30, minutes=1)
+    )
+
+    quality_event_relay.prune(db_session, current)
+
+    assert [row.event_id for row in _rows(db_session)] == [kept.event_id]
+
+
+def test_cli_requeues_erasures_delivered_since_a_utc_date(db_session, export, pulse, capsys):
+    before, first, later = _delivered_erasures(
+        db_session,
+        datetime(2026, 11, 30, 23, 59, 59, tzinfo=timezone.utc),
+        datetime(2026, 12, 1, tzinfo=timezone.utc),
+        datetime(2026, 12, 5, 12, tzinfo=timezone.utc),
+    )
+    [answer] = _queue(db_session, 1)
+    stored = _row(db_session, answer.event_id)
+    stored.status, stored.delivered_at = 'delivered', datetime(2026, 12, 5, tzinfo=timezone.utc)
+    db_session.commit()
+
+    assert cli_main(['requeue-erasures', '--since', '2026-12-01']) == 0
+
+    assert 'requeued 2 erasure request(s)' in capsys.readouterr().out
+    assert _row(db_session, before.event_id).status == 'delivered'
+    assert _row(db_session, answer.event_id).status == 'delivered'
+    for row in (first, later):
+        requeued = _row(db_session, row.event_id)
+        assert (requeued.status, requeued.attempts, requeued.delivered_at) == ('pending', 0, None)
+    pulse.respond(_accepted)
+    assert quality_event_relay.relay_once(db_session) == 2
+    assert {request.headers['idempotency-key'] for request in pulse.requests} == {
+        str(first.event_id), str(later.event_id)
+    }
+
+
+def test_cli_rejects_an_invalid_requeue_date(capsys):
+    with pytest.raises(SystemExit):
+        cli_main(['requeue-erasures', '--since', 'yesterday'])
+    assert '--since' in capsys.readouterr().err
+
+
 def test_relay_does_nothing_while_export_is_disabled(db_session, export, pulse, monkeypatch):
     _queue(db_session, 1)
     monkeypatch.setattr(settings, 'quality_export_enabled', False)
@@ -1530,6 +1781,7 @@ def test_export_config_defaults_are_valid():
     assert config.quality_export_enabled is False
     assert config.quality_export_profile == 'quality'
     assert config.quality_export_outbox_max_age_hours == 24
+    assert config.quality_export_erasure_retention_days == 90
     assert quality_export_config_problem(config) is None
     assert quality_export_config_problem(_settings(**ENABLED)) is None
 
@@ -1557,6 +1809,11 @@ def test_export_config_problems(overrides, problem):
 def test_max_age_must_be_positive():
     with pytest.raises(ValueError):
         _settings(quality_export_outbox_max_age_hours=0)
+
+
+def test_erasure_retention_must_be_positive():
+    with pytest.raises(ValueError):
+        _settings(quality_export_erasure_retention_days=0)
 
 
 def test_app_refuses_to_start_with_an_incomplete_export_config(tmp_path):

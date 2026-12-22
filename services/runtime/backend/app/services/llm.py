@@ -681,6 +681,9 @@ def _chat_completions_url(base_url: str) -> str:
     return f'{normalized}/chat/completions' if normalized.endswith('/v1') else f'{normalized}/v1/chat/completions'
 
 
+_streams_without_options: set[tuple[str, str]] = set()
+
+
 # httpx limits each single read only: an endpoint that trickles or never ends
 # its answer would hold a turn's thread, or fill the memory.
 _OWNER_STREAM_SECONDS = 600.0
@@ -946,8 +949,7 @@ class OpenAICompatibleLLM:
         `"stream": true`, read incrementally via `_iter_sse_deltas` instead
         of parsed as one JSON body. Same retry policy as `chat()` for
         everything up to and including the response headers (a 429/5xx/
-        transport failure retries with backoff up to `max_attempts` times;
-        any other 4xx raises immediately, never retried) -- with one
+        transport failure retries with backoff up to `max_attempts` times) -- with one
         necessary addition `chat()` has no equivalent of: once at least one
         delta has already been handed to THIS method's own caller for the
         current attempt, a failure while reading the rest of that same
@@ -968,19 +970,29 @@ class OpenAICompatibleLLM:
         headers = {'Authorization': f'Bearer {self._api_key}', 'Content-Type': 'application/json'}
         resolved_model = model or self._default_model
         payload: dict = {'model': resolved_model, 'messages': messages, 'stream': True}
-        read_usage = settings.llm_stream_include_usage
+        endpoint = (url, resolved_model)
+        read_usage = settings.llm_stream_include_usage and endpoint not in _streams_without_options
+        options_rejected = False
         if read_usage:
             payload['stream_options'] = {'include_usage': True}
         if temperature is not None:
             payload['temperature'] = temperature
 
-        for attempt in range(1, self._max_attempts + 1):
+        attempt = 1
+        while attempt <= self._max_attempts:
             if cancel is not None and cancel.is_set():
                 return
             started = False
             try:
                 with self._stream(url, headers, payload) as response:
                     if response.status_code == 200:
+                        if options_rejected and endpoint not in _streams_without_options:
+                            _streams_without_options.add(endpoint)
+                            logger.warning(
+                                'LLM endpoint %r rejects stream_options for model %r; '
+                                'its streamed answers report no token usage',
+                                url, resolved_model,
+                            )
                         for delta in _iter_sse_deltas(
                             response, url=url, cancel=cancel, result=result, read_usage=read_usage,
                         ):
@@ -1003,6 +1015,13 @@ class OpenAICompatibleLLM:
                         )
                         _mark_retried_attempt_unreported(status_code=response.status_code)
                         _pause(_backoff_seconds(attempt), cancel)
+                        attempt += 1
+                        continue
+
+                    if response.status_code in (400, 422) and 'stream_options' in payload:
+                        del payload['stream_options']
+                        read_usage = False
+                        options_rejected = True
                         continue
 
                     # Any other 4xx -- not retryable, same reasoning as chat().
@@ -1026,6 +1045,7 @@ class OpenAICompatibleLLM:
                 )
                 _mark_retried_attempt_unreported(exc=exc)
                 _pause(_backoff_seconds(attempt), cancel)
+                attempt += 1
                 continue
 
         # Unreachable -- see the identical backstop at the end of chat().

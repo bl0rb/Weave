@@ -3,10 +3,11 @@ import logging
 import random
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import delete, select, update
+from sqlalchemy import ColumnElement, delete, select, update
 from sqlalchemy.orm import Session
 
 from app.core import db as db_module
@@ -17,6 +18,7 @@ from app.services.answer_events import (
     STATUS_DELIVERED,
     STATUS_ISOLATED,
     STATUS_PENDING,
+    configured_identity,
     count,
     now,
 )
@@ -35,6 +37,8 @@ LAST_ERROR_MAX_LENGTH = 500
 DELIVERED_STATUSES = frozenset({200, 202})
 ISOLATE_STATUSES = frozenset({400, 409, 413, 415, 422})
 PAUSE_STATUSES = frozenset({401, 403})
+TENANT_MISMATCH_STATUS = 422
+TENANT_MISMATCH_CODE = 'tenant_mismatch'
 
 DELIVERED = 'delivered'
 ISOLATE = 'isolate'
@@ -97,33 +101,44 @@ def retry_after(response: httpx.Response | None, current: datetime) -> timedelta
     return timedelta(seconds=min(max(seconds, 0.0), MAX_BACKOFF_SECONDS))
 
 
+def _unlocked(*conditions: ColumnElement[bool]) -> ColumnElement[bool]:
+    return QualityEventOutbox.event_id.in_(
+        select(QualityEventOutbox.event_id).where(*conditions).with_for_update(skip_locked=True)
+    )
+
+
+def _delete_unlocked(db: Session, *conditions: ColumnElement[bool]) -> int:
+    return db.execute(
+        delete(QualityEventOutbox).where(_unlocked(*conditions)).execution_options(synchronize_session=False)
+    ).rowcount or 0
+
+
 def prune(db: Session, current: datetime) -> int:
-    db.execute(
-        delete(QualityEventOutbox)
-        .where(
-            QualityEventOutbox.status == STATUS_DELIVERED,
-            QualityEventOutbox.delivered_at < current - DELIVERED_RETENTION,
-        )
-        .execution_options(synchronize_session=False)
+    _delete_unlocked(
+        db,
+        QualityEventOutbox.status == STATUS_DELIVERED,
+        QualityEventOutbox.event_name != ERASURE_REQUESTED,
+        QualityEventOutbox.delivered_at < current - DELIVERED_RETENTION,
+    )
+    erasure_retention = timedelta(days=settings.quality_export_erasure_retention_days)
+    _delete_unlocked(
+        db,
+        QualityEventOutbox.status == STATUS_DELIVERED,
+        QualityEventOutbox.event_name == ERASURE_REQUESTED,
+        QualityEventOutbox.delivered_at < current - erasure_retention,
     )
     cutoff = current - timedelta(hours=settings.quality_export_outbox_max_age_hours)
-    dropped = db.execute(
-        delete(QualityEventOutbox)
-        .where(
-            QualityEventOutbox.status == STATUS_PENDING,
-            QualityEventOutbox.event_name != ERASURE_REQUESTED,
-            QualityEventOutbox.created_at < cutoff,
-        )
-        .execution_options(synchronize_session=False)
-    ).rowcount or 0
-    db.execute(
-        delete(QualityEventOutbox)
-        .where(
-            QualityEventOutbox.status == STATUS_ISOLATED,
-            QualityEventOutbox.event_name != ERASURE_REQUESTED,
-            QualityEventOutbox.created_at < cutoff,
-        )
-        .execution_options(synchronize_session=False)
+    dropped = _delete_unlocked(
+        db,
+        QualityEventOutbox.status == STATUS_PENDING,
+        QualityEventOutbox.event_name != ERASURE_REQUESTED,
+        QualityEventOutbox.created_at < cutoff,
+    )
+    _delete_unlocked(
+        db,
+        QualityEventOutbox.status == STATUS_ISOLATED,
+        QualityEventOutbox.event_name != ERASURE_REQUESTED,
+        QualityEventOutbox.created_at < cutoff,
     )
     db.commit()
     if dropped:
@@ -133,6 +148,27 @@ def prune(db: Session, current: datetime) -> int:
             dropped, settings.quality_export_outbox_max_age_hours,
         )
     return dropped
+
+
+def _requeue_erasures(db: Session, *conditions: ColumnElement[bool]) -> int:
+    requeued = db.execute(
+        update(QualityEventOutbox)
+        .where(QualityEventOutbox.event_name == ERASURE_REQUESTED, *conditions)
+        .values(status=STATUS_PENDING, attempts=0, next_attempt_at=now(), delivered_at=None, last_error=None)
+        .execution_options(synchronize_session=False)
+    ).rowcount or 0
+    db.commit()
+    return requeued
+
+
+def requeue_isolated_erasures(db: Session) -> int:
+    return _requeue_erasures(db, QualityEventOutbox.status == STATUS_ISOLATED)
+
+
+def requeue_delivered_erasures(db: Session, since: datetime) -> int:
+    return _requeue_erasures(
+        db, QualityEventOutbox.status == STATUS_DELIVERED, QualityEventOutbox.delivered_at >= since
+    )
 
 
 def claim(db: Session, current: datetime) -> list[tuple[uuid.UUID, dict, int]]:
@@ -151,6 +187,18 @@ def claim(db: Session, current: datetime) -> list[tuple[uuid.UUID, dict, int]]:
     return claimed
 
 
+def _json_body(response: httpx.Response) -> dict:
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _is_erasure(payload: dict) -> bool:
+    return payload.get('event_name') == ERASURE_REQUESTED
+
+
 def deliver(client: httpx.Client, event_id: uuid.UUID, payload: dict) -> tuple[str, str | None, httpx.Response | None]:
     try:
         response = client.post(
@@ -163,16 +211,15 @@ def deliver(client: httpx.Client, event_id: uuid.UUID, payload: dict) -> tuple[s
         return RETRY_TARGET, 'unreachable', None
     status = response.status_code
     if status in DELIVERED_STATUSES:
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        returned = body.get('event_id') if isinstance(body, dict) else None
+        returned = _json_body(response).get('event_id')
         if returned is not None and returned != str(event_id):
             return RETRY, f'HTTP {status} acknowledged another event_id', response
         return DELIVERED, None, response
+    if status == TENANT_MISMATCH_STATUS and _json_body(response).get('code') == TENANT_MISMATCH_CODE:
+        currently_configured = (payload.get('tenant_id'), payload.get('installation_id')) == configured_identity()
+        return PAUSE if currently_configured else RETRY, f'HTTP {status} {TENANT_MISMATCH_CODE}', response
     if status in ISOLATE_STATUSES:
-        return ISOLATE, f'HTTP {status}', response
+        return RETRY if _is_erasure(payload) else ISOLATE, f'HTTP {status}', response
     if status in PAUSE_STATUSES:
         return PAUSE, f'HTTP {status}', response
     return RETRY_TARGET, f'HTTP {status}', response
@@ -188,12 +235,16 @@ def _update(db: Session, event_id: uuid.UUID, **values) -> None:
 
 
 def _release(db: Session, event_ids: list[uuid.UUID], next_attempt_at: datetime) -> None:
-    for event_id in event_ids:
-        _update(db, event_id, next_attempt_at=next_attempt_at)
+    db.execute(
+        update(QualityEventOutbox)
+        .where(_unlocked(QualityEventOutbox.event_id.in_(event_ids), QualityEventOutbox.status == STATUS_PENDING))
+        .values(next_attempt_at=next_attempt_at)
+        .execution_options(synchronize_session=False)
+    )
 
 
-def relay_once(db: Session, current: datetime | None = None) -> int:
-    current = current or now()
+def relay_once(db: Session, clock: Callable[[], datetime] = now) -> int:
+    current = clock()
     prune(db, current)
     if not settings.quality_export_enabled:
         return 0
@@ -208,10 +259,11 @@ def relay_once(db: Session, current: datetime | None = None) -> int:
         for index, (event_id, payload, attempts) in enumerate(claimed):
             attempted = index + 1
             outcome, error, response = deliver(client, event_id, payload)
+            current = clock()
             error = error[:LAST_ERROR_MAX_LENGTH] if error else None
             remaining = [remaining_id for remaining_id, _payload, _attempts in claimed[index + 1:]]
             if outcome == DELIVERED:
-                _update(db, event_id, status=STATUS_DELIVERED, delivered_at=now(), last_error=None)
+                _update(db, event_id, status=STATUS_DELIVERED, delivered_at=current, last_error=None)
                 db.commit()
                 continue
             if outcome == ISOLATE:
@@ -240,15 +292,22 @@ def relay_once(db: Session, current: datetime | None = None) -> int:
                 logger.warning('quality export: delivery deferred by %s (%s)', target_delay, error)
                 break
             db.commit()
-            logger.warning('quality export: event %s deferred by %s (%s)', event_id, delay, error)
+            logger.log(
+                logging.ERROR if _is_erasure(payload) else logging.WARNING,
+                'quality export: %s %s deferred by %s (%s)', payload.get('event_name'), event_id, delay, error,
+            )
     return attempted
 
 
 def _relay_until(stopped: threading.Event) -> None:
+    erasures_requeued = False
     while True:
         busy = False
         try:
             with db_module.SessionLocal() as db:
+                if not erasures_requeued:
+                    requeue_isolated_erasures(db)
+                    erasures_requeued = True
                 busy = relay_once(db) >= BATCH_SIZE
         except Exception as exc:  # noqa: BLE001
             logger.warning('quality export: relay round failed: %r', exc)

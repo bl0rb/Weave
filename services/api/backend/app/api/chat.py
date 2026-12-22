@@ -324,6 +324,7 @@ def _stream_and_persist(
     still right there) is the same trade-off `chat()` above already makes
     for `RuntimeUnavailable` on the non-streaming path.
     """
+    bot_id = conversation.bot_id
     answer_parts: list[str] = []
     sources: list | dict | None = None
     trace: dict | None = None
@@ -337,7 +338,7 @@ def _stream_and_persist(
             db,
             answer_id=answer_id,
             channel=answer_events.CHANNEL_CHAT_STREAM,
-            bot_id=conversation.bot_id,
+            bot_id=bot_id,
             duration_ms=answer_events.elapsed(request),
             error_code=error_code,
             stage=stage,
@@ -399,7 +400,7 @@ def _stream_and_persist(
                         db,
                         answer_id=answer_id,
                         channel=answer_events.CHANNEL_CHAT_STREAM,
-                        bot_id=conversation.bot_id,
+                        bot_id=bot_id,
                         trace=trace,
                         sources=sources,
                         duration_ms=answer_events.elapsed(request),
@@ -458,7 +459,7 @@ def _stream_and_persist(
                 answer_events.record_answer_cancelled,
                 answer_id=answer_id,
                 channel=answer_events.CHANNEL_CHAT_STREAM,
-                bot_id=conversation.bot_id,
+                bot_id=bot_id,
                 duration_ms=answer_events.elapsed(request),
                 stage='generation' if ttft_ms is None else 'stream',
                 trace=trace,

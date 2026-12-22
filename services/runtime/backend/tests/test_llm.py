@@ -417,7 +417,8 @@ def test_openai_compatible_llm_stream_retries_429_then_succeeds(monkeypatch):
     assert mock_stream.call_count == 2
 
 
-def test_openai_compatible_llm_stream_400_raises_llm_error_without_retry():
+def test_openai_compatible_llm_stream_400_raises_llm_error_without_retry(monkeypatch):
+    monkeypatch.setattr(settings, 'llm_stream_include_usage', False)
     ctx = _FakeStreamCtx(_FakeStreamResponse(400, text='bad request'))
     with patch('app.services.llm.httpx.stream', return_value=ctx) as mock_stream:
         with pytest.raises(LLMError) as exc_info:

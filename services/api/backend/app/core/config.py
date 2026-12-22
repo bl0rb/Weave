@@ -297,6 +297,7 @@ class Settings(BaseSettings):
     quality_export_collections: list[str] = []
     quality_export_metadata_allowlist: list[str] = []
     quality_export_outbox_max_age_hours: int = Field(24, ge=1)
+    quality_export_erasure_retention_days: int = Field(90, ge=1)
 
     otel_exporter_otlp_endpoint: str = ''
     otel_exporter_otlp_headers: str = ''

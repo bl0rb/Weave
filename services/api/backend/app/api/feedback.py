@@ -57,6 +57,7 @@ def _own_assistant_message(
         select(Message, Conversation)
         .join(Conversation, Message.conversation_id == Conversation.id)
         .where(Message.id == parsed_id, Conversation.user_id == user.id)
+        .with_for_update(of=Message)
     ).first()
     if row is None:
         raise not_found
@@ -101,6 +102,9 @@ def put_feedback(
         # A concurrent first rating of the same message won the unique
         # (message_id, user_id) race -- update that row instead.
         db.rollback()
+        message, conversation = _own_assistant_message(
+            db, message_id, user, chat_channel=authenticated_by_session(request)
+        )
         feedback = _upsert(db, message, user, body)
     # Timestamps are set at flush; refresh once so the signal and the
     # response carry the stored values.

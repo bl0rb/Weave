@@ -1,5 +1,6 @@
 import json
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -269,6 +270,37 @@ def test_shutdown_is_bounded_when_the_exporter_hangs(monkeypatch):
     assert time.monotonic() - started < 2
     assert telemetry.active() is False
     released.set()
+
+
+EXIT_AFTER_SHUTDOWN = '''
+from app.core import telemetry
+
+telemetry.init()
+with telemetry.chat_span('chat', 'production'):
+    telemetry.record_answer(channel='chat', outcome='answered', purpose='production', duration_ms=1200, ttft_ms=300)
+telemetry.shutdown(timeout_seconds=0.5)
+print('closed', flush=True)
+'''
+
+
+def test_the_process_ends_after_shutdown_while_the_collector_hangs():
+    with socket.create_server(('127.0.0.1', 0)) as collector:
+        environment = {
+            **os.environ,
+            'ALLOW_INSECURE_DEV_SECRET_KEY': 'true',
+            'OTEL_EXPORTER_OTLP_ENDPOINT': f'http://127.0.0.1:{collector.getsockname()[1]}',
+        }
+        process = subprocess.Popen(
+            [sys.executable, '-c', EXIT_AFTER_SHUTDOWN],
+            cwd=Path(__file__).resolve().parents[1], env=environment, stdout=subprocess.PIPE, text=True,
+        )
+        try:
+            assert process.stdout.readline() == 'closed\n'
+            assert process.wait(timeout=5) == 0
+        finally:
+            process.kill()
+            process.wait()
+            process.stdout.close()
 
 
 def test_resource_names_the_service_version_and_environment(otel, monkeypatch):

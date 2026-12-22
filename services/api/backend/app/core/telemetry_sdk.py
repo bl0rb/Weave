@@ -103,6 +103,7 @@ def providers(
         resource=resource,
         metric_readers=[metric_reader],
         views=[View(instrument_name='*', attribute_keys=set(METRIC_ATTRIBUTES))],
+        shutdown_on_exit=False,
     )
     return tracer_provider, meter_provider
 

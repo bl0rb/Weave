@@ -1642,6 +1642,11 @@ services:
         value: 24
         type: int
         required: false
+      QUALITY_EXPORT_ERASURE_RETENTION_DAYS:
+        secret: false
+        value: 90
+        type: int
+        required: false
       OTEL_TRUST_INCOMING_TRACEPARENT:
         secret: false
         value: false

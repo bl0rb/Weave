@@ -18,6 +18,7 @@ browser sessions at once, effective on the next request.
 import argparse
 import logging
 import sys
+from datetime import date, datetime, time, timezone
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -26,6 +27,7 @@ from app.core.auth import issue_api_token
 from app.core.db import SessionLocal
 from app.models.models import ApiToken, User
 from app.models.models import Session as SessionModel
+from app.services.quality_event_relay import requeue_delivered_erasures
 
 
 def _issue_token(db: Session, user: User, *, label: str, expires_days: int | None) -> str:
@@ -102,6 +104,13 @@ def run_disable_user(*, username: str) -> int:
         db.close()
 
 
+def run_requeue_erasures(*, since: date) -> int:
+    with SessionLocal() as db:
+        requeued = requeue_delivered_erasures(db, datetime.combine(since, time.min, tzinfo=timezone.utc))
+    print(f'requeued {requeued} erasure request(s) delivered since {since.isoformat()} (UTC)')
+    return 0
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog='app.cli', description='Weave-API administration CLI')
     subparsers = parser.add_subparsers(dest='command', required=True)
@@ -119,6 +128,13 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     disable_user.add_argument('--username', required=True)
 
+    requeue_erasures = subparsers.add_parser(
+        'requeue-erasures', help='Send delivered erasure requests to Weave Pulse again, e.g. after a Pulse restore'
+    )
+    requeue_erasures.add_argument(
+        '--since', type=date.fromisoformat, required=True, help='UTC date (YYYY-MM-DD) of the first delivery to repeat'
+    )
+
     return parser
 
 
@@ -134,6 +150,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == 'disable-user':
         return run_disable_user(username=args.username)
+    if args.command == 'requeue-erasures':
+        return run_requeue_erasures(since=args.since)
 
     parser.error(f'unknown command {args.command!r}')  # argparse exits itself here
     return 2  # pragma: no cover -- unreachable, parser.error() calls sys.exit

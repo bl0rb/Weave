@@ -8,11 +8,12 @@ bestandener. Diese Tests pruefen nur die Datei, nicht GitHub.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
 from check_weave_mark import CSS_COPIES, MARK_COPIES
+from test_service_copies_sync import COMPARED_FILES
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "pr-ci.yml").read_text(encoding="utf-8"))
@@ -56,6 +57,13 @@ def test_platform_filter_covers_the_weave_mark_copies() -> None:
     assert "packages/**" in platform
     for copy in (*MARK_COPIES, *CSS_COPIES):
         assert copy.relative_to(REPO_ROOT).as_posix() in platform, copy
+
+
+def test_platform_filter_covers_the_compared_service_copies() -> None:
+    platform = _filters()["platform"]
+    for relative in COMPARED_FILES:
+        path = PurePosixPath("services", relative.as_posix())
+        assert any(path.match(pattern) for pattern in platform), path
 
 
 def test_ci_ok_aggregates_every_job() -> None:

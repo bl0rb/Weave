@@ -5,6 +5,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Generator, Iterable
 from datetime import datetime, timezone
+from typing import NamedTuple
 
 import httpx
 from fastapi import Request
@@ -19,7 +20,7 @@ from app.core import telemetry
 from app.core.benchmark import BENCHMARK_PURPOSE, BenchmarkMarker, stored_marker
 from app.core.config import settings
 from app.core.request_id import elapsed_ms
-from app.models.models import Message, MessageRole, QualityEventOutbox, User
+from app.models.models import Conversation, Message, MessageRole, QualityEventOutbox, User
 from app.services import runtime_client
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,7 @@ CHANNEL_CHAT = 'chat'
 CHANNEL_CHAT_STREAM = 'chat_stream'
 CHANNEL_OPENAI = 'openai'
 CHANNEL_OPENAI_STREAM = 'openai_stream'
+PERSISTED_CHANNELS = frozenset({CHANNEL_CHAT, CHANNEL_CHAT_STREAM})
 
 OUTCOMES = frozenset({'answered', 'clarify', 'no_context', 'refused', 'other'})
 ERROR_CODES = frozenset(
@@ -62,6 +64,15 @@ GUARD_OUTCOMES = {
     'filter_excluded_all': 'other',
 }
 UNSUPPORTED_INTENTS = frozenset({'document', 'action'})
+
+
+class ExportIdentity(NamedTuple):
+    tenant_id: str
+    installation_id: str
+
+    def known(self) -> bool:
+        return bool(self.tenant_id) and bool(self.installation_id)
+
 
 _counters_lock = threading.Lock()
 counters: dict[str, int] = {'lost': 0, 'dropped': 0, 'isolated': 0}
@@ -194,8 +205,14 @@ def exportable(scope: list[str]) -> bool:
     return settings.quality_export_enabled and allowlisted(scope)
 
 
-def export_identity_configured() -> bool:
-    return bool(settings.quality_export_tenant_id) and bool(settings.quality_export_installation_id)
+def configured_identity() -> ExportIdentity:
+    return ExportIdentity(settings.quality_export_tenant_id, settings.quality_export_installation_id)
+
+
+def exported_identity(tenant_id: str | None, installation_id: str | None) -> ExportIdentity:
+    if tenant_id and installation_id:
+        return ExportIdentity(tenant_id, installation_id)
+    return configured_identity()
 
 
 def authorised_scope(user: User, collections: list[str] | None) -> list[str]:
@@ -330,15 +347,22 @@ def answer_completed_data(
 
 
 def envelope(
-    *, event_name: str, answer_id: uuid.UUID, scope: list[str], data: dict, benchmark: BenchmarkMarker | None = None
+    *,
+    event_name: str,
+    answer_id: uuid.UUID,
+    scope: list[str],
+    data: dict,
+    benchmark: BenchmarkMarker | None = None,
+    identity: ExportIdentity | None = None,
 ) -> dict:
+    identity = identity or configured_identity()
     payload = {
         'schema_version': SCHEMA_VERSION,
         'event_id': str(uuid.uuid4()),
         'event_name': event_name,
         'occurred_at': timestamp(now()),
-        'installation_id': settings.quality_export_installation_id,
-        'tenant_id': settings.quality_export_tenant_id,
+        'installation_id': identity.installation_id,
+        'tenant_id': identity.tenant_id,
         'answer_id': str(answer_id),
         'purpose': purpose(benchmark),
         'profile': settings.quality_export_profile,
@@ -359,8 +383,11 @@ def enqueue(
     scope: list[str],
     data: dict,
     benchmark: BenchmarkMarker | None = None,
+    identity: ExportIdentity | None = None,
 ) -> QualityEventOutbox:
-    payload = envelope(event_name=event_name, answer_id=answer_id, scope=scope, data=data, benchmark=benchmark)
+    payload = envelope(
+        event_name=event_name, answer_id=answer_id, scope=scope, data=data, benchmark=benchmark, identity=identity
+    )
     created_at = now()
     row = QualityEventOutbox(
         event_id=uuid.UUID(payload['event_id']),
@@ -381,11 +408,20 @@ def _valid_id(value: object) -> bool:
     return isinstance(value, str) and 1 <= len(value) <= ID_MAX_LENGTH
 
 
+def _lock_message(db: Session, answer_id: uuid.UUID) -> bool:
+    return db.scalar(select(Message.id).where(Message.answer_id == answer_id).with_for_update()) is not None
+
+
 def _mark_exported(db: Session, answer_id: uuid.UUID) -> None:
+    identity = configured_identity()
     db.execute(
         update(Message)
         .where(Message.answer_id == answer_id, Message.quality_exported_at.is_(None))
-        .values(quality_exported_at=now())
+        .values(
+            quality_exported_at=now(),
+            quality_export_tenant_id=identity.tenant_id,
+            quality_export_installation_id=identity.installation_id,
+        )
         .execution_options(synchronize_session=False)
     )
 
@@ -396,6 +432,8 @@ def _record(
     answer_id: uuid.UUID,
     build: Callable[[], tuple[list[str], dict]],
     benchmark: BenchmarkMarker | None = None,
+    *,
+    requires_message: bool = False,
 ) -> bool:
     if not settings.quality_export_enabled:
         return False
@@ -406,6 +444,10 @@ def _record(
         if not _valid_id(data.get('bot_id')):
             logger.warning('quality export: %s for answer %s dropped, bot_id is not a valid id', event_name, answer_id)
             count('lost', 'invalid_bot_id')
+            return False
+        if requires_message and not _lock_message(db, answer_id):
+            db.commit()
+            logger.info('quality export: %s for deleted answer %s not queued', event_name, answer_id)
             return False
         enqueue(db, event_name=event_name, answer_id=answer_id, scope=scope, data=data, benchmark=benchmark)
         _mark_exported(db, answer_id)
@@ -440,7 +482,9 @@ def record_answer_completed(
         )
         return collection_scope(trace, sources), data
 
-    return _record(db, ANSWER_COMPLETED, answer_id, build, benchmark)
+    return _record(
+        db, ANSWER_COMPLETED, answer_id, build, benchmark, requires_message=channel in PERSISTED_CHANNELS
+    )
 
 
 def _scope_or_fallback(trace: object, fallback_scope: list[str] | None) -> list[str]:
@@ -561,8 +605,9 @@ def enqueue_feedback_event(db: Session, *, message: Message, rating: str | None,
     scope = collection_scope(message.trace, message.sources)
     if not allowlisted(scope):
         return False
+    identity = exported_identity(message.quality_export_tenant_id, message.quality_export_installation_id)
     if not settings.quality_export_enabled and not (
-        deleted and message.quality_exported_at is not None and export_identity_configured()
+        deleted and message.quality_exported_at is not None and identity.known()
     ):
         return False
     db.execute(
@@ -581,6 +626,7 @@ def enqueue_feedback_event(db: Session, *, message: Message, rating: str | None,
             scope=scope,
             data={'revision': revision},
             benchmark=benchmark,
+            identity=identity,
         )
     else:
         enqueue(
@@ -590,21 +636,32 @@ def enqueue_feedback_event(db: Session, *, message: Message, rating: str | None,
             scope=scope,
             data={'revision': revision, 'rating': rating, 'reason_code': None},
             benchmark=benchmark,
+            identity=identity,
         )
     if message.quality_exported_at is None:
         message.quality_exported_at = now()
+        message.quality_export_tenant_id = identity.tenant_id
+        message.quality_export_installation_id = identity.installation_id
     return True
 
 
 def enqueue_erasures(db: Session, conversation_ids: list) -> int:
     if not conversation_ids:
         return 0
+    db.execute(
+        select(Conversation.id).where(Conversation.id.in_(conversation_ids)).order_by(Conversation.id).with_for_update()
+    ).all()
+    db.execute(
+        select(Message.id).where(Message.conversation_id.in_(conversation_ids)).order_by(Message.id).with_for_update()
+    ).all()
     answers = db.execute(
         select(
             Message.answer_id,
             Message.trace,
             Message.sources,
             Message.quality_exported_at,
+            Message.quality_export_tenant_id,
+            Message.quality_export_installation_id,
             Message.benchmark_run_id,
             Message.benchmark_query_id,
         ).where(
@@ -623,17 +680,14 @@ def enqueue_erasures(db: Session, conversation_ids: list) -> int:
         )
         .execution_options(synchronize_session=False)
     )
-    exported = [answer for answer in answers if answer.quality_exported_at is not None]
-    if not exported:
-        return 0
-    if not export_identity_configured():
-        logger.error(
-            'quality export: %d erasure request(s) not queued, tenant or installation id is not configured',
-            len(exported),
-        )
-        count('lost', 'missing_ids', len(exported))
-        return 0
-    for answer in exported:
+    queued = lost = 0
+    for answer in answers:
+        if answer.quality_exported_at is None:
+            continue
+        identity = exported_identity(answer.quality_export_tenant_id, answer.quality_export_installation_id)
+        if not identity.known():
+            lost += 1
+            continue
         scope = collection_scope(answer.trace, answer.sources)
         enqueue(
             db,
@@ -642,5 +696,12 @@ def enqueue_erasures(db: Session, conversation_ids: list) -> int:
             scope=scope if allowlisted(scope) else [],
             data={'scope': 'all'},
             benchmark=stored_marker(answer.benchmark_run_id, answer.benchmark_query_id),
+            identity=identity,
         )
-    return len(exported)
+        queued += 1
+    if lost:
+        logger.error(
+            'quality export: %d erasure request(s) not queued, tenant or installation id is not configured', lost
+        )
+        count('lost', 'missing_ids', lost)
+    return queued

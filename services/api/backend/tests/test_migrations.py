@@ -509,3 +509,25 @@ def test_0014_benchmark_markers_migration_upgrade_downgrade_round_trip(tmp_path,
         assert connection.execute(text('SELECT benchmark_run_id, benchmark_query_id FROM messages')).all() == [
             (None, None)
         ]
+
+
+def test_0015_quality_export_identity_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_identity.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    engine = create_engine(db_url, future=True)
+    added = {'quality_export_tenant_id', 'quality_export_installation_id'}
+
+    command.upgrade(cfg, '0014_benchmark_markers')
+    before = {c['name'] for c in inspect(engine).get_columns('messages')}
+    command.upgrade(cfg, '0015_quality_export_identity')
+    columns = {c['name']: c for c in inspect(engine).get_columns('messages')}
+    assert set(columns) == before | added
+    for name in added:
+        assert columns[name]['nullable'] is True
+        assert columns[name]['type'].length == 200
+
+    command.downgrade(cfg, '0014_benchmark_markers')
+    assert {c['name'] for c in inspect(engine).get_columns('messages')} == before
+    command.upgrade(cfg, 'head')
+    assert added <= {c['name'] for c in inspect(engine).get_columns('messages')}
