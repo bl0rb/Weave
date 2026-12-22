@@ -399,3 +399,40 @@ def test_export_json_conflicts_when_job_not_finished():
 
     resp = client.get(f'/api/v1/jobs/{job_id}/export.json')
     assert resp.status_code == 409
+
+
+def test_same_file_name_in_two_folders_makes_two_documents():
+    create_test_user(username='ver-folder-user', email='ver-folder-user@example.com')
+    client = login_as('ver-folder-user')
+    space = _space(client, 'Ordner-Upload')
+
+    jobs = []
+    for name in ('Handbuch/Kapitel 1/Inhalt.pdf', 'Handbuch/Kapitel 2/Inhalt.pdf'):
+        response = _space_upload(client, space, name, f'%PDF-{name}'.encode())
+        assert response.status_code == 200, response.text
+        jobs.append(_job_row(response.json()['job_id']))
+
+    for job, name in zip(jobs, ('Handbuch/Kapitel 1/Inhalt.pdf', 'Handbuch/Kapitel 2/Inhalt.pdf')):
+        assert (job.original_filename, job.document_version, job.previous_job_id) == (name, 1, None)
+        assert job.upload_path == f'inbox/{job.id}/{job.id}.pdf'
+        _mark_finished(job.id, '# Inhalt')
+        export = client.get(f'/api/v1/jobs/{job.id}/export.json')
+        assert f'filename="Inhalt-{job.id}.json"' in export.headers['content-disposition']
+
+
+def test_file_name_longer_than_the_column_is_refused():
+    create_test_user(username='ver-long-user', email='ver-long-user@example.com')
+    client = login_as('ver-long-user')
+    space = _space(client, 'Lange Namen')
+    before = len(client.get('/api/v1/jobs').json()['items'])
+
+    longest = 'ä' * 251 + '.pdf'
+    for number, name in enumerate(('x' + longest, 'ordner/' * 40 + 'a.pdf')):
+        assert len(name) > 255
+        content = f'%PDF-{number}'.encode()
+        assert _space_upload(client, space, name, content).status_code == 422
+        assert client.post('/api/v1/upload', files={'file': (name, content, 'application/pdf')}).status_code == 422
+    assert len(client.get('/api/v1/jobs').json()['items']) == before
+
+    assert _space_upload(client, space, longest, b'%PDF-longest').status_code == 200
+    assert client.post('/api/v1/upload', files={'file': (longest, b'%PDF-longest', 'application/pdf')}).status_code == 200

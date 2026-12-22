@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import time
 import types
@@ -2993,3 +2994,54 @@ def test_convert_reports_pipeline_load_meta(monkeypatch, tmp_path):
     assert details['engine'] == 'paddleocr'
     assert details['pipeline_load']['pipeline'] == 'ppstructurev3'
     assert details['pipeline_load']['cache_hit'] is False
+
+
+def test_oversized_author_frontmatter_is_ignored(tmp_path, monkeypatch):
+    source = tmp_path / 'note.md'
+    limit = paddle_service._MAX_AUTHOR_FRONTMATTER_CHARS
+    head = 'language: de\nnote: '
+    source.write_text(f'---\n{head}{"a" * (limit - len(head))}\n---\nText\n', encoding='utf-8')
+    assert paddle_service._author_frontmatter(source) == {'language': 'de'}
+
+    source.write_text(f'---\n{head}{"a" * (limit - len(head) + 1)}\n---\nText\n', encoding='utf-8')
+    monkeypatch.setattr(paddle_service.yaml, 'compose', lambda *a, **k: pytest.fail('parsed an oversized block'))
+    assert paddle_service._author_frontmatter(source) == {}
+    markdown, _ = paddle_service.convert_to_markdown_with_details(str(source))
+    assert markdown.rstrip().endswith('Text') and 'language: de' not in markdown
+
+
+def _vl_body(monkeypatch, body) -> None:
+    monkeypatch.setattr(
+        paddle_service.safe_fetch_module, 'safe_fetch',
+        lambda url, **kwargs: paddle_service.safe_fetch_module.SafeFetchResponse(
+            status_code=200, headers={}, body=json.dumps(body).encode(), final_url=url,
+        ),
+    )
+
+
+@pytest.mark.parametrize('content, expected', [
+    ([{'type': 'text', 'text': 'Seite '}, {'type': 'text', 'text': '1\n'}], 'Seite 1'),
+    (' Seite 1 ', 'Seite 1'),
+    (None, ''),
+])
+def test_call_vision_chat_api_reads_text_and_text_parts(monkeypatch, content, expected):
+    _vl_body(monkeypatch, {'choices': [{'message': {'content': content}}]})
+    assert _call_page() == expected
+
+
+@pytest.mark.parametrize('body', [
+    [],
+    'text',
+    {'choices': []},
+    {'choices': {'message': {'content': 'x'}}},
+    {'choices': ['x']},
+    {'choices': [{}]},
+    {'choices': [{'message': 'x'}]},
+    {'choices': [{'message': {'content': {'text': 'x'}}}]},
+    {'choices': [{'message': {'content': [{'type': 'text', 'text': 'x'}, {'type': 'image_url'}]}}]},
+    {'choices': [{'message': {'content': [{'type': 'text', 'text': None}]}}]},
+])
+def test_call_vision_chat_api_refuses_an_unexpected_response_format(monkeypatch, body):
+    _vl_body(monkeypatch, body)
+    with pytest.raises(paddle_service.VlExtractionError, match='Prod VL'):
+        _call_page()

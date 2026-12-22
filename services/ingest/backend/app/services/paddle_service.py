@@ -23,16 +23,16 @@ from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, cast
 
 from celery.exceptions import SoftTimeLimitExceeded
-from celery.exceptions import TimeoutError as CeleryTimeoutError
 from fastapi import HTTPException, status
 from pypdf import PdfReader, PdfWriter
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 import yaml
 
 from app.core.config import settings
 from app.database import session as db_session
-from app.models.models import RuntimeSetting, VlConnection
-from app.services import ppstructure_pipeline
+from app.models.models import Job, RuntimeSetting, VlConnection
+from app.services import job_attempts, ppstructure_pipeline
 from app.services import safe_fetch as safe_fetch_module
 from app.services.quality_gate import evaluate_document_quality
 from app.services.form_latex import normalize_form_latex
@@ -1479,12 +1479,32 @@ def _call_vision_chat_api(
             f'VL endpoint "{connection_label}" returned invalid JSON for page {page_num}'
         ) from exc
 
-    choices = body.get('choices') or []
-    if not choices:
+    choices = (body.get('choices') or []) if isinstance(body, dict) else None
+    if choices == []:
         logger.warning('VL endpoint "%s" returned no choices for page %s', connection_label, page_num)
         raise VlExtractionError(f'VL endpoint "{connection_label}" returned no choices for page {page_num}')
-    content = (choices[0].get('message') or {}).get('content') or ''
-    return content.strip()
+    text = _vl_message_text(choices)
+    if text is None:
+        logger.warning('VL endpoint "%s" returned an unexpected response format for page %s', connection_label, page_num)
+        raise VlExtractionError(
+            f'VL endpoint "{connection_label}" returned an unexpected response format for page {page_num}'
+        )
+    return text.strip()
+
+
+def _vl_message_text(choices: object) -> str | None:
+    if not isinstance(choices, list) or not isinstance(choices[0], dict):
+        return None
+    message = choices[0].get('message')
+    if not isinstance(message, dict):
+        return None
+    content = message.get('content') or ''
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    texts = [part.get('text') if isinstance(part, dict) and part.get('type') == 'text' else None for part in content]
+    return ''.join(texts) if all(isinstance(text, str) for text in texts) else None
 
 
 # Cap on a VL response body. A page of extracted Markdown is far smaller;
@@ -1867,24 +1887,36 @@ def _paddlevl_to_structure(
     }
 
 
-def get_paddle_status() -> tuple[str, str | None, dict | None]:
+def get_paddle_status(db: Session) -> tuple[str, str | None, dict | None, int]:
     try:
-        from app.workers.tasks import probe_paddle
+        from app.workers.celery_app import celery_app
 
-        task = probe_paddle.delay()
-        payload = cast(dict[str, str | None], task.get(timeout=12))
-        status_name = payload.get('status')
-        runtime_fields = {k: v for k, v in payload.items() if k not in ('status', 'detail')}
-        if status_name in {'running', 'failed', 'stopped'}:
-            return status_name, payload.get('detail'), runtime_fields or None
-        return 'failed', 'Unexpected probe payload from worker', None
-    except CeleryTimeoutError:
-        return 'stopped', 'Worker unavailable or Paddle probe timed out', None
-    except Exception:  # pragma: no cover
+        replies = celery_app.control.broadcast('weave_ocr_status', reply=True, timeout=5.0) or []
+        workers = [
+            answer for reply in replies for answer in reply.values()
+            if isinstance(answer, dict) and answer.get('serves_ocr')
+        ]
+        if not workers:
+            return 'stopped', 'No worker serves the OCR queue', None, 0
+        if not any(worker.get('paddle_available') for worker in workers):
+            return 'stopped', 'PaddleOCR package not available in worker image', None, len(workers)
+        return 'running', None, _last_ocr_runtime(db, {worker.get('host') for worker in workers}), len(workers)
+    except Exception:
         # The exception text can name broker hosts/URLs; log it, answer
         # generically.
         logger.exception('Paddle probe failed')
-        return 'failed', 'Paddle-Statusabfrage fehlgeschlagen', None
+        return 'failed', 'Paddle-Statusabfrage fehlgeschlagen', None, 0
+
+
+def _last_ocr_runtime(db: Session, hosts: set) -> dict | None:
+    info = db.scalar(
+        select(Job.processing_info).where(Job.heartbeat_at.is_not(None)).order_by(Job.heartbeat_at.desc()).limit(1)
+    )
+    attempts = job_attempts.attempts(info)
+    if not attempts or attempts[-1].get('host') not in hosts:
+        return None
+    runtime = info.get('runtime')
+    return runtime if isinstance(runtime, dict) else None
 
 
 def get_paddle_settings(db: Session | None = None) -> dict[str, str | int]:
@@ -2354,9 +2386,15 @@ _AUTHOR_FRONTMATTER_KEYS = frozenset({
 })
 
 
+_MAX_AUTHOR_FRONTMATTER_CHARS = 64 * 1024
+
+
 def _author_frontmatter(source: Path) -> dict[str, str]:
     """The _AUTHOR_FRONTMATTER_KEYS of an uploaded .md that hold plain text."""
     block, _body = _split_markdown_frontmatter(_decode_text_upload(source.read_bytes()))
+    if len(block) > _MAX_AUTHOR_FRONTMATTER_CHARS:
+        logger.info('frontmatter of %s ignored: more than %s characters', source.name, _MAX_AUTHOR_FRONTMATTER_CHARS)
+        return {}
     try:
         # Only composed, never constructed: aliases and merge keys stay
         # unexpanded, and a date stays as it was written.

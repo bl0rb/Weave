@@ -1004,10 +1004,15 @@ def create_job_from_upload(
     visible to `user`. Never raised when `benchmark_run_id` is set.
     """
     file_id = storage_folder.rsplit('/', 1)[-1]
+    filename = file.filename or 'upload'
+    if len(filename) > Job.original_filename.type.length:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f'File name must not be longer than {Job.original_filename.type.length} characters',
+        )
     upload = inspect_upload(file)
     content_sha256 = upload.sha256
 
-    filename = file.filename or 'upload'
     collection_id = (extra_settings or {}).get('collection_id')
     if not benchmark_run_id:
         _lock_document_chain(db, filename, collection_id)
@@ -2725,8 +2730,8 @@ def dispatch_withdrawals(job_ids: list[str]) -> None:
             logger.exception('Knowledge withdrawal dispatch failed for job %s', job_id)
 
 
-# The Paddle probe task and the worker ping are broker broadcasts that block
-# for seconds; one result is shared for _PADDLE_PROBE_CACHE_SECONDS so
+# The Paddle probe is a broker broadcast that blocks for seconds;
+# one result is shared for _PADDLE_PROBE_CACHE_SECONDS so
 # polling this admin endpoint cannot fan out a broadcast per call.
 # The lock is held while probing on purpose: concurrent callers
 # wait for the one probe in flight. Process-local, like the probe itself.
@@ -2735,19 +2740,13 @@ _paddle_probe_lock = threading.Lock()
 _paddle_probe_cached: tuple[float, tuple[str, str | None, dict | None, int]] | None = None
 
 
-def _paddle_probe() -> tuple[str, str | None, dict | None, int]:
-    """(status, detail, runtime capabilities, answering worker count)."""
+def _paddle_probe(db: Session) -> tuple[str, str | None, dict | None, int]:
+    """(status, detail, runtime capabilities, OCR worker count)."""
     global _paddle_probe_cached
     with _paddle_probe_lock:
         now = monotonic()
         if _paddle_probe_cached is None or now - _paddle_probe_cached[0] >= _PADDLE_PROBE_CACHE_SECONDS:
-            status_name, detail, runtime_dict = get_paddle_status()
-            try:
-                running_workers = len(celery_app.control.inspect(timeout=5.0).ping() or {})
-            except Exception:
-                logger.warning('paddle status: worker ping failed', exc_info=True)
-                running_workers = 0
-            _paddle_probe_cached = (now, (status_name, detail, runtime_dict, running_workers))
+            _paddle_probe_cached = (now, get_paddle_status(db))
         return _paddle_probe_cached[1]
 
 
@@ -2764,14 +2763,14 @@ def paddle_status(db: Session = Depends(get_db)) -> PaddleStatusResponse:
 
     queue_total = int(pending_jobs) + int(running_jobs)
 
-    status_name, detail, runtime_dict, running_workers = _paddle_probe()
+    status_name, detail, runtime_dict, running_workers = _paddle_probe(db)
 
     effective_status = status_name
     effective_detail = detail
 
-    if status_name in {'stopped', 'failed'} and queue_total > 0:
+    if status_name in {'stopped', 'failed'} and active_process_jobs > 0:
         effective_status = 'running'
-        backlog_detail = f'Worker probe is degraded, but {queue_total} queued/running job(s) remain.'
+        backlog_detail = f'Worker probe is degraded, but {active_process_jobs} job(s) are running.'
         effective_detail = f'{detail}. {backlog_detail}' if detail else backlog_detail
 
     runtime = RuntimeCapabilityInfo(**runtime_dict) if runtime_dict and all(

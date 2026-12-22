@@ -8,7 +8,7 @@ import time
 import pytest
 from bs4 import BeautifulSoup
 
-from app.services import xml_document
+from app.services import ooxml, xml_document
 from app.services.xml_document import html_fragment_to_markdown, xml_to_markdown
 
 
@@ -67,3 +67,46 @@ def test_unterminated_markup_is_detected_in_one_pass():
 def test_oversized_xml_is_refused_before_parsing():
     with pytest.raises(ValueError, match='Datei zu groß'):
         xml_to_markdown('<a>' + 'x' * xml_document._MAX_XML_CHARS + '</a>')
+
+
+def test_long_namespace_uri_is_rejected():
+    names = ''.join(f'<x:e{i}/>' for i in range(50))
+    with pytest.raises(ValueError, match='namespace URI is longer'):
+        xml_to_markdown(f'<r xmlns:x="{"u" * 257}">{names}</r>')
+    assert xml_to_markdown(f'<r xmlns:x="{"u" * 256}"><x:e>Text</x:e></r>')
+
+
+def test_long_namespace_uri_is_rejected_without_parsing_the_rest():
+    text = '<r xmlns:x="' + 'u' * 500_000 + '">' + '<x:a x:b=""/>' * 100_000 + '</r>'
+    start = time.perf_counter()
+    with pytest.raises(ValueError):
+        xml_to_markdown(text)
+    assert time.perf_counter() - start < 5
+
+
+def test_different_names_and_depth_are_bounded(monkeypatch):
+    monkeypatch.setattr(ooxml, 'MAX_NAMES', 100)
+    with pytest.raises(ValueError, match='different element and attribute names'):
+        xml_to_markdown('<r>' + ''.join(f'<e{i} a{i}=""/>' for i in range(60)) + '</r>')
+    with pytest.raises(ValueError, match='nested deeper'):
+        xml_to_markdown('<a>' * 300 + '</a>' * 300)
+
+
+def test_doctype_and_multibyte_text_across_chunks_are_read():
+    words = 'Größe € 😀 ' * 5_000
+    body = xml_to_markdown(
+        f'<?xml version="1.0" encoding="ISO-8859-1"?><!DOCTYPE r [<!ENTITY x "Wert">]><r><a>&x;</a><b>{words}</b></r>'
+    )
+    assert 'Wert' in body and words.strip() in body
+
+
+@pytest.mark.parametrize('declaration, content', [
+    ('<!ATTLIST a b CDATA "{long}">', '<a/>'),
+    ('<!ENTITY e "{long}">', '<a>&e;</a>'),
+])
+def test_dtd_cannot_multiply_the_text(monkeypatch, declaration, content):
+    monkeypatch.setattr(xml_document, '_MAX_XML_CHARS', 20_000)
+    text = f'<!DOCTYPE r [{declaration.format(long="x" * 5_000)}]><r>{{}}</r>'
+    assert 'xxx' in xml_to_markdown(text.format(content * 2))
+    with pytest.raises(ValueError, match='Inhalt zu groß'):
+        xml_to_markdown(text.format(content * 10))
