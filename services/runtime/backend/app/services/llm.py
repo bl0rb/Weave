@@ -69,8 +69,9 @@ import time
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import httpx
 
@@ -91,6 +92,100 @@ class LLMResult:
     content: str
     model: str
     usage: LLMUsage | None = None
+
+
+@dataclass
+class LLMStreamResult:
+    usage: LLMUsage | None = None
+    model: str | None = None
+
+
+class TurnUsage:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = 0
+        self._unreported = 0
+        self._input_tokens = 0
+        self._output_tokens = 0
+
+    def call_started(self) -> None:
+        with self._lock:
+            self._running += 1
+
+    def call_finished(self, usage: LLMUsage | None) -> None:
+        with self._lock:
+            self._running -= 1
+            if isinstance(usage, LLMUsage):
+                self._input_tokens += usage.prompt_tokens
+                self._output_tokens += usage.completion_tokens
+            else:
+                self._unreported += 1
+
+    def mark_unreported(self) -> None:
+        with self._lock:
+            self._unreported += 1
+
+    def totals(self) -> LLMUsage | None:
+        with self._lock:
+            if self._running or self._unreported:
+                return None
+            return LLMUsage(prompt_tokens=self._input_tokens, completion_tokens=self._output_tokens)
+
+
+_TURN_USAGE: ContextVar[TurnUsage | None] = ContextVar('llm_turn_usage', default=None)
+
+
+@contextmanager
+def counting_turn_usage(usage: TurnUsage | None = None) -> Iterator[TurnUsage]:
+    active = usage if usage is not None else TurnUsage()
+    token = _TURN_USAGE.set(active)
+    try:
+        yield active
+    finally:
+        _TURN_USAGE.reset(token)
+
+
+def current_turn_usage() -> TurnUsage | None:
+    return _TURN_USAGE.get()
+
+
+def mark_turn_usage_unreported() -> None:
+    usage = _TURN_USAGE.get()
+    if usage is not None:
+        usage.mark_unreported()
+
+
+_UNSENT_REQUEST_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _mark_retried_attempt_unreported(*, exc: httpx.HTTPError | None = None, status_code: int | None = None) -> None:
+    if exc is not None and isinstance(exc, _UNSENT_REQUEST_ERRORS):
+        return
+    if status_code is not None and status_code < 500:
+        return
+    mark_turn_usage_unreported()
+
+
+def _counted(call: Any) -> Any:
+    usage = _TURN_USAGE.get()
+    if usage is None:
+        return call()
+    usage.call_started()
+    reported = None
+    try:
+        result = call()
+        reported = getattr(result, 'usage', None)
+    finally:
+        usage.call_finished(reported)
+    return result
+
+
+def counted_chat(provider: 'LLMProvider', messages: list[dict[str, str]], **kwargs: Any) -> 'LLMResult':
+    return _counted(lambda: provider.chat(messages, **kwargs))
+
+
+def counted_chat_with_tools(provider: 'LLMProvider', messages: list[dict], **kwargs: Any) -> 'LLMToolResult':
+    return _counted(lambda: provider.chat_with_tools(messages, **kwargs))
 
 
 @dataclass(frozen=True)
@@ -296,6 +391,8 @@ class FakeLLM:
         messages: list[dict[str, str]],
         model: str | None = None,
         temperature: float | None = None,
+        *,
+        result: LLMStreamResult | None = None,
     ) -> Iterator[str]:
         """The exact same deterministic reply `chat()` would return for this
         `messages`/`model`, split into several deltas via `iter_text_deltas`
@@ -304,7 +401,11 @@ class FakeLLM:
         loop. `''.join(FakeLLM().chat_stream(messages, model=model)) ==
         FakeLLM().chat(messages, model=model).content` always holds.
         """
-        yield from iter_text_deltas(self.chat(messages, model=model, temperature=temperature).content)
+        reply = self.chat(messages, model=model, temperature=temperature)
+        if result is not None:
+            result.usage = reply.usage
+            result.model = reply.model
+        yield from iter_text_deltas(reply.content)
 
     def chat_with_tools(
         self,
@@ -485,7 +586,24 @@ def _parse_tool_response(response: httpx.Response, *, fallback_model: str) -> LL
     )
 
 
-def _iter_sse_deltas(response: httpx.Response, *, url: str, cancel: threading.Event | None = None) -> Iterator[str]:
+def _usage_from(raw: object) -> LLMUsage | None:
+    if not isinstance(raw, dict):
+        return None
+    prompt_tokens = raw.get('prompt_tokens')
+    completion_tokens = raw.get('completion_tokens')
+    if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
+        return LLMUsage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+    return None
+
+
+def _iter_sse_deltas(
+    response: httpx.Response,
+    *,
+    url: str,
+    cancel: threading.Event | None = None,
+    result: LLMStreamResult | None = None,
+    read_usage: bool = False,
+) -> Iterator[str]:
     """Parse `response` (already confirmed `status_code == 200`, still open
     for streaming reads) as an OpenAI-compatible `/v1/chat/completions` SSE
     stream: each event is one line `'data: <json>'`; blank lines and any
@@ -523,6 +641,14 @@ def _iter_sse_deltas(response: httpx.Response, *, url: str, cancel: threading.Ev
         except ValueError as exc:
             raise LLMError(f'LLM stream from {url!r} sent a non-JSON data line: {data[:200]!r}') from exc
 
+        if result is not None and isinstance(event, dict):
+            reported_model = event.get('model')
+            if isinstance(reported_model, str) and reported_model:
+                result.model = reported_model
+            reported_usage = _usage_from(event.get('usage')) if read_usage else None
+            if reported_usage is not None:
+                result.usage = reported_usage
+
         choices = event.get('choices') if isinstance(event, dict) else None
         if not isinstance(choices, list) or not choices:
             continue
@@ -542,9 +668,9 @@ def _pause(seconds: float, cancel: threading.Event | None) -> None:
         cancel.wait(seconds)
 
 
-def _accepts_cancel(stream) -> bool:
+def _accepts(stream, name: str) -> bool:
     try:
-        return 'cancel' in inspect.signature(stream).parameters
+        return name in inspect.signature(stream).parameters
     except (TypeError, ValueError):
         return False
 
@@ -697,6 +823,7 @@ class OpenAICompatibleLLM:
                         transient=True,
                     ) from exc
                 logger.warning('LLM request to %r failed (attempt %d/%d): %s', url, attempt, self._max_attempts, exc)
+                _mark_retried_attempt_unreported(exc=exc)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -714,6 +841,7 @@ class OpenAICompatibleLLM:
                     'LLM request to %r returned HTTP %d (attempt %d/%d); retrying',
                     url, response.status_code, attempt, self._max_attempts,
                 )
+                _mark_retried_attempt_unreported(status_code=response.status_code)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -774,6 +902,7 @@ class OpenAICompatibleLLM:
                 logger.warning(
                     'LLM tool-call request to %r failed (attempt %d/%d): %s', url, attempt, self._max_attempts, exc
                 )
+                _mark_retried_attempt_unreported(exc=exc)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -792,6 +921,7 @@ class OpenAICompatibleLLM:
                     'LLM tool-call request to %r returned HTTP %d (attempt %d/%d); retrying',
                     url, response.status_code, attempt, self._max_attempts,
                 )
+                _mark_retried_attempt_unreported(status_code=response.status_code)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -810,6 +940,7 @@ class OpenAICompatibleLLM:
         temperature: float | None = None,
         *,
         cancel: threading.Event | None = None,
+        result: LLMStreamResult | None = None,
     ) -> Iterator[str]:
         """`chat()`'s streaming counterpart: the identical request, plus
         `"stream": true`, read incrementally via `_iter_sse_deltas` instead
@@ -837,6 +968,9 @@ class OpenAICompatibleLLM:
         headers = {'Authorization': f'Bearer {self._api_key}', 'Content-Type': 'application/json'}
         resolved_model = model or self._default_model
         payload: dict = {'model': resolved_model, 'messages': messages, 'stream': True}
+        read_usage = settings.llm_stream_include_usage
+        if read_usage:
+            payload['stream_options'] = {'include_usage': True}
         if temperature is not None:
             payload['temperature'] = temperature
 
@@ -847,7 +981,9 @@ class OpenAICompatibleLLM:
             try:
                 with self._stream(url, headers, payload) as response:
                     if response.status_code == 200:
-                        for delta in _iter_sse_deltas(response, url=url, cancel=cancel):
+                        for delta in _iter_sse_deltas(
+                            response, url=url, cancel=cancel, result=result, read_usage=read_usage,
+                        ):
                             started = True
                             yield delta
                         return
@@ -865,6 +1001,7 @@ class OpenAICompatibleLLM:
                             'LLM streaming request to %r returned HTTP %d (attempt %d/%d); retrying',
                             url, response.status_code, attempt, self._max_attempts,
                         )
+                        _mark_retried_attempt_unreported(status_code=response.status_code)
                         _pause(_backoff_seconds(attempt), cancel)
                         continue
 
@@ -887,6 +1024,7 @@ class OpenAICompatibleLLM:
                     'LLM streaming request to %r failed (attempt %d/%d): %s',
                     url, attempt, self._max_attempts, exc,
                 )
+                _mark_retried_attempt_unreported(exc=exc)
                 _pause(_backoff_seconds(attempt), cancel)
                 continue
 
@@ -926,6 +1064,7 @@ def iter_chat_stream(
     temperature: float | None = None,
     *,
     cancel: threading.Event | None = None,
+    result: LLMStreamResult | None = None,
 ) -> Iterator[str]:
     """The seam app/services/chat.py's `handle_chat_stream` actually calls
     for every streaming turn, instead of `provider.chat_stream(...)`
@@ -958,20 +1097,36 @@ def iter_chat_stream(
     """
     if cancel is not None and cancel.is_set():
         return
-    stream = getattr(provider, 'chat_stream', None)
-    if stream is None:
-        yield provider.chat(messages, model=model, temperature=temperature).content
-        return
-    # A provider that can watch the Event itself (OpenAICompatibleLLM) also
-    # stops while no content arrives yet: reasoning deltas, retry pauses.
-    extra = {'cancel': cancel} if cancel is not None and _accepts_cancel(stream) else {}
-    inner = stream(messages, model=model, temperature=temperature, **extra)
+    outcome = result if result is not None else LLMStreamResult()
+    usage = _TURN_USAGE.get()
+    if usage is not None:
+        usage.call_started()
+    completed = False
     try:
-        for delta in inner:
-            if cancel is not None and cancel.is_set():
-                return
-            yield delta
+        stream = getattr(provider, 'chat_stream', None)
+        if stream is None:
+            reply = provider.chat(messages, model=model, temperature=temperature)
+            outcome.usage = getattr(reply, 'usage', None)
+            outcome.model = getattr(reply, 'model', None)
+            completed = True
+            yield reply.content
+            return
+        # A provider that can watch the Event itself (OpenAICompatibleLLM) also
+        # stops while no content arrives yet: reasoning deltas, retry pauses.
+        extra: dict[str, Any] = {'cancel': cancel} if cancel is not None and _accepts(stream, 'cancel') else {}
+        if _accepts(stream, 'result'):
+            extra['result'] = outcome
+        inner = stream(messages, model=model, temperature=temperature, **extra)
+        try:
+            for delta in inner:
+                if cancel is not None and cancel.is_set():
+                    return
+                yield delta
+            completed = not (cancel is not None and cancel.is_set())
+        finally:
+            close = getattr(inner, 'close', None)
+            if close is not None:
+                close()
     finally:
-        close = getattr(inner, 'close', None)
-        if close is not None:
-            close()
+        if usage is not None:
+            usage.call_finished(outcome.usage if completed else None)

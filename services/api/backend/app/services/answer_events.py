@@ -135,6 +135,21 @@ def _count_value(value: object) -> int | None:
     return int(round(number))
 
 
+def _token_count(value: object) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
+def _usage(trace: dict) -> tuple[int | None, int | None]:
+    usage = _dict(trace.get('usage'))
+    input_tokens = _token_count(usage.get('input_tokens'))
+    output_tokens = _token_count(usage.get('output_tokens'))
+    if input_tokens is None or output_tokens is None:
+        return None, None
+    return input_tokens, output_tokens
+
+
 def _hits(trace: dict) -> list[dict]:
     hits = _dict(trace.get('retrieval')).get('hits')
     return [hit for hit in hits if isinstance(hit, dict)] if isinstance(hits, list) else []
@@ -293,18 +308,19 @@ def answer_completed_data(
     raw_hits = retrieval.get('hits')
     result_count = len(hits) if isinstance(raw_hits, list) else (_count_value(retrieval.get('candidates')) or 0)
     reason = _dict(trace.get('guard')).get('reason')
+    input_tokens, output_tokens = _usage(trace)
     return {
         'channel': channel,
         'bot_id': bot_id,
-        'bot_version': None,
+        'bot_version': _text(trace.get('bot_version')),
         'model': _model(trace),
         'index_version': _text(search.get('index_version')),
         'outcome': outcome(trace),
         'guard_reason': _text(reason),
         'duration_ms': _count_value(duration_ms),
         'ttft_ms': _count_value(ttft_ms),
-        'input_tokens': None,
-        'output_tokens': None,
+        'input_tokens': input_tokens,
+        'output_tokens': output_tokens,
         'retrieval': {
             'result_count': result_count,
             'scorer': None if search.get('rerank_error') is True else _text(search.get('rerank_model')),

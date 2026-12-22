@@ -1377,6 +1377,11 @@ services:
         value: 60
         type: float
         required: false
+      LLM_STREAM_INCLUDE_USAGE:
+        secret: false
+        value: true
+        type: bool
+        required: false
       RETRIEVAL_TIMEOUT_SECONDS:
         secret: false
         value: 10

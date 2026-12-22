@@ -288,6 +288,91 @@ def test_stream_completed_event_has_ttft_and_the_closing_trace(db_session, runti
     assert len(data['sources']) == 2
 
 
+USAGE_TRACE = {**TRACE, 'usage': {'input_tokens': 1234, 'output_tokens': 56}, 'bot_version': 'cfg-0123456789abcdef'}
+
+
+def test_blocking_chat_exports_token_totals_and_bot_version(db_session, runtime, export):
+    token = _token(db_session)
+    runtime.blocking(trace=USAGE_TRACE)
+
+    _chat(token)
+
+    [payload] = _payloads(db_session)
+    _assert_valid(payload)
+    data = payload['data']
+    assert (data['input_tokens'], data['output_tokens']) == (1234, 56)
+    assert data['bot_version'] == 'cfg-0123456789abcdef'
+
+
+def test_stream_exports_the_usage_of_the_closing_trace(db_session, runtime, export):
+    token = _token(db_session)
+    runtime.stream(_stream_events(trace=USAGE_TRACE))
+
+    client.post('/v1/chat/stream', json={'bot_id': 'hr-bot', 'message': 'Frage'}, headers=auth_headers(token))
+
+    [payload] = _payloads(db_session)
+    _assert_valid(payload)
+    data = payload['data']
+    assert (data['input_tokens'], data['output_tokens'], data['bot_version']) == (1234, 56, 'cfg-0123456789abcdef')
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_chat_completions_export_token_totals_and_bot_version(db_session, runtime, export, stream):
+    token = _token(db_session)
+    runtime.blocking(trace=USAGE_TRACE)
+    runtime.stream(_stream_events(trace=USAGE_TRACE))
+
+    client.post(
+        '/v1/chat/completions',
+        json={'model': 'hr-bot', 'messages': [{'role': 'user', 'content': 'Frage'}], 'stream': stream},
+        headers=auth_headers(token),
+    )
+
+    [payload] = _payloads(db_session, answer_events.ANSWER_COMPLETED)
+    _assert_valid(payload)
+    data = payload['data']
+    assert (data['input_tokens'], data['output_tokens'], data['bot_version']) == (1234, 56, 'cfg-0123456789abcdef')
+
+
+@pytest.mark.parametrize(
+    'usage',
+    [
+        None,
+        {},
+        {'input_tokens': 10},
+        {'input_tokens': 10, 'output_tokens': None},
+        {'input_tokens': -1, 'output_tokens': 2},
+        {'input_tokens': True, 'output_tokens': 2},
+        {'input_tokens': '10', 'output_tokens': 2},
+        {'input_tokens': 1.5, 'output_tokens': 2},
+        'viele',
+    ],
+)
+def test_unknown_or_partial_usage_exports_no_token_counts(usage):
+    data = answer_events.answer_completed_data(
+        channel='chat', bot_id='hr-bot', trace={**TRACE, 'usage': usage}, sources=SOURCES,
+        duration_ms=1.0, ttft_ms=None,
+    )
+    assert (data['input_tokens'], data['output_tokens']) == (None, None)
+
+
+def test_zero_usage_of_a_turn_without_llm_call_is_exported_as_zero():
+    data = answer_events.answer_completed_data(
+        channel='chat', bot_id='hr-bot', trace={**TRACE, 'usage': {'input_tokens': 0, 'output_tokens': 0}},
+        sources=SOURCES, duration_ms=1.0, ttft_ms=None,
+    )
+    assert (data['input_tokens'], data['output_tokens']) == (0, 0)
+
+
+@pytest.mark.parametrize('bot_version', [None, '', True, ['cfg-1'], 'x' * 501])
+def test_an_unusable_bot_version_is_exported_as_null(bot_version):
+    data = answer_events.answer_completed_data(
+        channel='chat', bot_id='hr-bot', trace={**TRACE, 'bot_version': bot_version}, sources=SOURCES,
+        duration_ms=1.0, ttft_ms=None,
+    )
+    assert data['bot_version'] is None
+
+
 def test_runtime_cited_flag_and_unknown_paths_win_over_the_source_list(db_session, runtime, export):
     token = _token(db_session)
     agent_trace = {

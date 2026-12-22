@@ -11,6 +11,8 @@ either a restart or a file-watcher to pick up an edited bot -- is complexity
 this service has no need for at this size.
 """
 
+import hashlib
+import json
 import logging
 import re
 from pathlib import Path
@@ -453,6 +455,11 @@ def list_local_bots() -> list[BotConfig]:
     dependency separately.
     """
     return sorted(_load_local_bots(), key=lambda bot: bot.id)
+
+
+def bot_version(bot: BotConfig) -> str:
+    canonical = json.dumps(bot.model_dump(mode='json'), sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+    return 'cfg-' + hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:16]
 
 
 def load_bot(bot_id: str) -> BotConfig:

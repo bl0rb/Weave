@@ -255,8 +255,8 @@ def _plan(
         {'role': 'user', 'content': state['question']},
     ]
     try:
-        result = main_llm_provider.chat_with_tools(
-            messages, tools=[research_area_tool_schema(available)],
+        result = llm_service.counted_chat_with_tools(
+            main_llm_provider, messages, tools=[research_area_tool_schema(available)],
             model=bot.model.model, temperature=bot.model.temperature,
         )
     except llm_service.LLMError as exc:
@@ -557,7 +557,9 @@ def _answer(
         # have nowhere to forward incremental deltas to -- one plain
         # `chat()` call, exactly as before this rollout step.
         with telemetry.generation(bot.model.provider, bot.model.model) as generation:
-            llm_result = main_llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+            llm_result = llm_service.counted_chat(
+                main_llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+            )
             telemetry.record_generation(
                 generation,
                 response_model=llm_result.model,
@@ -577,13 +579,20 @@ def _answer(
         answer_model = bot.model.model
         # A client that left ends the stream between deltas (`cancel`); the
         # partial answer is kept as this node's result.
-        with telemetry.generation(bot.model.provider, bot.model.model):
+        streamed = llm_service.LLMStreamResult()
+        with telemetry.generation(bot.model.provider, bot.model.model) as generation:
             for delta in llm_service.iter_chat_stream(
                 main_llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
-                cancel=cancel,
+                cancel=cancel, result=streamed,
             ):
                 pieces.append(delta)
                 _emit(progress_cb, 'delta', delta)
+            telemetry.record_generation(
+                generation,
+                response_model=streamed.model,
+                input_tokens=streamed.usage.prompt_tokens if streamed.usage else None,
+                output_tokens=streamed.usage.completion_tokens if streamed.usage else None,
+            )
         answer = ''.join(pieces)
     if gap_notes:
         # "mit brauchbaren Teilantworten antwortet der

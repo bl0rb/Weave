@@ -248,6 +248,7 @@ class _Sections:
         self.offset = 0
         self.outcomes: list[str | None] = []
         self.error: dict[str, str] | None = None
+        self.usage = llm_service.current_turn_usage()
 
     def add(self, scope: TurnScope, text: str, sources: list[Source], trace: ChatTrace) -> None:
         self.sources += sources
@@ -324,6 +325,7 @@ class _Sections:
             'sections': self.sections or None,
             'content_spaces': list(dict.fromkeys(self.content_spaces)) if self.sections else base.content_spaces,
             'outcome': self.outcome(base),
+            'usage': bot_graph.token_usage(self.usage),
         })
 
 
@@ -352,6 +354,11 @@ def _guarded(trace: ChatTrace) -> bool:
 
 
 def answer(request: ChatRequest) -> ChatResponse:
+    with llm_service.counting_turn_usage():
+        return _answer(request)
+
+
+def _answer(request: ChatRequest) -> ChatResponse:
     started = time.perf_counter()
     scopes = _started(plan(request), started)
     if len(scopes) == 1:
@@ -392,6 +399,11 @@ def _started(scopes: list[TurnScope], started: float) -> list[TurnScope]:
 def stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepalive]:
     """Like `answer`, as events. Not a generator itself: everything up to the
     first section's opening `trace` may still fail with an HTTP status."""
+    with llm_service.counting_turn_usage():
+        return _stream(request)
+
+
+def _stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepalive]:
     started = time.perf_counter()
     scopes = _started(plan(request), started)
     if len(scopes) == 1:
@@ -411,7 +423,9 @@ def stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepalive]:
     raise failure
 
 
-def _open(request: ChatRequest, scope: TurnScope) -> Generator[Keepalive, None, Iterator[ChatStreamEvent | Keepalive]]:
+def _open(
+    request: ChatRequest, scope: TurnScope, usage: llm_service.TurnUsage | None,
+) -> Generator[Keepalive, None, Iterator[ChatStreamEvent | Keepalive]]:
     """`start_turn_stream` for a section of an answer already being sent: its
     search runs on a thread while keepalives go out, and stops when the
     client leaves."""
@@ -420,7 +434,8 @@ def _open(request: ChatRequest, scope: TurnScope) -> Generator[Keepalive, None, 
 
     def start() -> None:
         try:
-            outcome.put(chat_service.start_turn_stream(request, scope, cancel))
+            with llm_service.counting_turn_usage(usage):
+                outcome.put(chat_service.start_turn_stream(request, scope, cancel))
         except Exception as exc:  # noqa: BLE001 -- raised again on the reader's side
             outcome.put(exc)
 
@@ -460,7 +475,7 @@ def _section_events(
         error: dict[str, str] | None = None
         try:
             events = first if index == start else (
-                yield from _open(request, replace(scope, source_offset=result.offset))
+                yield from _open(request, replace(scope, source_offset=result.offset), result.usage)
             )
             with closing(events):
                 for event in events:

@@ -1082,6 +1082,7 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_DEFAULT_MODEL: ${LLM_DEFAULT_MODEL:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      LLM_STREAM_INCLUDE_USAGE: ${LLM_STREAM_INCLUDE_USAGE:-true}
       # Ingest owns centrally managed provider and n8n-bot configuration.
       # Runtime reads fresh snapshots, preserving stateless horizontal scale.
       CHAT_CONFIG_BASE_URL: ${CHAT_CONFIG_BASE_URL:-http://weave-ingest-backend:8000}

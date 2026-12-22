@@ -571,7 +571,9 @@ def run_subagent(
             )
 
         try:
-            result = llm_provider.chat_with_tools(messages, tools=tools, model=model, temperature=temperature)
+            result = llm_service.counted_chat_with_tools(
+                llm_provider, messages, tools=tools, model=model, temperature=temperature,
+            )
         except llm_service.LLMError as exc:
             logger.warning('subagent %r LLM call failed: %s', subagent.id, exc)
             status = 'partial' if (hits or searches_used) else 'failed'
@@ -710,7 +712,8 @@ def _reask_for_structured_answer(
     if not hits_by_ref or not content.strip() or _load_subagent_json(content)[0] is not None:
         return content
     try:
-        retry = llm_provider.chat_with_tools(
+        retry = llm_service.counted_chat_with_tools(
+            llm_provider,
             messages + [
                 {'role': 'assistant', 'content': content},
                 {'role': 'user', 'content': _FORMAT_REMINDER_PROMPT},
@@ -776,7 +779,8 @@ def _finish_on_budget_exhaustion(
     facts, open_points = [], []
     if summarize:
         try:
-            final = llm_provider.chat_with_tools(
+            final = llm_service.counted_chat_with_tools(
+                llm_provider,
                 messages + [{'role': 'user', 'content': _BUDGET_EXHAUSTED_PROMPT}],
                 tools=[], model=model, temperature=temperature,
             )

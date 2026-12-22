@@ -90,6 +90,7 @@ class Settings(BaseSettings):
     # model call, possibly with tool use), so it gets a much longer budget
     # than the retrieval call above.
     llm_timeout_seconds: float = 60.0
+    llm_stream_include_usage: bool = True
 
     # Optional central control plane owned by Weave-Ingest. Both values must
     # be set together. When unset, the existing environment/bot-YAML provider

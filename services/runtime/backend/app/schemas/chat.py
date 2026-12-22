@@ -563,6 +563,11 @@ class SectionTrace(BaseModel):
 ChatOutcome = Literal['answered', 'clarify', 'no_context', 'refused', 'other']
 
 
+class TokenUsage(BaseModel):
+    input_tokens: int
+    output_tokens: int
+
+
 class ChatTrace(BaseModel):
     intent: str
     confidence: float
@@ -605,6 +610,8 @@ class ChatTrace(BaseModel):
     # collections` is built from it. None: an older Weave-Runtime.
     content_spaces: list[str] | None = None
     outcome: ChatOutcome | None = None
+    usage: TokenUsage | None = None
+    bot_version: str | None = None
 
 
 class ChatResponse(BaseModel):

@@ -71,6 +71,7 @@ from app.schemas.chat import (
     RetrievalTrace,
     Source,
     Suggestions,
+    TokenUsage,
 )
 from app.services import agent_graph as agent_graph_service
 from app.services import agents as agents_service
@@ -129,6 +130,7 @@ class TurnContext:
     # The bot's agent mode does not apply to a space with its own LLM: what
     # only an agent could answer is searched for instead.
     agent_dropped: bool = False
+    bot_version: str | None = None
     # `perf_counter()` of the first answer `delta` written to the client
     # (`_write_delta`), on whichever path wrote it -- a mutable holder
     # because the n8n and multi-agent nodes write deltas long before they
@@ -596,7 +598,16 @@ def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> Ch
         spaces_without_llm=list(ctx.spaces_without_llm),
         content_spaces=list(dict.fromkeys(content_spaces)),
         outcome=turn_outcome(state),
+        usage=token_usage(llm_service.current_turn_usage()),
+        bot_version=ctx.bot_version,
     )
+
+
+def token_usage(usage: llm_service.TurnUsage | None) -> TokenUsage | None:
+    totals = usage.totals() if usage is not None else None
+    if totals is None:
+        return None
+    return TokenUsage(input_tokens=totals.prompt_tokens, output_tokens=totals.completion_tokens)
 
 
 def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
@@ -610,7 +621,9 @@ def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             if state.get('final_answer') is None and state['branch'] in _DIRECT_BRANCHES
             else None
         )
-        opening = _build_trace(state, runtime.context, model=model).model_copy(update={'outcome': None})
+        opening = _build_trace(state, runtime.context, model=model).model_copy(
+            update={'outcome': None, 'usage': None},
+        )
         if opening.retrieval is not None and opening.retrieval.hits:
             # The hit list goes out once, with the closing trace (`_finish`).
             opening = opening.model_copy(update={'retrieval': opening.retrieval.model_copy(update={'hits': []})})
@@ -637,6 +650,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     bot = ctx.bot
     scope = state['n8n_scope']
+    llm_service.mark_turn_usage_unreported()
     if not ctx.streaming:
         n8n_start = time.perf_counter()
         result = chat_service._run_n8n_flow_blocking(bot, state['message'], state['history'], ctx.user, scope)
@@ -868,14 +882,21 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     llm_start = time.perf_counter()
     if ctx.streaming:
         parts: list[str] = []
+        streamed = llm_service.LLMStreamResult()
         try:
-            with telemetry.generation(bot.model.provider, bot.model.model):
+            with telemetry.generation(bot.model.provider, bot.model.model) as generation:
                 for delta in llm_service.iter_chat_stream(
                     ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
-                    cancel=ctx.cancel,
+                    cancel=ctx.cancel, result=streamed,
                 ):
                     parts.append(delta)
                     _write_delta(runtime, delta)
+                telemetry.record_generation(
+                    generation,
+                    response_model=streamed.model,
+                    input_tokens=streamed.usage.prompt_tokens if streamed.usage else None,
+                    output_tokens=streamed.usage.completion_tokens if streamed.usage else None,
+                )
         except llm_service.LLMError as exc:
             if state['branch'] in _AGENT_BRANCHES:
                 # The agent paths report any failure with their own fixed
@@ -906,7 +927,9 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         }
 
     with telemetry.generation(bot.model.provider, bot.model.model) as generation:
-        llm_result = ctx.llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+        llm_result = llm_service.counted_chat(
+            ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+        )
         telemetry.record_generation(
             generation,
             response_model=llm_result.model,
