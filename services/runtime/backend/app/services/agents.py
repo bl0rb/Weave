@@ -34,6 +34,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
+from app.core import telemetry
 from app.schemas.bot import BotConfig, SubagentConfig
 from app.services import llm as llm_service
 from app.services import retrieval_client
@@ -419,6 +420,7 @@ _BUDGET_EXHAUSTED_PROMPT = (
 )
 
 
+@telemetry.in_span(telemetry.AGENT_SUBAGENT_SPAN)
 def run_subagent(
     bot: BotConfig,
     subagent: SubagentConfig,

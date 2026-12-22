@@ -51,6 +51,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from app.core import telemetry
 from app.core.config import settings
 from app.schemas.bot import BotConfig, SubagentConfig
 from app.schemas.chat import (
@@ -260,6 +261,7 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.ROUTE_SPAN)
 def choose_route(
     ctx: TurnContext, message: str, decision: router_service.RouterDecision | None = None,
 ) -> tuple[router_service.RouterDecision, str, str]:
@@ -305,6 +307,7 @@ def choose_route(
         forced_branch = _choose_branch(bot, forced, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
         if forced_branch not in _CONTINUE_SEARCH_FORCED_BRANCHES:
             decision, branch = forced, forced_branch
+    telemetry.set_attributes({'weave.intent': decision.intent, 'weave.branch': branch, 'weave.router_mode': router_mode})
     return decision, router_mode, branch
 
 
@@ -326,6 +329,7 @@ def _n8n_smalltalk(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     return {'final_answer': chat_service._N8N_SMALLTALK_REPLY, 'sources': []}
 
 
+@telemetry.in_span(telemetry.N8N_SCOPE_SPAN)
 def _n8n_scope(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     # Runs BEFORE `trace` on purpose: `resolve_collection_scope` can raise
     # RetrievalUnavailable, which must still surface as a pre-stream 503.
@@ -413,11 +417,13 @@ def _knowledge_step(state: TurnState, ctx: TurnContext, messages: list[dict[str,
     }
 
 
+@telemetry.in_span(telemetry.CONTEXT_BUILD_SPAN)
 def _knowledge(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     return _knowledge_step(state, ctx, _base_messages(ctx.bot, state['history']), memory=ctx.memory)
 
 
+@telemetry.in_span(telemetry.CONTEXT_BUILD_SPAN)
 def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """ADR-0009: an overview question is answered from the knowledge memory
     first; with nothing there it continues as a regular knowledge turn, or
@@ -463,6 +469,7 @@ def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.CONTEXT_BUILD_SPAN)
 def _conversational(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     return {
@@ -471,6 +478,7 @@ def _conversational(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.AGENT_PREPARE_SPAN)
 def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """Collections-scope resolution for the agent paths (can raise
     RetrievalUnavailable -> must run before `trace`) plus per-subagent LLM
@@ -624,6 +632,7 @@ def _after_trace(state: TurnState) -> str:
 # --- post-trace work ------------------------------------------------------------
 
 
+@telemetry.in_span(telemetry.N8N_FLOW_SPAN)
 def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     bot = ctx.bot
@@ -722,6 +731,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.AGENT_SINGLE_SPAN)
 def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """ONE subagent's bounded `search_knowledge`
     loop, then the guard on its hits, then the main bot's final answer from
@@ -773,6 +783,7 @@ def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.AGENT_GRAPH_SPAN)
 def _agent_multi(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """The LangGraph orchestrator-worker flow
     (app/services/agent_graph.py) as a nested graph. Its `answer` node
@@ -858,12 +869,13 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     if ctx.streaming:
         parts: list[str] = []
         try:
-            for delta in llm_service.iter_chat_stream(
-                ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
-                cancel=ctx.cancel,
-            ):
-                parts.append(delta)
-                _write_delta(runtime, delta)
+            with telemetry.generation(bot.model.provider, bot.model.model):
+                for delta in llm_service.iter_chat_stream(
+                    ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+                    cancel=ctx.cancel,
+                ):
+                    parts.append(delta)
+                    _write_delta(runtime, delta)
         except llm_service.LLMError as exc:
             if state['branch'] in _AGENT_BRANCHES:
                 # The agent paths report any failure with their own fixed
@@ -893,7 +905,14 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             **_cited(state, answer, ctx.source_offset),
         }
 
-    llm_result = ctx.llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+    with telemetry.generation(bot.model.provider, bot.model.model) as generation:
+        llm_result = ctx.llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+        telemetry.record_generation(
+            generation,
+            response_model=llm_result.model,
+            input_tokens=llm_result.usage.prompt_tokens if llm_result.usage else None,
+            output_tokens=llm_result.usage.completion_tokens if llm_result.usage else None,
+        )
     return {
         **_cited(state, llm_result.content, ctx.source_offset),
         'timings_ms': _timing(state, 'llm_ms', llm_start),

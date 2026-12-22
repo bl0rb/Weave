@@ -15,6 +15,7 @@ from starlette.concurrency import iterate_in_threadpool
 from starlette.types import Receive, Scope, Send
 
 from app.core import db as db_module
+from app.core import telemetry
 from app.core.benchmark import BENCHMARK_PURPOSE, BenchmarkMarker, stored_marker
 from app.core.config import settings
 from app.core.request_id import elapsed_ms
@@ -66,9 +67,14 @@ _counters_lock = threading.Lock()
 counters: dict[str, int] = {'lost': 0, 'dropped': 0, 'isolated': 0}
 
 
-def count(name: str, amount: int = 1) -> None:
+def count(name: str, reason: str, amount: int = 1) -> None:
     with _counters_lock:
         counters[name] = counters.get(name, 0) + amount
+    telemetry.record_export_dropped(reason, amount)
+
+
+def purpose(benchmark: BenchmarkMarker | None) -> str:
+    return PRODUCTION_PURPOSE if benchmark is None else BENCHMARK_PURPOSE
 
 
 def now() -> datetime:
@@ -318,7 +324,7 @@ def envelope(
         'installation_id': settings.quality_export_installation_id,
         'tenant_id': settings.quality_export_tenant_id,
         'answer_id': str(answer_id),
-        'purpose': PRODUCTION_PURPOSE if benchmark is None else BENCHMARK_PURPOSE,
+        'purpose': purpose(benchmark),
         'profile': settings.quality_export_profile,
         'collection_scope': list(scope),
         'data': data,
@@ -383,7 +389,7 @@ def _record(
             return False
         if not _valid_id(data.get('bot_id')):
             logger.warning('quality export: %s for answer %s dropped, bot_id is not a valid id', event_name, answer_id)
-            count('lost')
+            count('lost', 'invalid_bot_id')
             return False
         enqueue(db, event_name=event_name, answer_id=answer_id, scope=scope, data=data, benchmark=benchmark)
         _mark_exported(db, answer_id)
@@ -391,7 +397,7 @@ def _record(
     except Exception:  # noqa: BLE001
         logger.exception('quality export: queueing %s for answer %s failed', event_name, answer_id)
         db.rollback()
-        count('lost')
+        count('lost', 'enqueue_failed')
         return False
     return True
 
@@ -408,6 +414,10 @@ def record_answer_completed(
     ttft_ms: float | None,
     benchmark: BenchmarkMarker | None = None,
 ) -> bool:
+    telemetry.record_answer(
+        channel=channel, outcome=outcome(trace), purpose=purpose(benchmark), duration_ms=duration_ms, ttft_ms=ttft_ms
+    )
+
     def build() -> tuple[list[str], dict]:
         data = answer_completed_data(
             channel=channel, bot_id=bot_id, trace=trace, sources=sources, duration_ms=duration_ms, ttft_ms=ttft_ms
@@ -434,12 +444,17 @@ def record_answer_failed(
     fallback_scope: list[str] | None = None,
     benchmark: BenchmarkMarker | None = None,
 ) -> bool:
+    error_code = error_code if error_code in ERROR_CODES else 'internal'
+    telemetry.record_answer(
+        channel=channel, outcome='failed', purpose=purpose(benchmark), duration_ms=duration_ms, error_type=error_code
+    )
+
     def build() -> tuple[list[str], dict]:
         data = {
             'channel': channel,
             'bot_id': bot_id,
             'duration_ms': _count_value(duration_ms),
-            'error_code': error_code if error_code in ERROR_CODES else 'internal',
+            'error_code': error_code,
             'stage': stage if stage in STAGES else 'unknown',
         }
         return _scope_or_fallback(trace, fallback_scope), data
@@ -459,6 +474,8 @@ def record_answer_cancelled(
     fallback_scope: list[str] | None = None,
     benchmark: BenchmarkMarker | None = None,
 ) -> bool:
+    telemetry.record_answer(channel=channel, outcome='cancelled', purpose=purpose(benchmark), duration_ms=duration_ms)
+
     def build() -> tuple[list[str], dict]:
         data = {
             'channel': channel,
@@ -478,7 +495,7 @@ def record_in_background(record: Callable[..., bool], **kwargs) -> threading.Thr
                 record(db, **kwargs)
         except Exception:  # noqa: BLE001
             logger.exception('quality export: queueing an answer event failed')
-            count('lost')
+            count('lost', 'enqueue_failed')
 
     thread = threading.Thread(target=run, name='quality-event-record', daemon=True)
     thread.start()
@@ -598,7 +615,7 @@ def enqueue_erasures(db: Session, conversation_ids: list) -> int:
             'quality export: %d erasure request(s) not queued, tenant or installation id is not configured',
             len(exported),
         )
-        count('lost', len(exported))
+        count('lost', 'missing_ids', len(exported))
         return 0
     for answer in exported:
         scope = collection_scope(answer.trace, answer.sources)

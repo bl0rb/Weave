@@ -127,7 +127,7 @@ def prune(db: Session, current: datetime) -> int:
     )
     db.commit()
     if dropped:
-        count('dropped', dropped)
+        count('dropped', 'max_age', dropped)
         logger.warning(
             'quality export: dropped %d undelivered event(s) older than %d hour(s)',
             dropped, settings.quality_export_outbox_max_age_hours,
@@ -217,7 +217,7 @@ def relay_once(db: Session, current: datetime | None = None) -> int:
             if outcome == ISOLATE:
                 _update(db, event_id, status=STATUS_ISOLATED, attempts=attempts + 1, last_error=error)
                 db.commit()
-                count('isolated')
+                count('isolated', 'rejected')
                 logger.error('quality export: event %s rejected permanently (%s), isolated', event_id, error)
                 continue
             if outcome == PAUSE:

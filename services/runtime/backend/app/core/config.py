@@ -221,5 +221,11 @@ class Settings(BaseSettings):
     # custom layout needs to override it.
     bots_dir: str = './bots'
 
+    otel_exporter_otlp_endpoint: str = ''
+    otel_exporter_otlp_headers: str = ''
+    otel_traces_sampler_arg: float = Field(1.0, ge=0.0, le=1.0)
+    otel_deployment_environment: str = ''
+    otel_sdk_disabled: bool = False
+
 
 settings = Settings()

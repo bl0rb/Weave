@@ -29,6 +29,7 @@ any exception that arrived first on the caller's own thread, before
 app/api/internal.py has built a StreamingResponse at all.
 """
 
+import contextvars
 import logging
 import queue
 import threading
@@ -104,7 +105,9 @@ class GraphStreamBridge:
         self._queue.put(('end', last_values))
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._worker, name='chat-turn-graph', daemon=True)
+        self._thread = threading.Thread(
+            target=contextvars.copy_context().run, args=(self._worker,), name='chat-turn-graph', daemon=True,
+        )
         self._thread.start()
 
     def wait_for_trace(self) -> ChatStreamTraceEvent:

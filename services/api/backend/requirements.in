@@ -21,6 +21,12 @@ alembic==1.20.1
 httpx==0.29.0
 pytest==9.2.0
 jsonschema==4.26.0
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-http==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-instrumentation-httpx==0.66b2
+opentelemetry-semantic-conventions==0.66b2
 
 # --- OIDC browser-session login at this gateway (app/api/auth.py,
 # app/services/oidc.py, ADR-0002). Same pins as Weave-Ingest's own

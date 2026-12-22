@@ -62,6 +62,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Send
 
+from app.core import telemetry
 from app.schemas.bot import BotConfig, SubagentConfig
 from app.schemas.chat import AgentTrace, ChatStreamStatusEvent, Source, SubagentTrace
 from app.services.chat_common import _to_source, fact_with_evidence
@@ -555,7 +556,14 @@ def _answer(
         # Blocking callers (`handle_chat`, and `run_graph`'s own default)
         # have nowhere to forward incremental deltas to -- one plain
         # `chat()` call, exactly as before this rollout step.
-        llm_result = main_llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+        with telemetry.generation(bot.model.provider, bot.model.model) as generation:
+            llm_result = main_llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+            telemetry.record_generation(
+                generation,
+                response_model=llm_result.model,
+                input_tokens=llm_result.usage.prompt_tokens if llm_result.usage else None,
+                output_tokens=llm_result.usage.completion_tokens if llm_result.usage else None,
+            )
         answer = llm_result.content
         answer_model = llm_result.model
     else:
@@ -569,12 +577,13 @@ def _answer(
         answer_model = bot.model.model
         # A client that left ends the stream between deltas (`cancel`); the
         # partial answer is kept as this node's result.
-        for delta in llm_service.iter_chat_stream(
-            main_llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
-            cancel=cancel,
-        ):
-            pieces.append(delta)
-            _emit(progress_cb, 'delta', delta)
+        with telemetry.generation(bot.model.provider, bot.model.model):
+            for delta in llm_service.iter_chat_stream(
+                main_llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+                cancel=cancel,
+            ):
+                pieces.append(delta)
+                _emit(progress_cb, 'delta', delta)
         answer = ''.join(pieces)
     if gap_notes:
         # "mit brauchbaren Teilantworten antwortet der
@@ -592,11 +601,13 @@ def _answer(
     }
 
 
+@telemetry.in_span(telemetry.AGENT_PLAN_SPAN)
 def _plan_node(state: GraphState, runtime: Runtime[AgentContext]) -> dict:
     ctx = runtime.context
     return _plan(state, bot=ctx.bot, main_llm_provider=ctx.main_llm_provider, progress_cb=ctx.progress_cb)
 
 
+@telemetry.in_span(telemetry.AGENT_RESEARCH_SPAN)
 def _research_node(payload: dict, runtime: Runtime[AgentContext]) -> dict:
     ctx = runtime.context
     return _research(
@@ -606,11 +617,13 @@ def _research_node(payload: dict, runtime: Runtime[AgentContext]) -> dict:
     )
 
 
+@telemetry.in_span(telemetry.AGENT_MERGE_SPAN)
 def _merge_node(state: GraphState, runtime: Runtime[AgentContext]) -> dict:
     ctx = runtime.context
     return _merge(state, limits=ctx.bot.agent.limits, cancel=ctx.cancel, progress_cb=ctx.progress_cb)
 
 
+@telemetry.in_span(telemetry.AGENT_ANSWER_SPAN)
 def _answer_node(state: GraphState, runtime: Runtime[AgentContext]) -> dict:
     ctx = runtime.context
     return _answer(

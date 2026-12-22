@@ -33,6 +33,7 @@ from typing import Protocol
 import httpx
 from sqlalchemy.orm import Session
 
+from app.core import telemetry
 from app.core.config import settings
 
 
@@ -189,7 +190,8 @@ class FakeEmbeddingProvider:
         return self._dimension
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
-        return [self._embed_one(text) for text in texts]
+        with telemetry.embedding_span(self._model_name, len(texts)):
+            return [self._embed_one(text) for text in texts]
 
     def _embed_one(self, text: str) -> list[float]:
         digest = hashlib.sha256(text.encode('utf-8')).digest()
@@ -363,7 +365,8 @@ class OpenAICompatibleProvider:
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self._batch_size):
             batch = texts[start : start + self._batch_size]
-            vectors.extend(self._embed_one_batch(batch))
+            with telemetry.embedding_span(self._model, len(batch)):
+                vectors.extend(self._embed_one_batch(batch))
         return vectors
 
     def _embed_one_batch(self, batch: list[str]) -> list[list[float]]:

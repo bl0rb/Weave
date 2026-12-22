@@ -12,6 +12,7 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 
 # Below the 5 s after which uvicorn (Weave-Retrieval, Weave-Ingest) closes an
@@ -21,7 +22,7 @@ _KEEPALIVE_SECONDS = 3.0
 
 @functools.lru_cache(maxsize=8)
 def _build(base_url: str, token: str | None, connect_timeout: float, read_timeout: float) -> httpx.Client:
-    return httpx.Client(
+    return telemetry.instrument_httpx(httpx.Client(
         base_url=base_url,
         headers={'Authorization': f'Bearer {token}'} if token is not None else None,
         timeout=httpx.Timeout(connect=connect_timeout, read=read_timeout, write=read_timeout, pool=read_timeout),
@@ -29,7 +30,7 @@ def _build(base_url: str, token: str | None, connect_timeout: float, read_timeou
         limits=httpx.Limits(keepalive_expiry=_KEEPALIVE_SECONDS),
         # Never carry a cookie from one caller's request into another's.
         cookies=CookieJar(policy=DefaultCookiePolicy(allowed_domains=[])),
-    )
+    ))
 
 
 @contextlib.contextmanager

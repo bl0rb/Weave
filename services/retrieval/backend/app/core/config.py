@@ -152,6 +152,12 @@ class Settings(BaseSettings):
     # (fulltext still answers). A warning is logged either way.
     s3vectors_fallback_pgvector: bool = True
 
+    otel_exporter_otlp_endpoint: str = ''
+    otel_exporter_otlp_headers: str = ''
+    otel_traces_sampler_arg: float = Field(1.0, ge=0.0, le=1.0)
+    otel_deployment_environment: str = ''
+    otel_sdk_disabled: bool = False
+
     @field_validator('vector_backend', mode='before')
     @classmethod
     def _check_vector_backend(cls, value: str) -> str:

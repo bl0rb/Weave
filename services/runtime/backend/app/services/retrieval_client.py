@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 
 
@@ -306,7 +307,10 @@ def search(
         payload['rerank'] = False
 
     try:
-        response = httpx.post(url, headers=headers, json=payload, timeout=settings.retrieval_timeout_seconds)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_SEARCH_SPAN, 'POST', url, headers,
+            lambda headers: httpx.post(url, headers=headers, json=payload, timeout=settings.retrieval_timeout_seconds),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
 
@@ -394,7 +398,10 @@ def list_collections(
         params = {**params, 'include_chat_only': 'true'} if params is not None else {'include_chat_only': 'true'}
 
     try:
-        response = httpx.get(url, headers=headers, params=params, timeout=settings.retrieval_timeout_seconds)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_COLLECTIONS_SPAN, 'GET', url, headers,
+            lambda headers: httpx.get(url, headers=headers, params=params, timeout=settings.retrieval_timeout_seconds),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
 
@@ -413,7 +420,12 @@ def lookup_collections(slugs: list[str]) -> list[Collection]:
     url = f'{settings.retrieval_base_url.rstrip("/")}/api/v1/collections/lookup'
     headers = {'Authorization': f'Bearer {settings.retrieval_api_token}', 'Content-Type': 'application/json'}
     try:
-        response = httpx.post(url, headers=headers, json={'slugs': slugs}, timeout=settings.retrieval_timeout_seconds)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_COLLECTIONS_LOOKUP_SPAN, 'POST', url, headers,
+            lambda headers: httpx.post(
+                url, headers=headers, json={'slugs': slugs}, timeout=settings.retrieval_timeout_seconds,
+            ),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
     asked = set(slugs)
@@ -493,7 +505,10 @@ def memory(
     if chunks is not None:
         timeout = settings.retrieval_memory_timeout_seconds or 2 * settings.retrieval_timeout_seconds
     try:
-        response = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_MEMORY_SPAN, 'POST', url, headers,
+            lambda headers: httpx.post(url, headers=headers, json=payload, timeout=timeout),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
     if response.status_code >= 500:

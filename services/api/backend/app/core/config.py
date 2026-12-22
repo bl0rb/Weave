@@ -298,6 +298,13 @@ class Settings(BaseSettings):
     quality_export_metadata_allowlist: list[str] = []
     quality_export_outbox_max_age_hours: int = Field(24, ge=1)
 
+    otel_exporter_otlp_endpoint: str = ''
+    otel_exporter_otlp_headers: str = ''
+    otel_traces_sampler_arg: float = Field(1.0, ge=0.0, le=1.0)
+    otel_deployment_environment: str = ''
+    otel_sdk_disabled: bool = False
+    otel_trust_incoming_traceparent: bool = False
+
 
 QUALITY_EXPORT_PROFILES = ('quality',)
 QUALITY_EXPORT_METADATA_FIELDS = ('document_type', 'language', 'tags', 'classification')

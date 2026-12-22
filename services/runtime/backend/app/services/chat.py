@@ -223,6 +223,7 @@ from typing import TypeVar
 
 from pydantic import ValidationError
 
+from app.core import telemetry
 from app.core.answer_images import filter_answer_images
 from app.core.config import settings
 from app.schemas.bot import BotConfig, ModelConfig, SubagentConfig
@@ -2313,6 +2314,7 @@ def _content_spaces(bot: BotConfig, request: ChatRequest, scope: TurnScope) -> t
     return tuple(dict.fromkeys(slugs))
 
 
+@telemetry.in_span(telemetry.PREPARE_SPAN)
 def _prepare_context(
     request: ChatRequest, *, streaming: bool, cancel: threading.Event | None = None, scope: TurnScope = TurnScope(),
 ) -> tuple['bot_graph.TurnContext', 'bot_graph.TurnState']:

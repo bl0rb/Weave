@@ -1,17 +1,27 @@
 import logging
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 from app.api.internal import ingest_router as internal_ingest_router
 from app.api.internal import router as internal_router
+from app.core import telemetry
 from app.core.config import settings
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.services.botconfig import BotConfigError, count_invalid_local_bots, list_local_bots
 from app.services.chat_config_client import ChatConfigUnavailable
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    telemetry.init(app)
+    yield
+    telemetry.shutdown()
+
+
 # Internal service: no interactive API docs or OpenAPI schema (404).
-app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title=settings.app_name, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 logger = logging.getLogger(__name__)
 

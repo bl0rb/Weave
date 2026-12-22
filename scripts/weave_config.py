@@ -535,7 +535,7 @@ MIN_KEY_LENGTH = 32
 # Secrets issued by a third party: no length rule of ours (check 7a).
 EXTERNAL_SECRETS = frozenset({
     "EMBEDDING_API_KEY", "RERANK_API_KEY", "S3VECTORS_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY",
-    "LLM_API_KEY", "OIDC_CLIENT_SECRET", "BOOTSTRAP_ADMIN_PASSWORD",
+    "LLM_API_KEY", "OIDC_CLIENT_SECRET", "BOOTSTRAP_ADMIN_PASSWORD", "OTEL_EXPORTER_OTLP_HEADERS",
 })
 # Placeholders of the .env.example files besides the key markers below.
 _SECRET_PLACEHOLDER_MARKERS = ("generate-me", "replace-me", "insecure")

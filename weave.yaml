@@ -715,6 +715,60 @@ shared:
       rather than comparing every caller's empty header equal and handing
       out identities to anyone holding a code.
 
+  OTEL_EXPORTER_OTLP_ENDPOINT:
+    secret: false
+    value: ""
+    type: string
+    required: false
+    targets:
+      - {service: api, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+      - {service: runtime, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+      - {service: retrieval, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+      - {service: knowledge, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+
+  OTEL_EXPORTER_OTLP_HEADERS:
+    secret: true
+    env_var: WEAVE_OTEL_EXPORTER_OTLP_HEADERS
+    required: false
+    targets:
+      - {service: api, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: runtime, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: retrieval, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: knowledge, var: OTEL_EXPORTER_OTLP_HEADERS}
+
+  OTEL_TRACES_SAMPLER_ARG:
+    secret: false
+    value: 1.0
+    type: float
+    required: false
+    targets:
+      - {service: api, var: OTEL_TRACES_SAMPLER_ARG}
+      - {service: runtime, var: OTEL_TRACES_SAMPLER_ARG}
+      - {service: retrieval, var: OTEL_TRACES_SAMPLER_ARG}
+      - {service: knowledge, var: OTEL_TRACES_SAMPLER_ARG}
+
+  OTEL_DEPLOYMENT_ENVIRONMENT:
+    secret: false
+    value: ""
+    type: string
+    required: false
+    targets:
+      - {service: api, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+      - {service: runtime, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+      - {service: retrieval, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+      - {service: knowledge, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+
+  OTEL_SDK_DISABLED:
+    secret: false
+    value: false
+    type: bool
+    required: false
+    targets:
+      - {service: api, var: OTEL_SDK_DISABLED}
+      - {service: runtime, var: OTEL_SDK_DISABLED}
+      - {service: retrieval, var: OTEL_SDK_DISABLED}
+      - {service: knowledge, var: OTEL_SDK_DISABLED}
+
 services:
 
   ingest:
@@ -1582,6 +1636,11 @@ services:
         secret: false
         value: 24
         type: int
+        required: false
+      OTEL_TRUST_INCOMING_TRACEPARENT:
+        secret: false
+        value: false
+        type: bool
         required: false
       API_PORT:
         secret: false

@@ -37,6 +37,7 @@ from typing import Protocol
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 from app.services.outbound import post_json_within
 
@@ -231,7 +232,15 @@ class HttpReranker:
     ) -> list[tuple[RerankCandidate, float | None]]:
         if not candidates:
             return []
+        attributes = {'weave.rerank.candidates': len(candidates)}
+        if self._model:
+            attributes['gen_ai.request.model'] = self._model
+        with telemetry.span(telemetry.RERANK_SPAN, attributes):
+            return self._rerank(query, candidates)
 
+    def _rerank(
+        self, query: str, candidates: list[RerankCandidate]
+    ) -> list[tuple[RerankCandidate, float | None]]:
         url = f'{self._base_url}/rerank'
         headers = {'Authorization': f'Bearer {self._api_key}', 'Content-Type': 'application/json'}
         payload = {

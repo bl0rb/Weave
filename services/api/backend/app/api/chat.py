@@ -43,6 +43,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.core import telemetry
 from app.core.auth import authenticated_by_session, authorize_technical_bot
 from app.core.benchmark import BenchmarkMarker, benchmark_marker
 from app.core.db import get_db
@@ -172,89 +173,91 @@ def chat(
     # "Nur im Chat" spaces only for the browser chat session, never for an API token.
     runtime_user = runtime_client.runtime_user(user, chat_channel=authenticated_by_session(request))
     _release_db_connection(db)
-    answer_id = uuid.uuid4()
-    fallback_scope = answer_events.authorised_scope(user, body.collections)
+    with telemetry.chat_span(answer_events.CHANNEL_CHAT, answer_events.purpose(benchmark)):
+        answer_id = uuid.uuid4()
+        fallback_scope = answer_events.authorised_scope(user, body.collections)
 
-    try:
-        result = runtime_client.chat(
-            bot_id=body.bot_id,
-            message=body.message,
-            history=history,
-            user=runtime_user,
-            collections=body.collections,
-            llm_endpoint=body.llm_endpoint,
-            continue_search=body.continue_search,
-            benchmark=benchmark is not None,
-        )
-    except runtime_client.RuntimeUnavailable as exc:
-        _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope,
-            benchmark=benchmark,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
-            headers=_failure_headers(conversation, answer_id, exc),
-        ) from exc
-    except runtime_client.RuntimeRejected as exc:
-        _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope,
-            benchmark=benchmark,
-        )
-        raise HTTPException(
-            status_code=exc.status_code, detail=exc.detail or str(exc),
-            headers=_failure_headers(conversation, answer_id, exc),
-        ) from exc
-
-    is_first_assistant = len(conversation.messages) == 1
-    try:
-        assistant_message = conversations_service.append_message(
-            db,
-            conversation,
-            role=MessageRole.ASSISTANT,
-            content=result.get('answer', ''),
-            sources=result.get('sources'),
-            trace=result.get('trace'),
-            answer_id=answer_id,
-            **_marker_columns(benchmark),
-        )
-    except Exception:
-        db.rollback()
-        _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, None,
-            stage='persistence', trace=result.get('trace'), fallback_scope=fallback_scope, benchmark=benchmark,
-        )
-        raise
-    answer_events.record_answer_completed(
-        db,
-        answer_id=answer_id,
-        channel=answer_events.CHANNEL_CHAT,
-        bot_id=body.bot_id,
-        trace=assistant_message.trace,
-        sources=assistant_message.sources,
-        duration_ms=answer_events.elapsed(request),
-        ttft_ms=None,
-        benchmark=benchmark,
-    )
-    if benchmark is None:
-        _queue_unanswered_signal(db, conversation, assistant_message, background_tasks)
-    if is_first_assistant:
-        _release_db_connection(db)
         try:
-            title = runtime_client.conversation_title(question=body.message, answer=assistant_message.content)
-            conversations_service.replace_title(db, conversation, title)
-        except runtime_client.RuntimeClientError:
-            pass
+            result = runtime_client.chat(
+                bot_id=body.bot_id,
+                message=body.message,
+                history=history,
+                user=runtime_user,
+                collections=body.collections,
+                llm_endpoint=body.llm_endpoint,
+                continue_search=body.continue_search,
+                benchmark=benchmark is not None,
+            )
+        except runtime_client.RuntimeUnavailable as exc:
+            _record_failed(
+                db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope,
+                benchmark=benchmark,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
+                headers=_failure_headers(conversation, answer_id, exc),
+            ) from exc
+        except runtime_client.RuntimeRejected as exc:
+            _record_failed(
+                db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, exc, fallback_scope=fallback_scope,
+                benchmark=benchmark,
+            )
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail or str(exc),
+                headers=_failure_headers(conversation, answer_id, exc),
+            ) from exc
 
-    return ChatResponse(
-        conversation_id=conversation.id,
-        message_id=assistant_message.id,
-        answer_id=answer_id,
-        answer=assistant_message.content,
-        sources=assistant_message.sources,
-        trace=assistant_message.trace,
-        notices=answer_notices(assistant_message.sources),
-        knowledge_spaces=answer_knowledge_spaces(assistant_message.sources),
-    )
+        is_first_assistant = len(conversation.messages) == 1
+        with telemetry.span(telemetry.PERSISTENCE_SPAN):
+            try:
+                assistant_message = conversations_service.append_message(
+                    db,
+                    conversation,
+                    role=MessageRole.ASSISTANT,
+                    content=result.get('answer', ''),
+                    sources=result.get('sources'),
+                    trace=result.get('trace'),
+                    answer_id=answer_id,
+                    **_marker_columns(benchmark),
+                )
+            except Exception:
+                db.rollback()
+                _record_failed(
+                    db, request, answer_id, answer_events.CHANNEL_CHAT, body.bot_id, None, stage='persistence',
+                    trace=result.get('trace'), fallback_scope=fallback_scope, benchmark=benchmark,
+                )
+                raise
+            answer_events.record_answer_completed(
+                db,
+                answer_id=answer_id,
+                channel=answer_events.CHANNEL_CHAT,
+                bot_id=body.bot_id,
+                trace=assistant_message.trace,
+                sources=assistant_message.sources,
+                duration_ms=answer_events.elapsed(request),
+                ttft_ms=None,
+                benchmark=benchmark,
+            )
+        if benchmark is None:
+            _queue_unanswered_signal(db, conversation, assistant_message, background_tasks)
+        if is_first_assistant:
+            _release_db_connection(db)
+            try:
+                title = runtime_client.conversation_title(question=body.message, answer=assistant_message.content)
+                conversations_service.replace_title(db, conversation, title)
+            except runtime_client.RuntimeClientError:
+                pass
+
+        return ChatResponse(
+            conversation_id=conversation.id,
+            message_id=assistant_message.id,
+            answer_id=answer_id,
+            answer=assistant_message.content,
+            sources=assistant_message.sources,
+            trace=assistant_message.trace,
+            notices=answer_notices(assistant_message.sources),
+            knowledge_spaces=answer_knowledge_spaces(assistant_message.sources),
+        )
 
 
 def _sse_line(event: dict) -> str:
@@ -375,33 +378,34 @@ def _stream_and_persist(
                 # itself somehow fails, our caller must never see a `done`
                 # for a turn that was never actually written to disk.
                 is_first_assistant = len(conversation.messages) == 1
-                try:
-                    assistant_message = conversations_service.append_message(
+                with telemetry.span(telemetry.PERSISTENCE_SPAN):
+                    try:
+                        assistant_message = conversations_service.append_message(
+                            db,
+                            conversation,
+                            role=MessageRole.ASSISTANT,
+                            content=''.join(answer_parts),
+                            sources=sources,
+                            trace=trace,
+                            answer_id=answer_id,
+                            **_marker_columns(benchmark),
+                        )
+                    except Exception:
+                        db.rollback()
+                        record_failed('internal', 'persistence')
+                        raise
+                    terminal_recorded = True
+                    answer_events.record_answer_completed(
                         db,
-                        conversation,
-                        role=MessageRole.ASSISTANT,
-                        content=''.join(answer_parts),
-                        sources=sources,
-                        trace=trace,
                         answer_id=answer_id,
-                        **_marker_columns(benchmark),
+                        channel=answer_events.CHANNEL_CHAT_STREAM,
+                        bot_id=conversation.bot_id,
+                        trace=trace,
+                        sources=sources,
+                        duration_ms=answer_events.elapsed(request),
+                        ttft_ms=ttft_ms,
+                        benchmark=benchmark,
                     )
-                except Exception:
-                    db.rollback()
-                    record_failed('internal', 'persistence')
-                    raise
-                terminal_recorded = True
-                answer_events.record_answer_completed(
-                    db,
-                    answer_id=answer_id,
-                    channel=answer_events.CHANNEL_CHAT_STREAM,
-                    bot_id=conversation.bot_id,
-                    trace=trace,
-                    sources=sources,
-                    duration_ms=answer_events.elapsed(request),
-                    ttft_ms=ttft_ms,
-                    benchmark=benchmark,
-                )
                 # The persisted message's id rides on `done` (additive
                 # field) -- the handle for answer feedback.
                 event = {**event, 'message_id': assistant_message.id, 'answer_id': str(answer_id)}
@@ -527,35 +531,37 @@ def chat_stream(
     answer_id = uuid.uuid4()
     fallback_scope = answer_events.authorised_scope(user, body.collections)
 
-    try:
-        events = runtime_client.chat_stream(
-            bot_id=body.bot_id,
-            message=body.message,
-            history=history,
-            user=runtime_user,
-            collections=body.collections,
-            llm_endpoint=body.llm_endpoint,
-            continue_search=body.continue_search,
-            benchmark=benchmark is not None,
-        )
-    except runtime_client.RuntimeUnavailable as exc:
-        _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc,
-            fallback_scope=fallback_scope, benchmark=benchmark,
-        )
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
-            headers=_failure_headers(conversation, answer_id, exc),
-        ) from exc
-    except runtime_client.RuntimeRejected as exc:
-        _record_failed(
-            db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc,
-            fallback_scope=fallback_scope, benchmark=benchmark,
-        )
-        raise HTTPException(
-            status_code=exc.status_code, detail=exc.detail or str(exc),
-            headers=_failure_headers(conversation, answer_id, exc),
-        ) from exc
+    chat = telemetry.start_chat_span(answer_events.CHANNEL_CHAT_STREAM, answer_events.purpose(benchmark))
+    with telemetry.activate(chat):
+        try:
+            events = runtime_client.chat_stream(
+                bot_id=body.bot_id,
+                message=body.message,
+                history=history,
+                user=runtime_user,
+                collections=body.collections,
+                llm_endpoint=body.llm_endpoint,
+                continue_search=body.continue_search,
+                benchmark=benchmark is not None,
+            )
+        except runtime_client.RuntimeUnavailable as exc:
+            _record_failed(
+                db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc,
+                fallback_scope=fallback_scope, benchmark=benchmark,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc),
+                headers=_failure_headers(conversation, answer_id, exc),
+            ) from exc
+        except runtime_client.RuntimeRejected as exc:
+            _record_failed(
+                db, request, answer_id, answer_events.CHANNEL_CHAT_STREAM, body.bot_id, exc,
+                fallback_scope=fallback_scope, benchmark=benchmark,
+            )
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.detail or str(exc),
+                headers=_failure_headers(conversation, answer_id, exc),
+            ) from exc
 
     def abandoned() -> None:
         answer_events.record_in_background(
@@ -568,12 +574,13 @@ def chat_stream(
             fallback_scope=fallback_scope,
             benchmark=benchmark,
         )
+        telemetry.end(chat, outcome='cancelled')
 
     response = answer_events.AnswerStreamingResponse(
-        _stream_and_persist(
+        telemetry.traced(chat, _stream_and_persist(
             db, conversation, events, background_tasks, request=request, answer_id=answer_id,
             fallback_scope=fallback_scope, benchmark=benchmark,
-        ),
+        )),
         upstream=events,
         on_abandoned=abandoned,
         media_type='text/event-stream',

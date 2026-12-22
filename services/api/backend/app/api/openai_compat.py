@@ -49,6 +49,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
+from app.core import telemetry
 from app.core.auth import authorize_technical_bot
 from app.core.benchmark import BenchmarkMarker, benchmark_marker
 from app.core.config import settings
@@ -216,17 +217,18 @@ def _stream_openai_chunks(
                 )
             elif event_type == 'done':
                 terminal_recorded = True
-                answer_events.record_answer_completed(
-                    db,
-                    answer_id=answer_id,
-                    channel=answer_events.CHANNEL_OPENAI_STREAM,
-                    bot_id=model,
-                    trace=trace,
-                    sources=sources,
-                    duration_ms=answer_events.elapsed(request),
-                    ttft_ms=ttft_ms,
-                    benchmark=benchmark,
-                )
+                with telemetry.span(telemetry.PERSISTENCE_SPAN):
+                    answer_events.record_answer_completed(
+                        db,
+                        answer_id=answer_id,
+                        channel=answer_events.CHANNEL_OPENAI_STREAM,
+                        bot_id=model,
+                        trace=trace,
+                        sources=sources,
+                        duration_ms=answer_events.elapsed(request),
+                        ttft_ms=ttft_ms,
+                        benchmark=benchmark,
+                    )
                 final_delta = OpenAIChatCompletionChunkDelta(role=None if sent_role else 'assistant')
                 yield _sse_chunk(
                     OpenAIChatCompletionChunk(
@@ -329,19 +331,21 @@ def chat_completions(
     fallback_scope = answer_events.authorised_scope(user, None)
     db.commit()
     if body.stream:
-        try:
-            events = runtime_client.chat_stream(
-                bot_id=body.model, message=message, history=history, user=runtime_user,
-                benchmark=benchmark is not None,
-            )
-        except runtime_client.RuntimeUnavailable as exc:
-            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=headers) from exc
-        except runtime_client.RuntimeRejected as exc:
-            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
-            raise HTTPException(
-                status_code=exc.status_code, detail=exc.detail or str(exc), headers=headers
-            ) from exc
+        chat = telemetry.start_chat_span(channel, answer_events.purpose(benchmark))
+        with telemetry.activate(chat):
+            try:
+                events = runtime_client.chat_stream(
+                    bot_id=body.model, message=message, history=history, user=runtime_user,
+                    benchmark=benchmark is not None,
+                )
+            except runtime_client.RuntimeUnavailable as exc:
+                headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
+                raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=headers) from exc
+            except runtime_client.RuntimeRejected as exc:
+                headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
+                raise HTTPException(
+                    status_code=exc.status_code, detail=exc.detail or str(exc), headers=headers
+                ) from exc
 
         def abandoned() -> None:
             answer_events.record_in_background(
@@ -354,9 +358,10 @@ def chat_completions(
                 fallback_scope=fallback_scope,
                 benchmark=benchmark,
             )
+            telemetry.end(chat, outcome='cancelled')
 
         return answer_events.AnswerStreamingResponse(
-            _stream_openai_chunks(
+            telemetry.traced(chat, _stream_openai_chunks(
                 chunk_id=f'chatcmpl-{uuid.uuid4().hex}',
                 created=int(time.time()),
                 model=body.model,
@@ -366,36 +371,38 @@ def chat_completions(
                 answer_id=answer_id,
                 fallback_scope=fallback_scope,
                 benchmark=benchmark,
-            ),
+            )),
             upstream=events,
             on_abandoned=abandoned,
             media_type='text/event-stream',
             headers={answer_events.ANSWER_ID_HEADER: str(answer_id)},
         )
 
-    try:
-        result = runtime_client.chat(
-            bot_id=body.model, message=message, history=history, user=runtime_user, benchmark=benchmark is not None
-        )
-    except runtime_client.RuntimeUnavailable as exc:
-        headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=headers) from exc
-    except runtime_client.RuntimeRejected as exc:
-        headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail or str(exc), headers=headers) from exc
+    with telemetry.chat_span(channel, answer_events.purpose(benchmark)):
+        try:
+            result = runtime_client.chat(
+                bot_id=body.model, message=message, history=history, user=runtime_user, benchmark=benchmark is not None
+            )
+        except runtime_client.RuntimeUnavailable as exc:
+            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc), headers=headers) from exc
+        except runtime_client.RuntimeRejected as exc:
+            headers = _record_failed(db, request, answer_id, channel, body.model, exc, fallback_scope, benchmark)
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail or str(exc), headers=headers) from exc
 
-    answer_events.record_answer_completed(
-        db,
-        answer_id=answer_id,
-        channel=channel,
-        bot_id=body.model,
-        trace=result.get('trace'),
-        sources=result.get('sources'),
-        duration_ms=answer_events.elapsed(request),
-        ttft_ms=None,
-        benchmark=benchmark,
-    )
-    response.headers[answer_events.ANSWER_ID_HEADER] = str(answer_id)
+        with telemetry.span(telemetry.PERSISTENCE_SPAN):
+            answer_events.record_answer_completed(
+                db,
+                answer_id=answer_id,
+                channel=channel,
+                bot_id=body.model,
+                trace=result.get('trace'),
+                sources=result.get('sources'),
+                duration_ms=answer_events.elapsed(request),
+                ttft_ms=None,
+                benchmark=benchmark,
+            )
+        response.headers[answer_events.ANSWER_ID_HEADER] = str(answer_id)
     metadata = answer_metadata(result.get('sources'))
     return OpenAIChatCompletionResponse(
         id=f'chatcmpl-{uuid.uuid4().hex}',

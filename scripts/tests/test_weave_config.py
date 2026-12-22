@@ -1128,6 +1128,23 @@ def test_check_flags_a_weak_or_placeholder_secret_without_printing_it(tmp_path, 
     assert all(value not in m for m in messages)
 
 
+def test_check_takes_otlp_headers_as_issued_by_the_collector_not_generated(tmp_path):
+    config_path = tmp_path / "weave.yaml"
+    config_path.write_text(MINIMAL_YAML.replace("services:\n", """  OTEL_EXPORTER_OTLP_HEADERS:
+    secret: true
+    env_var: TEST_OTLP_HEADERS
+    required: false
+    targets:
+      - {service: alpha, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: beta, var: OTEL_EXPORTER_OTLP_HEADERS}
+
+services:\n""", 1), encoding="utf-8")
+    env_file = _chain_env(tmp_path, "OTEL_EXPORTER_OTLP_HEADERS=authorization=Basic%20abc\n")
+    assert [f.message for f in wc.check(config_path, env_file)] == []
+    env_file.write_text(env_file.read_text().replace("Basic%20abc", "changeme"))
+    assert any("Platzhalter" in f.message for f in wc.check(config_path, env_file))
+
+
 def test_render_refuses_one_value_for_two_secrets_without_printing_it(tmp_path, config_path, capsys):
     """No secret value serves two trust purposes -- render names the
     two weave.yaml positions and a fingerprint, never the value or a name."""

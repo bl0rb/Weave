@@ -2,7 +2,9 @@ import json
 import logging
 import threading
 import time
+from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, status
@@ -21,6 +23,7 @@ from app.api.memory import router as memory_router
 from app.api.reindex import router as reindex_router
 from app.api.routes import router
 from app.api.stats import router as stats_router
+from app.core import telemetry
 from app.core.auth import require_admin_token
 from app.core.config import settings
 from app.core.db import get_db
@@ -100,7 +103,16 @@ class BodySizeLimitMiddleware:
 
 
 # Internal service: no interactive API docs or OpenAPI schema (404).
-app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, openapi_url=None)
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    telemetry.init(app)
+    try:
+        yield
+    finally:
+        telemetry.shutdown()
+
+
+app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 app.add_middleware(BodySizeLimitMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 
