@@ -29,6 +29,7 @@ double-run would corrupt anything.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -40,7 +41,7 @@ from sqlalchemy import select, text
 from app.core.config import settings
 from app.core.db import SessionLocal
 from app.models.models import Document, DocumentStatus
-from app.services.collection_sync import sync_collections
+from app.services.collection_sync import refresh_stale_mirror, sync_collections
 from app.workers import memory_tasks
 from app.workers.celery_app import celery_app
 
@@ -125,6 +126,25 @@ def _reenqueue_next_tick(token: str | None) -> None:
             except SoftTimeLimitExceeded:
                 # The tick's soft limit must not end the chain here.
                 pass
+
+
+_MIRROR_CHECK_MAX_SECONDS = 60
+_MIRROR_REFRESH_TICKS = 3
+_MIRROR_REFRESH_MAX_AGE_SECONDS = 600
+
+
+def keep_mirror_fresh(stop: threading.Event) -> None:
+    tick_seconds = settings.collection_sync_tick_seconds
+    max_age = timedelta(seconds=min(tick_seconds * _MIRROR_REFRESH_TICKS, _MIRROR_REFRESH_MAX_AGE_SECONDS))
+    while not stop.wait(min(tick_seconds, _MIRROR_CHECK_MAX_SECONDS)):
+        try:
+            with SessionLocal() as db:
+                refreshed = refresh_stale_mirror(db, max_age)
+        except Exception:
+            logger.warning('collection sync: refreshing the overdue mirror failed, checking again', exc_info=True)
+            continue
+        if refreshed:
+            logger.warning('collection sync: the tick is overdue, refreshed the mirror without it')
 
 
 _REDRIVE_MAX_PER_TICK = 50

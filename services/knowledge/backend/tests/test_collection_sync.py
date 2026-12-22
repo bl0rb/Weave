@@ -9,7 +9,8 @@ httpx.get -- no real Weave-Ingest HTTP call happens anywhere here.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import threading
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 import httpx
@@ -19,6 +20,7 @@ from app.core.config import settings
 from app.models.models import Collection, RegistrySyncState
 from app.services import collection_sync as collection_sync_module
 from app.services.collection_sync import CollectionSyncError, fetch_job_collections, sync_collections
+from app.workers import collection_sync_tasks
 from tests.conftest import TestingSessionLocal
 
 
@@ -619,3 +621,102 @@ def test_an_older_sync_never_overwrites_a_newer_one(monkeypatch):
         assert db.get(Collection, 'handbuch').read_teams == ['support']
     finally:
         db.close()
+
+
+# --- Refresh from the API process, independent of the worker's queue ------------
+
+
+class _Rounds:
+    def __init__(self, rounds: int = 1) -> None:
+        self.rounds = rounds
+        self.waits: list[float] = []
+
+    def wait(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        return len(self.waits) > self.rounds
+
+
+def _mirror_synced(age: timedelta) -> datetime:
+    synced_at = datetime.now(timezone.utc) - age
+    db = _db()
+    try:
+        db.add(Collection(slug='handbuch', name='Handbuch', read_teams=[], read_users=[], synced_at=synced_at))
+        db.add(RegistrySyncState(id=1, started_at=synced_at))
+        db.commit()
+    finally:
+        db.close()
+    return synced_at
+
+
+def _synced_at() -> datetime:
+    db = _db()
+    try:
+        return db.get(Collection, 'handbuch').synced_at.replace(tzinfo=timezone.utc)
+    finally:
+        db.close()
+
+
+@pytest.fixture
+def refresh_loop(monkeypatch):
+    monkeypatch.setattr(collection_sync_tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(settings, 'collection_sync_tick_seconds', 60)
+    return collection_sync_tasks.keep_mirror_fresh
+
+
+_REGISTRY = [{'slug': 'handbuch', 'name': 'Handbuch', 'visibility': 'public'}]
+
+
+def test_a_mirror_no_tick_refreshed_is_synced_by_the_loop(refresh_loop):
+    before = _mirror_synced(timedelta(minutes=5))
+    with patch('app.services.collection_sync.httpx.get', return_value=_FakeResponse(200, _REGISTRY)) as mock_get:
+        refresh_loop(_Rounds())
+    mock_get.assert_called_once()
+    assert _synced_at() > before + timedelta(minutes=4)
+
+
+def test_a_fresh_mirror_is_left_to_the_tick(refresh_loop):
+    before = _mirror_synced(timedelta(minutes=2))
+    with patch('app.services.collection_sync.httpx.get') as mock_get:
+        refresh_loop(_Rounds())
+    mock_get.assert_not_called()
+    assert _synced_at() == before
+
+
+@pytest.mark.parametrize('failure', [httpx.ConnectError('down'), RuntimeError('unexpected')])
+def test_a_failed_refresh_does_not_end_the_loop(refresh_loop, failure):
+    before = _mirror_synced(timedelta(minutes=5))
+    responses = [failure, _FakeResponse(200, _REGISTRY)]
+    with patch('app.services.collection_sync.httpx.get', side_effect=responses) as mock_get:
+        refresh_loop(_Rounds(rounds=2))
+    assert mock_get.call_count == 2
+    assert _synced_at() > before
+
+
+@pytest.mark.parametrize('tick_seconds', [1, 60, 300])
+def test_the_refresh_comes_before_retrieval_gives_up_on_the_mirror(refresh_loop, monkeypatch, tick_seconds):
+    monkeypatch.setattr(settings, 'collection_sync_tick_seconds', tick_seconds)
+    stop = _Rounds()
+    _mirror_synced(timedelta(minutes=11))
+    with patch('app.services.collection_sync.httpx.get', return_value=_FakeResponse(200, _REGISTRY)) as mock_get:
+        refresh_loop(stop)
+    mock_get.assert_called_once()
+    assert max(stop.waits) <= 60
+
+
+def test_the_api_runs_the_refresh_loop_and_stops_it(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app import main
+
+    running, stopped = threading.Event(), threading.Event()
+
+    def loop(stop):
+        running.set()
+        stop.wait(10)
+        stopped.set()
+
+    monkeypatch.setattr(main, 'keep_mirror_fresh', loop)
+    with TestClient(main.app):
+        assert running.wait(5)
+        assert not stopped.is_set()
+    assert stopped.is_set()

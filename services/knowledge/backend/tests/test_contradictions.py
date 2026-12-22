@@ -8,6 +8,7 @@ module's in-Python cosine fallback.
 """
 
 import math
+import time
 import uuid
 from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
@@ -164,6 +165,19 @@ def test_extract_facts_masks_noise_spans():
     assert _values('Ticket ff6a-43c5, Build abc123def456') == []
     assert _values('Pfade /var/lib/data/2024 und reports/2024/q3 und C:\\Daten\\2024') == []
     assert _values('Datei bericht-2024.pdf') == []
+
+
+@pytest.mark.parametrize('unit', ['%a', '-a', 'a1-', 'K%C3%BCndigungsfrist%20betr%C3%A4gt%2030%20Tage%3B'])
+def test_extract_facts_stays_fast_on_a_chunk_without_spaces(unit):
+    text = (unit * 3000)[:3000]
+    started = time.perf_counter()
+    extract_facts(text)
+    assert time.perf_counter() - started < 1.0
+
+
+@pytest.mark.parametrize('path', ['a/b/2024', 'x-y/z/2024', 'dir/sub/2024.txt', '~a/b/2024', 'reports%20q3/a/2024'])
+def test_relative_paths_are_masked(path):
+    assert _values(f'Siehe {path} im Archiv.') == []
 
 
 def test_extract_facts_masking_keeps_offsets():

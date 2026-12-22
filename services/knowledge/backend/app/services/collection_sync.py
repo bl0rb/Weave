@@ -2,12 +2,14 @@
 service's own read-only mirror (see app/models/models.py's `Collection`
 docstring for why the mirror carries no FK and is allowed to lag).
 
-Called from two places:
+Called from three places:
 - app/workers/collection_sync_tasks.py's `collection_sync_tick` -- the
   periodic self-re-enqueuing sync (no Celery Beat in this deployment).
 - app/api/events.py -- a one-off lazy reload when a `document.released`
   event names a `collection` slug this mirror doesn't know yet (a brand-new
   collection can outrace the next scheduled tick).
+- app/workers/collection_sync_tasks.py's `keep_mirror_fresh` -- a thread of the
+  API process that syncs when the tick is late.
 
 Kept DB-session-argument-taking (not opening its own SessionLocal) so both
 callers control the transaction: the periodic tick uses its own short-lived
@@ -28,7 +30,7 @@ interpolate into).
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy import delete, or_, select, text, update
@@ -225,6 +227,17 @@ def sync_collections(db: Session, *, timeout: float = _DEFAULT_TIMEOUT_SECONDS) 
         memory.touch(db, slug)
     logger.info('collection sync: upserted %d collection(s), removed %d stale row(s)', len(seen_slugs), len(stale))
     return len(seen_slugs)
+
+
+def refresh_stale_mirror(db: Session, max_age: timedelta) -> bool:
+    synced_at = db.scalar(select(RegistrySyncState.started_at).where(RegistrySyncState.id == 1))
+    if synced_at is not None:
+        if synced_at.tzinfo is None:
+            synced_at = synced_at.replace(tzinfo=timezone.utc)
+        if _database_now(db) - synced_at <= max_age:
+            return False
+    sync_collections(db)
+    return True
 
 
 _JOB_COLLECTIONS_PATH = '/api/v1/collections/registry/jobs'

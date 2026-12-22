@@ -30,12 +30,14 @@ from app.core.db import get_db
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.workers.celery_app import BACKGROUND_QUEUE_NAME, ENQUEUED_AT_HEADER, INDEX_QUEUE, celery_app
+from app.workers.collection_sync_tasks import keep_mirror_fresh
 
 # Events carry release metadata only (the markdown itself is fetched from
 # Ingest), so 2 MiB leaves ample room; the signed status/diagnostics lookups
 # are bounded far lower. Fixed on purpose -- no sender needs more.
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024
 _PATH_BODY_LIMITS = (('/api/v1/indexing/', STATUS_BODY_LIMIT),)
+_MIRROR_REFRESH_STOP_SECONDS = 5.0
 
 
 def _body_limit(path: str) -> int:
@@ -106,9 +108,14 @@ class BodySizeLimitMiddleware:
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     telemetry.init(app)
+    stop = threading.Event()
+    mirror_refresh = threading.Thread(target=keep_mirror_fresh, args=(stop,), name='weave-mirror-refresh', daemon=True)
+    mirror_refresh.start()
     try:
         yield
     finally:
+        stop.set()
+        mirror_refresh.join(_MIRROR_REFRESH_STOP_SECONDS)
         telemetry.shutdown()
 
 
