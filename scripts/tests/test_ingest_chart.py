@@ -168,7 +168,8 @@ def test_database_is_reached_over_verified_tls() -> None:
     a private CA is mounted into every pod that connects."""
     pods = _pod_specs(_docs("migrationJob.enabled=true"))
     for name in ("t-weave-ingest-backend", "t-weave-ingest-worker", "t-weave-ingest-migrate"):
-        assert _env(pods[name])["DATABASE_URL"]["value"].endswith("?sslmode=verify-full&sslrootcert=system"), name
+        assert _env(pods[name])["DATABASE_URL"]["value"].endswith(
+            "?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt"), name
         assert "pg-ca" not in {v["name"] for v in pods[name].get("volumes", [])}, name
     relaxed = _pod_specs(_docs("database.sslMode=require"))
     assert _env(relaxed["t-weave-ingest-backend"])["DATABASE_URL"]["value"].endswith("@postgres:5432/weave_ingest?sslmode=require")

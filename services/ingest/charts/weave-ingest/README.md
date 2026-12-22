@@ -390,7 +390,7 @@ database:
 
 The connection is always encrypted: `database.sslMode` is
 `verify-full` (default; certificate chain and hostname checked against the
-system CAs via `sslrootcert=system`, libpq >= 16) or `require` (encryption
+system CAs) or `require` (encryption
 only). For a server with a private CA, put its root certificate (PEM) into a
 Secret you manage and set `database.caSecret.name` (and `key`, default
 `ca.crt`): it is mounted read-only at `/etc/weave/pg-ca` into backend, worker
