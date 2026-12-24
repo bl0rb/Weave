@@ -11,6 +11,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Upgrade order: Weave-Knowledge first, then Weave-Ingest. An older Weave-Ingest does not send `tags`, and
+Weave-Knowledge then leaves the tags alone. An older Weave-Knowledge (0.7.42) accepts `document.metadata` with
+`200` but ignores `tags`: the deliveries migration `0084_document_tags` queues for every current release are then
+used up, and existing documents (imported pages in particular) get their tags in the search only with their next
+tag change or release. Migrations `0084_document_tags` (Weave-Ingest) and `0017_document_live_tags`
+(Weave-Knowledge).
+
+### Added
+- **Tags on the document, for all its versions.** The portal upload form has a "Tags (optional)" field with
+  suggestions from the space, and the document review has a "Tags" section to add and remove them. New:
+  `PUT /api/v1/portal/documents/{job_id}/tags` (admins, the uploader, members and owners of the space; `409` once
+  a newer version is released), `GET /api/v1/portal/collections/{id}/tags` (tags in use, most used first, at most
+  500) and the field `tags` (`{tags, can_edit}`) in `GET /api/v1/portal/documents/{job_id}`. A `tags` key in the
+  portal editor's frontmatter (a list or one comma-separated string) replaces them too; without the key they
+  stay. Tags set in the portal are lowercased and cut to 64 characters.
+- **Tag changes reach the search without indexing again:** `document.metadata` and `document.released` carry
+  the optional field `tags`, and Weave-Knowledge keeps `documents.tags` and the chunks' filter metadata in step
+  (new column `documents.live_tags`).
+
+### Changed
+- **Imported pages are now found by their tags:** Confluence (run and path tags), website and API source
+  tags reach the search's `tags` filter. At release, Weave-Ingest stamps the snapshot's `tags` from the job's
+  tags, never from the editable YAML.
+- **A new version keeps the tags of its predecessor** (re-upload, sync, edit, admin re-ingest) and adds its
+  own; tags are removed only by hand. A sync does not add a case variant of a tag the version already has.
+- **Migration `0084_document_tags`** copies the `tags` of existing results' frontmatter into the job's tags (in
+  their spelling; results offloaded to the object store are skipped) and queues one `document.metadata` per
+  current release, so Weave-Knowledge gets the tags without indexing again.
+- **Changing the tags of an unreleased document changes its `markdown_sha256`:** a preview opened before
+  (for example in another tab) answers `409` on release or edit and has to be reloaded; the review page
+  takes over the new hash itself after saving tags.
+
 ## [0.7.42] - 2026-12-17
 
 Upgrade order, locks and rollback: `docs/betrieb.md` §3.7. Weave-Knowledge and Weave-Ingest first, then

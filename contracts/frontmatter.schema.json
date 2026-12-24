@@ -113,7 +113,7 @@
       "items": {
         "type": "string"
       },
-      "description": "Tags des Jobs (alphabetisch sortiert), nur in Frontmatter der Konvertierungs-Pipeline: aus dem Upload-Formularfeld tags (kleingeschrieben) bzw. den Lauf-Tags eines Imports bei dessen Anhängen. Importierte Seiten tragen keine; ein tags-Schlüssel im Frontmatter einer hochgeladenen .md wird verworfen. Im Portal-Editor lässt sich der Wert ändern. Weave-Knowledge übernimmt den Wert des freigegebenen Snapshots nach documents.tags und chunks.meta.tags (Suchfilter tags)"
+      "description": "Tags der Dokument-Linie (job_tags), sortiert. Im Snapshot setzt Weave-Ingest sie bei jeder Freigabe aus job_tags, nie aus dem editierbaren YAML; ohne Tags fehlt der Schlüssel. Das gilt für alle Dokumente, auch für importierte Seiten. Die Konvertierungs-Pipeline schreibt sie wie bisher in ihr Ergebnis (Upload-Formularfeld tags bzw. Lauf-Tags eines Imports bei dessen Anhängen); ein tags-Schlüssel im Frontmatter einer hochgeladenen .md wird verworfen. Ändern lassen sie sich im Portal (PUT /api/v1/portal/documents/{job_id}/tags) oder im Portal-Editor (Schlüssel tags: Liste von Strings oder ein String mit Kommas); beides gilt für alle Versionen. Weave-Knowledge übernimmt sie nach documents.tags und chunks.meta.tags (Suchfilter tags); spätere Änderungen erreichen es mit document.metadata ohne neue Indexierung"
     },
     "processed_at": {
       "type": "string",

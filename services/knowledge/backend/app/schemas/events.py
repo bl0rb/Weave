@@ -72,6 +72,12 @@ class DocumentProcessedEvent(_DocumentEventBase):
     event: Literal['document.processed']
 
 
+# Bounds of the live `tags` value (contracts/events/document.metadata.md):
+# Weave-Ingest stores tag names with at most 64 characters.
+TAG_MAX_CHARS = 64
+TAGS_MAX_ITEMS = 200
+
+
 class _LiveMetadata(BaseModel):
     """Values Weave-Ingest reads at send time, the same in both events that
     carry them (contracts/events/document.metadata.md). None = no value."""
@@ -79,6 +85,27 @@ class _LiveMetadata(BaseModel):
     classification: str | None = None
     last_reviewed_at: AwareDatetime | None = None
     review_due_at: AwareDatetime | None = None
+    # Optional in both events: an older Weave-Ingest sends no `tags`, which
+    # must leave the stored tags alone. Use `live_tags()`, not this field.
+    tags: list[str] | None = None
+
+    @field_validator('tags')
+    @classmethod
+    def _clean_tags(cls, value: list[str] | None) -> list[str] | None:
+        # Tolerant like classification: clipped, blank and repeated names
+        # dropped, never a reason to refuse the event.
+        if value is None:
+            return None
+        cleaned = (name.strip()[:TAG_MAX_CHARS].strip() for name in value)
+        return list(dict.fromkeys(name for name in cleaned if name))[:TAGS_MAX_ITEMS]
+
+    def live_tags(self) -> list[str] | None:
+        """The live tags, or None if the event carries none: then the stored
+        tags (or, for a release, the snapshot's) stay. An empty list is a
+        value and removes all tags."""
+        if 'tags' not in self.model_fields_set:
+            return None
+        return self.tags
 
     @field_validator('classification', mode='before')
     @classmethod

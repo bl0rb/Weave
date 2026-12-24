@@ -1,5 +1,6 @@
 import enum
 import uuid
+from collections.abc import Iterable
 from datetime import datetime, timezone
 
 from sqlalchemy import (
@@ -483,6 +484,21 @@ def clip_tag_name(name: str) -> str:
     return name[:TAG_NAME_MAX_CHARS].strip()
 
 
+def normalize_tags(values: Iterable[str]) -> list[str]:
+    """Tags typed in the portal (upload form, document tags, editor
+    frontmatter): trimmed, lowercased, cut to the column width, empty ones
+    dropped, duplicates dropped in the order they first appear. The import
+    worker keeps the spelling of API record tags and does not use this."""
+    tags: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        cleaned = clip_tag_name(value.strip().lower())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            tags.append(cleaned)
+    return tags
+
+
 class Tag(Base):
     __tablename__ = 'tags'
 
@@ -490,6 +506,26 @@ class Tag(Base):
     name: Mapped[str] = mapped_column(String(TAG_NAME_MAX_CHARS), nullable=False, unique=True, index=True)
 
     jobs: Mapped[list[Job]] = relationship(secondary=job_tags, back_populates='tags')
+
+
+def inherited_tags(db: OrmSession, previous_job_id: str | None) -> list[Tag]:
+    """The tags a new version takes over from its predecessor (tags hold for
+    the whole lineage; a new version only adds its own). Every path that
+    chains a version calls this explicitly."""
+    if not previous_job_id:
+        return []
+    with db.no_autoflush:
+        # The lock the foreign key takes on this row anyway, only before the
+        # read: a concurrent change of the lineage's tags
+        # (document_freshness.set_tags) either is read here or waits and then
+        # finds the new version (see _inherited_classification).
+        db.execute(
+            select(Job.id).where(Job.id == previous_job_id).with_for_update(read=True, key_share=True)
+        ).all()
+        return list(db.scalars(
+            select(Tag).join(job_tags, job_tags.c.tag_id == Tag.id)
+            .where(job_tags.c.job_id == previous_job_id).order_by(Tag.name)
+        ))
 
 
 class UserRole(str, enum.Enum):

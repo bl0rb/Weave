@@ -1204,3 +1204,169 @@ def test_metadata_event_requires_a_valid_signature(monkeypatch):
     assert _post(event).status_code == 202
     assert _post(_metadata(event['job_id'], _NO_LIVE), secret='wrong').status_code == 401
     assert _live_values(event['job_id']) == _LIVE_STORED
+
+
+# --- tags (document.released / document.metadata) -------------------------------
+
+
+def _add_chunks(job_id: str, metas: list[dict]) -> None:
+    with TestingSessionLocal() as db:
+        document = db.query(Document).filter_by(source_job_id=job_id).one()
+        for index, meta in enumerate(metas):
+            db.add(Chunk(document_id=document.id, chunk_index=index, text=f'chunk {index}', char_count=7, meta=meta))
+        db.commit()
+
+
+def _tags_state(job_id: str) -> tuple:
+    with TestingSessionLocal() as db:
+        document = db.query(Document).filter_by(source_job_id=job_id).one()
+        chunks = db.query(Chunk).filter_by(document_id=document.id).order_by(Chunk.chunk_index).all()
+        return document.tags, document.live_tags, [chunk.meta for chunk in chunks]
+
+
+@pytest.fixture
+def _cleanup_chunks():
+    yield
+    with TestingSessionLocal() as db:
+        db.query(Chunk).delete()
+        db.commit()
+
+
+def test_release_takes_the_live_tags_over_the_snapshot(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(tags=['Handbuch', 'neu'])
+    assert _post(event).status_code == 202
+    document = _get_document(event['job_id'])
+    assert (document.tags, document.live_tags) == (['Handbuch', 'neu'], ['Handbuch', 'neu'])
+    # The snapshot frontmatter is stored unchanged.
+    assert document.frontmatter['tags'] == ['section-1', 'important']
+
+    # [] is a value: no tags, whatever the snapshot says.
+    empty = _event_payload(tags=[])
+    assert _post(empty).status_code == 202
+    assert (_get_document(empty['job_id']).tags, _get_document(empty['job_id']).live_tags) == ([], [])
+
+
+@pytest.mark.parametrize('tags', [..., None])
+def test_release_without_tags_keeps_the_snapshot_tags(monkeypatch, tags):
+    """An older Weave-Ingest sends no `tags`; that is no reason for a 400."""
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload() if tags is ... else _event_payload(tags=tags)
+    assert _post(event).status_code == 202
+    document = _get_document(event['job_id'])
+    assert (document.tags, document.live_tags) == (['section-1', 'important'], None)
+
+
+@pytest.mark.usefixtures('_cleanup_chunks')
+def test_metadata_event_sets_the_live_tags_in_document_and_chunks(monkeypatch, _mock_index_document_delay):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(**_LIVE)
+    job_id = event['job_id']
+    assert _post(event).status_code == 202
+    _add_chunks(job_id, [{'team': 'Kundenservice', 'tags': ['section-1', 'important']}, {'page_start': 2}])
+    before = _get_document(job_id)
+    _mock_index_document_delay.reset_mock()
+
+    assert _post(_metadata(job_id, {**_LIVE, 'tags': ['Handbuch', 'neu']})).status_code == 200
+    assert _tags_state(job_id) == (
+        ['Handbuch', 'neu'], ['Handbuch', 'neu'],
+        [{'team': 'Kundenservice', 'tags': ['Handbuch', 'neu']}, {'page_start': 2, 'tags': ['Handbuch', 'neu']}],
+    )
+    after = _get_document(job_id)
+    assert (after.updated_at, after.frontmatter) == (before.updated_at, before.frontmatter)
+    assert _live_values(job_id) == _LIVE_STORED
+
+    # [] removes all tags: no `tags` key in the chunks, as build_chunk_meta does.
+    assert _post(_metadata(job_id, {**_LIVE, 'tags': []})).status_code == 200
+    assert _tags_state(job_id) == ([], [], [{'team': 'Kundenservice'}, {'page_start': 2}])
+    _mock_index_document_delay.assert_not_called()
+
+
+@pytest.mark.usefixtures('_cleanup_chunks')
+@pytest.mark.parametrize('tags', [..., None])
+def test_metadata_event_without_tags_leaves_them_alone(monkeypatch, tags):
+    """An older Weave-Ingest sends no `tags`: classification and review
+    dates change, the tags stay."""
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(tags=['alt'])
+    job_id = event['job_id']
+    assert _post(event).status_code == 202
+    _add_chunks(job_id, [{'tags': ['alt']}])
+
+    body = _metadata(job_id, _LIVE) if tags is ... else _metadata(job_id, {**_LIVE, 'tags': tags})
+    assert _post(body).status_code == 200
+    assert _live_values(job_id) == _LIVE_STORED
+    assert _tags_state(job_id) == (['alt'], ['alt'], [{'tags': ['alt']}])
+
+
+def test_metadata_event_cleans_the_tags(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload()
+    job_id = event['job_id']
+    assert _post(event).status_code == 202
+    long_name = 'x' * 70
+    tags = ['  Handbuch ', 'Handbuch', '', '   ', long_name, 'x' * 64, f'{"y" * 63} z'] + [f't{n}' for n in range(250)]
+    assert _post(_metadata(job_id, {**_NO_LIVE, 'tags': tags})).status_code == 200
+    stored, live, _chunks = _tags_state(job_id)
+    # Stripped, clipped to 64 characters (and stripped again), blanks and
+    # repetitions dropped, at most 200 entries.
+    assert stored == live
+    assert stored[:3] == ['Handbuch', 'x' * 64, 'y' * 63]
+    assert stored[3:] == [f't{n}' for n in range(197)]
+    assert len(stored) == 200
+
+
+@pytest.mark.parametrize('broken', [[7], ['ok', None], 'Handbuch', {'name': 'Handbuch'}])
+def test_metadata_event_with_invalid_tags_changes_nothing(monkeypatch, broken):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(tags=['alt'])
+    assert _post(event).status_code == 202
+    assert _post(_metadata(event['job_id'], {**_LIVE, 'tags': broken})).status_code == 400
+    assert _tags_state(event['job_id'])[:2] == (['alt'], ['alt'])
+    assert _live_values(event['job_id']) == (None, None, None)
+
+
+def test_redelivered_release_does_not_undo_later_metadata_tags(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(tags=['alt'])
+    assert _post(event).status_code == 202
+    assert _post(_metadata(event['job_id'], {**_LIVE, 'tags': ['neu']})).status_code == 200
+    assert _post(event).json()['status'] == 'duplicate'
+    assert _tags_state(event['job_id'])[:2] == (['neu'], ['neu'])
+
+
+def test_metadata_event_marks_the_space_overview_only_when_tags_change(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(tags=['alt'])
+    job_id = event['job_id']
+    assert _post(event).status_code == 202
+    with TestingSessionLocal() as db:
+        db.query(Document).filter_by(source_job_id=job_id).update({'collection_slug': 'handbuecher'})
+        db.commit()
+    touch = MagicMock()
+    monkeypatch.setattr(events_module.memory, 'touch', touch)
+
+    assert _post(_metadata(job_id, {**_LIVE, 'tags': ['alt']})).status_code == 200
+    assert _post(_metadata(job_id, _LIVE)).status_code == 200
+    touch.assert_not_called()
+    assert _post(_metadata(job_id, {**_LIVE, 'tags': ['neu']})).status_code == 200
+    touch.assert_called_once()
+    assert touch.call_args.args[1] == 'handbuecher'
+
+
+def test_release_without_tags_keeps_a_stored_live_value(monkeypatch, _mock_index_document_delay):
+    """An event without `tags` (older or rolled-back Weave-Ingest) on a row
+    that already has live tags keeps them in `documents.tags`, as the index
+    run keeps them in the chunks."""
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    first = _event_payload(tags=['live'])
+    assert _post(first).status_code == 202
+    with TestingSessionLocal() as db:
+        # A row without stored release metadata (legacy) accepts a new release.
+        document = db.query(Document).filter_by(source_job_id=first['job_id']).one()
+        document.frontmatter = {key: value for key, value in document.frontmatter.items() if not key.startswith('_weave_')}
+        db.commit()
+    again = _event_payload(job_id=first['job_id'])
+    assert _post(again).status_code == 202
+    document = _get_document(first['job_id'])
+    assert (document.tags, document.live_tags) == (['live'], ['live'])

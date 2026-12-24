@@ -435,6 +435,10 @@ def test_snapshot_metadata_wins_and_a_foreign_space_is_refused():
         indexed = db.get(Document, matching.id)
         assert indexed.status == DocumentStatus.INDEXED
         assert (indexed.team, indexed.department, indexed.tags) == ('Kundenservice', 'Support', ['important'])
+        # Without a live value from Weave-Ingest the snapshot's tags reach the chunks too.
+        assert indexed.live_tags is None
+        chunks = db.query(Chunk).filter_by(document_id=matching.id).all()
+        assert chunks and all(chunk.meta['tags'] == ['important'] for chunk in chunks)
         refused = db.get(Document, foreign.id)
         assert refused.status == DocumentStatus.FAILED
         assert refused.collection_slug == 'space-one'
@@ -468,6 +472,36 @@ def test_index_run_sets_the_validity_and_keeps_classification_and_review_dates()
         assert indexed.last_reviewed_at == reviewed.replace(tzinfo=None)
         assert indexed.valid_from is None
         assert indexed.valid_until == datetime(2027, 6, 30, 23, 59, 59, 999999)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize('live_tags', [['Handbuch', 'neu'], []])
+def test_live_tags_survive_the_index_run(live_tags):
+    """Weave-Ingest's live tags (document.metadata) win over the snapshot's
+    in the document and in the chunks Weave-Retrieval filters on; an empty
+    live value leaves the chunks without tags."""
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(db, frontmatter=SAMPLE_FRONTMATTER, tags=live_tags, live_tags=live_tags)
+    finally:
+        db.close()
+
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown',
+               return_value=_sample_markdown(SAMPLE_FRONTMATTER)):
+        index_document(str(document.id))
+
+    db = TestingSessionLocal()
+    try:
+        indexed = db.get(Document, document.id)
+        assert indexed.status == DocumentStatus.INDEXED
+        assert (indexed.tags, indexed.live_tags) == (live_tags, live_tags)
+        # The stored frontmatter stays the snapshot's.
+        assert indexed.frontmatter['tags'] == ['important']
+        chunks = db.query(Chunk).filter_by(document_id=document.id).all()
+        assert chunks
+        assert all(chunk.meta.get('tags') == (live_tags or None) for chunk in chunks)
+        assert all(chunk.meta['team'] == 'Kundenservice' for chunk in chunks)
     finally:
         db.close()
 

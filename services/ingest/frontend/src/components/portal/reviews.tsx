@@ -152,6 +152,15 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
       setError(''); setConfirmed(false); setReprocessOpen(false); })
     .catch(err => { setPreview(null); setError(portalError(err, localeRef.current)); }), [id, initialEdit]);
   useEffect(() => { void load(); }, [load]);
+  // Saved tags are stamped into the snapshot (canonical_snapshot): take over its new markdown and
+  // hash, or a release/reprocess with the old hash answers 409. Only those two fields, so the panel
+  // (keyed on the loaded tags) keeps its state; an open editor keeps its hash and gets the 409.
+  const refreshSnapshot = useCallback(() => {
+    if (editing) return;
+    apiJson<DocumentPreview>(`/api/v1/portal/documents/${encodeURIComponent(id)}`)
+      .then(content => setPreview(current => current && current.id === content.id ? { ...current, markdown: content.markdown, markdown_sha256: content.markdown_sha256 } : current))
+      .catch(() => undefined);
+  }, [id, editing]);
   // A finding picked in the release panel scrolls to its line once the line view is rendered.
   useEffect(() => { if (highlight && jumpTo.current) { document.getElementById(jumpTo.current)?.scrollIntoView?.({ block: 'center' }); jumpTo.current = null; } }, [highlight, jumpTick]);
   // Opened from a scrolled list (or via previous/next): start at the top of the document.
@@ -301,8 +310,8 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
             {!deleting && <Button className="w-full" variant="ghost" disabled={saving} onClick={() => setDeleting(true)}><Trash2 size={16} />{t('portal.reviews.deleteDocument')}</Button>}
           </div>}
         </>}
-        {/* Re-keyed on the loaded review dates and classification, so a reload replaces what the panel changed locally. */}
-        <DocumentReviewPanel key={[preview.review?.review_due_at, preview.review?.last_reviewed_at, preview.classification?.classification, preview.classification?.space_classification, preview.classification?.can_edit].join('|')} jobId={id} review={preview.review} classification={preview.classification} released={Boolean(preview.release)} canManage={preview.can_release || Boolean(preview.can_edit)} />
+        {/* Re-keyed on the loaded review dates, classification and tags, so a reload replaces what the panel changed locally. */}
+        <DocumentReviewPanel key={[preview.review?.review_due_at, preview.review?.last_reviewed_at, preview.classification?.classification, preview.classification?.space_classification, preview.classification?.can_edit, preview.tags?.tags.join('\n'), preview.tags?.can_edit, editing].join('|')} jobId={id} review={preview.review} classification={preview.classification} tags={editing && preview.tags ? { ...preview.tags, can_edit: false } : preview.tags} collectionId={preview.collection_id} onTagsSaved={refreshSnapshot} released={Boolean(preview.release)} canManage={preview.can_release || Boolean(preview.can_edit)} />
         <TechnicalDetailsButton jobId={id} className="w-full" onJobChanged={load} extraActions={preview.release && user?.role === 'admin' ? <Button className="w-full whitespace-normal h-auto py-3" variant="outline" disabled={downloadingDiagnostics} onClick={() => void downloadDiagnostics()}><Download size={16} />{downloadingDiagnostics ? t('portal.reviews.diagnosticsDownloading') : t('portal.reviews.diagnosticsDownload')}</Button> : undefined} />
       </aside></div></>}
     {deleting && preview && <ConfirmDialog title={t('portal.reviews.deleteDocument')} body={<p>{t('portal.reviews.deleteDialogBodyPrefix')} <strong className="text-slate-950">{preview.original_filename}</strong> {t('portal.reviews.deleteDialogBodySuffix')}</p>} confirmLabel={t('portal.reviews.deleteDocument')} onClose={() => setDeleting(false)} onConfirm={async () => { await apiSend(`/api/v1/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); router.replace('/reviews'); router.refresh(); }} />}

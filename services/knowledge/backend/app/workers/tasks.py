@@ -369,7 +369,13 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
         return
     document.team = frontmatter.get('team')
     document.department = frontmatter.get('department')
-    document.tags = frontmatter.get('tags') or []
+    # Weave-Ingest's live tags (app/api/events.py) win over the snapshot's,
+    # in the document and in the chunks Weave-Retrieval filters on.
+    chunk_frontmatter = frontmatter
+    if document.live_tags is not None:
+        chunk_frontmatter = {**frontmatter, 'tags': document.live_tags}
+    else:
+        document.tags = frontmatter.get('tags') or []
     document.valid_from, document.valid_until = validity_period(frontmatter)
 
     # Defensive: wipe any chunks a previous (crashed/partial) attempt at
@@ -391,7 +397,7 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
             page_start=chunk.page_start,
             page_end=chunk.page_end,
             char_count=chunk.char_count,
-            meta=build_chunk_meta(frontmatter, chunk),
+            meta=build_chunk_meta(chunk_frontmatter, chunk),
         )
         for chunk in chunks
     ]

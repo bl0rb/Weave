@@ -590,6 +590,7 @@ def test_import_attachment_mode_is_written_and_released_as_import(monkeypatch):
         result_markdown='---\nsource: anhang.pdf\nmode: import_attachment\nengine: paddleocr\n---\n\nText\n',
         id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
         import_run_id=None, mail_message_id=None, created_at=None, owner_id=None, technical_identity_id=None,
+        tags=[],
     )
     collection = SimpleNamespace(slug='handbuch', name='Handbuch')
     _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
@@ -617,6 +618,7 @@ def test_release_stamps_the_owners_team_id_not_its_name():
         result_markdown='---\nsource: a.pdf\nengine: paddleocr\nteam: Rechtsabteilung\n---\n\nText\n',
         id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
         import_run_id=None, mail_message_id=None, created_at=None, owner_id='owner-1', technical_identity_id=None,
+        tags=[],
     )
     collection = SimpleNamespace(slug='handbuch', name='Handbuch')
     _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
@@ -625,6 +627,33 @@ def test_release_stamps_the_owners_team_id_not_its_name():
     owner.team_id = None
     _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
     assert 'team' not in frontmatter
+
+
+def test_snapshot_stamps_the_job_tags_not_the_yaml():
+    """job_tags are the single source of a document's tags: the snapshot
+    (and so the portal preview and Knowledge) carries them sorted, whatever
+    the YAML says, and drops the key when the document has none."""
+    from types import SimpleNamespace
+
+    from app.services import publications
+
+    class FakeDb:
+        def get(self, model, key):
+            return None
+
+    job = SimpleNamespace(
+        result_markdown='---\nsource: a.pdf\nengine: paddleocr\ntags:\n- edited\n---\n\nText\n',
+        id='job-1', document_version=1, content_sha256='a' * 64, previous_job_id=None, processing_info={},
+        import_run_id=None, mail_message_id=None, created_at=None, owner_id=None, technical_identity_id=None,
+        tags=[SimpleNamespace(name='vertrag'), SimpleNamespace(name='Arbeitsrecht')],
+    )
+    collection = SimpleNamespace(slug='handbuch', name='Handbuch')
+    _snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
+    assert frontmatter['tags'] == ['Arbeitsrecht', 'vertrag']
+
+    job.tags = []
+    snapshot, _digest, frontmatter = publications.canonical_snapshot(FakeDb(), job, collection)
+    assert 'tags' not in frontmatter and 'edited' not in snapshot
 
 
 def test_conversion_stamps_the_owners_team_id_not_its_name(monkeypatch, tmp_path):

@@ -12,6 +12,8 @@ portal routers (prefix /api/v1/portal):
 - PUT  /documents/{job_id}/classification  the document's exception to its
   space's classification, for every version. Space owners and admins only:
   unlike the review dates it decides what may be told to customers.
+- PUT  /documents/{job_id}/tags  the document's tags, for every version
+  (job_tags). Same rights, 404 and 409 as the review dates.
 - GET  /documents/{job_id}/diff?base=      'Versionen vergleichen': both
   versions must be in the same version chain and visible to the caller
   (404 otherwise); without `base` the previous version (409 when there is
@@ -36,7 +38,7 @@ from app.api.deps import get_current_user
 from app.api.portal import _collection_for_job, _job_is_controlled, _load_visible_job, _protected
 from app.api.routes import _require_collection_owner_control
 from app.database.session import get_db
-from app.models.models import ChangeNotification, Collection, Job, TopicSubscription, User
+from app.models.models import ChangeNotification, Collection, Job, TopicSubscription, User, normalize_tags
 from app.schemas.document_freshness import (
     ChangeCollectionRef,
     ChangeCountResponse,
@@ -55,6 +57,8 @@ from app.schemas.document_freshness import (
     DocumentReviewConfirm,
     DocumentReviewResponse,
     DocumentReviewUpdate,
+    DocumentTagsResponse,
+    DocumentTagsUpdate,
     TopicSubscriptionCreate,
     TopicSubscriptionListResponse,
     TopicSubscriptionOut,
@@ -72,8 +76,10 @@ _NOT_FOUND = 'Document not found'
 # --- review dates -------------------------------------------------------------
 
 
-def _controlled_document(db: Session, job_id: str, user: User) -> tuple[Job, Collection]:
-    job = _load_visible_job(db, job_id, user, for_update=True)
+def _controlled_document(
+    db: Session, job_id: str, user: User, *, for_update: bool = True
+) -> tuple[Job, Collection]:
+    job = _load_visible_job(db, job_id, user, for_update=for_update)
     collection = _collection_for_job(db, job)
     if collection is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Document collection not found')
@@ -144,6 +150,24 @@ def set_document_classification(
     return DocumentClassificationResponse(
         classification=payload.classification, space_classification=collection.classification, can_edit=True
     )
+
+
+@router.put('/documents/{job_id}/tags', response_model=DocumentTagsResponse)
+def set_document_tags(
+    job_id: str,
+    payload: DocumentTagsUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> DocumentTagsResponse:
+    """Replace the tags of the document, for every version. Reaches the
+    search with the next publication tick, without indexing the document
+    again."""
+    # Unlocked: set_tags locks the whole lineage in one order.
+    job, _collection = _controlled_document(db, job_id, user, for_update=False)
+    tags = normalize_tags(payload.tags)
+    document_freshness.set_tags(db, job, tags)
+    db.commit()
+    return DocumentTagsResponse(tags=sorted(tags), can_edit=True)
 
 
 # --- version comparison ----------------------------------------------------------

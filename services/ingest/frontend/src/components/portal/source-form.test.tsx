@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { apiJson } from '@/lib/api';
+import { ApiError, apiJson } from '@/lib/api';
 import { SourceForm } from './source-form';
 
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
@@ -77,6 +77,40 @@ it('adds files and whole folders, skips unsupported formats and uploads each wit
   await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
   const uploads = api.mock.calls.filter(([path]) => path === '/api/v1/collections/area/upload').map(([, options]) => ((options?.body as FormData).get('file') as File).name);
   expect(uploads).toEqual(['Handbuch/Kapitel 1/b.docx', 'Handbuch/Kapitel 2/b.docx']);
+});
+
+it('sends the tags, normalised, with every file and offers the tags of the space', async () => {
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => path === '/api/v1/portal/collections/area/tags'
+    ? { items: [{ name: 'vertrag', count: 4 }, { name: 'preise', count: 2 }] } : normal(path, options));
+  const { container } = render(<SourceForm initialCollection="area" />);
+  await screen.findByRole('radio', { name: /Standard – schnell/ });
+  const tags = screen.getByLabelText('Tags (optional)') as HTMLInputElement;
+  await waitFor(() => expect([...container.querySelectorAll('#source-form-tags option')].map(option => (option as HTMLOptionElement).value)).toEqual(['vertrag', 'preise']));
+  expect(tags.getAttribute('list')).toBe('source-form-tags');
+  expect(screen.getByText(/Tags werden kleingeschrieben, je höchstens 64 Zeichen/)).toBeTruthy();
+  // The suggestions complete the last tag and leave out the ones already typed.
+  fireEvent.change(tags, { target: { value: ' Vertrag, Fristen,, vertrag, ' } });
+  expect([...container.querySelectorAll('#source-form-tags option')].map(option => (option as HTMLOptionElement).value)).toEqual([' Vertrag, Fristen,, vertrag, preise']);
+  fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(['a'], 'a.pdf'), new File(['b'], 'b.pdf')] } });
+  fireEvent.submit(screen.getByRole('button', { name: 'Hochladen und verarbeiten' }).closest('form')!);
+  await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
+  const sent = api.mock.calls.filter(([path]) => path === '/api/v1/collections/area/upload').map(([, options]) => (options?.body as FormData).get('tags'));
+  expect(sent).toEqual(['vertrag,fristen', 'vertrag,fristen']);
+});
+
+it('sends no tags when the field is empty and stays usable when suggestions fail', async () => {
+  const normal = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path.endsWith('/tags')) throw new ApiError(404, 'Not Found');
+    return normal(path, options);
+  });
+  const container = await upload();
+  await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
+  expect(api.mock.calls.some(([path]) => path === '/api/v1/portal/collections/area/tags')).toBe(true);
+  expect(container.querySelector('datalist')).toBeNull();
+  const uploadCall = api.mock.calls.find(([path]) => path === '/api/v1/collections/area/upload');
+  expect((uploadCall?.[1]?.body as FormData).has('tags')).toBe(false);
 });
 
 it('keeps a failed start actionable instead of reporting upload success', async () => {

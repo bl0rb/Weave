@@ -61,6 +61,7 @@ from app.models.models import (
     Tag,
     User,
     clip_tag_name,
+    inherited_tags,
 )
 from app.schemas.import_ import ApiEndpointConfig
 from app.services import job_attempts, object_store, security
@@ -191,9 +192,16 @@ def _attach_tags(db, job: Job, tags: list[str]) -> None:
     # the API module. Cut here as well as in _parse_tags: path tags, API
     # record tags and run tags a sync saved before the cut existed all land
     # here, and a longer name aborts the page's transaction on PostgreSQL.
-    names = list(dict.fromkeys(
-        name for name in (clip_tag_name(tag) for tag in tags if isinstance(tag, str)) if name
-    ))
+    # Case-insensitive against the tags the version already carries (its
+    # predecessor's, see inherited_tags): a tag lowercased by hand
+    # (PUT .../tags, editor) must not come back as a case variant on the next
+    # sync, since the search filter compares tags exactly.
+    seen = {tag.name.casefold() for tag in job.tags}
+    names = []
+    for name in (clip_tag_name(tag) for tag in tags if isinstance(tag, str)):
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
+            names.append(name)
     if not names:
         return
     existing = {tag.name: tag for tag in db.scalars(select(Tag).where(Tag.name.in_(names))).all()}
@@ -1200,6 +1208,8 @@ def _store_attachments(
                 import_run_id=run.id,
                 document_version=previous_child.document_version + 1 if previous_child is not None else 1,
                 previous_job_id=previous_child.id if previous_child is not None else None,
+                # Tags hold for the lineage: the run's tags are added below.
+                tags=inherited_tags(db, previous_child.id if previous_child is not None else None),
                 # A chained version inherits its predecessor's by itself.
                 classification=(
                     _attachment_exception(db, job, page, filename, options.get('collection_id'))
@@ -1621,6 +1631,8 @@ def _import_one_page(
         import_run_id=run.id,
         document_version=document_version,
         previous_job_id=previous_job_id,
+        # Tags hold for the lineage: the run's, path and record tags are added below.
+        tags=inherited_tags(db, previous_job_id),
         processing_info={
             'settings': {
                 'mode': 'import',

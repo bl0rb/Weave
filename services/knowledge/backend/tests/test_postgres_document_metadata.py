@@ -82,3 +82,50 @@ def test_validity_backfill_and_metadata_event(postgres_url):
             assert document.updated_at == updated_at
     finally:
         engine.dispose()
+
+
+def test_metadata_event_sets_live_tags_in_document_and_chunks(postgres_url):
+    """Migration 0017 leaves existing rows without a live value; the event
+    then rewrites `chunks.meta` (a `json` column) next to the document,
+    also while a chunk insert holds its FOR KEY SHARE."""
+    cfg = _config()
+    engine = create_engine(postgres_url, future=True)
+    sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        command.upgrade(cfg, '0016_chunks_fts_languages')
+        with engine.begin() as conn:
+            job_id = _add(conn, {'tags': ['alt']})
+            conn.execute(text(
+                'INSERT INTO chunks (document_id, chunk_index, text, heading_path, char_count, meta) '
+                "SELECT id, n, 'Text', '[]', 4, CAST(:meta AS json) FROM documents, generate_series(0, 1) AS n "
+                'WHERE source_job_id = :id'
+            ), {'id': job_id, 'meta': json.dumps({'team': 't', 'tags': ['alt']})})
+        command.upgrade(cfg, 'head')
+        with sessions() as db:
+            assert db.scalar(text('SELECT live_tags IS NULL FROM documents WHERE source_job_id = :id'), {'id': job_id})
+            updated_at = db.query(Document).filter_by(source_job_id=job_id).one().updated_at
+
+        payload = {
+            'event': 'document.metadata', 'job_id': job_id, 'classification': None,
+            'last_reviewed_at': None, 'review_due_at': None, 'tags': ['Handbuch', 'neu'],
+        }
+        with engine.connect() as inserting, sessions() as db:
+            inserting.execute(text('SELECT 1 FROM documents WHERE source_job_id = :id FOR KEY SHARE'), {'id': job_id})
+            assert events_module._handle_metadata(db, payload).status_code == 200
+
+        def state():
+            with sessions() as db:
+                document = db.query(Document).filter_by(source_job_id=job_id).one()
+                metas = db.execute(text(
+                    'SELECT meta::text FROM chunks WHERE document_id = :id ORDER BY chunk_index'
+                ), {'id': document.id}).scalars().all()
+                return document.tags, document.live_tags, document.updated_at, [json.loads(m) for m in metas]
+
+        assert state() == (
+            ['Handbuch', 'neu'], ['Handbuch', 'neu'], updated_at, [{'team': 't', 'tags': ['Handbuch', 'neu']}] * 2,
+        )
+        with sessions() as db:
+            assert events_module._handle_metadata(db, {**payload, 'tags': []}).status_code == 200
+        assert state() == ([], [], updated_at, [{'team': 't'}] * 2)
+    finally:
+        engine.dispose()

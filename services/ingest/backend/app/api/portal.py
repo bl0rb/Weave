@@ -52,9 +52,12 @@ from app.models.models import (
     JobStatus,
     KnowledgeWithdrawal,
     MailMessage,
+    Tag,
     Team,
     User,
     UserRole,
+    job_tags,
+    normalize_tags,
 )
 from app.schemas.jobs import CollectionTeamRef, JobRestartRequest
 from app.schemas.portal import (
@@ -63,6 +66,8 @@ from app.schemas.portal import (
     PortalBulkActionRequest,
     PortalBulkActionResponse,
     PortalBulkErrorItem,
+    PortalCollectionTag,
+    PortalCollectionTagsResponse,
     PortalConfigResponse,
     PortalDocumentClassification,
     PortalDocumentDetail,
@@ -70,6 +75,7 @@ from app.schemas.portal import (
     PortalDocumentListResponse,
     PortalDocumentReview,
     PortalDocumentSource,
+    PortalDocumentTags,
     PortalEditRequest,
     PortalEditResponse,
     PortalImportScopeItem,
@@ -950,6 +956,11 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         space_classification=collection.classification,
         can_edit=_can_own_collection(db, collection, user) and not document_freshness.has_newer_release(db, job),
     )
+    tags = PortalDocumentTags(
+        tags=sorted(tag.name for tag in job.tags),
+        # Same check as PUT /documents/{id}/tags.
+        can_edit=_job_is_controlled(db, job, collection, user) and not document_freshness.has_newer_release(db, job),
+    )
     if release is not None:
         return PortalDocumentDetail(
             **_item(
@@ -969,6 +980,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
             can_edit=can_edit,
             review=review,
             classification=classification,
+            tags=tags,
         )
     try:
         markdown, digest, _ = canonical_snapshot(db, job, collection)
@@ -995,6 +1007,7 @@ def get_portal_document(job_id: str, db=Depends(get_db), user: User = Depends(ge
         can_edit=can_edit,
         review=review,
         classification=classification,
+        tags=tags,
     )
 
 
@@ -1254,6 +1267,46 @@ def list_portal_import_scopes(
     return PortalImportScopesResponse(items=items, other_count=other_count)
 
 
+_MAX_COLLECTION_TAGS = 500
+
+
+@router.get('/collections/{collection_id}/tags', response_model=PortalCollectionTagsResponse)
+def list_portal_collection_tags(
+    collection_id: str, db=Depends(get_db), user: User = Depends(get_current_user)
+) -> PortalCollectionTagsResponse:
+    """Tag suggestions for the upload form and the document's tags: the
+    distinct tags of the newest version of every caller-visible, not
+    withdrawn document of the collection, with how many documents carry
+    each; most used first, then by name, at most 500."""
+    collection = db.get(Collection, collection_id)
+    if collection is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
+    _require_visible_collection(db, collection, user)
+
+    collection_id_expr = Job.processing_info['settings']['collection_id'].as_string()
+    documents = func.count(Job.id)
+    query = (
+        select(Tag.name, documents.label('count'))
+        .select_from(Job)
+        .join(job_tags, job_tags.c.job_id == Job.id)
+        .join(Tag, Tag.id == job_tags.c.tag_id)
+        .where(
+            collection_id_expr == collection.id,
+            ~document_freshness.newer_version_exists(),
+            ~document_freshness.withdrawn_exists(),
+        )
+    )
+    query = (
+        _apply_visible_filter(query, user, db=db)
+        .group_by(Tag.name)
+        .order_by(documents.desc(), Tag.name)
+        .limit(_MAX_COLLECTION_TAGS)
+    )
+    return PortalCollectionTagsResponse(
+        items=[PortalCollectionTag(name=name, count=count) for name, count in db.execute(query).all()]
+    )
+
+
 @router.post(
     '/documents/{job_id}/reprocess',
     response_model=PortalReprocessResponse,
@@ -1378,6 +1431,26 @@ def release_portal_document(
     return _summary(release, user.username)  # type: ignore[return-value]
 
 
+def _edited_tags(frontmatter: dict) -> list[str] | None:
+    """The editor frontmatter's `tags` (a list of strings or one string with
+    commas), normalized; None when the key is missing."""
+    if 'tags' not in frontmatter:
+        return None
+    value = frontmatter['tags']
+    if isinstance(value, str):
+        return normalize_tags(value.split(','))
+    # YAML reads `tags: [2024, true]` as int/bool: a year typed as a tag is
+    # still a tag. Mappings, lists and null are not.
+    if isinstance(value, list) and all(
+        isinstance(item, (str, int, float)) and item is not None for item in value
+    ):
+        return normalize_tags(str(item).lower() if isinstance(item, bool) else str(item) for item in value)
+    raise HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail='Frontmatter tags must be a list of strings or a comma-separated string',
+    )
+
+
 @router.post('/documents/{job_id}/edit', response_model=PortalEditResponse, status_code=status.HTTP_202_ACCEPTED)
 def edit_portal_document(
     job_id: str,
@@ -1392,10 +1465,17 @@ def edit_portal_document(
     unreleased version is edited in place; a released one becomes a new
     version (see _new_edit_version). Save and release share one transaction:
     if the release is refused (quality gate, grade C without confirmation),
-    nothing is stored.
+    nothing is stored. A `tags` key in the frontmatter (a list of strings or
+    one comma-separated string) replaces the tags of the whole lineage, unless
+    it still holds the tags the editor started from; the snapshot always
+    carries the lineage's tags (job_tags).
     """
     if not publication_configured():
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='Portal publication is not configured')
+    # Before the row lock: the edit may set the lineage's tags (set_tags).
+    lineage_id = db.scalar(select(Job.lineage_id).where(Job.id == job_id))
+    if lineage_id is not None:
+        document_freshness.lock_tags(db, lineage_id)
     job = _load_visible_job(db, job_id, user, for_update=True)
     collection = _collection_for_job(db, job)
     if collection is None:
@@ -1421,13 +1501,29 @@ def edit_portal_document(
     if release is not None:
         markdown = restore_relative_image_urls(markdown, release.id)
     try:
-        _parse_frontmatter(markdown.strip())
+        edited_frontmatter, _body = _parse_frontmatter(markdown.strip())
     except PublicationValidationError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+    tags = _edited_tags(edited_frontmatter)
+    if tags is not None:
+        # The tags the editor started from: a released version's are those
+        # of its release snapshot, which a later PUT .../tags does not
+        # change. Left as they were, the lineage keeps its current tags (and
+        # their spelling) instead of going back to these.
+        if release is not None:
+            shown = _edited_tags(_parse_frontmatter(release.markdown_snapshot.strip())[0]) or []
+        else:
+            shown = [tag.name for tag in job.tags]
+        if set(tags) == set(normalize_tags(shown)):
+            tags = None
 
     now = datetime.now(timezone.utc)
     target = _new_edit_version(db, job) if release is not None else job
     record_markdown_version(db, target, markdown, now)
+    if tags is not None:
+        # The editor's `tags` become the lineage's (job_tags); the snapshot
+        # stamps them from there. Without the key they stay as they are.
+        document_freshness.set_tags(db, target, tags)
     info = dict(target.processing_info) if isinstance(target.processing_info, dict) else {}
     info['portal_edit'] = {'by': user.username, 'by_id': user.id, 'at': now.isoformat()}
     target.processing_info = info

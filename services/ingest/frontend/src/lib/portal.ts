@@ -2,7 +2,7 @@ import { ApiError, apiFetch, apiJson } from '@/lib/api';
 import { DEFAULT_LOCALE, INTL_LOCALE, type Locale } from '@/i18n/config';
 import { translate } from '@/i18n/messages';
 import { currentReleaseStatus, isIndexReady, publicationState, type IndexingItem } from './indexing-status';
-import type { Classification, DocumentClassification, DocumentReview } from './document-freshness';
+import type { Classification, DocumentClassification, DocumentReview, DocumentTags } from './document-freshness';
 import { backendText } from '@/i18n/backend';
 
 /** Roles on a knowledge space (ADR 0008): owner > member > reader. */
@@ -54,6 +54,8 @@ export type DocumentPage = { items: PortalDocument[]; total: number };
 /** One entry of GET /api/v1/portal/collections/{id}/import-scopes -- a distinct Confluence import scope among the space's visible documents. `edit_run_id` is the caller's own newest run of the scope (set only when can_edit), which may differ from the scope's newest run. */
 export type ImportScope = { value: string; scope_type: string; scope_value: string; label: string; count: number; latest_run_id: string; edit_run_id: string | null; can_edit: boolean };
 export type ImportScopesResponse = { items: ImportScope[]; other_count: number };
+/** One entry of GET /api/v1/portal/collections/{id}/tags -- a tag of the newest version of the space's documents and how many documents carry it. */
+export type CollectionTag = { name: string; count: number };
 /** 'failed': processing or delivery to the chat failed; 'in_chat': released and delivered to the chat. */
 export type ReviewStateFilter = 'review' | 'all' | 'skipped' | 'parked' | 'failed' | 'in_chat';
 export type DocumentSourceFilter = '' | 'upload' | 'confluence' | 'mail';
@@ -87,6 +89,8 @@ export type DocumentPreview = PortalDocument & {
   review?: DocumentReview | null;
   /** The document's exception to its space's classification. */
   classification?: DocumentClassification | null;
+  /** The tags of the document (all its versions); absent from older backends. */
+  tags?: DocumentTags | null;
 };
 export type PortalEditResult = { document_id: string; document_version: number; release: Publication };
 export type PortalConfig = { publication_configured: boolean; analysis_configured?: boolean; team_name: string | null; team_names: string[]; teams: TeamRef[] };
@@ -188,6 +192,31 @@ export function loadPortalStats(): Promise<PortalStats> {
 /** Distinct Confluence import scopes among a space's visible documents -- backs the "Confluence-Bereich" filter on /knowledge/[id]. */
 export function loadImportScopes(collectionId: string): Promise<ImportScopesResponse> {
   return apiJson(`/api/v1/portal/collections/${encodeURIComponent(collectionId)}/import-scopes`);
+}
+
+/** The tags already used in a space, most used first -- suggestions for the upload form and the document's tags. */
+export async function loadCollectionTags(collectionId: string, signal?: AbortSignal): Promise<CollectionTag[]> {
+  const data = await apiJson<{ items?: CollectionTag[] }>(`/api/v1/portal/collections/${encodeURIComponent(collectionId)}/tags`, { signal });
+  return Array.isArray(data?.items) ? data.items : [];
+}
+
+/** Longest tag the backend stores (tags.name); longer ones are cut. */
+export const TAG_MAX_LENGTH = 64;
+
+/**
+ * Tags as the backend stores them (normalize_tags / _parse_tags): split at
+ * commas and line breaks, trimmed, lower case, cut to TAG_MAX_LENGTH
+ * characters, empty ones and duplicates dropped (first occurrence wins).
+ */
+export function normalizeTags(values: Iterable<string>): string[] {
+  const tags: string[] = [];
+  for (const value of values) {
+    for (const token of value.split(/[,\n]/)) {
+      const tag = Array.from(token.trim().toLowerCase()).slice(0, TAG_MAX_LENGTH).join('').trim();
+      if (tag && !tags.includes(tag)) tags.push(tag);
+    }
+  }
+  return tags;
 }
 
 /**

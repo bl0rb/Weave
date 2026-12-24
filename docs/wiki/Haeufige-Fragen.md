@@ -191,15 +191,17 @@ einer klaren Meldung.
 
 ### Wie bekommen Dokumente Schlagwörter (Tags)?
 
-Nicht über das Upload-Formular im Portal — das hat kein Tag-Feld. Tags
-kommen beim Confluence-Import („Tags, kommagetrennt“, optional **Hierarchie
-als Tags verwenden**), aus dem Schlagwort-Feldpfad einer API-Quelle oder beim
-Upload über die Ingest-API (Formularfeld `tags`). Nach dem Tag filtern kann
-die Suche aber nur bei hochgeladenen Dateien und OCR-Anhängen; bei
-Confluence-Seiten, Webseiten und API-Datensätzen bleiben die Tags am Auftrag
-und sind nur in der Auftragsliste filterbar. Ein `tags`-Eintrag im
-eigenen Frontmatter einer hochgeladenen `.md`-Datei wird verworfen; im Editor
-der Prüfansicht lassen sich die `tags` im Frontmatter-Kopf aber ändern.
+Beim Upload im Portal über das Feld „Tags (optional)“ (kommagetrennt, mit
+Vorschlägen aus dem Bereich), beim Upload über die Ingest-API (Formularfeld
+`tags`), beim Confluence-Import („Tags, kommagetrennt“, optional **Hierarchie
+als Tags verwenden**) und aus dem Schlagwort-Feldpfad einer API-Quelle.
+Danach lassen sie sich in der Prüfansicht im Abschnitt **Tags** ändern; das
+gilt für alle Versionen des Dokuments, und neue Versionen behalten sie. Die
+Suche kann nach allen diesen Tags filtern, auch bei Confluence-Seiten,
+Webseiten und API-Datensätzen; eine Änderung wirkt dort ohne neue
+Indexierung, meist innerhalb einer Minute. Ein `tags`-Eintrag im eigenen
+Frontmatter einer hochgeladenen `.md`-Datei wird verworfen; im Editor der
+Prüfansicht ersetzt ein Schlüssel `tags` im Frontmatter-Kopf aber die Tags.
 Einzelheiten, auch zur Einstufung „Weitergabe an Kunden“, in
 [[Wissensbereiche-und-Freigaben]].
 

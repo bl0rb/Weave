@@ -231,7 +231,7 @@ Upload individual `.eml` files through `/sources/new`. Supported attachments are
 
 ### Imports (`/imports`)
 
-Confluence import runs, each with a status and page count. Every imported page's frontmatter carries `space`, `confluence_path` (ancestor titles down to its parent), `parent_title`, and `depth`, plus a `> Confluence: A › B › C` breadcrumb line at the top of the body — so RAG chunking keeps hierarchical context beyond the first chunk. Pages that are essentially link lists are flagged `is_navigation: true`; parents get `children_titles`. An opt-in **Use hierarchy as tags** toggle on the import wizard turns breadcrumb parts into job tags so the Jobs list can filter by section (job tags only: imported pages carry no `tags` frontmatter, so these tags do not reach Weave-Knowledge or the search's `tags` filter). Any run can be reopened via **Edit & run again**, which prefills the wizard with that run's connection, scope, and options and starts a fresh run — history and page-version chaining stay intact.
+Confluence import runs, each with a status and page count. Every imported page's frontmatter carries `space`, `confluence_path` (ancestor titles down to its parent), `parent_title`, and `depth`, plus a `> Confluence: A › B › C` breadcrumb line at the top of the body — so RAG chunking keeps hierarchical context beyond the first chunk. Pages that are essentially link lists are flagged `is_navigation: true`; parents get `children_titles`. An opt-in **Use hierarchy as tags** toggle on the import wizard turns breadcrumb parts into job tags so the Jobs list can filter by section; at release the snapshot carries them like every document's tags, so they also reach the search's `tags` filter. Any run can be reopened via **Edit & run again**, which prefills the wizard with that run's connection, scope, and options and starts a fresh run — history and page-version chaining stay intact.
 
 ### Connections (`/connections`)
 
@@ -297,7 +297,7 @@ Browser-style session login works too (`POST /api/v1/auth/login` with a cookie j
 
 Common endpoints:
 
-- `POST /api/v1/upload` — upload one document (409 with `duplicate_of` if content is identical to the latest version). Optional form field `tags` (comma- or newline-separated, lowercased, deduplicated) becomes the job's tags and the `tags` frontmatter of the result; `POST /api/v1/collections/{id}/upload` accepts the same field. `GET /api/v1/jobs?tag=<name>` filters by tag
+- `POST /api/v1/upload` — upload one document (409 with `duplicate_of` if content is identical to the latest version). Optional form field `tags` (comma- or newline-separated, lowercased, deduplicated) becomes the job's tags and the `tags` frontmatter of the result; `POST /api/v1/collections/{id}/upload` accepts the same field. A new version of a document keeps its predecessor's tags and adds these. `GET /api/v1/jobs?tag=<name>` filters by tag. Tags hold for every version of a document: `PUT /api/v1/portal/documents/{job_id}/tags` replaces them, `GET /api/v1/portal/collections/{id}/tags` lists those in use; the snapshot stamps them from the job's tags at release, and changes reach Weave-Knowledge with `document.metadata` without indexing again
 - `GET /api/v1/jobs` / `GET /api/v1/jobs/{id}` — list/detail
 - `GET /api/v1/jobs/{id}/versions` — version history of the document
 - `GET /api/v1/jobs/{id}/preview` / `/download` — markdown result
@@ -420,7 +420,7 @@ redis     (queue/broker)
 worker    (Celery worker; mirrors its logs into Postgres for the admin console)
 ```
 
-Migrations run automatically on backend startup (Alembic, currently `0001` … `0083`).
+Migrations run automatically on backend startup (Alembic, currently `0001` … `0084`).
 
 ### GPU Runtime (Windows + NVIDIA)
 

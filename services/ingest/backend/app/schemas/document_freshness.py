@@ -2,12 +2,12 @@
 review dates, version comparison, topic subscriptions and the change feed."""
 
 from datetime import date, datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 from app.schemas.jobs import Classification
-from app.schemas.portal import PortalDocumentClassification, PortalDocumentReview
+from app.schemas.portal import PortalDocumentClassification, PortalDocumentReview, PortalDocumentTags
 
 
 class DocumentReviewUpdate(BaseModel):
@@ -36,6 +36,18 @@ class DocumentClassificationUpdate(BaseModel):
 
 class DocumentClassificationResponse(PortalDocumentClassification):
     """`{classification, space_classification, can_edit}`."""
+
+
+class DocumentTagsUpdate(BaseModel):
+    """PUT /documents/{id}/tags: the tags of the whole lineage, replacing
+    the current ones (normalized: trimmed, lowercased, at most 64
+    characters, duplicates dropped; [] removes all)."""
+
+    tags: list[Annotated[str, Field(max_length=200)]] = Field(max_length=50)
+
+
+class DocumentTagsResponse(PortalDocumentTags):
+    """`{tags, can_edit}`."""
 
 
 class DocumentDiffVersion(BaseModel):

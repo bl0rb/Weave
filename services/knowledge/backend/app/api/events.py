@@ -369,7 +369,18 @@ def _upsert_document(db: Session, event: DocumentReleasedEvent, frontmatter: dic
     document.frontmatter = frontmatter
     document.team = frontmatter.get('team')
     document.department = frontmatter.get('department')
-    document.tags = frontmatter.get('tags') or []
+    live_tags = event.live_tags()
+    if live_tags is not None:
+        # Weave-Ingest's tags of the lineage win over the snapshot's, also
+        # in the index run (app/workers/tasks.py).
+        document.live_tags = live_tags
+        document.tags = live_tags
+    elif document.live_tags is not None:
+        # An event without tags (older or rolled-back Ingest) on a row that
+        # already has a live value: keep it, the index run does the same.
+        document.tags = document.live_tags
+    else:
+        document.tags = frontmatter.get('tags') or []
     document.valid_from, document.valid_until = validity_period(frontmatter)
     # 'collection'/'collection_name' are optional Weave-Ingest frontmatter
     # fields (see the Collections contract point 2) -- only the slug gets
@@ -475,10 +486,27 @@ def _handle_withdrawal(db: Session, raw_payload: dict, raw_body: bytes) -> Respo
     return JSONResponse(status_code=200, content={'status': 'withdrawn', 'job_id': job_id})
 
 
+def _set_chunk_tags(db: Session, document_id, tags: list[str]) -> None:
+    """Keep `chunks.meta['tags']`, which Weave-Retrieval filters on, in step
+    with the document's live tags. Same shape as build_chunk_meta: no key
+    for no tags. The dict is replaced, not mutated (plain JSON column)."""
+    rows = []
+    # Only id and meta: the embeddings stay in the database.
+    for chunk_id, stored in db.execute(select(Chunk.id, Chunk.meta).where(Chunk.document_id == document_id)):
+        meta = {key: value for key, value in (stored or {}).items() if key != 'tags'}
+        if tags:
+            meta['tags'] = tags
+        rows.append({'id': chunk_id, 'meta': meta})
+    if rows:
+        # Bulk UPDATE by primary key.
+        db.execute(update(Chunk), rows)
+
+
 def _handle_metadata(db: Session, raw_payload: dict) -> Response:
-    """`document.metadata`: classification and review dates of a released
-    document changed (contracts/events/document.metadata.md). Always
-    overwrites all three, so it needs no ledger row. Weave-Ingest repeats
+    """`document.metadata`: classification, review dates or tags of a
+    released document changed (contracts/events/document.metadata.md).
+    Always overwrites the three required values, and the tags if the event
+    carries them, so it needs no ledger row. Weave-Ingest repeats
     everything but a 200."""
     try:
         event = DocumentMetadataEvent.model_validate(raw_payload)
@@ -489,24 +517,34 @@ def _handle_metadata(db: Session, raw_payload: dict) -> Response:
         # An index run holds the row across embedding, longer than
         # Weave-Ingest waits for an answer. key_share: the foreign key locks
         # of chunks and cards are no reason to refuse.
-        document_id = db.scalar(
-            select(Document.id).where(Document.source_job_id == job_id).with_for_update(nowait=True, key_share=True)
-        )
+        current = db.execute(
+            select(Document.id, Document.collection_slug, Document.tags)
+            .where(Document.source_job_id == job_id).with_for_update(nowait=True, key_share=True)
+        ).one_or_none()
     except OperationalError as exc:
         if getattr(exc.orig, 'sqlstate', None) != _LOCK_NOT_AVAILABLE:
             raise
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='document is locked') from None
-    if document_id is None:
+    if current is None:
         if db.scalar(select(IngestEvent.id).where(IngestEvent.event_key == f'withdrawn:{job_id}')) is not None:
             return JSONResponse(status_code=200, content={'status': 'withdrawn', 'job_id': job_id})
         # Its release may still be on the way with the previous values.
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='unknown document')
+    values = {name: getattr(event, name) for name in _LIVE_FIELDS}
+    # Missing tags (an older Weave-Ingest) leave the stored ones alone.
+    live_tags = event.live_tags()
+    if live_tags is not None:
+        values.update(live_tags=live_tags, tags=live_tags)
+        _set_chunk_tags(db, current.id, live_tags)
     db.execute(
-        update(Document).where(Document.id == document_id)
+        update(Document).where(Document.id == current.id)
         # updated_at paces the index retries (collection_sync_tasks.py).
-        .values(updated_at=Document.updated_at, **{name: getattr(event, name) for name in _LIVE_FIELDS})
+        .values(updated_at=Document.updated_at, **values)
     )
     db.commit()
+    if live_tags is not None and live_tags != current.tags:
+        # The topics of the knowledge space overview come from the tags.
+        memory.touch(db, current.collection_slug)
     return JSONResponse(status_code=200, content={'status': 'updated', 'job_id': job_id})
 
 

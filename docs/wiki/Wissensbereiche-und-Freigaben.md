@@ -252,33 +252,46 @@ und im
 [Chunk-Store-Vertrag](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md#vertraulichkeit-pruefstand-und-gueltigkeit);
 hier nur, woher sie kommen.
 
-**Schlagwörter (Tags)** hängen am Auftrag:
+**Schlagwörter (Tags)** hängen am Dokument und gelten für alle seine
+Versionen; eine neue Version übernimmt die Tags der vorigen und ergänzt ihre
+eigenen. Sie kommen
 
-- Beim **Confluence-Import** über das Feld „Tags, kommagetrennt“ für alle
+- beim **Upload im Portal** aus dem Feld „Tags (optional)“, kommagetrennt, für
+  alle ausgewählten Dateien; Vorschläge zeigen die Tags, die im Bereich schon
+  verwendet werden.
+- beim **Upload über die Ingest-API** (`POST /api/v1/upload`,
+  `POST /api/v1/collections/{id}/upload`) aus dem Formularfeld `tags`,
+  komma- oder zeilengetrennt.
+- beim **Confluence-Import** aus dem Feld „Tags, kommagetrennt“ für alle
   Seiten des Imports; mit **Hierarchie als Tags verwenden** kommen die Titel
   der übergeordneten Seiten hinzu.
-- Bei **API-Quellen** aus dem Feldpfad für Schlagwörter (`tags_path`) je
-  Datensatz, höchstens 30 je Datensatz und je 64 Zeichen.
-- Beim **Upload über die Ingest-API** (`POST /api/v1/upload`,
-  `POST /api/v1/collections/{id}/upload`) über das Formularfeld `tags`,
-  komma- oder zeilengetrennt; diese Tags werden kleingeschrieben. Das
-  Upload-Formular im Portal hat kein Tag-Feld.
+- bei **API-Quellen** aus dem Feldpfad für Schlagwörter (`tags_path`) je
+  Datensatz, höchstens 30 je Datensatz und je 64 Zeichen, in ihrer
+  Schreibweise.
 
-In den Frontmatter-Kopf — und damit zur Suche — schreibt Weave-Ingest diese
-Tags nur bei verarbeiteten Dateien: Uploads und die OCR-Anhänge eines Imports
-(diese mit den Tags des Laufs). Confluence-Seiten, Webseiten und
-API-Datensätze tragen ihre Tags nur am Auftrag; dort sind sie in der
-Auftragsliste filterbar, erreichen aber den Tag-Filter der Suche nicht
-([wissensportal.md, „Tags und Metadaten“](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#tags-und-metadaten)).
+Von Hand ändern lassen sie sich in der Prüfansicht im Abschnitt **Tags**:
+Tag eingeben, mit Enter oder Komma übernehmen, mit dem Kreuz am Chip
+entfernen, dann **Tags speichern**. Das dürfen Admins, wer das Dokument
+hochgeladen hat, sowie Mitglieder und Besitzer des Bereichs, solange keine
+neuere Version freigegeben ist. Tags aus Portal und Upload werden
+kleingeschrieben, je höchstens 64 Zeichen.
+
+Alle diese Tags erreichen die Suche, auch bei Confluence-Seiten, Webseiten
+und API-Datensätzen. Weave-Ingest setzt sie bei jeder Freigabe aus den
+eigenen Daten in den Frontmatter-Kopf; eine spätere Änderung erreicht die
+Suche ohne neue Indexierung, meist innerhalb einer Minute (Ereignis
+[document.metadata](https://github.com/bl0rb/Weave/blob/main/contracts/events/document.metadata.md);
+[wissensportal.md, „Tags und Metadaten“](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#tags-und-metadaten)).
 
 Ein `tags`-Eintrag im eigenen Frontmatter einer hochgeladenen `.md`-Datei wird
 **nicht** übernommen. Seit v0.7.42 bleiben aus diesem Frontmatter genau
 `valid_from`, `valid_until`, `valid_to`, `document_status`, `answer_hint`,
 `document_type` und `language` erhalten, alles andere schreibt die Pipeline
 selbst. Im Editor der Prüfansicht (**Bearbeiten**, Speichern gibt sofort
-frei) lässt sich der Frontmatter-Kopf samt `tags` mit ändern; Herkunft,
-Wissensbereich, Hochladende und Gruppe setzt Weave-Ingest bei der Freigabe
-aber immer aus den eigenen Daten.
+frei) lässt sich der Frontmatter-Kopf mit ändern; ein Schlüssel `tags` (Liste
+oder kommagetrennter Text) ersetzt dabei die Tags aller Versionen, ohne ihn
+bleiben sie, wie sie sind. Herkunft, Wissensbereich, Hochladende, Gruppe und
+Tags setzt Weave-Ingest bei der Freigabe aber immer aus den eigenen Daten.
 Der Suchfilter `tags` trifft ein Dokument, das mindestens eines der
 genannten Schlagwörter exakt trägt.
 

@@ -35,6 +35,14 @@ export type DocumentClassification = {
   can_edit: boolean;
 };
 
+/** `PortalDocumentDetail.tags` and the answer of PUT /tags. */
+export type DocumentTags = {
+  /** Shared by all versions of the document; normalised (lower case) and sorted by the backend. */
+  tags: string[];
+  /** Whoever may edit the document (admins, the uploader, members and owners of the space), while no newer version has been released. */
+  can_edit: boolean;
+};
+
 export type DocumentDiffVersion = { job_id: string; document_version: number; created_at: string | null };
 export type DocumentDiffStats = { added_lines: number; removed_lines: number; sections_added: number; sections_removed: number; sections_changed: number };
 export type DocumentDiffHunk = { op: 'equal' | 'insert' | 'delete' | 'replace'; base: string[]; target: string[] };
@@ -91,6 +99,11 @@ export function confirmDocumentReview(jobId: string, reviewDueAt?: string): Prom
 /** Set the document's exception to its space's classification; null = inherit from the space. */
 export function setDocumentClassification(jobId: string, classification: Classification | null): Promise<DocumentClassification> {
   return apiJson(`${documentPath(jobId)}/classification`, { ...jsonBody({ classification }), method: 'PUT' });
+}
+
+/** Replace the tags of the document (all its versions); the backend normalises them. */
+export function setDocumentTags(jobId: string, tags: string[]): Promise<DocumentTags> {
+  return apiJson(`${documentPath(jobId)}/tags`, { ...jsonBody({ tags }), method: 'PUT' });
 }
 
 /** Compare `jobId` with `base` (default: its previous version). */
