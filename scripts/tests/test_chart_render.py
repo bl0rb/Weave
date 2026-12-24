@@ -483,10 +483,24 @@ def test_external_database_is_reached_over_verified_tls() -> None:
     """An external server is verified by default; plaintext is not offered."""
     docs = _docs("postgresql.mode=external", "postgresql.external.host=db.example.org")
     for name in ("t-weave-api", "t-weave-ingest-backend", "t-weave-retrieval"):
-        assert _env(_deployment(docs, name))["DATABASE_URL"].endswith("?sslmode=verify-full&sslrootcert=system")
-    job = next(d for d in docs if d["kind"] == "Job")["spec"]["template"]["spec"]["containers"][0]
+        assert _env(_deployment(docs, name))["DATABASE_URL"].endswith(
+            "?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt")
+    spec = next(d for d in docs if d["kind"] == "Job")["spec"]["template"]["spec"]
+    (init,), (job,) = spec["initContainers"], spec["containers"]
     env = {e["name"]: e.get("value") for e in job["env"]}
-    assert (env["PGSSLMODE"], env["PGSSLROOTCERT"]) == ("verify-full", "system")
+    assert (env["PGSSLMODE"], env["PGSSLROOTCERT"]) == ("verify-full", "/etc/weave/system-cas/ca.crt")
+    assert init["image"] == _deployment(docs, "t-weave-api")["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert init["command"] == ["cp", "/etc/ssl/certs/ca-certificates.crt", env["PGSSLROOTCERT"]]
+    assert init["volumeMounts"] == [{"name": "system-cas", "mountPath": "/etc/weave/system-cas"}]
+    assert job["volumeMounts"] == [{"name": "system-cas", "mountPath": "/etc/weave/system-cas", "readOnly": True}]
+    assert spec["volumes"] == [{"name": "system-cas", "emptyDir": {}}]
+    for sets in ((), ("postgresql.mode=external", "postgresql.external.host=db.example.org",
+                      "postgresql.external.sslMode=require"),
+                 ("postgresql.mode=external", "postgresql.external.host=db.example.org",
+                  "postgresql.external.caSecret.name=pg-ca-secret")):
+        plain = next(d for d in _docs(*sets) if d["kind"] == "Job")["spec"]["template"]["spec"]
+        assert "initContainers" not in plain, sets
+        assert "system-cas" not in {v["name"] for v in plain.get("volumes", [])}, sets
     relaxed = _docs("postgresql.mode=external", "postgresql.external.host=db.example.org",
                     "postgresql.external.sslMode=require")
     assert _env(_deployment(relaxed, "t-weave-api"))["DATABASE_URL"].endswith("?sslmode=require")
@@ -497,7 +511,7 @@ def test_external_database_is_reached_over_verified_tls() -> None:
 
 def test_external_database_private_ca_is_mounted_where_it_is_used() -> None:
     """postgresql.external.caSecret reaches every pod with a
-    DATABASE_URL and the bootstrap job, read-only, and replaces 'system'."""
+    DATABASE_URL and the bootstrap job, read-only, and replaces the system CAs."""
     ext = ("postgresql.mode=external", "postgresql.external.host=db.example.org")
     docs = _docs(*ext, "postgresql.external.caSecret.name=pg-ca-secret")
     pods = {d["metadata"]["name"]: d["spec"]["template"]["spec"] for d in docs if d["kind"] in ("Deployment", "Job")}

@@ -99,7 +99,7 @@ redis://{{ include "weave-ingest.redisHost" . }}:{{ .Values.redis.port }}/0
 TLS to the external PostgreSQL server, appended to DATABASE_URL
 in backend, worker and migration job. verify-full (default) checks the
 certificate chain and the hostname -- against the system CAs
-(sslrootcert=system, libpq >= 16) or, with database.caSecret.name, against
+or, with database.caSecret.name, against
 that CA mounted read-only at /etc/weave/pg-ca; require only encrypts (with a
 caSecret libpq still verifies the chain). Plaintext is not offered: this
 chart only ever talks to a database on a network it does not control.
@@ -112,7 +112,7 @@ chart only ever talks to a database on a network it does not control.
 {{- if .Values.database.caSecret.name -}}
 ?sslmode={{ $mode }}&sslrootcert=/etc/weave/pg-ca/ca.crt
 {{- else if eq $mode "verify-full" -}}
-?sslmode=verify-full&sslrootcert=system
+?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt
 {{- else -}}
 ?sslmode={{ $mode }}
 {{- end -}}

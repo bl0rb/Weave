@@ -796,11 +796,11 @@ Parameter: ctx, database, user, passwordVar.
 {{/*
 TLS zum Datenbankserver. Nur im Modus external: dort laeuft die
 Verbindung ueber ein Netz, das dieses Chart nicht kennt. verify-full prueft
-Zertifikat UND Hostnamen gegen die System-CAs (libpq >= 16:
-sslrootcert=system); require verschluesselt nur. Ein Server mit privater CA
+Zertifikat UND Hostnamen gegen die System-CAs; require verschluesselt nur.
+Ein Server mit privater CA
 gibt ihr Wurzelzertifikat ueber postgresql.external.caSecret: das Secret
 wird in jeden Pod mit DATABASE_URL (und den db-bootstrap-Job) read-only
-eingehaengt, sslrootcert zeigt dann auf diese Datei statt auf system.
+eingehaengt, sslrootcert zeigt dann auf diese Datei.
 bundled und cnpg sprechen nur innerhalb des Namespace, hinter den
 NetworkPolicies dieses Charts.
 */}}
@@ -817,7 +817,7 @@ NetworkPolicies dieses Charts.
 {{- define "weave.postgresSslQuery" -}}
 {{- $mode := include "weave.postgresSslMode" . -}}
 {{- if include "weave.postgresCaEnabled" . -}}?sslmode={{ $mode }}&sslrootcert={{ include "weave.postgresCaFile" . }}
-{{- else if eq $mode "verify-full" -}}?sslmode=verify-full&sslrootcert=system
+{{- else if eq $mode "verify-full" -}}?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt
 {{- else if $mode -}}?sslmode={{ $mode }}
 {{- end -}}
 {{- end -}}
@@ -833,6 +833,10 @@ libpq auch bei sslmode=require die Zertifikatskette gegen diese Datei.
 {{- end -}}
 
 {{- define "weave.postgresCaFile" -}}/etc/weave/pg-ca/ca.crt{{- end -}}
+
+{{- define "weave.postgresSystemCas" -}}
+{{- if and (eq (include "weave.postgresSslMode" .) "verify-full") (not (include "weave.postgresCaEnabled" .)) -}}true{{- end -}}
+{{- end -}}
 
 {{/*
 volumeMounts- bzw. volumes-Eintrag fuer das CA-Secret; leer ohne caSecret.

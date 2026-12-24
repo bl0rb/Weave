@@ -102,6 +102,24 @@ spec:
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if include "weave.postgresSystemCas" . }}
+      initContainers:
+        - name: system-cas
+          image: {{ include "weave.image" (dict "ctx" $ "image" .Values.api.image) | quote }}
+          imagePullPolicy: {{ include "weave.imagePullPolicy" (dict "ctx" $ "image" .Values.api.image) }}
+          command: ["cp", "/etc/ssl/certs/ca-certificates.crt", "/etc/weave/system-cas/ca.crt"]
+          {{- with $j.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with $j.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: system-cas
+              mountPath: /etc/weave/system-cas
+      {{- end }}
       containers:
         - name: db-bootstrap
           image: {{ include "weave.image" (dict "ctx" $ "image" $j.image) | quote }}
@@ -134,9 +152,9 @@ spec:
             {{- if include "weave.postgresCaEnabled" . }}
             - name: PGSSLROOTCERT
               value: {{ include "weave.postgresCaFile" . | quote }}
-            {{- else if eq (include "weave.postgresSslMode" .) "verify-full" }}
+            {{- else if include "weave.postgresSystemCas" . }}
             - name: PGSSLROOTCERT
-              value: system
+              value: /etc/weave/system-cas/ca.crt
             {{- end }}
             {{- end }}
             - name: DB_INGEST
@@ -312,8 +330,19 @@ spec:
           volumeMounts:
             {{- . | nindent 12 }}
           {{- end }}
+          {{- if include "weave.postgresSystemCas" . }}
+          volumeMounts:
+            - name: system-cas
+              mountPath: /etc/weave/system-cas
+              readOnly: true
+          {{- end }}
       {{- with include "weave.postgresCaVolume" $ }}
       volumes:
         {{- . | nindent 8 }}
+      {{- end }}
+      {{- if include "weave.postgresSystemCas" . }}
+      volumes:
+        - name: system-cas
+          emptyDir: {}
       {{- end }}
 {{- end }}

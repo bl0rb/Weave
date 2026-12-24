@@ -344,7 +344,7 @@ database:
     name: ""
     key: password
   # TLS to the database server: verify-full (default; certificate
-  # chain and hostname against the system CAs, sslrootcert=system, libpq >= 16)
+  # chain and hostname against the system CAs)
   # or require (encryption only). Plaintext is not offered.
   sslMode: verify-full
   # Root certificate (PEM) of a private CA, from a pre-existing Secret this

@@ -1264,7 +1264,7 @@ postgresql:
     host: ""
     port: 5432
     # TLS zum fremden Server: verify-full (Vorgabe; Zertifikat
-    # und Hostname gegen die System-CAs, sslrootcert=system) oder require
+    # und Hostname gegen die System-CAs) oder require
     # (nur verschluesselt). Unverschluesselt gibt es nicht.
     sslMode: verify-full
     # Wurzelzertifikat einer privaten CA (PEM) aus einem vorhandenen Secret,
