@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // /join: accepting an invitation link. Registering or joining only sends a
 // request; the page says it waits for an owner.
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { ApiError, apiFetch, apiJson } from '@/lib/api';
@@ -121,4 +121,40 @@ it('treats a visit without any token as an invalid link', async () => {
   render(<JoinInvite />);
   expect(await screen.findByText('Dieser Einladungslink ist ungültig, widerrufen oder abgelaufen.')).toBeTruthy();
   expect(json).not.toHaveBeenCalled();
+});
+
+it('checks a second link that is opened in the same tab', async () => {
+  signedIn(null);
+  json.mockRejectedValueOnce(new ApiError(404, 'Invitation link is invalid or has expired')).mockResolvedValue(preview);
+  render(<JoinInvite />);
+  expect(await screen.findByText('Dieser Einladungslink ist ungültig, widerrufen oder abgelaufen.')).toBeTruthy();
+
+  window.history.replaceState(null, '', '/join#wsi_second');
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  expect(await screen.findByText(/Du bist eingeladen/)).toBeTruthy();
+  expect(window.location.hash).toBe('');
+  expect(JSON.parse(String(json.mock.calls[1][1]?.body))).toEqual({ token: 'wsi_second' });
+
+  // A step back to the address without a token changes nothing.
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  expect(screen.getByText(/Du bist eingeladen/)).toBeTruthy();
+  expect(json).toHaveBeenCalledTimes(2);
+});
+
+it('does not apply the answer for the previous link to a new one', async () => {
+  signedIn({ username: 'ada' });
+  let rejectJoin: (error: Error) => void = () => {};
+  json.mockImplementation(async (path, init) => {
+    if (path === '/api/v1/auth/invites/join') return new Promise((_, reject) => { rejectJoin = reject; });
+    return { ...preview, collection_name: JSON.parse(String(init?.body)).token };
+  });
+  render(<JoinInvite />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Beitritt anfragen' }));
+  window.history.replaceState(null, '', '/join#wsi_second');
+  fireEvent(window, new HashChangeEvent('hashchange'));
+  expect(await screen.findByText(/„wsi_second“/)).toBeTruthy();
+  await act(async () => rejectJoin(new ApiError(404, 'Invitation link is invalid or has expired')));
+  expect(screen.getByText(/„wsi_second“/)).toBeTruthy();
+  expect(window.sessionStorage.getItem(PENDING_INVITE_KEY)).toBe('wsi_second');
+  expect((screen.getByRole('button', { name: 'Beitritt anfragen' }) as HTMLButtonElement).disabled).toBe(false);
 });

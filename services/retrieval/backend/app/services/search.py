@@ -62,6 +62,7 @@ from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 
+from app.core import telemetry
 from app.core.config import settings
 
 
@@ -254,7 +255,7 @@ def _within(stage: str, deadline: float | None, call: Callable, *args) -> Any:
         return call(*args)
     if time.monotonic() >= deadline:
         raise TimeoutError
-    return _wait(_stage_pools[stage].submit(call, *args), deadline)
+    return _wait(_stage_pools[stage].submit(telemetry.bind(call), *args), deadline)
 
 
 @contextmanager
@@ -1377,7 +1378,9 @@ def _fulltext_leg(
 ):
     """fulltext_search() plus its own elapsed time, for timings_ms."""
     start = time.perf_counter()
-    results = fulltext_search(db, query, filters, allowed_teams, allowed_collections, limit, language, deadline)
+    with telemetry.span(telemetry.FULLTEXT_SPAN) as leg:
+        results = fulltext_search(db, query, filters, allowed_teams, allowed_collections, limit, language, deadline)
+        leg.set_attribute('weave.search.candidates', len(results))
     return results, (time.perf_counter() - start) * 1000
 
 
@@ -1419,6 +1422,21 @@ def _weights(request: SearchRequest) -> tuple[float, float]:
 
 
 def search(
+    db: Session, request: SearchRequest, *, refresh: bool = True, query_vec: list[float] | None = None,
+    deadline: float | None = None,
+) -> tuple[list[SearchResult], SearchTrace]:
+    with telemetry.span(
+        telemetry.SEARCH_SPAN, {'weave.search.mode': request.mode, 'weave.search.rerank': request.rerank}
+    ) as current:
+        results, trace = _search(db, request, refresh=refresh, query_vec=query_vec, deadline=deadline)
+        current.set_attribute('weave.search.returned', len(results))
+        current.set_attribute('weave.search.timed_out', list(trace.timed_out))
+        current.set_attribute('weave.search.embedding_error', trace.embedding_error)
+        current.set_attribute('weave.search.rerank_error', trace.rerank_error)
+    return results, trace
+
+
+def _search(
     db: Session, request: SearchRequest, *, refresh: bool = True, query_vec: list[float] | None = None,
     deadline: float | None = None,
 ) -> tuple[list[SearchResult], SearchTrace]:
@@ -1477,7 +1495,7 @@ def search(
         and settings.search_parallel_legs and isinstance(bind, Engine) and _pool_has_headroom(bind)
     ):
         pool = _executor if deadline is None else _stage_pools['fulltext']
-        fulltext_future = pool.submit(_fulltext_leg_own_session, bind, *fulltext_args)
+        fulltext_future = pool.submit(telemetry.bind(_fulltext_leg_own_session), bind, *fulltext_args)
 
     embedding_future = None
     fulltext, fulltext_late = None, False
@@ -1490,7 +1508,7 @@ def search(
                 embedding_future.set_exception(exc)
             else:
                 if query_vec is None:
-                    embedding_future = _stage_pools['embedding'].submit(embed_query, request.query)
+                    embedding_future = _stage_pools['embedding'].submit(telemetry.bind(embed_query), request.query)
         if fulltext_future is None:
             # No second session: use the wait for the embedding, but leave the
             # vector leg its share of the time.
@@ -1524,9 +1542,12 @@ def search(
         start = time.perf_counter()
         if query_vec is not None:
             try:
-                vector_results, vector_backend = vector_search_traced(
-                    db, query_vec, filters, allowed_teams, allowed_collections, top_k, stages_end
-                )
+                with telemetry.span(telemetry.VECTOR_SPAN) as leg:
+                    vector_results, vector_backend = vector_search_traced(
+                        db, query_vec, filters, allowed_teams, allowed_collections, top_k, stages_end
+                    )
+                    leg.set_attribute('weave.search.vector_backend', vector_backend)
+                    leg.set_attribute('weave.search.candidates', len(vector_results))
             except TimeoutError:
                 timed_out.append('vector')
         timings_ms['vector_search'] = (time.perf_counter() - start) * 1000
@@ -1568,10 +1589,12 @@ def search(
     fulltext_results, timings_ms['fulltext_search'] = fulltext
 
     start = time.perf_counter()
-    fused = rrf_fuse(
-        vector_results, fulltext_results, settings.rrf_k,
-        semantic_weight=semantic_weight, lexical_weight=lexical_weight,
-    )
+    with telemetry.span(telemetry.FUSION_SPAN) as fusion:
+        fused = rrf_fuse(
+            vector_results, fulltext_results, settings.rrf_k,
+            semantic_weight=semantic_weight, lexical_weight=lexical_weight,
+        )
+        fusion.set_attribute('weave.search.candidates', len(fused))
     kept = fused[:top_k]
     timings_ms['fuse'] = (time.perf_counter() - start) * 1000
 

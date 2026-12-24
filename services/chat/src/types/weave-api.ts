@@ -383,7 +383,7 @@ export type ChatStreamEvent =
   | { type: 'sources'; sources: Source[] }
   // `message_id`: the persisted assistant message (Weave-API adds it when
   // persisting) -- the handle for PUT/DELETE /v1/messages/{id}/feedback.
-  | { type: 'done'; message_id?: number | null }
+  | { type: 'done'; message_id?: number | null; answer_id?: string | null }
   | { type: 'error'; detail: string }
   // Weave-API's own, after the first `done` of a conversation: the
   // generated conversation title (sent after `done` so the answer is not
@@ -397,6 +397,7 @@ export interface ChatResponseBody {
   /** Id of the persisted assistant message (feedback handle); absent on an
    * older backend. */
   message_id?: number | null;
+  answer_id?: string | null;
   answer: string;
   sources: Source[] | null;
   trace: ChatTrace | null;

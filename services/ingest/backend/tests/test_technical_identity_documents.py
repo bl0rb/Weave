@@ -40,7 +40,7 @@ from app.services.technical_identity import transient_user
 from app.workers import tasks
 from conftest import TestingSessionLocal, create_test_user, login_as, stored_upload
 
-ALL_SCOPES = ['search', 'chat', 'documents:read', 'documents:write']
+ALL_SCOPES = ['search', 'chat', 'documents:read', 'documents:write', 'benchmark']
 MARKDOWN = '---\nengine: paddleocr\nprocessed_at: now\n---\n\n# Guide\n'
 
 
@@ -207,7 +207,7 @@ def test_every_route_outside_the_allowlist_is_closed_with_all_scopes():
     assert len(closed) == len(USER_ROUTES) - len(TECHNICAL_IDENTITY_ROUTES)
 
 
-@pytest.mark.parametrize('scopes', [[], ['search', 'chat'], ['documents:read'], ['documents:write']])
+@pytest.mark.parametrize('scopes', [[], ['search', 'chat'], ['benchmark'], ['documents:read'], ['documents:write']])
 def test_listed_routes_need_one_of_their_scopes(scopes):
     space = _space('scopes')
     _, token = _identity([space], scopes)

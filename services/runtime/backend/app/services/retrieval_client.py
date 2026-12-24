@@ -52,6 +52,7 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 
 
@@ -148,6 +149,9 @@ class RetrievedChunk:
     # `SearchResult.source_job_id`, i.e. `Document.source_job_id`) -- the
     # stable document identity golden sets and quality signals refer to.
     source_job_id: str | None = None
+    lineage_id: str | None = None
+    citation_id: str | None = None
+    classification: str | None = None
 
 
 class SearchHits(list):
@@ -194,6 +198,10 @@ def _error_detail(response: httpx.Response) -> str | None:
     return response.text[:500] or None
 
 
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
 def _parse_chunk(item: dict) -> RetrievedChunk:
     scores_raw = item.get('scores') or {}
     return RetrievedChunk(
@@ -221,6 +229,9 @@ def _parse_chunk(item: dict) -> RetrievedChunk:
         tags=list(item.get('tags') or []),
         quality_grade=item.get('quality_grade'),
         source_job_id=item.get('source_job_id') if isinstance(item.get('source_job_id'), str) else None,
+        lineage_id=_optional_str(item.get('lineage_id')),
+        citation_id=_optional_str(item.get('citation_id')),
+        classification=_optional_str(item.get('classification')),
         scores=RetrievedChunkScores(
             vector=scores_raw.get('vector'),
             fulltext=scores_raw.get('fulltext'),
@@ -296,7 +307,10 @@ def search(
         payload['rerank'] = False
 
     try:
-        response = httpx.post(url, headers=headers, json=payload, timeout=settings.retrieval_timeout_seconds)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_SEARCH_SPAN, 'POST', url, headers,
+            lambda headers: httpx.post(url, headers=headers, json=payload, timeout=settings.retrieval_timeout_seconds),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
 
@@ -384,7 +398,10 @@ def list_collections(
         params = {**params, 'include_chat_only': 'true'} if params is not None else {'include_chat_only': 'true'}
 
     try:
-        response = httpx.get(url, headers=headers, params=params, timeout=settings.retrieval_timeout_seconds)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_COLLECTIONS_SPAN, 'GET', url, headers,
+            lambda headers: httpx.get(url, headers=headers, params=params, timeout=settings.retrieval_timeout_seconds),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
 
@@ -403,7 +420,12 @@ def lookup_collections(slugs: list[str]) -> list[Collection]:
     url = f'{settings.retrieval_base_url.rstrip("/")}/api/v1/collections/lookup'
     headers = {'Authorization': f'Bearer {settings.retrieval_api_token}', 'Content-Type': 'application/json'}
     try:
-        response = httpx.post(url, headers=headers, json={'slugs': slugs}, timeout=settings.retrieval_timeout_seconds)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_COLLECTIONS_LOOKUP_SPAN, 'POST', url, headers,
+            lambda headers: httpx.post(
+                url, headers=headers, json={'slugs': slugs}, timeout=settings.retrieval_timeout_seconds,
+            ),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
     asked = set(slugs)
@@ -483,7 +505,10 @@ def memory(
     if chunks is not None:
         timeout = settings.retrieval_memory_timeout_seconds or 2 * settings.retrieval_timeout_seconds
     try:
-        response = httpx.post(url, headers=headers, json=payload, timeout=timeout)
+        response = telemetry.internal_call(
+            telemetry.RETRIEVAL_MEMORY_SPAN, 'POST', url, headers,
+            lambda headers: httpx.post(url, headers=headers, json=payload, timeout=timeout),
+        )
     except httpx.HTTPError as exc:
         raise RetrievalUnavailable(f'Weave-Retrieval unreachable at {url!r}: {exc}') from exc
     if response.status_code >= 500:

@@ -17,8 +17,13 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - GET `/v1/sources/passage`: die zitierte Textstelle einer Quelle samt Nachbarabschnitten („Textstelle öffnen“), proxied zu Weave-Retrieval mit denselben Leserechten wie die Suche
 - PUT/DELETE `/v1/messages/{message_id}/feedback`: Rückmeldung zu einer Antwort (Hilfreich/Falsch/Veraltet); wird anonym als Qualitätssignal an Weave-Ingest weitergereicht (Prüfaufgaben für Wissensverantwortliche, `QUALITY_SIGNALS_ENABLED`, Default `true`)
 - GET `/v1/branding`, GET `/v1/branding/assets/{kind}`: das Erscheinungsbild der Instanz (Farben, Logo, Lade-Animation) aus Weave-Ingest, öffentlich und nur lesend, für den Chat und die Desktop-App
+- GET/DELETE `/v1/conversations`, GET/DELETE `/v1/conversations/{id}`: eigene Konversationen auflisten, lesen, löschen (`app/api/conversations.py`)
+- GET `/v1/bots`, GET `/v1/bots/{bot_id}`: Bot-Registry aus Weave-Runtime (`502`, wenn Weave-Runtime nicht antwortet)
+- GET/POST `/v1/me/tokens`, DELETE `/v1/me/tokens/{token_id}`: eigene Personal-API-Tokens verwalten — nur mit angemeldeter Sitzung (nicht mit einem API-Token) und nur bei `SELF_SERVICE_API_TOKENS_ENABLED=true`, sonst `403`; höchstens 20 je Nutzer (`409`), `{ label (1–100), expires_in_days? (1–3650, Default 90, null = ohne Ablauf) }` (`app/api/me.py`)
+- GET `/v1/portal/releases/{release_id}/artifacts/{filename}`: Bilder einer Wissensportal-Freigabe aus Weave-Ingest, nur wenn der Aufrufer den Wissensbereich lesen darf (sonst `404`), mit `INGEST_SERVICE_TOKEN` (`app/api/portal_artifacts.py`)
+- GET `/docs`, `/redoc`, `/openapi.json`: nur bei `API_DOCS_ENABLED=true` (Default `false`, sonst `404`)
 - POST `/internal/tokens/introspect`: service-zu-service Token-Introspection für andere Weave-Dienste (z. B. einen künftigen MCP-Dienst)
-- OIDC + API-Token Authentifizierung (nach Weave-Ingest-Muster), dazu technische Identitäten (`wti_…`) für Integrationen ohne Person
+- OIDC + API-Token Authentifizierung (nach Weave-Ingest-Muster), dazu technische Identitäten (`wti_…`) für Integrationen ohne Person; alternativ die Anmeldung über Weave-Ingest (`/v1/auth/ingest/login`, `/v1/auth/ingest/callback`, aktiv bei gesetztem `INGEST_LOGIN_URL` und `INGEST_API_URL`, ADR-0006)
 - Rate-Limiting pro User; eine technische Identität kann ein eigenes Limit haben
 - Konversations-State-Verwaltung (Users, Bots, Conversations, Messages)
 - Session-Handling und Audit-Logging
@@ -49,7 +54,7 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - GET `/v1/collections`: kein Body — die Team-Zugehörigkeit kommt aus dem Bearer-Token/der Session des Aufrufers, nie aus einem Parameter
 - GET `/v1/me`: kein Body — das eigene Profil des Aufrufers
 - PUT `/v1/me/locale`: { locale: "de" | "en" | null } — eigene UI-Sprachpräferenz setzen/löschen
-- POST `/v1/search`: { query, collection? | collections?, filters?, top_k?, final_k?, rerank?, min_score?, score_basis?, mode?, semantic_weight?, language?, query_rewrite?, dedupe?, max_chars_per_hit?, snippet?, timeout_ms? } — Grenzen und Kombinationsregeln (`422`) in `docs/api-referenz.md`. `collection`/`collections`/`filters` können den lesbaren Bereich nur einschränken; eine nicht lesbare Collection liefert eine leere Trefferliste. `filters.valid_at` ist ohne Angabe heute (UTC). Bei einer technischen Identität füllen deren Such-Vorgaben nicht gesendete Felder, `max_classification` ist eine Grenze (`_with_identity_settings` in `app/api/search.py`)
+- POST `/v1/search`: { query, collection? | collections?, filters?, top_k?, final_k?, rerank?, min_score?, score_basis?, mode?, semantic_weight?, language?, query_rewrite?, dedupe?, max_chars_per_hit?, snippet?, timeout_ms? } — Grenzen und Kombinationsregeln (`422`) in `docs/api-referenz.md`. `collection`/`collections`/`filters` können den lesbaren Bereich nur einschränken; eine nicht lesbare Collection liefert eine leere Trefferliste. `filters` kennt genau `tags` (mindestens einer davon am Dokument), `document_type`, `language`, `source` (Original-Dateiname oder Adresse), `document_ids`, `max_classification` (`public` | `internal` | `confidential`) und `valid_at`; ein unbekanntes Feld ist `422` (`SearchFilters` in `app/schemas/search.py`). `filters.valid_at` ist ohne Angabe heute (UTC), `null` schaltet die Prüfung ab. Bei einer technischen Identität füllen deren Such-Vorgaben nicht gesendete Felder, `max_classification` ist eine Grenze (`_with_identity_settings` in `app/api/search.py`)
 - GET `/v1/search/statistics?collection=&identity_id=&days=` (1–30, Default 30)
 - PUT `/v1/search/{request_id}/feedback`: { hits: [{ rank, rating: "useful" | "not_useful" }] } (1–50) — fremde, unbekannte oder abgelaufene Suche und unbekannter `rank` → einheitlich `404`
 - Native Apps (`NATIVE_LOGIN_ENABLED=true`, RFC 8252): beide Login-Wege akzeptieren zusätzlich `return_to=http://127.0.0.1:<port>/callback` (oder `[::1]`) — nur zusammen mit `code_challenge` (PKCE S256). Der Einmal-Code lässt sich dann nur mit dem passenden `code_verifier` einlösen. Die App schickt das Sitzungs-Token danach wie die Chat-Oberfläche als Sitzungs-Cookie: `__Host-weave_api_session` bei https-`WEAVE_API_PUBLIC_BASE_URL`, sonst `weave_api_session`. Weave Desktop kennt diese Einstellung nicht und schickt beide Namen.
@@ -58,8 +63,8 @@ Weave-API ist das **Bot-Gateway** und der zentrale Einstiegspunkt des Weave-Syst
 - POST `/internal/tokens/introspect`: { token } — hinter einem eigenen Service-Token, nicht dem End-Nutzer-Bearer-Token
 - GET `/v1/branding`: kein Body, **keine Anmeldung**
 - GET `/v1/branding/assets/{kind}` (`kind` = `logo` | `busy`): kein Body, **keine Anmeldung**; optional `If-None-Match`
-- GET `/v1/auth/oidc/login`, GET `/v1/auth/oidc/callback`, POST `/v1/auth/logout`: OIDC-Browser-Session (siehe "OIDC-Anmeldung einrichten" unten) — kein Body, nur wenn `OIDC_ISSUER`/`OIDC_CLIENT_ID` gesetzt sind, sonst `404`. `GET /v1/auth/oidc/login` akzeptiert zusätzlich einen optionalen `return_to`-Query-Parameter (siehe "Cross-Origin-Übergabe" unten)
-- POST `/v1/auth/session/exchange`: { code, code_verifier? } — tauscht einen Übergabe-Code aus der Cross-Origin-Übergabe gegen ein echtes Sitzungs-Token; ebenfalls nur erreichbar, wenn OIDC konfiguriert ist, sonst `404`
+- GET `/v1/auth/oidc/login`, GET `/v1/auth/oidc/callback`, POST `/v1/auth/logout`: OIDC-Browser-Session (siehe "OIDC-Anmeldung einrichten" unten) — kein Body, die `oidc`-Routen nur wenn `OIDC_ISSUER`/`OIDC_CLIENT_ID` gesetzt sind und die Weave-Ingest-Anmeldung nicht konfiguriert ist, `logout` bei einem der beiden Anmeldewege, sonst `404`. `GET /v1/auth/ingest/login` und `/v1/auth/ingest/callback` sind das Gegenstück für die Anmeldung über Weave-Ingest (`INGEST_LOGIN_URL`, `INGEST_API_URL`, `INGEST_HANDOFF_SECRET`). `GET /v1/auth/oidc/login` akzeptiert zusätzlich einen optionalen `return_to`-Query-Parameter (siehe "Cross-Origin-Übergabe" unten)
+- POST `/v1/auth/session/exchange`: { code, code_verifier? } — tauscht einen Übergabe-Code aus der Cross-Origin-Übergabe gegen ein echtes Sitzungs-Token; ebenfalls nur erreichbar, wenn OIDC oder die Weave-Ingest-Anmeldung konfiguriert ist, sonst `404`
 
 **Output:**
 - POST `/v1/chat`: JSON `{ answer, sources[], trace, created_at, conversation_id, message_id }` — `message_id` ist die ID der gespeicherten Antwort (für `/v1/messages/{message_id}/feedback`); das `done`-Ereignis von `/v1/chat/stream` trägt sie ebenfalls (`{"type":"done","message_id":…}`)
@@ -152,6 +157,7 @@ Es gibt noch keine Selbstregistrierung -- Nutzer und ihre API-Tokens werden
 cd backend
 ../.venv/bin/python -m app.cli create-user --username alice [--team <weave-ingest-team-id>]
 ../.venv/bin/python -m app.cli create-token --username alice [--expires-days 30]
+../.venv/bin/python -m app.cli disable-user --username alice   # sperrt und löscht Tokens/Sitzungen
 ```
 
 Beide Befehle geben das rohe Bearer-Token genau EINMAL auf stdout aus --
@@ -229,9 +235,14 @@ OIDC-Anmeldung. Offboarding sofort: `python -m app.cli disable-user
 --username <name>`.
 
 OIDC gilt als **aktiviert**, sobald `OIDC_ISSUER` UND `OIDC_CLIENT_ID`
-beide gesetzt sind -- ansonsten antworten `GET /v1/auth/oidc/login`,
-`GET /v1/auth/oidc/callback` und `POST /v1/auth/logout` alle mit `404`, als
-gäbe es sie nicht, und das Personal-API-Token bleibt der einzige Weg.
+beide gesetzt sind und die Anmeldung über Weave-Ingest (`INGEST_LOGIN_URL`
+und `INGEST_API_URL`) nicht konfiguriert ist -- beide Wege schließen sich
+aus, die Weave-Ingest-Anmeldung hat Vorrang (`oidc_enabled()` in
+`app/api/auth.py`). Ansonsten antworten `GET /v1/auth/oidc/login` und
+`GET /v1/auth/oidc/callback` mit `404`, als gäbe es sie nicht;
+`POST /v1/auth/session/exchange` und `POST /v1/auth/logout` gibt es nur,
+solange einer der beiden Browser-Anmeldewege konfiguriert ist. Ohne beide
+bleibt das Personal-API-Token der einzige Weg.
 
 **Beim Provider zu hinterlegende Redirect-URI:** exakt der Wert von
 `OIDC_REDIRECT_URL` -- der Provider vergleicht das beim Code-Austausch
@@ -328,8 +339,9 @@ fragt keinen anderen Dienst; nur das gehört in Proben. `GET /health?deep=1`
 (`app/services/deep_health.py`) fragt auch Weave-Retrieval nach Einbettungen und
 Reranker, höchstens alle 10 s je Prozess. Im Container hält uvicorn ungenutzte
 Verbindungen 75 s offen (`entrypoint.sh`).
-Jede `/v1/*`-Route außer `/v1/branding` (siehe unten) verlangt
-`Authorization: Bearer <Token>` (siehe `app/core/auth.py`) und läuft
+Jede `/v1/*`-Route außer `/v1/branding` (siehe unten) und den
+Anmelde-Routen unter `/v1/auth` verlangt `Authorization: Bearer <Token>`
+oder das Sitzungs-Cookie (siehe `app/core/auth.py`) und läuft
 zusätzlich durch das Rate-Limiting aus `app/core/ratelimit.py`
 (`RATE_LIMIT_PER_MINUTE`, Default 30 Requests pro Nutzer und festem
 60-Sekunden-Fenster). Gezählt wird in der eigenen Datenbank (Tabelle
@@ -590,8 +602,9 @@ niemals unauthentifiziert offen.
 docker build -f backend/Dockerfile -t weave-api backend
 ```
 
-Der Compose-Service (`weave-api`, Port `${API_PORT:-8004}`) ist Teil von
-Weave-Ingests `deploy/docker-compose.weave.yml`.
+Der Compose-Service (`weave-api`, Host-Port `${API_PORT:-8004}` auf
+Container-Port `8000`) ist Teil von `deploy/docker-compose.weave.yml` im
+Repo-Wurzelverzeichnis.
 
 ## Status
 

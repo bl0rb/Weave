@@ -22,20 +22,31 @@ This chart includes a Weave Ingest HA queue profile for production-oriented depl
 
 Since chart 1.1.0 a `SECRET_KEY` is required (see [Authentication](#authentication)) —
 every install/upgrade needs `auth.secretKey.value` or `auth.secretKey.existingSecret`,
-and the value must stay stable across upgrades.
+and the value must stay stable across upgrades. Rendering also fails without a
+Redis password (see [Redis authentication](#redis-authentication)) and without
+`database.host` / `database.passwordSecret.name` (PostgreSQL is always external,
+see [Database Configuration](#database-configuration-external-only)).
 
 ```bash
 helm upgrade --install weave-ingest ./charts/weave-ingest \
   --namespace weave-ingest --create-namespace \
-  --set auth.secretKey.value=<openssl rand -hex 32>
+  --set auth.secretKey.value=<openssl rand -hex 32> \
+  --set redis.auth.password=<openssl rand -hex 32> \
+  --set database.host=<postgres-host> \
+  --set database.passwordSecret.name=weave-ingest-db-secret
 ```
 
-Install from GHCR OCI registry:
+Install from GHCR OCI registry. A release publishes the chart with chart and
+app version equal to the repository tag (e.g. `0.7.42` for `v0.7.42`), and
+empty `*.image.tag` values default to that app version:
 
 ```bash
-helm install weave-ingest oci://ghcr.io/bl0rb/charts/weave-ingest --version 0.1.0 \
+helm install weave-ingest oci://ghcr.io/bl0rb/charts/weave-ingest --version 0.7.42 \
   --namespace weave-ingest --create-namespace \
-  --set auth.secretKey.value=<openssl rand -hex 32>
+  --set auth.secretKey.value=<openssl rand -hex 32> \
+  --set redis.auth.password=<openssl rand -hex 32> \
+  --set database.host=<postgres-host> \
+  --set database.passwordSecret.name=weave-ingest-db-secret
 ```
 
 ## Production-like Example
@@ -74,7 +85,10 @@ The runtime falls back to CPU when no GPU is present.
 helm upgrade --install weave-ingest ./charts/weave-ingest \
   --namespace weave-ingest --create-namespace \
   -f ./charts/weave-ingest/examples/gpu-worker-nvidia.yaml \
-  --set auth.secretKey.value=<openssl rand -hex 32>
+  --set auth.secretKey.value=<openssl rand -hex 32> \
+  --set redis.auth.password=<openssl rand -hex 32> \
+  --set database.host=<postgres-host> \
+  --set database.passwordSecret.name=weave-ingest-db-secret
 ```
 
 What the example sets ([examples/gpu-worker-nvidia.yaml](examples/gpu-worker-nvidia.yaml)):
@@ -112,6 +126,7 @@ scaling signal for a GPU-bound solo worker.
 4. Default mode runs Alembic in backend startup (`backend.runAlembicOnStartup=true`).
 5. For multi-replica backend setups, prefer `migrationJob.enabled=true` with `backend.runAlembicOnStartup=false`.
 6. OCR profile defaults to CPU-safe `ppocrv6_tiny`; switch to a GPU-oriented profile only when your cluster nodes provide NVIDIA runtime/device plugin — see the [GPU Worker Example](#gpu-worker-example-nvidia) above.
+7. Portal release (`document.released` to Weave-Knowledge) needs both `portal.knowledgeBaseUrl` (`PORTAL_KNOWLEDGE_BASE_URL`) and the shared secret from `portal.knowledgeWebhookSecret.existingSecret` (`PORTAL_KNOWLEDGE_WEBHOOK_SECRET`); without the secret `POST /api/v1/portal/documents/{job_id}/release` answers 503. `portal.privateHostAllowlist` is merged into `WEBHOOK_PRIVATE_HOST_ALLOWLIST` so the in-cluster Knowledge address is reachable. `frontend.chatUrl` becomes `WEAVE_CHAT_PUBLIC_URL`, the Weave Chat address the portal points to.
 
 ## Running without shared storage
 
@@ -425,11 +440,12 @@ The following list contains all configurable parameters currently supported by t
 | `frontend.enabled` | bool | `true` |
 | `frontend.replicaCount` | int | `1` |
 | `frontend.image.repository` | string | `ghcr.io/bl0rb/weave-ingest-frontend` |
-| `frontend.image.tag` | string | `latest` |
+| `frontend.image.tag` | string | `""` (chart `appVersion`) |
 | `frontend.image.pullPolicy` | string | `IfNotPresent` |
 | `frontend.service.type` | string | `ClusterIP` |
 | `frontend.service.port` | int | `3000` |
 | `frontend.apiUrl` | string | `http://localhost:8000` |
+| `frontend.chatUrl` | string | `http://localhost:3001` |
 | `frontend.resources` | map | `{}` |
 | `frontend.nodeSelector` | map | `{}` |
 | `frontend.tolerations` | list | `[]` |
@@ -439,11 +455,17 @@ The following list contains all configurable parameters currently supported by t
 | `backend.enabled` | bool | `true` |
 | `backend.replicaCount` | int | `1` |
 | `backend.image.repository` | string | `ghcr.io/bl0rb/weave-ingest-backend` |
-| `backend.image.tag` | string | `latest` |
+| `backend.image.tag` | string | `""` (chart `appVersion`) |
 | `backend.image.pullPolicy` | string | `IfNotPresent` |
 | `backend.service.type` | string | `ClusterIP` |
 | `backend.service.port` | int | `8000` |
 | `backend.corsOrigins` | string | `["http://localhost:3000"]` |
+| `backend.trustedProxyIps` | string | `[]` |
+| `backend.trustedProxyHops` | int | `1` |
+| `backend.bootstrapAdmin.username` | string | `""` |
+| `backend.bootstrapAdmin.email` | string | `""` |
+| `backend.bootstrapAdmin.passwordSecret.name` | string | `""` |
+| `backend.bootstrapAdmin.passwordSecret.key` | string | `password` |
 | `backend.runAlembicOnStartup` | bool | `true` |
 | `backend.maxUploadBytes` | string | `""` |
 | `backend.resources` | map | `{}` |
@@ -452,10 +474,14 @@ The following list contains all configurable parameters currently supported by t
 | `backend.affinity` | map | `{}` |
 | `backend.podSecurityContext` | map | `{runAsNonRoot: true, runAsUser: 1000, runAsGroup: 1000, fsGroup: 1000, fsGroupChangePolicy: OnRootMismatch, seccompProfile: {type: RuntimeDefault}}` |
 | `backend.containerSecurityContext` | map | `{allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}` |
+| `portal.knowledgeBaseUrl` | string | `http://weave-knowledge:8000` |
+| `portal.knowledgeWebhookSecret.existingSecret` | string | `""` |
+| `portal.knowledgeWebhookSecret.existingSecretKey` | string | `webhook-secret` |
+| `portal.privateHostAllowlist` | list | `[weave-knowledge:8000]` |
 | `worker.enabled` | bool | `true` |
 | `worker.replicaCount` | int | `1` |
 | `worker.image.repository` | string | `ghcr.io/bl0rb/weave-ingest-worker` |
-| `worker.image.tag` | string | `latest` |
+| `worker.image.tag` | string | `""` (chart `appVersion`) |
 | `worker.image.pullPolicy` | string | `IfNotPresent` |
 | `worker.paddleDefaultProfile` | string | `ppocrv6_tiny` |
 | `worker.resources` | map | `{}` |
@@ -477,6 +503,18 @@ The following list contains all configurable parameters currently supported by t
 | `worker.celery.taskSoftTimeLimitSeconds` | int | `1500` |
 | `worker.celery.taskTimeLimitSeconds` | int | `1800` |
 | `worker.celery.visibilityTimeoutSeconds` | int | `1800` |
+| `worker.log.captureLevel` | string | `INFO` |
+| `worker.log.retentionMaxRows` | int | `20000` |
+| `mail.maxMessageBytes` | string | `""` (deprecated, no effect) |
+| `importer.enabled` | bool | `true` |
+| `importer.privateHostAllowlist` | list | `[]` |
+| `importer.maxPages` | int | `200` |
+| `importer.attachmentMaxBytes` | int | `20971520` |
+| `importer.runMaxTotalBytes` | int | `524288000` |
+| `webhooks.enabled` | bool | `true` |
+| `webhooks.privateHostAllowlist` | list | `[]` |
+| `webhooks.maxPendingPerUser` | int | `50` |
+| `vl.privateHostAllowlist` | list | `[]` |
 | `auth.required` | bool | `true` |
 | `auth.secretKey.existingSecret` | string | `""` |
 | `auth.secretKey.existingSecretKey` | string | `secret-key` |
@@ -537,7 +575,7 @@ The following list contains all configurable parameters currently supported by t
 
 ## Full Values Example
 
-For convenience, here is the current complete default values file:
+For convenience, here is the current complete default values file (comments stripped; [`values.yaml`](values.yaml) has them):
 
 ```yaml
 nameOverride: ""
@@ -559,12 +597,13 @@ frontend:
   replicaCount: 1
   image:
     repository: ghcr.io/bl0rb/weave-ingest-frontend
-    tag: "latest"
+    tag: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
     port: 3000
   apiUrl: http://localhost:8000
+  chatUrl: http://localhost:3001
   resources: {}
   nodeSelector: {}
   tolerations: []
@@ -585,12 +624,20 @@ backend:
   replicaCount: 1
   image:
     repository: ghcr.io/bl0rb/weave-ingest-backend
-    tag: "latest"
+    tag: ""
     pullPolicy: IfNotPresent
   service:
     type: ClusterIP
     port: 8000
   corsOrigins: '["http://localhost:3000"]'
+  trustedProxyIps: '[]'
+  trustedProxyHops: 1
+  bootstrapAdmin:
+    username: ""
+    email: ""
+    passwordSecret:
+      name: ""
+      key: password
   runAlembicOnStartup: true
   maxUploadBytes: ""
   resources: {}
@@ -610,14 +657,29 @@ backend:
     capabilities:
       drop: ["ALL"]
 
+portal:
+  knowledgeBaseUrl: "http://weave-knowledge:8000"
+  knowledgeWebhookSecret:
+    existingSecret: ""
+    existingSecretKey: "webhook-secret"
+  privateHostAllowlist:
+    - weave-knowledge:8000
+
 worker:
   enabled: true
   replicaCount: 1
   image:
     repository: ghcr.io/bl0rb/weave-ingest-worker
-    tag: "latest"
+    tag: ""
     pullPolicy: IfNotPresent
   paddleDefaultProfile: ppocrv6_tiny
+  celery:
+    taskSoftTimeLimitSeconds: 1500
+    taskTimeLimitSeconds: 1800
+    visibilityTimeoutSeconds: 1800
+  log:
+    captureLevel: INFO
+    retentionMaxRows: 20000
   resources: {}
   nodeSelector: {}
   tolerations: []
@@ -638,6 +700,41 @@ worker:
   modelCache:
     enabled: true
     sizeLimit: 10Gi
+    persistence:
+      enabled: false
+      storageClassName: ""
+      accessModes:
+        - ReadWriteOnce
+      size: 10Gi
+      existingClaim: ""
+  updateStrategy: {}
+  extraEnv: []
+
+mail:
+  maxMessageBytes: ""
+
+importer:
+  enabled: true
+  privateHostAllowlist: []
+  maxPages: 200
+  attachmentMaxBytes: 20971520
+  runMaxTotalBytes: 524288000
+
+webhooks:
+  enabled: true
+  privateHostAllowlist: []
+  maxPendingPerUser: 50
+
+vl:
+  privateHostAllowlist: []
+
+auth:
+  required: true
+  secretKey:
+    existingSecret: ""
+    existingSecretKey: secret-key
+    value: ""
+  publicApiUrl: ""
 
 migrationJob:
   enabled: false
@@ -687,6 +784,11 @@ redis:
     pullPolicy: IfNotPresent
   host: ""
   port: 6379
+  auth:
+    enabled: true
+    existingSecret: ""
+    existingSecretKey: password
+    password: ""
   resources: {}
   podSecurityContext:
     runAsNonRoot: true

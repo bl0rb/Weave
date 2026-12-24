@@ -42,6 +42,7 @@ from app.services.botconfig import load_bot
 from app.services.chat import NO_COLLECTION_SENTINEL, TurnScope
 from app.services.chat_common import KEEPALIVE, Keepalive, _elapsed_ms
 from app.services.chat_config_client import ChatConfigUnavailable, SpaceLlmAccess
+from app.services.stream_bridge import stream_error
 
 logger = logging.getLogger(__name__)
 
@@ -245,16 +246,28 @@ class _Sections:
         self.sections: list[SectionTrace] = []
         self.content_spaces: list[str] = []
         self.offset = 0
+        self.outcomes: list[str | None] = []
+        self.error: dict[str, str] | None = None
+        self.usage = llm_service.current_turn_usage()
 
     def add(self, scope: TurnScope, text: str, sources: list[Source], trace: ChatTrace) -> None:
         self.sources += sources
         self.traces.append(trace)
+        self.outcomes.append(trace.outcome)
         self.sections.append(SectionTrace(title=scope.title, collections=_slugs(scope), model=trace.model))
         self._count_on(text, sources)
         self.content_spaces += trace.content_spaces or []
 
-    def fail(self, scope: TurnScope, text: str = '', trace: ChatTrace | None = None) -> None:
+    def guarded(self, trace: ChatTrace) -> None:
+        self.outcomes.append(trace.outcome)
+
+    def fail(
+        self, scope: TurnScope, text: str = '', trace: ChatTrace | None = None, error: dict[str, str] | None = None,
+    ) -> None:
         """`text` already went out when the section broke off, and stays."""
+        self.outcomes.append(None)
+        if self.error is None and error is not None:
+            self.error = error
         self.sections.append(SectionTrace(title=scope.title, collections=_slugs(scope), failed=True))
         if text:
             self._count_on(text, [])
@@ -264,6 +277,14 @@ class _Sections:
         # The next section counts on from the highest number used so far.
         cited = [int(number) for group in chat_service._CITATION_RE.findall(text) for number in re.findall(r'\d+', group)]
         self.offset = max([self.offset, *(source.ref or 0 for source in sources), *(n for n in cited if n < 1000)])
+
+    def outcome(self, base: ChatTrace) -> str | None:
+        if 'answered' in self.outcomes:
+            return 'answered'
+        distinct = set(self.outcomes)
+        if len(distinct) == 1:
+            return distinct.pop() or 'other'
+        return 'other' if distinct else base.outcome
 
     @property
     def all_failed(self) -> bool:
@@ -291,13 +312,20 @@ class _Sections:
         if self.ttft_ms is not None:
             timings['ttft_ms'] = self.ttft_ms
         timings['total_ms'] = _elapsed_ms(self.started)
+        retrieval = _merged_retrieval([trace.retrieval for trace in self.traces if trace.retrieval]) or base.retrieval
+        if retrieval is not None and retrieval.search is not None and len(self.outcomes) > 1:
+            retrieval = retrieval.model_copy(update={
+                'search': retrieval.search.model_copy(update={'index_version': None}),
+            })
         return base.model_copy(update={
-            'retrieval': _merged_retrieval([trace.retrieval for trace in self.traces if trace.retrieval]) or base.retrieval,
+            'retrieval': retrieval,
             'model': ', '.join(dict.fromkeys(trace.model for trace in self.traces if trace.model)) or None,
             'timings_ms': timings,
             'suggestions': next((trace.suggestions for trace in self.traces if trace.suggestions), None),
             'sections': self.sections or None,
             'content_spaces': list(dict.fromkeys(self.content_spaces)) if self.sections else base.content_spaces,
+            'outcome': self.outcome(base),
+            'usage': bot_graph.token_usage(self.usage),
         })
 
 
@@ -326,6 +354,11 @@ def _guarded(trace: ChatTrace) -> bool:
 
 
 def answer(request: ChatRequest) -> ChatResponse:
+    with llm_service.counting_turn_usage():
+        return _answer(request)
+
+
+def _answer(request: ChatRequest) -> ChatResponse:
     started = time.perf_counter()
     scopes = _started(plan(request), started)
     if len(scopes) == 1:
@@ -345,6 +378,7 @@ def answer(request: ChatRequest) -> ChatResponse:
             continue
         if _guarded(response.trace):
             guarded = guarded or response.trace
+            result.guarded(response.trace)
             continue
         result.add(scope, response.answer, response.sources, response.trace)
         parts.append(f'{_heading(scope)}{response.answer}')
@@ -365,6 +399,11 @@ def _started(scopes: list[TurnScope], started: float) -> list[TurnScope]:
 def stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepalive]:
     """Like `answer`, as events. Not a generator itself: everything up to the
     first section's opening `trace` may still fail with an HTTP status."""
+    with llm_service.counting_turn_usage():
+        return _stream(request)
+
+
+def _stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepalive]:
     started = time.perf_counter()
     scopes = _started(plan(request), started)
     if len(scopes) == 1:
@@ -377,14 +416,16 @@ def stream(request: ChatRequest) -> Iterator[ChatStreamEvent | Keepalive]:
         except _SECTION_ERRORS as exc:
             logger.warning('answer section %r failed for bot %s: %s', scope.title, request.bot_id, exc)
             failure = failure or exc
-            result.fail(scope)
+            result.fail(scope, error=stream_error(exc))
             continue
         return _section_events(result, first, index)
     assert failure is not None
     raise failure
 
 
-def _open(request: ChatRequest, scope: TurnScope) -> Generator[Keepalive, None, Iterator[ChatStreamEvent | Keepalive]]:
+def _open(
+    request: ChatRequest, scope: TurnScope, usage: llm_service.TurnUsage | None,
+) -> Generator[Keepalive, None, Iterator[ChatStreamEvent | Keepalive]]:
     """`start_turn_stream` for a section of an answer already being sent: its
     search runs on a thread while keepalives go out, and stops when the
     client leaves."""
@@ -393,7 +434,8 @@ def _open(request: ChatRequest, scope: TurnScope) -> Generator[Keepalive, None, 
 
     def start() -> None:
         try:
-            outcome.put(chat_service.start_turn_stream(request, scope, cancel))
+            with llm_service.counting_turn_usage(usage):
+                outcome.put(chat_service.start_turn_stream(request, scope, cancel))
         except Exception as exc:  # noqa: BLE001 -- raised again on the reader's side
             outcome.put(exc)
 
@@ -430,9 +472,10 @@ def _section_events(
         trace: ChatTrace | None = None
         sources: list[Source] = []
         failed = False
+        error: dict[str, str] | None = None
         try:
             events = first if index == start else (
-                yield from _open(request, replace(scope, source_offset=result.offset))
+                yield from _open(request, replace(scope, source_offset=result.offset), result.usage)
             )
             with closing(events):
                 for event in events:
@@ -456,24 +499,28 @@ def _section_events(
                         sources = event.sources
                     elif isinstance(event, ChatStreamErrorEvent):
                         failed = True
+                        if event.code is not None and event.stage is not None:
+                            error = {'code': event.code, 'stage': event.stage}
                     elif not isinstance(event, ChatStreamDoneEvent):
                         yield event
         except Exception as exc:  # noqa: BLE001 -- the stream is running: one section never ends the others
             logger.warning('answer section %r failed for bot %s: %s', scope.title, request.bot_id, exc)
             failed = True
+            error = stream_error(exc)
         if failed or trace is None:
-            result.fail(scope, ''.join(text), trace)
+            result.fail(scope, ''.join(text), trace, error)
             yield ChatStreamDeltaEvent(
                 text=f'\n\n{_SECTION_FAILED}' if text else f'{_separator(written)}{_heading(scope)}{_SECTION_FAILED}',
             )
             written = True
         elif _guarded(trace):
             guarded = guarded or trace
+            result.guarded(trace)
         else:
             result.add(scope, ''.join(text), sources, trace)
             written = written or bool(text)
     if result.all_failed and not result.traces and guarded is None:
-        yield ChatStreamErrorEvent(detail=_ALL_FAILED)
+        yield ChatStreamErrorEvent(detail=_ALL_FAILED, **(result.error or {'code': 'internal', 'stage': 'unknown'}))
         return
     if not written:
         for delta in llm_service.iter_text_deltas(result.empty_reply()):

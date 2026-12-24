@@ -345,3 +345,189 @@ def test_chain_can_be_exported_as_sql(monkeypatch, capsys):
     monkeypatch.setattr(settings, 'database_url', 'postgresql+psycopg://weave:weave@localhost/weave_api')
     command.upgrade(_alembic_config(), 'head', sql=True)
     assert 'ALTER TABLE users ADD COLUMN kind' in capsys.readouterr().out
+
+
+def test_0013_quality_event_export_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch):
+    import uuid
+
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_quality_export.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    engine = create_engine(db_url, future=True)
+    user_id, conversation_id = uuid.uuid4(), uuid.uuid4()
+
+    command.upgrade(cfg, '0012_search_statistics')
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO users (id, username, disabled, is_admin, created_at, kind) "
+                "VALUES (:id, 'alice', 0, 0, '2026-01-01', 'user')"
+            ),
+            {'id': user_id.hex},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO conversations (id, user_id, bot_id, created_at, updated_at, chat_channel) "
+                "VALUES (:id, :user_id, 'hr-bot', '2026-01-01', '2026-01-01', 1)"
+            ),
+            {'id': conversation_id.hex, 'user_id': user_id.hex},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO messages (conversation_id, role, content, created_at) "
+                "VALUES (:conversation_id, 'ASSISTANT', 'Alt', '2026-01-01')"
+            ),
+            {'conversation_id': conversation_id.hex},
+        )
+
+    command.upgrade(cfg, 'head')
+    insp = inspect(engine)
+    message_columns = {c['name']: c for c in insp.get_columns('messages')}
+    assert message_columns['answer_id']['nullable'] is True
+    assert message_columns['feedback_revision']['nullable'] is False
+    assert message_columns['quality_exported_at']['nullable'] is True
+    assert any(
+        idx['column_names'] == ['answer_id'] and idx['unique'] for idx in insp.get_indexes('messages')
+    ), insp.get_indexes('messages')
+    with engine.connect() as connection:
+        assert connection.execute(
+            text('SELECT answer_id, feedback_revision, quality_exported_at FROM messages')
+        ).all() == [(None, 0, None)]
+
+    outbox_columns = {c['name']: c for c in insp.get_columns('quality_event_outbox')}
+    assert {
+        'event_id', 'answer_id', 'event_name', 'payload', 'status', 'attempts', 'next_attempt_at', 'last_error',
+        'created_at', 'delivered_at',
+    } == set(outbox_columns)
+    assert outbox_columns['delivered_at']['nullable'] is True
+    assert outbox_columns['next_attempt_at']['nullable'] is False
+    assert insp.get_pk_constraint('quality_event_outbox')['constrained_columns'] == ['event_id']
+    assert insp.get_foreign_keys('quality_event_outbox') == []
+    assert {
+        tuple(idx['column_names']) for idx in insp.get_indexes('quality_event_outbox')
+    } >= {('answer_id',), ('status', 'next_attempt_at')}
+
+    answer_id = uuid.uuid4().hex
+    with engine.begin() as connection:
+        connection.execute(text('UPDATE messages SET answer_id = :answer_id'), {'answer_id': answer_id})
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO messages (conversation_id, role, content, created_at, answer_id) "
+                "VALUES (:conversation_id, 'ASSISTANT', 'Neu', '2026-01-02', :answer_id)"
+            ),
+            {'conversation_id': conversation_id.hex, 'answer_id': uuid.uuid4().hex},
+        )
+    try:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO messages (conversation_id, role, content, created_at, answer_id) "
+                    "VALUES (:conversation_id, 'ASSISTANT', 'Doppelt', '2026-01-03', :answer_id)"
+                ),
+                {'conversation_id': conversation_id.hex, 'answer_id': answer_id},
+            )
+    except IntegrityError:
+        pass
+    else:
+        raise AssertionError('messages.answer_id must be unique')
+
+    command.downgrade(cfg, '0012_search_statistics')
+    insp = inspect(engine)
+    assert 'quality_event_outbox' not in insp.get_table_names()
+    assert not {'answer_id', 'feedback_revision', 'quality_exported_at'} & {
+        c['name'] for c in insp.get_columns('messages')
+    }
+    with engine.connect() as connection:
+        assert connection.execute(text('SELECT count(*) FROM messages')).scalar() == 2
+
+    command.upgrade(cfg, 'head')
+    assert 'quality_event_outbox' in inspect(engine).get_table_names()
+
+
+def test_0014_benchmark_markers_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch):
+    import uuid
+
+    from sqlalchemy import text
+
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_benchmark.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    engine = create_engine(db_url, future=True)
+    user_id, conversation_id, answer_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+
+    command.upgrade(cfg, '0013_quality_event_export')
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO users (id, username, disabled, is_admin, created_at, kind) "
+                "VALUES (:id, 'alice', 0, 0, '2026-01-01', 'user')"
+            ),
+            {'id': user_id.hex},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO conversations (id, user_id, bot_id, created_at, updated_at, chat_channel) "
+                "VALUES (:id, :user_id, 'hr-bot', '2026-01-01', '2026-01-01', 1)"
+            ),
+            {'id': conversation_id.hex, 'user_id': user_id.hex},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO messages (conversation_id, role, content, created_at, answer_id, feedback_revision) "
+                "VALUES (:conversation_id, 'ASSISTANT', 'Alt', '2026-01-01', :answer_id, 2)"
+            ),
+            {'conversation_id': conversation_id.hex, 'answer_id': answer_id.hex},
+        )
+
+    command.upgrade(cfg, '0014_benchmark_markers')
+    columns = {c['name']: c for c in inspect(engine).get_columns('messages')}
+    for name in ('benchmark_run_id', 'benchmark_query_id'):
+        assert columns[name]['nullable'] is True
+        assert columns[name]['type'].length == 200
+    with engine.begin() as connection:
+        assert connection.execute(
+            text('SELECT answer_id, feedback_revision, benchmark_run_id, benchmark_query_id FROM messages')
+        ).all() == [(answer_id.hex, 2, None, None)]
+        connection.execute(text("UPDATE messages SET benchmark_run_id = 'run-1', benchmark_query_id = 'q:1'"))
+
+    command.downgrade(cfg, '0013_quality_event_export')
+    columns = {c['name'] for c in inspect(engine).get_columns('messages')}
+    assert not {'benchmark_run_id', 'benchmark_query_id'} & columns
+    assert {'answer_id', 'feedback_revision', 'quality_exported_at'} <= columns
+    with engine.connect() as connection:
+        assert connection.execute(text('SELECT answer_id, feedback_revision FROM messages')).all() == [
+            (answer_id.hex, 2)
+        ]
+    assert any(idx['column_names'] == ['answer_id'] and idx['unique'] for idx in inspect(engine).get_indexes('messages'))
+
+    command.upgrade(cfg, 'head')
+    with engine.connect() as connection:
+        assert connection.execute(text('SELECT benchmark_run_id, benchmark_query_id FROM messages')).all() == [
+            (None, None)
+        ]
+
+
+def test_0015_quality_export_identity_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_identity.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    engine = create_engine(db_url, future=True)
+    added = {'quality_export_tenant_id', 'quality_export_installation_id'}
+
+    command.upgrade(cfg, '0014_benchmark_markers')
+    before = {c['name'] for c in inspect(engine).get_columns('messages')}
+    command.upgrade(cfg, '0015_quality_export_identity')
+    columns = {c['name']: c for c in inspect(engine).get_columns('messages')}
+    assert set(columns) == before | added
+    for name in added:
+        assert columns[name]['nullable'] is True
+        assert columns[name]['type'].length == 200
+
+    command.downgrade(cfg, '0014_benchmark_markers')
+    assert {c['name'] for c in inspect(engine).get_columns('messages')} == before
+    command.upgrade(cfg, 'head')
+    assert added <= {c['name'] for c in inspect(engine).get_columns('messages')}

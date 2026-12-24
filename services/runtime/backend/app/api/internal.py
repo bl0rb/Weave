@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 _T = TypeVar('_T')
 
 _BOT_NOT_AVAILABLE = 'bot not available'
+BENCHMARK_SIDE_EFFECTS = 'benchmark_side_effects'
 
 
 class ConversationTitleRequest(BaseModel):
@@ -274,6 +275,10 @@ def _run_pipeline_step(step: Callable[[], _T]) -> _T:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except ChatConfigUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except chat_service.BenchmarkSideEffects as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=BENCHMARK_SIDE_EFFECTS
+        ) from exc
 
 
 @router.post('/chat', response_model=ChatResponse)

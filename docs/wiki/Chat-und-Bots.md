@@ -236,7 +236,19 @@ Gespräch formen, ohne die Suche zu berühren:
 - **Quellenleiste an oder aus** (`show_sources`). Standardmäßig steht unter
   jeder belegten Antwort **Quellen anzeigen**; gelistet werden nur die Quellen,
   die die Antwort als `[N]` zitiert, und zu Website-Quellen Abrufdatum und
-  gegebenenfalls Rechtsstand.
+  gegebenenfalls Rechtsstand. Zitiert eine Antwort gar nichts, stehen die
+  durchsuchten Dokumente seit v0.7.39 als „Durchsucht, nicht zitiert“ dabei,
+  nie als Beleg. Ein Klick auf ein Zitat öffnet die zitierte Textstelle samt
+  Nachbarabschnitten, im Rahmen der eigenen Leserechte (seit v0.7.26).
+
+Seit v0.7.40 sind **Anschlussfragen** unter einer Antwort standardmäßig aus;
+ein Bot schaltet sie im Bot-Editor (Schritt „Wissen“, im Bot-Dokument
+`suggestions`) ein, der Betreiber Runtime-weit mit `CHAT_SUGGESTIONS_DEFAULT`.
+Angeboten werden dann nur Fragen, deren Antwort in den für diese Antwort
+gefundenen Textstellen steht. Jede Antwort lässt sich außerdem als
+*Hilfreich*, *Falsch* oder *Prüfung anfordern* bewerten; aus *Falsch*,
+*Prüfung anfordern* und aus Fragen ohne Treffer entstehen **Prüfaufgaben** für Besitzer und Mitglieder
+des Wissensbereichs (Portal, **Prüfaufgaben**).
 
 ### Die Merge-Regel
 
@@ -286,6 +298,20 @@ YAML-Bots tragen dieselben Angaben als `model.endpoint` und `model.endpoints`
 einen Endpunkt, den ein Bot noch verwendet, lässt Ingest nicht löschen.
 n8n-Bots bleiben bei dem Modell, das ihr Flow vorgibt.
 
+### LLM-Zugang je Wissensbereich (ab v0.7.40)
+
+Der Bot allein entscheidet nicht mehr, welches Sprachmodell einen
+Wissensbereich zu sehen bekommt. Der Besitzer trägt auf der Seite des
+Bereichs einen eigenen Endpunkt ein oder beantragt den zentralen; ein
+Administrator genehmigt, lehnt ab oder widerruft unter **Administration →
+Bots & KI → LLM-Zugänge**. Ohne genehmigten Zugang durchsucht der Chat den
+Bereich nicht und sagt das in der Antwort; das Wissensgedächtnis arbeitet
+dort nur extraktiv. **Nach dem Update ist kein bestehender Bereich
+genehmigt** ([betrieb.md, Abschnitt 3.5](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#35-upgrade-hinweis-llm-zugang-je-wissensbereich-harter-schnitt)).
+Berührt eine Frage Bereiche mit unterschiedlichen Modellen, antwortet jedes
+Modell in einem eigenen Abschnitt nur aus seinen Bereichen
+([ADR-0011](https://github.com/bl0rb/Weave/blob/main/docs/adr/0011-llm-zugang-je-wissensbereich.md)).
+
 ## Weitere Wege zum Chat: Desktop-App, MCP, API
 
 Der Web-Chat ist nicht der einzige Client des Gateways.
@@ -305,13 +331,20 @@ Der Web-Chat ist nicht der einzige Client des Gateways.
   `POST /v1/search` gibt es weiterhin, aber die Selbstbedienung im Chat
   („API-Zugang“) ist seit v0.7.14 standardmäßig aus. Der Betreiber schaltet
   sie mit `SELF_SERVICE_API_TOKENS_ENABLED` wieder ein; früher ausgestellte
-  Tokens bleiben gültig.
+  Tokens bleiben gültig. Seit v0.7.42 nimmt `POST /v1/search` weitere Felder
+  an (unter anderem `filters` mit `tags`, `document_type`, `language`,
+  `source`, `max_classification`, `valid_at`) und lässt Dokumente weg, die
+  laut Frontmatter heute nicht gültig sind; Chat und Agenten suchen wie
+  bisher. Für Integrationen ohne Menschen davor gibt es **technische
+  Identitäten** (`wti_…`), die seit v0.7.41 je nach Befugnis auch chatten und
+  Dokumente lesen oder hochladen dürfen — siehe [[Rechte-und-Sichtbarkeit]].
 
 ## Häufige Missverständnisse
 
 - **"Der Bot findet unser Dokument nicht."** Meistens ist das keine Suchqualität,
   sondern eine Stufe davor: kein `knowledge`-Intent, kein Retrieval am Bot, keine
-  gemeinsame Bereichs-Schnittmenge, oder das Dokument ist nie freigegeben worden.
+  gemeinsame Bereichs-Schnittmenge, kein genehmigter LLM-Zugang am Bereich,
+  oder das Dokument ist nie freigegeben worden.
   Siehe [[Wissensbereiche-und-Freigaben]].
 - **"Die Auswahl in der Seitenleiste gibt mir Zugriff."** Sie schränkt nur ein.
   Rechte entstehen ausschliesslich über Gruppe und Wissensbereich.

@@ -52,14 +52,16 @@ Er zeigt auf den Service `tools-mcp` und reicht mit der Vorgabe `path: /`
 neben `/mcp` auch die beiden Discovery-Pfade
 `/.well-known/oauth-protected-resource` und
 `/.well-known/oauth-protected-resource/mcp` durch; wer die Pfade
-einschränkt, muss diese drei behalten. Teilt sich der MCP-Dienst den Host
-mit dem Portal, gehört `/` dort bereits dem Portal; dann unter
-`ingress.toolsMcp.hosts[].paths` nur `/mcp` und
-`/.well-known/oauth-protected-resource` (beide `Prefix`) eintragen. Liefert
-die MCP-URL eine HTML-404-Seite des Portals, fehlt genau diese Weiterleitung.
+einschränkt, muss diese drei behalten. Der MCP-Dienst braucht einen eigenen
+Hostnamen: Teilen sich zwei eingeschaltete Ingresses einen Host (etwa MCP und
+Portal), bricht das Rendern ab (`weave.requireDistinctIngressHosts`), weil
+Cookies je Host gelten. Liefert die MCP-URL eine HTML-404-Seite des Portals,
+zeigt der Hostname auf den falschen Ingress.
 Vorher `MCP_OAUTH_ISSUER` und
-`MCP_OAUTH_RESOURCE_URL` setzen und `MCP_ALLOWED_HOSTS` um den öffentlichen
-Hostnamen ergänzen, sonst antwortet der Dienst mit 421.
+`MCP_OAUTH_RESOURCE_URL` setzen. Den Host aus `MCP_OAUTH_RESOURCE_URL` (und
+Loopback) lässt der Dienst automatisch zu; `MCP_ALLOWED_HOSTS` braucht es nur
+für weitere Hostnamen, etwa einen abweichenden Proxy-Host oder den
+Service-Namen im Cluster. Ein nicht zugelassener Host bekommt 421.
 
 Keycloak-Beispiel (Adressen und Slug ersetzen):
 

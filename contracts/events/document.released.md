@@ -18,7 +18,8 @@ Das JSON entspricht `document.processed` einschließlich `event`, `job_id`,
 - `release_id`: UUID der Freigabe.
 - `markdown_sha256`: kleingeschriebener hexadezimaler SHA-256 des UTF-8-Inhalts
   des freigegebenen Snapshots.
-- `markdown_url`: `/api/v1/portal/releases/{release_id}/download`.
+- `markdown_url`: `{PUBLIC_API_URL}/api/v1/portal/releases/{release_id}/download`
+  (absolute URL; Knowledge ruft sie nicht direkt ab, siehe unten).
 - `quality_override`: optionales Boolean, standardmäßig `false`. Nur bei
   Qualitätsstufe C und ausdrücklich bestätigter Portal-Freigabe `true`.
   Knowledge darf dann trotz Empfehlung `block` indizieren. Die gespeicherte
@@ -75,8 +76,13 @@ höchste indizierte `document_version`:
   `lineage_id`, oder dieselbe Version derselben Linie unter anderer `job_id` --,
   antwortet Knowledge `409` und ändert nichts. Eine Freigabe für eine
   `SUPERSEDED` Version ebenfalls `409`.
-- `team`, `department`, `tags` übernimmt Knowledge beim Indizieren aus dem
-  hash-geprüften Snapshot. `team` ist die Weave-Ingest-Team-ID (`teams.id`)
+- `team`, `department`, `tags` und den Gültigkeitszeitraum (`valid_from`,
+  `valid_until`, ersatzweise `valid_to`) setzt Knowledge beim Empfang
+  vorläufig aus dem Event-Feld `frontmatter` und beim Indizieren verbindlich
+  aus dem hash-geprüften Snapshot. Maßgeblich sind also die `tags` des freigegebenen Snapshots, auch wenn sie
+  im Portal-Editor geändert wurden; Ingest prüft beim Snapshot nur, dass es
+  eine Liste von Strings ist. Importierte Seiten (Confluence, Website, API)
+  haben keine `tags` im Snapshot; ihre Auftrags-Tags bleiben in Ingest. `team` ist die Weave-Ingest-Team-ID (`teams.id`)
   des primären Teams des Besitzers, kein Teamname. Nennt der Snapshot einen anderen Wissensbereich als
   das Event, wird das Dokument `FAILED` statt verschoben.
 

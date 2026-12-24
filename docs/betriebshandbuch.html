@@ -292,7 +292,7 @@
         <tr><td class="k"><strong>Weave-Retrieval</strong></td><td><code>8002</code></td><td>liest <code>weave_knowledge</code></td><td>Hybride Suche; Lese-Autorität für Collections. Einziger Dienst ohne eigene DB — siehe ADR-0005</td></tr>
         <tr><td class="k"><strong>Weave-Runtime</strong></td><td><code>8003</code></td><td>keine</td><td>Intent-Router, Bots aus YAML und aus Ingests Bot-Verwaltung, LLM, n8n, stellt Delegations-Token aus</td></tr>
         <tr><td class="k"><strong>Weave-API</strong></td><td><code>8004</code></td><td><code>weave_api</code></td><td>Gateway: Tokens, Sitzungen, Gespräche. Identitäten kommen aus Ingest (ADR-0006), hier liegt nur ihr Spiegel</td></tr>
-        <tr><td class="k"><strong>Weave-Tools</strong></td><td><code>8005</code> · <code>3001</code></td><td>keine</td><td>MCP-Dienst mit rechte-gebundener Suche; Chat-Oberfläche</td></tr>
+        <tr><td class="k"><strong>Weave-Tools</strong></td><td><code>8008</code> (MCP) · <code>3001</code> (Chat); REST nur intern</td><td>keine</td><td>MCP-Dienst mit rechte-gebundener Suche; Chat-Oberfläche</td></tr>
       </tbody>
     </table>
   </div>
@@ -703,8 +703,14 @@
   <div class="sec-head"><span class="no">10</span><h2>Selbsttest</h2></div>
   <p>Läuft die Kette wirklich? Diese Reihenfolge prüft sie von außen nach innen — jeder Schritt setzt den vorherigen voraus.</p>
   <pre><span class="c"># 1 — Alle Dienste erreichbar</span>
-<span class="p">for</span> p <span class="p">in</span> 8001 8002 8003 8004 8005; <span class="p">do</span> curl -s localhost:$p/health; <span class="p">done</span>
+curl -s localhost:8004/health
+curl -s 'localhost:8004/health?deep=1' <span class="c"># auch Einbettungen und Reranker</span>
 curl -s localhost:8000/api/v1/health   <span class="c"># Ingest hat einen eigenen Pfad</span>
+<span class="c"># Knowledge, Retrieval, Runtime, Tools: kein Host-Port -- im Container fragen</span>
+<span class="p">for</span> s <span class="p">in</span> weave-knowledge weave-retrieval weave-runtime weave-tools-backend; <span class="p">do</span>
+  docker compose -f deploy/docker-compose.weave.yml exec "$s" \
+    python -c "import sys,urllib.request as u; print(u.urlopen(sys.argv[1], timeout=5).read().decode())" http://localhost:8000/health
+<span class="p">done</span>
 
 <span class="c"># 2 — Gateway erreicht die Runtime (leere Liste = Bots werden nicht geladen)</span>
 curl -s -H "Authorization: Bearer $TOKEN" localhost:8004/v1/bots

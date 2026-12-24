@@ -23,6 +23,7 @@ services:
       dockerfile: Dockerfile
     image: ghcr.io/bl0rb/weave-tools-frontend:${WEAVE_TOOLS_FRONTEND_TAG:-latest}
     restart: always
+    stop_grace_period: 240s
     container_name: weave_tools_frontend_2
     ports:
       - ${TOOLS_FRONTEND_PORT_2:-3002}:3000

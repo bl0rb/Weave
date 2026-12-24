@@ -30,7 +30,7 @@ from app.core.db import get_db
 from app.core.ratelimit import enforce_rate_limit
 from app.models.models import Conversation, Message, MessageFeedback, MessageRole, User
 from app.schemas.feedback import FeedbackRequest, FeedbackResponse
-from app.services import quality_signals
+from app.services import answer_events, quality_signals
 
 router = APIRouter(prefix='/v1', tags=['feedback'])
 
@@ -57,6 +57,7 @@ def _own_assistant_message(
         select(Message, Conversation)
         .join(Conversation, Message.conversation_id == Conversation.id)
         .where(Message.id == parsed_id, Conversation.user_id == user.id)
+        .with_for_update(of=Message)
     ).first()
     if row is None:
         raise not_found
@@ -101,13 +102,17 @@ def put_feedback(
         # A concurrent first rating of the same message won the unique
         # (message_id, user_id) race -- update that row instead.
         db.rollback()
+        message, conversation = _own_assistant_message(
+            db, message_id, user, chat_channel=authenticated_by_session(request)
+        )
         feedback = _upsert(db, message, user, body)
     # Timestamps are set at flush; refresh once so the signal and the
     # response carry the stored values.
     db.refresh(feedback)
-    queued = quality_signals.enqueue_feedback_signal(
+    queued = message.benchmark_run_id is None and quality_signals.enqueue_feedback_signal(
         db, feedback=feedback, message=message, conversation=conversation
     )
+    answer_events.enqueue_feedback_event(db, message=message, rating=feedback.rating)
     db.commit()
     if queued:
         background_tasks.add_task(quality_signals.flush_outbox_in_background)
@@ -132,9 +137,10 @@ def delete_feedback(
         return
     # Same signal key, now marked retracted -- Weave-Ingest takes the
     # rating out of its task counts (and dismisses a task left with none).
-    queued = quality_signals.enqueue_feedback_signal(
+    queued = message.benchmark_run_id is None and quality_signals.enqueue_feedback_signal(
         db, feedback=feedback, message=message, conversation=conversation, retracted=True
     )
+    answer_events.enqueue_feedback_event(db, message=message, rating=None, deleted=True)
     db.delete(feedback)
     db.commit()
     if queued:

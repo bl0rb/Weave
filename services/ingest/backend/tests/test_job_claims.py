@@ -10,9 +10,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import update
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import sessionmaker
 
 from app.core.config import settings
-from app.models.models import Job, JobStatus
+from app.models.models import ImportRun, ImportRunStatus, Job, JobStatus
 from app.workers import tasks
 from conftest import TestingSessionLocal, stored_upload
 
@@ -1393,3 +1395,76 @@ def test_rss_peak_reads_ru_maxrss_in_its_platform_unit(monkeypatch, platform, ma
     monkeypatch.setattr(tasks.sys, 'platform', platform)
     monkeypatch.setattr(tasks.resource, 'getrusage', lambda who: types.SimpleNamespace(ru_maxrss=maxrss))
     assert tasks._rss_peak_mb() == expected
+
+
+def _convert_ok(monkeypatch) -> None:
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *args, **kwargs: ('# ok', {'page_count': 1}))
+
+
+def _broken_connection(*args, **kwargs):
+    raise OperationalError('SELECT 1', {}, Exception('server closed the connection unexpectedly'))
+
+
+@pytest.mark.parametrize('step', ['enqueue', 'auto_release', 'nudge'])
+def test_error_after_the_result_is_committed_leaves_the_job_finished(monkeypatch, events, step) -> None:
+    from app.workers import publication_tasks
+
+    job_id = f'after-commit-{step}'
+    with TestingSessionLocal() as db:
+        run = ImportRun(status=ImportRunStatus.FINISHED, scope_type='page', scope_value='1', options={'auto_release': True})
+        db.add(run)
+        db.commit()
+        run_id = run.id
+    _add_job(job_id, JobStatus.PENDING, import_run_id=run_id)
+    _convert_ok(monkeypatch)
+    called: list[str] = []
+    for name, target, attribute in (
+        ('enqueue', tasks.webhook_tasks, 'enqueue_deliveries'),
+        ('auto_release', publication_tasks, 'auto_release_import_jobs'),
+        ('nudge', tasks.reingest, 'nudge_for_job'),
+    ):
+        def _step(*args, name=name, **kwargs):
+            called.append(name)
+            if name == step:
+                _broken_connection()
+        monkeypatch.setattr(target, attribute, _step)
+
+    _deliver(job_id)
+
+    job = _get(job_id)
+    assert job.status == JobStatus.FINISHED
+    assert job.error_message is None
+    assert job.result_markdown == '# ok'
+    assert events == [(job_id, 'job.finished'), (job_id, 'document.processed')]
+    assert called == ['enqueue', 'auto_release', 'nudge']
+
+
+def test_lost_commit_confirmation_leaves_the_job_finished(monkeypatch, events) -> None:
+    _add_job('commit-unconfirmed', JobStatus.PENDING)
+    _convert_ok(monkeypatch)
+
+    class _LossySession(TestingSessionLocal.class_):
+        def commit(self):
+            finishing = any(isinstance(row, Job) and row.status == JobStatus.FINISHED for row in self.dirty)
+            super().commit()
+            if finishing:
+                _broken_connection()
+
+    monkeypatch.setattr(tasks, 'SessionLocal', sessionmaker(
+        class_=_LossySession, **{k: v for k, v in TestingSessionLocal.kw.items() if k != 'class_'},
+    ))
+
+    _deliver('commit-unconfirmed')
+
+    assert _get('commit-unconfirmed').status == JobStatus.FINISHED
+    assert ('commit-unconfirmed', 'job.failed') not in events
+
+
+def test_conversion_error_still_fails_the_job(monkeypatch, events) -> None:
+    _add_job('convert-broken', JobStatus.PENDING)
+    monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', _broken_connection)
+
+    _deliver('convert-broken')
+
+    assert _get('convert-broken').status == JobStatus.FAILED
+    assert events == [('convert-broken', 'job.failed')]

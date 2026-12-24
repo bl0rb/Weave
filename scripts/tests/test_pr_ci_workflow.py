@@ -8,11 +8,12 @@ bestandener. Diese Tests pruefen nur die Datei, nicht GitHub.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import yaml
 
 from check_weave_mark import CSS_COPIES, MARK_COPIES
+from test_service_copies_sync import COMPARED_FILES
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKFLOW = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "pr-ci.yml").read_text(encoding="utf-8"))
@@ -51,11 +52,34 @@ def test_service_filters_include_the_workflow_and_the_contracts() -> None:
     assert "docs/betrieb.md" in filters["tools"]
 
 
+def test_filters_cover_the_foreign_files_the_suites_read() -> None:
+    filters = _filters()
+    for name, paths in {
+        "ingest": ["docs/betrieb.md", "deploy/charts/weave/templates/_helpers.tpl"],
+        "api": ["services/ingest/backend/app/schemas/technical_identities.py"],
+        "runtime": ["services/retrieval/backend/eval/golden.example.yaml"],
+        "platform": [
+            "docs/betrieb.md", "services/ingest/backend/worker.Dockerfile",
+            "services/knowledge/backend/alembic/versions/0014_retrieval_read_grants.py",
+        ],
+    }.items():
+        for path in paths:
+            assert (REPO_ROOT / path).is_file(), path
+            assert path in filters[name], (name, path)
+
+
 def test_platform_filter_covers_the_weave_mark_copies() -> None:
     platform = _filters()["platform"]
     assert "packages/**" in platform
     for copy in (*MARK_COPIES, *CSS_COPIES):
         assert copy.relative_to(REPO_ROOT).as_posix() in platform, copy
+
+
+def test_platform_filter_covers_the_compared_service_copies() -> None:
+    platform = _filters()["platform"]
+    for relative in COMPARED_FILES:
+        path = PurePosixPath("services", relative.as_posix())
+        assert any(path.match(pattern) for pattern in platform), path
 
 
 def test_ci_ok_aggregates_every_job() -> None:

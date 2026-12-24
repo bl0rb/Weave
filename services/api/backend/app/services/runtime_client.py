@@ -42,6 +42,7 @@ from collections.abc import Iterator
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 from app.services.ingest_identity import ingest_subject
 from app.services.retrieval_client import request_within
@@ -93,7 +94,8 @@ def _client(*, read_timeout: float | None = None) -> httpx.Client:
         pool=read,
     )
     headers = {'Authorization': f'Bearer {settings.runtime_api_token}'}
-    return httpx.Client(base_url=settings.runtime_base_url, headers=headers, timeout=timeout)
+    client = httpx.Client(base_url=settings.runtime_base_url, headers=headers, timeout=timeout)
+    return telemetry.instrument_httpx(client)
 
 
 def _error_detail(response: httpx.Response) -> str | None:
@@ -278,7 +280,7 @@ def search_query(*, question: str, collections: list[str], seconds: float) -> st
 
 def _chat_payload(
     *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None,
-    llm_endpoint: str | None = None, continue_search: bool = False,
+    llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
 ) -> dict:
     """Shared request-body assembly for chat() and chat_stream() below.
     `collections` is only added to the payload when it isn't `None` -- the
@@ -298,12 +300,14 @@ def _chat_payload(
         payload['llm_endpoint'] = llm_endpoint
     if continue_search:
         payload['continue_search'] = True
+    if benchmark:
+        payload['benchmark'] = True
     return payload
 
 
 def chat(
     *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None = None,
-    llm_endpoint: str | None = None, continue_search: bool = False,
+    llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
 ) -> dict:
     """POST /internal/chat -- one turn of a conversation, called by both
     POST /v1/chat (app/api/chat.py, stateful/persisted) and
@@ -344,14 +348,15 @@ def chat(
     """
     payload = _chat_payload(
         bot_id=bot_id, message=message, history=history, user=user, collections=collections, llm_endpoint=llm_endpoint,
-        continue_search=continue_search,
+        continue_search=continue_search, benchmark=benchmark,
     )
-    return _post('/internal/chat', payload, read_timeout=settings.chat_read_timeout_seconds)
+    with telemetry.span(telemetry.RUNTIME_CHAT_SPAN):
+        return _post('/internal/chat', payload, read_timeout=settings.chat_read_timeout_seconds)
 
 
 def chat_stream(
     *, bot_id: str, message: str, history: list[dict], user: dict, collections: list[str] | None = None,
-    llm_endpoint: str | None = None, continue_search: bool = False,
+    llm_endpoint: str | None = None, continue_search: bool = False, benchmark: bool = False,
 ) -> Iterator[dict]:
     """POST /internal/chat/stream -- the SSE counterpart to chat() above.
     Same request body/field mapping as chat() (see that function's own
@@ -397,29 +402,45 @@ def chat_stream(
     """
     payload = _chat_payload(
         bot_id=bot_id, message=message, history=history, user=user, collections=collections, llm_endpoint=llm_endpoint,
-        continue_search=continue_search,
+        continue_search=continue_search, benchmark=benchmark,
     )
     # Same long read timeout as chat(): Weave-Runtime holds this response's
     # headers until bot preparation and retrieval are done (see above), and
     # an n8n agent flow can stay quiet between keepalives for longer than
     # the 10s default too.
-    client = _client(read_timeout=settings.chat_read_timeout_seconds)
-    request = client.build_request('POST', '/internal/chat/stream', json=payload)
-    try:
-        response = client.send(request, stream=True)
-    except httpx.RequestError as exc:
-        client.close()
-        raise _unreachable(exc, description='POST /internal/chat/stream') from exc
-
-    if response.status_code >= 400:
+    with telemetry.span(telemetry.RUNTIME_CHAT_SPAN):
+        client = _client(read_timeout=settings.chat_read_timeout_seconds)
+        request = client.build_request('POST', '/internal/chat/stream', json=payload)
         try:
-            response.read()
-            _raise_for_status(response, description='POST /internal/chat/stream')
-        finally:
-            response.close()
+            response = client.send(request, stream=True)
+        except httpx.RequestError as exc:
             client.close()
+            raise _unreachable(exc, description='POST /internal/chat/stream') from exc
 
-    return _iter_chat_stream_events(client, response)
+        if response.status_code >= 400:
+            try:
+                response.read()
+                _raise_for_status(response, description='POST /internal/chat/stream')
+            finally:
+                response.close()
+                client.close()
+
+    return ChatStream(client, response)
+
+
+class ChatStream(Iterator[dict]):
+    def __init__(self, client: httpx.Client, response: httpx.Response) -> None:
+        self._client = client
+        self._response = response
+        self._events = _iter_chat_stream_events(client, response)
+
+    def __next__(self) -> dict:
+        return next(self._events)
+
+    def close(self) -> None:
+        self._events.close()
+        self._response.close()
+        self._client.close()
 
 
 def _iter_chat_stream_events(client: httpx.Client, response: httpx.Response) -> Iterator[dict]:

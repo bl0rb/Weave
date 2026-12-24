@@ -715,6 +715,60 @@ shared:
       rather than comparing every caller's empty header equal and handing
       out identities to anyone holding a code.
 
+  OTEL_EXPORTER_OTLP_ENDPOINT:
+    secret: false
+    value: ""
+    type: string
+    required: false
+    targets:
+      - {service: api, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+      - {service: runtime, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+      - {service: retrieval, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+      - {service: knowledge, var: OTEL_EXPORTER_OTLP_ENDPOINT}
+
+  OTEL_EXPORTER_OTLP_HEADERS:
+    secret: true
+    env_var: WEAVE_OTEL_EXPORTER_OTLP_HEADERS
+    required: false
+    targets:
+      - {service: api, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: runtime, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: retrieval, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: knowledge, var: OTEL_EXPORTER_OTLP_HEADERS}
+
+  OTEL_TRACES_SAMPLER_ARG:
+    secret: false
+    value: 1.0
+    type: float
+    required: false
+    targets:
+      - {service: api, var: OTEL_TRACES_SAMPLER_ARG}
+      - {service: runtime, var: OTEL_TRACES_SAMPLER_ARG}
+      - {service: retrieval, var: OTEL_TRACES_SAMPLER_ARG}
+      - {service: knowledge, var: OTEL_TRACES_SAMPLER_ARG}
+
+  OTEL_DEPLOYMENT_ENVIRONMENT:
+    secret: false
+    value: ""
+    type: string
+    required: false
+    targets:
+      - {service: api, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+      - {service: runtime, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+      - {service: retrieval, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+      - {service: knowledge, var: OTEL_DEPLOYMENT_ENVIRONMENT}
+
+  OTEL_SDK_DISABLED:
+    secret: false
+    value: false
+    type: bool
+    required: false
+    targets:
+      - {service: api, var: OTEL_SDK_DISABLED}
+      - {service: runtime, var: OTEL_SDK_DISABLED}
+      - {service: retrieval, var: OTEL_SDK_DISABLED}
+      - {service: knowledge, var: OTEL_SDK_DISABLED}
+
 services:
 
   ingest:
@@ -1323,6 +1377,11 @@ services:
         value: 60
         type: float
         required: false
+      LLM_STREAM_INCLUDE_USAGE:
+        secret: false
+        value: true
+        type: bool
+        required: false
       RETRIEVAL_TIMEOUT_SECONDS:
         secret: false
         value: 10
@@ -1338,6 +1397,11 @@ services:
         type: string
         required: false
         comment: "'rules': deterministic keyword router. 'llm': delegates classification to LLM_PROVIDER."
+      RETRIEVAL_QUERY_REWRITE_DEFAULT:
+        secret: false
+        value: true
+        type: bool
+        required: false
       CHAT_SUGGESTIONS_DEFAULT:
         secret: false
         value: false
@@ -1349,6 +1413,11 @@ services:
           proposes follow-up questions whose answer is in that turn's
           retrieved passages. Off by default; a bot (or the portal bot
           editor, "Wissen" step) opts in per bot.
+      CHAT_SUGGESTIONS_TIMEOUT_SECONDS:
+        secret: false
+        value: 12
+        type: float
+        required: false
       CHAT_ANSWER_FORMAT_DEFAULT:
         secret: false
         value: true
@@ -1423,6 +1492,11 @@ services:
           Request bodies above this many bytes get 413 (1 MiB). Raise it for
           OpenAI-compatible clients that replay long histories or large
           pasted documents on POST /v1/chat/completions.
+      CHAT_MAX_CONCURRENT:
+        secret: false
+        value: 64
+        type: int
+        required: false
       OIDC_ISSUER:
         secret: false
         value: ""
@@ -1539,6 +1613,60 @@ services:
           edited technical identity can remain effective for up to this long
           afterwards. Same variable as tools', its own cache: compose reads
           ONE line for both, so keep the two values equal here.
+      QUALITY_EXPORT_ENABLED:
+        secret: false
+        value: false
+        type: bool
+        required: false
+      QUALITY_EXPORT_PROFILE:
+        secret: false
+        value: "quality"
+        type: string
+        required: false
+      QUALITY_EXPORT_ENDPOINT:
+        secret: false
+        value: ""
+        type: string
+        required: false
+      QUALITY_EXPORT_TOKEN:
+        secret: true
+        env_var: WEAVE_API_QUALITY_EXPORT_TOKEN
+        required: false
+      QUALITY_EXPORT_TENANT_ID:
+        secret: false
+        value: ""
+        type: string
+        required: false
+      QUALITY_EXPORT_INSTALLATION_ID:
+        secret: false
+        value: ""
+        type: string
+        required: false
+      QUALITY_EXPORT_COLLECTIONS:
+        secret: false
+        value: []
+        type: json_list
+        required: false
+      QUALITY_EXPORT_METADATA_ALLOWLIST:
+        secret: false
+        value: []
+        type: json_list
+        required: false
+      QUALITY_EXPORT_OUTBOX_MAX_AGE_HOURS:
+        secret: false
+        value: 24
+        type: int
+        required: false
+      QUALITY_EXPORT_ERASURE_RETENTION_DAYS:
+        secret: false
+        value: 90
+        type: int
+        required: false
+      OTEL_TRUST_INCOMING_TRACEPARENT:
+        secret: false
+        value: false
+        type: bool
+        required: false
       API_PORT:
         secret: false
         value: 8004

@@ -63,24 +63,25 @@ def test_refuses_plain_http(monkeypatch):
     ('trickle', {}),
 ])
 def test_an_owners_endpoint_cannot_hold_or_flood_a_turn(monkeypatch, chunks, headers):
+    import asyncio
     import time
 
     from app.services import llm
 
-    class Body(httpx.SyncByteStream):
-        def __iter__(self):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
             for chunk in chunks if chunks != 'trickle' else [b' '] * 100:
-                time.sleep(0.02 if chunks == 'trickle' else 0)
+                await asyncio.sleep(0.02 if chunks == 'trickle' else 0)
                 yield chunk
 
     seen = []
 
-    def handle(_self, request):
+    async def handle(_self, request):
         seen.append(request.headers['accept-encoding'])
         return httpx.Response(200, headers=headers, stream=Body())
 
     _resolve(monkeypatch, '93.184.216.34')
-    monkeypatch.setattr(httpx.HTTPTransport, 'handle_request', handle)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, 'handle_async_request', handle)
     monkeypatch.setattr(llm, '_OWNER_MAX_BYTES', 1000)
     monkeypatch.setattr(llm, '_OWNER_STREAM_MAX_BYTES', 1000)
     monkeypatch.setattr(llm, '_OWNER_STREAM_SECONDS', 0.1)

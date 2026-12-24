@@ -75,7 +75,8 @@ Personal-Token-Pfad bleibt als Rückfallebene (ADR-0006, Konsequenzen).
 ## Gruppen sind der Zugang zu Wissensbereichen
 
 Ein Wissensbereich (technisch: eine Collection) trägt eine Liste berechtigter
-Gruppen. Wer in einer dieser Gruppen ist, darf die Inhalte des Bereichs über
+Gruppen und, daneben, einzeln eingetragener Personen. Wer in einer dieser
+Gruppen ist oder selbst eingetragen ist, darf die Inhalte des Bereichs über
 die Suche und den Chat lesen. Wer nicht, nicht. Eine Person kann mehreren
 Gruppen angehören; die primäre Gruppe entscheidet zusätzlich darüber, wem die
 eigenen Aufträge und Bereiche im Portal sichtbar sind
@@ -84,11 +85,13 @@ eigenen Aufträge und Bereiche im Portal sichtbar sind
 Zwei Eigenschaften dieser Liste sollte man kennen, weil sie sich nicht von
 selbst erschließen:
 
-- **Eine leere Liste bedeutet „für alle lesbar", nicht „für niemanden".** Das
-  ist die Einstellung „Alle angemeldeten Gruppen" im Portal, und der Wechsel
-  dorthin verlangt deshalb eine ausdrückliche Bestätigung. Nachzulesen im
+- **„Für alle lesbar“ ist ein eigener Schalter, keine leere Liste.** Im
+  Portal heißt er Zugriffsart **Öffentlich** („Alle Mitarbeitenden dürfen
+  lesen“), und beim Anlegen verlangt er eine ausdrückliche Bestätigung. Ein
+  eingeschränkter Bereich ohne eingetragene Gruppe oder Person ist dagegen
+  für niemanden außer der Administration lesbar (fail closed). Nachzulesen im
   [Chunk-Store-Vertrag](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md#tabelle-collections)
-  (Feld `read_teams`) und in
+  (Felder `visibility`, `read_teams`, `read_users`) und in
   [docs/wissensportal.md](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md#wissensbereiche-administrieren).
 - **Verglichen wird die Gruppen-ID, nicht der Name.** Zwischen den Diensten
   steht in der Liste die feste ID der Gruppe aus Weave-Ingest. Eine Gruppe
@@ -97,9 +100,15 @@ selbst erschließen:
   gepflegten Bot-Dateien stehen IDs statt Namen (betrieb.md, Abschnitt 8 und
   Upgrade-Hinweis „Team-IDs statt Teamnamen“).
 
-Wer keiner Gruppe zugeordnet ist, hat außer den offenen Bereichen keine
-lesbaren Wissensbereiche. Im Trace einer Chat-Antwort erscheint das als
-`guard.reason: no_collections` — siehe
+Seit v0.7.31 braucht jede Person ohne Administratorrechte mindestens eine
+**ausdrückliche** Freigabe an einem Wissensbereich — für sich selbst oder für
+eine ihrer Gruppen, in beliebiger Rolle —, um Portal und Chat überhaupt zu
+benutzen; öffentliche Bereiche allein genügen nicht. Ohne eine solche
+Freigabe zeigen Portal und Chat „Kein Zugriff auf Wissensbereiche“, und
+Weave-API antwortet `403 "No knowledge space access"`, auch für persönliche
+API-Tokens; Weave-Tools lehnt ein solches Token ebenfalls ab. Hat jemand
+Zugang, aber keinen Bereich, den auch der gewählte Bot nutzen darf,
+erscheint das im Trace einer Chat-Antwort als `guard.reason: no_collections` — siehe
 [docs/betrieb.md, Abschnitt 10](https://github.com/bl0rb/Weave/blob/main/docs/betrieb.md#10-selbsttest).
 
 **Rechteentzug wirkt zeitnah.** Wird eine Gruppe aus einem Wissensbereich
@@ -122,6 +131,17 @@ Diese Freigabe entscheidet nur, wer den Bot *benutzen* darf. Was er findet,
 bleibt die Schnittmenge aus seinen Wissensbereichen und den Leserechten des
 Fragenden — eine Bot-Freigabe öffnet keinen Wissensbereich
 ([ADR-0008](https://github.com/bl0rb/Weave/blob/main/docs/adr/0008-besitz-freigaben-metadaten.md)).
+
+**Zwei weitere Schalter am Wissensbereich engen den Weg ein, nicht den
+Leserkreis.** Ein als **Nur im Chat** markierter Bereich (seit v0.7.36) wird
+nur im Weave-Chat nach Anmeldung im Browser beantwortet; Such-API,
+OpenAI-kompatible API, MCP, Tool-REST, die Ingest-API mit persönlichem Token
+und Webhooks sehen ihn
+nicht. Und seit v0.7.40 sieht ein Sprachmodell einen Bereich nur mit
+genehmigtem **LLM-Zugang**: ohne ihn durchsucht der Chat den Bereich nicht
+und sagt das in der Antwort
+([ADR-0011](https://github.com/bl0rb/Weave/blob/main/docs/adr/0011-llm-zugang-je-wissensbereich.md),
+siehe [[Chat-und-Bots]]).
 
 ---
 
@@ -273,6 +293,15 @@ Einrichtung beim Anbieter und in Weave beschreibt
 [docs/integrations/vscode-mcp-sso.md](https://github.com/bl0rb/Weave/blob/main/docs/integrations/vscode-mcp-sso.md),
 Schritt für Schritt auch [[MCP-mit-SSO-einrichten]].
 
+Für Integrationen ohne Menschen davor gibt es **technische Identitäten**
+(`wti_…`-Token, **Administration → Betrieb & Sicherheit → Technische
+Identitäten**). Eine Identität ist kein Konto einer Person: Sie erreicht nur
+die Wissensbereiche und Bots, die ihr ein Administrator ausdrücklich gibt,
+und nur mit den Befugnissen (`search`, `chat`, `documents:read`,
+`documents:write`), die ihr zugeteilt sind; bestehende Identitäten behalten
+genau `search`
+([ADR-0012](https://github.com/bl0rb/Weave/blob/main/docs/adr/0012-technische-identitaeten-als-principal.md)).
+
 Die Desktop-App (seit v0.7.8) geht einen verwandten Weg: Sie meldet sich wie
 der Browser über die Anmeldeseite von Ingest an, nimmt die Antwort aber auf
 einer lokalen Adresse entgegen und löst den Einmalcode nur mit dem passenden
@@ -294,6 +323,8 @@ Rücksprungadressen ab.
 | Berechtigte Gruppen je Wissensbereich, Sync und Rechteentzug | [contracts/chunk-store.md](https://github.com/bl0rb/Weave/blob/main/contracts/chunk-store.md) |
 | Besitz und Freigaben von Wissensbereichen und Bots | [ADR-0008](https://github.com/bl0rb/Weave/blob/main/docs/adr/0008-besitz-freigaben-metadaten.md) |
 | Wissensgedächtnis und seine Rechtegrenze | [ADR-0009](https://github.com/bl0rb/Weave/blob/main/docs/adr/0009-wissensgedaechtnis.md) |
+| Welches Sprachmodell einen Wissensbereich sehen darf | [ADR-0011](https://github.com/bl0rb/Weave/blob/main/docs/adr/0011-llm-zugang-je-wissensbereich.md) |
+| Technische Identitäten und ihre Befugnisse | [ADR-0012](https://github.com/bl0rb/Weave/blob/main/docs/adr/0012-technische-identitaeten-als-principal.md), [contracts/technical-identities.md](https://github.com/bl0rb/Weave/blob/main/contracts/technical-identities.md) |
 | Grundregel Rechte über die ganze Kette | [contracts/n8n-flow.md](https://github.com/bl0rb/Weave/blob/main/contracts/n8n-flow.md) |
 | Wissensbereiche im Portal verwalten | [docs/wissensportal.md](https://github.com/bl0rb/Weave/blob/main/docs/wissensportal.md) |
 | Netzaufbau und dienstinterne Zugangsdaten | [README, „Network design"](https://github.com/bl0rb/Weave/blob/main/README.md#network-design) |

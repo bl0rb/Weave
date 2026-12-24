@@ -136,6 +136,7 @@ def test_conversational_intent_never_calls_n8n_and_answers_with_the_smalltalk_re
     assert body['trace']['intent'] == 'conversational'
     assert body['trace']['model'] is None
     assert body['trace']['n8n'] is None  # n8n was never called -- nothing to report
+    assert body['trace']['outcome'] == 'other'
     assert body['sources'] == []
     assert body['answer']  # the fixed smalltalk reply -- exact text is chat.py's own concern
 
@@ -167,6 +168,7 @@ def test_knowledge_intent_delegates_to_n8n_and_returns_its_answer_and_sources(mo
     assert len(body['sources']) == 1
     assert body['sources'][0]['document_id'] == 'doc-1'
     assert body['trace']['guard'] is None
+    assert body['trace']['outcome'] == 'answered'
     assert body['trace']['model'] is None  # no LLM call for an n8n turn
     assert body['trace']['retrieval'] is None  # Weave-Runtime itself never calls search() for n8n
     assert body['trace']['n8n'] == {'dropped_sources': 0}  # nothing to drop -- the reported source is in scope
@@ -194,6 +196,7 @@ def test_action_intent_also_delegates_to_n8n(monkeypatch):
     # -- must trigger the guard exactly like the dedicated test below, this
     # just confirms 'action' is not somehow exempt from it.
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
     assert body['answer'] == 'Der Agentenflow hat nichts gefunden.'
 
 
@@ -316,6 +319,7 @@ def test_no_sources_with_require_sources_triggers_the_guard(monkeypatch):
     assert resp.status_code == 200
     body = resp.json()
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
     assert body['answer'] == 'Der Agentenflow hat nichts gefunden.'  # bot.guard.no_context_reply, not n8n's own text
     assert body['sources'] == []
 
@@ -399,6 +403,7 @@ def test_when_every_reported_source_is_out_of_scope_the_guard_fires_anyway(monke
     assert resp.status_code == 200
     body = resp.json()
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
     assert body['answer'] == 'Der Agentenflow hat nichts gefunden.'
     assert body['sources'] == []
     assert body['trace']['n8n'] == {'dropped_sources': 1}
@@ -432,6 +437,7 @@ def test_a_source_reporting_no_collection_is_dropped_when_the_scope_grants_no_al
     assert resp.status_code == 200
     body = resp.json()
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
     assert body['trace']['n8n'] == {'dropped_sources': 1}
 
 
@@ -648,3 +654,83 @@ def test_delegation_token_never_appears_in_any_log_record(monkeypatch, caplog):
     token = json.loads(captured['content'])['delegation_token']
     for record in caplog.records:
         assert token not in record.getMessage()
+
+
+def _no_side_effect_calls(monkeypatch) -> list:
+    calls = []
+
+    def _recorded(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError('a benchmark turn must never call the n8n webhook')
+
+    monkeypatch.setattr('app.services.n8n_client.httpx.post', _recorded)
+    monkeypatch.setattr('app.services.n8n_client.httpx.stream', _recorded)
+    return calls
+
+
+@pytest.mark.parametrize('route', ['/internal/chat', '/internal/chat/stream'])
+@pytest.mark.parametrize('message', [_KNOWLEDGE_MESSAGE, _ACTION_MESSAGE])
+def test_benchmark_turn_that_needs_the_n8n_flow_is_refused_before_the_webhook(monkeypatch, route, message):
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    calls = _no_side_effect_calls(monkeypatch)
+
+    resp = client.post(
+        route,
+        json={'bot_id': 'n8n-agent', 'message': message, 'user': {'id': 'u-1', 'team': 'legal'}, 'benchmark': True},
+        headers=AUTH_HEADERS,
+    )
+
+    assert resp.status_code == 422
+    assert resp.json() == {'detail': 'benchmark_side_effects'}
+    assert calls == []
+
+
+def test_benchmark_streaming_flow_bot_is_refused_before_the_webhook(monkeypatch, tmp_path):
+    (tmp_path / 'n8n-agent.yaml').write_text(
+        yaml.safe_dump({**_N8N_BOT_YAML, 'n8n': {**_N8N_BOT_YAML['n8n'], 'streaming': True}}), encoding='utf-8'
+    )
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    calls = _no_side_effect_calls(monkeypatch)
+
+    for route in ('/internal/chat', '/internal/chat/stream'):
+        resp = client.post(
+            route,
+            json={'bot_id': 'n8n-agent', 'message': _KNOWLEDGE_MESSAGE, 'benchmark': True},
+            headers=AUTH_HEADERS,
+        )
+        assert resp.status_code == 422
+        assert resp.json() == {'detail': 'benchmark_side_effects'}
+    assert calls == []
+
+
+@pytest.mark.parametrize('route', ['/internal/chat', '/internal/chat/stream'])
+def test_benchmark_small_talk_of_a_flow_bot_is_answered_without_the_flow(monkeypatch, route):
+    calls = _no_side_effect_calls(monkeypatch)
+
+    resp = client.post(
+        route, json={'bot_id': 'n8n-agent', 'message': 'Hallo!', 'benchmark': True}, headers=AUTH_HEADERS
+    )
+
+    assert resp.status_code == 200
+    assert calls == []
+    if route == '/internal/chat':
+        assert resp.json()['trace']['outcome'] == 'other'
+    else:
+        assert [event['type'] for event in _parse_sse_events(resp.text)][-1] == 'done'
+
+
+def test_without_benchmark_the_same_turn_still_reaches_the_flow(monkeypatch):
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    monkeypatch.setattr(
+        'app.services.n8n_client.httpx.post',
+        _n8n_response({'answer': 'ok', 'sources': [{'document_id': 'd', 'chunk_id': 1, 'source': 'confluence'}]}),
+    )
+
+    resp = client.post(
+        '/internal/chat',
+        json={'bot_id': 'n8n-agent', 'message': _KNOWLEDGE_MESSAGE, 'benchmark': False},
+        headers=AUTH_HEADERS,
+    )
+
+    assert resp.status_code == 200
+    assert resp.json()['answer'] == 'ok'

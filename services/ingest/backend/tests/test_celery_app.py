@@ -80,7 +80,7 @@ def test_ocr_runs_on_its_own_queue_everything_else_on_the_default_queue() -> Non
     router = celery_app_module.celery_app.amqp.router
 
     assert router.route({}, 'process_job')['queue'].name == 'weave.ingest.ocr'
-    for name in ('import_confluence', 'deliver_webhook', 'publication_tick', 'deliver_release', 'probe_paddle'):
+    for name in ('import_confluence', 'deliver_webhook', 'publication_tick', 'deliver_release'):
         assert router.route({}, name)['queue'].name == 'weave.ingest.default'
 
 
@@ -232,3 +232,24 @@ def test_tick_watchdog_is_registered_as_worker_bootstep() -> None:
     assert worker.timer.scheduled == [(120, tasks._watch_tick_chains)]
     step.stop(worker)
     assert worker.timer.cancelled
+
+
+def test_ocr_status_command_names_the_workers_that_serve_an_ocr_lane(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from celery.worker.control import Panel
+
+    from app.workers import log_capture, tasks
+
+    def state(*names, consumer=True):
+        queues = [SimpleNamespace(name=name) for name in names]
+        return SimpleNamespace(consumer=SimpleNamespace(task_consumer=SimpleNamespace(queues=queues) if consumer else None))
+
+    assert Panel.data['weave_ocr_status'] is tasks.ocr_status
+    monkeypatch.setattr(tasks, 'is_paddle_available', lambda: True)
+    assert tasks.ocr_status(state('weave.ingest.ocr', 'weave.ingest.ocr.interactive')) == {
+        'host': log_capture._WORKER_NAME, 'serves_ocr': True, 'paddle_available': True,
+    }
+    assert tasks.ocr_status(state('weave.ingest.ocr.interactive'))['serves_ocr'] is True
+    assert tasks.ocr_status(state('weave.ingest.default'))['serves_ocr'] is False
+    assert tasks.ocr_status(state(consumer=False))['serves_ocr'] is False

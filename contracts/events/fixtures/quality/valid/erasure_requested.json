@@ -1,0 +1,17 @@
+{
+  "schema_version": "1.0",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "857f90ed-11df-45a3-bdb7-2e961106d318",
+  "purpose": "production",
+  "profile": "quality",
+  "collection_scope": [
+    "service"
+  ],
+  "event_id": "2a3b4c5d-6e7f-4801-9a2b-3c4d5e6f7081",
+  "event_name": "weave.data.erasure_requested",
+  "occurred_at": "2026-12-22T08:00:00Z",
+  "data": {
+    "scope": "all"
+  }
+}

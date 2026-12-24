@@ -60,6 +60,7 @@ wire contract's own `finish_reason in {'tool_calls', 'stop'}` split (see
 `_parse_tool_response`'s own docstring for the exact parsing).
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -67,17 +68,20 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
 from app.core.config import settings
-from app.core.public_transport import PublicOnlyTransport
+from app.core.public_transport import pin_public_address
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 
 @dataclass(frozen=True)
@@ -91,6 +95,100 @@ class LLMResult:
     content: str
     model: str
     usage: LLMUsage | None = None
+
+
+@dataclass
+class LLMStreamResult:
+    usage: LLMUsage | None = None
+    model: str | None = None
+
+
+class TurnUsage:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = 0
+        self._unreported = 0
+        self._input_tokens = 0
+        self._output_tokens = 0
+
+    def call_started(self) -> None:
+        with self._lock:
+            self._running += 1
+
+    def call_finished(self, usage: LLMUsage | None) -> None:
+        with self._lock:
+            self._running -= 1
+            if isinstance(usage, LLMUsage):
+                self._input_tokens += usage.prompt_tokens
+                self._output_tokens += usage.completion_tokens
+            else:
+                self._unreported += 1
+
+    def mark_unreported(self) -> None:
+        with self._lock:
+            self._unreported += 1
+
+    def totals(self) -> LLMUsage | None:
+        with self._lock:
+            if self._running or self._unreported:
+                return None
+            return LLMUsage(prompt_tokens=self._input_tokens, completion_tokens=self._output_tokens)
+
+
+_TURN_USAGE: ContextVar[TurnUsage | None] = ContextVar('llm_turn_usage', default=None)
+
+
+@contextmanager
+def counting_turn_usage(usage: TurnUsage | None = None) -> Iterator[TurnUsage]:
+    active = usage if usage is not None else TurnUsage()
+    token = _TURN_USAGE.set(active)
+    try:
+        yield active
+    finally:
+        _TURN_USAGE.reset(token)
+
+
+def current_turn_usage() -> TurnUsage | None:
+    return _TURN_USAGE.get()
+
+
+def mark_turn_usage_unreported() -> None:
+    usage = _TURN_USAGE.get()
+    if usage is not None:
+        usage.mark_unreported()
+
+
+_UNSENT_REQUEST_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+def _mark_retried_attempt_unreported(*, exc: httpx.HTTPError | None = None, status_code: int | None = None) -> None:
+    if exc is not None and isinstance(exc, _UNSENT_REQUEST_ERRORS):
+        return
+    if status_code is not None and status_code < 500:
+        return
+    mark_turn_usage_unreported()
+
+
+def _counted(call: Any) -> Any:
+    usage = _TURN_USAGE.get()
+    if usage is None:
+        return call()
+    usage.call_started()
+    reported = None
+    try:
+        result = call()
+        reported = getattr(result, 'usage', None)
+    finally:
+        usage.call_finished(reported)
+    return result
+
+
+def counted_chat(provider: 'LLMProvider', messages: list[dict[str, str]], **kwargs: Any) -> 'LLMResult':
+    return _counted(lambda: provider.chat(messages, **kwargs))
+
+
+def counted_chat_with_tools(provider: 'LLMProvider', messages: list[dict], **kwargs: Any) -> 'LLMToolResult':
+    return _counted(lambda: provider.chat_with_tools(messages, **kwargs))
 
 
 @dataclass(frozen=True)
@@ -296,6 +394,8 @@ class FakeLLM:
         messages: list[dict[str, str]],
         model: str | None = None,
         temperature: float | None = None,
+        *,
+        result: LLMStreamResult | None = None,
     ) -> Iterator[str]:
         """The exact same deterministic reply `chat()` would return for this
         `messages`/`model`, split into several deltas via `iter_text_deltas`
@@ -304,7 +404,11 @@ class FakeLLM:
         loop. `''.join(FakeLLM().chat_stream(messages, model=model)) ==
         FakeLLM().chat(messages, model=model).content` always holds.
         """
-        yield from iter_text_deltas(self.chat(messages, model=model, temperature=temperature).content)
+        reply = self.chat(messages, model=model, temperature=temperature)
+        if result is not None:
+            result.usage = reply.usage
+            result.model = reply.model
+        yield from iter_text_deltas(reply.content)
 
     def chat_with_tools(
         self,
@@ -345,6 +449,19 @@ class FakeLLM:
 # app/services/embeddings.py/app/services/reranker.py.
 _DEFAULT_MAX_ATTEMPTS = 3
 _RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+_ERROR_CODE_RE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+
+
+def _rejection(response: httpx.Response) -> str:
+    try:
+        error = json.loads(response.text)['error']
+        codes = [error.get('code'), error.get('type')]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        codes = []
+    for code in codes:
+        if isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code):
+            return f'{response.status_code} ({code})'
+    return str(response.status_code)
 
 
 def _backoff_seconds(attempt: int) -> float:
@@ -485,7 +602,24 @@ def _parse_tool_response(response: httpx.Response, *, fallback_model: str) -> LL
     )
 
 
-def _iter_sse_deltas(response: httpx.Response, *, url: str, cancel: threading.Event | None = None) -> Iterator[str]:
+def _usage_from(raw: object) -> LLMUsage | None:
+    if not isinstance(raw, dict):
+        return None
+    prompt_tokens = raw.get('prompt_tokens')
+    completion_tokens = raw.get('completion_tokens')
+    if isinstance(prompt_tokens, int) and isinstance(completion_tokens, int):
+        return LLMUsage(prompt_tokens=prompt_tokens, completion_tokens=completion_tokens)
+    return None
+
+
+def _iter_sse_deltas(
+    response: httpx.Response,
+    *,
+    url: str,
+    cancel: threading.Event | None = None,
+    result: LLMStreamResult | None = None,
+    read_usage: bool = False,
+) -> Iterator[str]:
     """Parse `response` (already confirmed `status_code == 200`, still open
     for streaming reads) as an OpenAI-compatible `/v1/chat/completions` SSE
     stream: each event is one line `'data: <json>'`; blank lines and any
@@ -521,7 +655,15 @@ def _iter_sse_deltas(response: httpx.Response, *, url: str, cancel: threading.Ev
         try:
             event = json.loads(data)
         except ValueError as exc:
-            raise LLMError(f'LLM stream from {url!r} sent a non-JSON data line: {data[:200]!r}') from exc
+            raise LLMError(f'LLM stream from {url!r} sent a non-JSON data line') from exc
+
+        if result is not None and isinstance(event, dict):
+            reported_model = event.get('model')
+            if isinstance(reported_model, str) and reported_model:
+                result.model = reported_model
+            reported_usage = _usage_from(event.get('usage')) if read_usage else None
+            if reported_usage is not None:
+                result.usage = reported_usage
 
         choices = event.get('choices') if isinstance(event, dict) else None
         if not isinstance(choices, list) or not choices:
@@ -542,9 +684,9 @@ def _pause(seconds: float, cancel: threading.Event | None) -> None:
         cancel.wait(seconds)
 
 
-def _accepts_cancel(stream) -> bool:
+def _accepts(stream, name: str) -> bool:
     try:
-        return 'cancel' in inspect.signature(stream).parameters
+        return name in inspect.signature(stream).parameters
     except (TypeError, ValueError):
         return False
 
@@ -555,56 +697,109 @@ def _chat_completions_url(base_url: str) -> str:
     return f'{normalized}/chat/completions' if normalized.endswith('/v1') else f'{normalized}/v1/chat/completions'
 
 
+_streams_without_options: set[tuple[str, str]] = set()
+
+
 # httpx limits each single read only: an endpoint that trickles or never ends
 # its answer would hold a turn's thread, or fill the memory.
 _OWNER_STREAM_SECONDS = 600.0
 _OWNER_MAX_BYTES = 8 * 1024 * 1024
 # A stream carries one JSON object per token, reasoning included.
 _OWNER_STREAM_MAX_BYTES = 64 * 1024 * 1024
+_CANCEL_CHECK_SECONDS = 0.1
+
+
+class _TurnCancelled(Exception):
+    pass
 
 
 class _BoundedStream(httpx.SyncByteStream):
     """Raises `LLMError` itself, not an httpx error: asking again would only
     run into the same limit, on the owner's bill."""
 
-    def __init__(self, inner: httpx.SyncByteStream, deadline: float, max_bytes: int) -> None:
+    def __init__(self, transport: '_OwnerEndpointTransport', inner: httpx.AsyncByteStream, deadline: float) -> None:
+        self._transport = transport
         self._inner = inner
         self._deadline = deadline
-        self._max_bytes = max_bytes
 
     def __iter__(self) -> Iterator[bytes]:
         size = 0
-        for chunk in self._inner:
+        chunks = aiter(self._inner)
+        while (chunk := self._transport.run(anext(chunks, None), self._deadline)) is not None:
             size += len(chunk)
-            if size > self._max_bytes:
+            if size > self._transport.max_bytes:
                 raise LLMError('the answer of the LLM is too large', transient=False)
-            if time.monotonic() > self._deadline:
-                raise LLMError('the answer of the LLM took too long', transient=False)
             yield chunk
 
     def close(self) -> None:
-        self._inner.close()
+        self._transport.finish(self._inner.aclose())
 
 
-class _OwnerEndpointTransport(PublicOnlyTransport):
+class _OwnerEndpointTransport(httpx.BaseTransport):
     """For an address a knowledge space's owner entered: public only, and the
     answer has an end (`seconds`) and a size limit."""
 
-    def __init__(self, seconds: float, max_bytes: int) -> None:
-        super().__init__()
+    def __init__(
+        self, *, open_seconds: float, seconds: float, max_bytes: int, cancel: threading.Event | None = None,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self._open_seconds = open_seconds
         self._seconds = seconds
-        self._max_bytes = max_bytes
+        self._cancel = cancel
+        self._inner = httpx.AsyncHTTPTransport()
+        self._connection: Any = None
+        self._loop = asyncio.new_event_loop()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        deadline = time.monotonic() + self._seconds
+        started = time.monotonic()
         # Uncompressed, or the size limit would not bound what is unpacked.
         request.headers['Accept-Encoding'] = 'identity'
-        response = super().handle_request(request)
+        response = self.run(self._open(request), started + self._open_seconds, transient=True)
         if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
-            response.close()
+            self.finish(response.aclose())
             raise LLMError('the LLM answered compressed, which was not asked for', transient=False)
-        response.stream = _BoundedStream(response.stream, deadline, self._max_bytes)
+        response.stream = _BoundedStream(self, response.stream, started + self._seconds)
         return response
+
+    async def _open(self, request: httpx.Request) -> httpx.Response:
+        await asyncio.to_thread(pin_public_address, request)
+        request.extensions = {**request.extensions, 'trace': self._keep_connection}
+        return await self._inner.handle_async_request(request)
+
+    async def _keep_connection(self, event: str, info: dict[str, Any]) -> None:
+        if event == 'connection.connect_tcp.complete':
+            self._connection = info['return_value']
+
+    def run(self, step: Awaitable[_T], deadline: float, *, transient: bool = False) -> _T:
+        return self._loop.run_until_complete(self._bounded(step, deadline, transient))
+
+    async def _bounded(self, step: Awaitable[_T], deadline: float, transient: bool) -> _T:
+        task = asyncio.ensure_future(step)
+        try:
+            while not task.done():
+                if self._cancel is not None and self._cancel.is_set():
+                    raise _TurnCancelled
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LLMError('the answer of the LLM took too long', transient=transient)
+                await asyncio.wait({task}, timeout=min(remaining, _CANCEL_CHECK_SECONDS))
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    def finish(self, step: Awaitable[None]) -> None:
+        self._loop.run_until_complete(step)
+
+    def close(self) -> None:
+        try:
+            self.finish(self._inner.aclose())
+            if self._connection is not None:
+                self.finish(self._connection.aclose())
+            self.finish(self._loop.shutdown_asyncgens())
+        finally:
+            self._loop.close()
 
 
 class OpenAICompatibleLLM:
@@ -659,17 +854,24 @@ class OpenAICompatibleLLM:
     def _post(self, url: str, headers: dict[str, str], payload: dict) -> httpx.Response:
         if not self._public_only:
             return httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
-        transport = _OwnerEndpointTransport(self._timeout, _OWNER_MAX_BYTES)
+        transport = _OwnerEndpointTransport(
+            open_seconds=self._timeout, seconds=self._timeout, max_bytes=_OWNER_MAX_BYTES,
+        )
         with httpx.Client(transport=transport, timeout=self._timeout) as client:
             return client.post(url, headers=headers, json=payload)
 
     @contextmanager
-    def _stream(self, url: str, headers: dict[str, str], payload: dict) -> Iterator[httpx.Response]:
+    def _stream(
+        self, url: str, headers: dict[str, str], payload: dict, cancel: threading.Event | None,
+    ) -> Iterator[httpx.Response]:
         if not self._public_only:
             with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
                 yield response
             return
-        transport = _OwnerEndpointTransport(max(self._timeout, _OWNER_STREAM_SECONDS), _OWNER_STREAM_MAX_BYTES)
+        transport = _OwnerEndpointTransport(
+            open_seconds=self._timeout, seconds=max(self._timeout, _OWNER_STREAM_SECONDS),
+            max_bytes=_OWNER_STREAM_MAX_BYTES, cancel=cancel,
+        )
         with httpx.Client(transport=transport, timeout=self._timeout) as client:
             with client.stream('POST', url, headers=headers, json=payload) as response:
                 yield response
@@ -697,6 +899,7 @@ class OpenAICompatibleLLM:
                         transient=True,
                     ) from exc
                 logger.warning('LLM request to %r failed (attempt %d/%d): %s', url, attempt, self._max_attempts, exc)
+                _mark_retried_attempt_unreported(exc=exc)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -714,6 +917,7 @@ class OpenAICompatibleLLM:
                     'LLM request to %r returned HTTP %d (attempt %d/%d); retrying',
                     url, response.status_code, attempt, self._max_attempts,
                 )
+                _mark_retried_attempt_unreported(status_code=response.status_code)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -721,7 +925,7 @@ class OpenAICompatibleLLM:
             # model, ...) is not retryable -- retrying an unchanged request
             # against an unchanged endpoint would only get the same 4xx back.
             raise LLMError(
-                f'LLM request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}',
+                f'LLM request to {url!r} returned HTTP {_rejection(response)}',
                 transient=False,
                 status_code=response.status_code,
             )
@@ -774,6 +978,7 @@ class OpenAICompatibleLLM:
                 logger.warning(
                     'LLM tool-call request to %r failed (attempt %d/%d): %s', url, attempt, self._max_attempts, exc
                 )
+                _mark_retried_attempt_unreported(exc=exc)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
@@ -792,11 +997,12 @@ class OpenAICompatibleLLM:
                     'LLM tool-call request to %r returned HTTP %d (attempt %d/%d); retrying',
                     url, response.status_code, attempt, self._max_attempts,
                 )
+                _mark_retried_attempt_unreported(status_code=response.status_code)
                 time.sleep(_backoff_seconds(attempt))
                 continue
 
             raise LLMError(
-                f'LLM tool-call request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}',
+                f'LLM tool-call request to {url!r} returned HTTP {_rejection(response)}',
                 transient=False,
                 status_code=response.status_code,
             )
@@ -810,13 +1016,13 @@ class OpenAICompatibleLLM:
         temperature: float | None = None,
         *,
         cancel: threading.Event | None = None,
+        result: LLMStreamResult | None = None,
     ) -> Iterator[str]:
         """`chat()`'s streaming counterpart: the identical request, plus
         `"stream": true`, read incrementally via `_iter_sse_deltas` instead
         of parsed as one JSON body. Same retry policy as `chat()` for
         everything up to and including the response headers (a 429/5xx/
-        transport failure retries with backoff up to `max_attempts` times;
-        any other 4xx raises immediately, never retried) -- with one
+        transport failure retries with backoff up to `max_attempts` times) -- with one
         necessary addition `chat()` has no equivalent of: once at least one
         delta has already been handed to THIS method's own caller for the
         current attempt, a failure while reading the rest of that same
@@ -837,17 +1043,32 @@ class OpenAICompatibleLLM:
         headers = {'Authorization': f'Bearer {self._api_key}', 'Content-Type': 'application/json'}
         resolved_model = model or self._default_model
         payload: dict = {'model': resolved_model, 'messages': messages, 'stream': True}
+        endpoint = (url, resolved_model)
+        read_usage = settings.llm_stream_include_usage and endpoint not in _streams_without_options
+        options_rejected = False
+        if read_usage:
+            payload['stream_options'] = {'include_usage': True}
         if temperature is not None:
             payload['temperature'] = temperature
 
-        for attempt in range(1, self._max_attempts + 1):
+        attempt = 1
+        while attempt <= self._max_attempts:
             if cancel is not None and cancel.is_set():
                 return
             started = False
             try:
-                with self._stream(url, headers, payload) as response:
+                with self._stream(url, headers, payload, cancel) as response:
                     if response.status_code == 200:
-                        for delta in _iter_sse_deltas(response, url=url, cancel=cancel):
+                        if options_rejected and endpoint not in _streams_without_options:
+                            _streams_without_options.add(endpoint)
+                            logger.warning(
+                                'LLM endpoint %r rejects stream_options for model %r; '
+                                'its streamed answers report no token usage',
+                                url, resolved_model,
+                            )
+                        for delta in _iter_sse_deltas(
+                            response, url=url, cancel=cancel, result=result, read_usage=read_usage,
+                        ):
                             started = True
                             yield delta
                         return
@@ -865,16 +1086,25 @@ class OpenAICompatibleLLM:
                             'LLM streaming request to %r returned HTTP %d (attempt %d/%d); retrying',
                             url, response.status_code, attempt, self._max_attempts,
                         )
+                        _mark_retried_attempt_unreported(status_code=response.status_code)
                         _pause(_backoff_seconds(attempt), cancel)
+                        attempt += 1
+                        continue
+
+                    if response.status_code in (400, 422) and 'stream_options' in payload:
+                        del payload['stream_options']
+                        read_usage = False
+                        options_rejected = True
                         continue
 
                     # Any other 4xx -- not retryable, same reasoning as chat().
                     raise LLMError(
-                        f'LLM streaming request to {url!r} returned HTTP {response.status_code}: '
-                        f'{response.text[:500]}',
+                        f'LLM streaming request to {url!r} returned HTTP {_rejection(response)}',
                         transient=False,
                         status_code=response.status_code,
                     )
+            except _TurnCancelled:
+                return
             except httpx.HTTPError as exc:
                 if started:
                     raise LLMError(f'LLM stream from {url!r} was interrupted: {exc}', transient=True) from exc
@@ -887,7 +1117,9 @@ class OpenAICompatibleLLM:
                     'LLM streaming request to %r failed (attempt %d/%d): %s',
                     url, attempt, self._max_attempts, exc,
                 )
+                _mark_retried_attempt_unreported(exc=exc)
                 _pause(_backoff_seconds(attempt), cancel)
+                attempt += 1
                 continue
 
         # Unreachable -- see the identical backstop at the end of chat().
@@ -926,6 +1158,7 @@ def iter_chat_stream(
     temperature: float | None = None,
     *,
     cancel: threading.Event | None = None,
+    result: LLMStreamResult | None = None,
 ) -> Iterator[str]:
     """The seam app/services/chat.py's `handle_chat_stream` actually calls
     for every streaming turn, instead of `provider.chat_stream(...)`
@@ -958,20 +1191,36 @@ def iter_chat_stream(
     """
     if cancel is not None and cancel.is_set():
         return
-    stream = getattr(provider, 'chat_stream', None)
-    if stream is None:
-        yield provider.chat(messages, model=model, temperature=temperature).content
-        return
-    # A provider that can watch the Event itself (OpenAICompatibleLLM) also
-    # stops while no content arrives yet: reasoning deltas, retry pauses.
-    extra = {'cancel': cancel} if cancel is not None and _accepts_cancel(stream) else {}
-    inner = stream(messages, model=model, temperature=temperature, **extra)
+    outcome = result if result is not None else LLMStreamResult()
+    usage = _TURN_USAGE.get()
+    if usage is not None:
+        usage.call_started()
+    completed = False
     try:
-        for delta in inner:
-            if cancel is not None and cancel.is_set():
-                return
-            yield delta
+        stream = getattr(provider, 'chat_stream', None)
+        if stream is None:
+            reply = provider.chat(messages, model=model, temperature=temperature)
+            outcome.usage = getattr(reply, 'usage', None)
+            outcome.model = getattr(reply, 'model', None)
+            completed = True
+            yield reply.content
+            return
+        # A provider that can watch the Event itself (OpenAICompatibleLLM) also
+        # stops while no content arrives yet: reasoning deltas, retry pauses.
+        extra: dict[str, Any] = {'cancel': cancel} if cancel is not None and _accepts(stream, 'cancel') else {}
+        if _accepts(stream, 'result'):
+            extra['result'] = outcome
+        inner = stream(messages, model=model, temperature=temperature, **extra)
+        try:
+            for delta in inner:
+                if cancel is not None and cancel.is_set():
+                    return
+                yield delta
+            completed = not (cancel is not None and cancel.is_set())
+        finally:
+            close = getattr(inner, 'close', None)
+            if close is not None:
+                close()
     finally:
-        close = getattr(inner, 'close', None)
-        if close is not None:
-            close()
+        if usage is not None:
+            usage.call_finished(outcome.usage if completed else None)

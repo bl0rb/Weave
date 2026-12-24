@@ -31,8 +31,8 @@ Managing OCR and document normalization at scale gets messy fast. Weave Ingest g
 - **Document versioning built in** — re-uploading a changed file becomes version N+1 with full history; byte-identical re-uploads are detected and skipped
 - Multiple OCR and vision profiles (fast OCR, layout-aware, VL, OpenAI-compatible) — **VL connections work as normal processing profiles**: any admin-configured vision-language endpoint shows up as `VL: <name>` in the File Task wizard and every re-run picker
 - **Personal API tokens** — programmatic access via `Authorization: Bearer`, no cookie handling
-- **Mail ingestion** — POST a raw email and Weave Ingest parses it, renders the body
-  to Markdown, and OCRs every attachment as its own job; idempotent by content hash
+- **Email files** — upload an `.eml` like any other file: the body and every supported
+  attachment become one Markdown document (the former raw-mail API `POST /api/v1/mail/messages` is removed)
 - **Confluence import with real hierarchy** — imported pages carry breadcrumb frontmatter (`space`, `confluence_path`, `parent_title`, `depth`), navigation pages are flagged, parents get `children_titles`, and an opt-in toggle turns the breadcrumb into filterable job tags; runs can be edited and re-run from their own history
 - Folder and tag organization, search, quality grades, JSON export per job
 - Queue-based processing with backend + worker separation; worker logs live in the admin console
@@ -47,7 +47,7 @@ Choose your deployment mode:
 | Standalone Docker | Everyone — Windows, macOS, Linux, NAS | `./scripts/init-env.sh && docker compose up -d` |
 | Docker (Dev/Single Host) | Contributors building the images from source | `./scripts/init-env.sh && docker compose -f docker-compose.dev.yml up --build` |
 | Docker + NVIDIA GPU | Windows Docker Desktop with GPU-enabled worker profile | `wsl bash scripts/init-env.sh; docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d` |
-| Kubernetes (Helm) | k3s/k8s clusters and scale-out deployments | `helm upgrade --install weave-ingest ./charts/weave-ingest -n weave-ingest --create-namespace --set auth.secretKey.value=$(openssl rand -hex 32)` |
+| Kubernetes (Helm) | k3s/k8s clusters and scale-out deployments | `helm upgrade --install weave-ingest ./charts/weave-ingest -n weave-ingest --create-namespace --set auth.secretKey.value=$(openssl rand -hex 32) --set redis.auth.password=… --set database.host=… --set database.passwordSecret.name=…` (see [Kubernetes (Helm)](#kubernetes-helm)) |
 
 ### Standard Deployment (No Kubernetes)
 
@@ -149,23 +149,28 @@ Quick install from local chart:
 ```bash
 helm upgrade --install weave-ingest ./charts/weave-ingest \
   --namespace weave-ingest --create-namespace \
-  --set auth.secretKey.value=$(openssl rand -hex 32)
+  --set auth.secretKey.value=$(openssl rand -hex 32) \
+  --set redis.auth.password=$(openssl rand -hex 32) \
+  --set database.host=<postgres-host> \
+  --set database.passwordSecret.name=weave-ingest-db-secret
 ```
 
-Install from GHCR OCI chart:
+Install from GHCR OCI chart (chart version = release tag without `v`, e.g. `0.7.42`):
 
 ```bash
-helm install weave-ingest oci://ghcr.io/bl0rb/charts/weave-ingest --version 0.1.0 \
+helm install weave-ingest oci://ghcr.io/bl0rb/charts/weave-ingest --version 0.7.42 \
   --namespace weave-ingest --create-namespace \
   --set auth.secretKey.value=$(openssl rand -hex 32) \
-  --set redis.auth.password=$(openssl rand -hex 32)
+  --set redis.auth.password=$(openssl rand -hex 32) \
+  --set database.host=<postgres-host> \
+  --set database.passwordSecret.name=weave-ingest-db-secret
 ```
 
 Since chart 1.1.0 a `SECRET_KEY` is required — the chart refuses to render without `auth.secretKey.value` or `auth.secretKey.existingSecret` (prefer the latter in real deployments, e.g. provisioned via External Secrets Operator). The chart also no longer generates a Redis password: set `redis.auth.existingSecret` or `redis.auth.password`, otherwise rendering fails; an existing installation keeps its previously generated Secret `<release>-redis-auth` and names it in `redis.auth.existingSecret` to keep the password. More chart options and examples are in [charts/weave-ingest/README.md](charts/weave-ingest/README.md).
 
 ## Core Features
 
-- Upload via drag and drop or file picker (PDF, DOCX, PPTX, XLSX, XLS, PNG, JPG, JPEG, EML)
+- Upload via drag and drop or file picker (PDF, DOCX, PPTX, XLSX, XLS, PNG, JPG, JPEG, EML, MD, XML, VTT). Of an uploaded `.md` file's own frontmatter only `valid_from`, `valid_until`, `valid_to`, `document_status`, `answer_hint`, `document_type` and `language` are kept; every other key, `tags` included, is dropped
 - **Content-hash document versioning**: same-named uploads within a team become version chains with full history; identical content is deduplicated
 - Job lifecycle `PENDING -> RUNNING -> FINISHED / FAILED` with adaptive live updates, owner attribution on every row
 - Folder tree navigation, tags, search and filtering, date ranges, status chips and a job-type filter (single file / collection / Confluence import / mail)
@@ -188,7 +193,7 @@ Since chart 1.1.0 a `SECRET_KEY` is required — the chart refuses to render wit
 - **Technical identities**: standalone credentials for an integration outside Weave — explicitly granted scopes (search, chat, documents), knowledge spaces and bots, a one-time `wti_...` token, rotation, revocation and an audit log. Each can have its own search defaults, filters, a `max_classification` limit and a rate limit for Weave-API. See `contracts/technical-identities.md`.
 - **Classification**: every knowledge space says whether its content may be told to customers (`public`), is for staff only (`internal`, the default) or `confidential`, and a document can have its own exception. It travels to the search without a new index run and limits `POST /v1/search` of Weave-API; it changes nobody's read access.
 - **Quality-grade filtering, explanations and bulk actions** in the review portal: filter any document list by grade (A/B/C/none), see the signals and thresholds behind a grade, and release, skip or delete several documents at once.
-- **Document provenance**: every portal document shows its source (upload, Confluence, mail) and, once released, who released it.
+- **Document provenance**: every portal document shows its source (upload, Confluence, website, API record, mail) and, once released, who released it.
 
 ## Product Walkthrough
 
@@ -202,7 +207,7 @@ The 1–2–3 journey starts with **Wissensbereich anlegen**, which opens `/know
 
 ### Sources (`/sources/new`)
 
-Choose the knowledge area, files or Confluence, and a processing profile. **Standard – schnell** maps to StructureV3 tiny, **Gründlich – komplexe Dokumente** to StructureV3 medium; enabled VL connections are also offered. Confluence page text is imported directly and the profile applies to supported attachments. On upload completion the form is replaced by a brief result and two next steps: add more sources or inspect processing. Email files use this same flow.
+Choose the knowledge area, the source (files, Confluence, website/intranet, API/REST interface or an entry of the source catalog), and a processing profile. **Standard – schnell** maps to StructureV3 tiny, **Gründlich – komplexe Dokumente** to StructureV3 medium; enabled VL connections are also offered. Confluence page text is imported directly and the profile applies to supported attachments. On upload completion the form is replaced by a brief result and two next steps: add more sources or inspect processing. Email files use this same flow.
 
 ### Processing (`/processing`)
 
@@ -226,7 +231,7 @@ Upload individual `.eml` files through `/sources/new`. Supported attachments are
 
 ### Imports (`/imports`)
 
-Confluence import runs, each with a status and page count. Every imported page's frontmatter carries `space`, `confluence_path` (ancestor titles down to its parent), `parent_title`, and `depth`, plus a `> Confluence: A › B › C` breadcrumb line at the top of the body — so RAG chunking keeps hierarchical context beyond the first chunk. Pages that are essentially link lists are flagged `is_navigation: true`; parents get `children_titles`. An opt-in **Use hierarchy as tags** toggle on the import wizard turns breadcrumb parts into job tags so the Jobs list can filter by section. Any run can be reopened via **Edit & run again**, which prefills the wizard with that run's connection, scope, and options and starts a fresh run — history and page-version chaining stay intact.
+Confluence import runs, each with a status and page count. Every imported page's frontmatter carries `space`, `confluence_path` (ancestor titles down to its parent), `parent_title`, and `depth`, plus a `> Confluence: A › B › C` breadcrumb line at the top of the body — so RAG chunking keeps hierarchical context beyond the first chunk. Pages that are essentially link lists are flagged `is_navigation: true`; parents get `children_titles`. An opt-in **Use hierarchy as tags** toggle on the import wizard turns breadcrumb parts into job tags so the Jobs list can filter by section (job tags only: imported pages carry no `tags` frontmatter, so these tags do not reach Weave-Knowledge or the search's `tags` filter). Any run can be reopened via **Edit & run again**, which prefills the wizard with that run's connection, scope, and options and starts a fresh run — history and page-version chaining stay intact.
 
 ### Connections (`/connections`)
 
@@ -286,13 +291,13 @@ curl -H "Authorization: Bearer $TOKEN" -o result.json \
   http://localhost:8000/api/v1/jobs/<job_id>/export.json
 ```
 
-For individual email files, use the same collection upload and per-job start flow as the portal. See [Email file uploads](../../docs/integrations/mail-ingestion.md).
+For individual email files, use the same collection upload as the portal (`POST /api/v1/collections/{id}/upload` with `profile_id`, which also starts the new job). See [Email file uploads](../../docs/integrations/mail-ingestion.md).
 
 Browser-style session login works too (`POST /api/v1/auth/login` with a cookie jar); token management endpoints themselves always require a session.
 
 Common endpoints:
 
-- `POST /api/v1/upload` — upload one document (409 with `duplicate_of` if content is identical to the latest version)
+- `POST /api/v1/upload` — upload one document (409 with `duplicate_of` if content is identical to the latest version). Optional form field `tags` (comma- or newline-separated, lowercased, deduplicated) becomes the job's tags and the `tags` frontmatter of the result; `POST /api/v1/collections/{id}/upload` accepts the same field. `GET /api/v1/jobs?tag=<name>` filters by tag
 - `GET /api/v1/jobs` / `GET /api/v1/jobs/{id}` — list/detail
 - `GET /api/v1/jobs/{id}/versions` — version history of the document
 - `GET /api/v1/jobs/{id}/preview` / `/download` — markdown result

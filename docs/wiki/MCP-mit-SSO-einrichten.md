@@ -158,27 +158,22 @@ Für Helm werden die Werte mit `python scripts/weave_config.py helm-values`
 nach `config.tools` und `config.ingest` übertragen.
 
 **Schritt 10 — Ingress freischalten.** Im Helm-Chart `ingress.toolsMcp`
-einschalten. Ob ein eigener Host oder der Portal-Host — entscheidend ist, dass
-diese Pfade beim MCP-Dienst landen und nicht beim Portal:
+einschalten, auf einem **eigenen Hostnamen**: Jeder öffentliche Dienst
+braucht seit v0.7.37 einen eigenen Host, weil Browser Cookies nur nach Host
+trennen, und das Chart bricht das Rendern ab, wenn zwei Ingresses denselben
+Host nennen. `<weave-host>` ist also nicht der Host des Portals. Die Vorgabe
+`path: /` reicht diese Pfade an den MCP-Dienst durch; wer Pfade einschränkt,
+muss sie behalten:
 
 - `/mcp`
 - `/.well-known/oauth-protected-resource` (deckt auch `…/mcp` ab)
-
-Auf einem **eigenen Host** genügt die Vorgabe `path: /`. Teilt sich MCP den
-Host mit dem Portal, gehört `/` dem Portal; dann nur die beiden Pfade oben
-eintragen:
 
 ```yaml
 ingress:
   toolsMcp:
     enabled: true
     hosts:
-      - host: <weave-host>
-        paths:
-          - path: /mcp
-            pathType: Prefix
-          - path: /.well-known/oauth-protected-resource
-            pathType: Prefix
+      - host: <weave-host>   # ohne paths: Vorgabe "/"
     tls: [...]   # wie bei den anderen Ingresses
 ```
 
@@ -278,6 +273,7 @@ und `search` sind verfügbar.
 | Login klappt, danach immer `401` | v1-Token, falscher Issuer oder falsche Audience | Schritt 4 und Schritt 9 (`v2.0`, nackte GUID) |
 | `403 insufficient_scope` | Token ohne `mcp.read` | Scope im Client (Teil 4) und Schritt 7 |
 | `401`, obwohl alles stimmt | Nutzer unbekannt, deaktiviert oder nie über Entra im Portal angemeldet | Schritt 13 |
+| `401`, unter Administration → Verarbeitung & Quellen → Worker-Logs steht `mcp token denied` | Das Anmeldeverfahren aus Schritt 8 hat eine Zugriffsgruppe, aber das Access Token der API-App trägt keinen `groups`-Claim (oder die Person ist nicht Mitglied) | Gruppen-Claim auch für die API-App ausstellen lassen |
 
 ## Siehe auch
 

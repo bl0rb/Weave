@@ -37,6 +37,7 @@ Drei Felder, alle von einem Admin gepflegt (`POST`/`PUT /api/v1/auth/admin/techn
 | `chat` | Chat mit den Bots aus `allowed_bots`, eigene Konversationen und Feedback | Weave-API |
 | `documents:read` | Dokumente und Releases der freigegebenen Bereiche lesen | Weave-Ingest |
 | `documents:write` | Upload und Neu-Indexierung in den freigegebenen Bereichen | Weave-Ingest |
+| `benchmark` | Such- und Chat-Anfragen als Benchmark-Lauf kennzeichnen (`X-Weave-Run-Id`, `X-Weave-Query-Id`); gewährt selbst keinen Zugriff | Weave-API |
 
 Die Migration `0081_technical_identity_scopes` gibt Bestandsidentitäten `scopes = ["search"]` und `allowed_bots = []`: sie verhalten sich wie zuvor. Ein unbekannter Scope oder eine unbekannte Bot-ID wird mit `422` abgelehnt; ist die Bot-Liste von Weave-Runtime nicht erreichbar, werden Bots, die Ingest nicht selbst verwaltet, mit `503` abgelehnt statt ungeprüft übernommen. Ein Bot, den eine nicht widerrufene Identität nennt, lässt sich nicht löschen (`409`) — sonst erbte ein späterer Bot mit derselben ID die Freigabe; dieselbe Regel wie bei Wissensbereichen.
 
@@ -156,7 +157,7 @@ oder, für eine aktive Identität:
 
 `auth_mode` (seit 0075, additiv; bei `active: false` `null`) ist `bearer`, `mtls` oder `bearer_mtls`. Weave-Tools prüft damit zusätzlich, dass die Antwort zu dem passt, was es vorgelegt hat; fehlt das Feld (älteres Ingest), gilt `bearer`.
 
-`last_used_at` wird dabei höchstens einmal pro Minute aktualisiert (dieselbe Schranke wie bei Personal-API-Tokens). Ein abgelehnter Versuch (gefunden, aber widerrufen/deaktiviert/abgelaufen) erzeugt eine Audit-Zeile (`event: introspected_denied`); eine unbekannte Token-Zeichenkette nicht (es gibt keine `identity_id`, an die sich diese Zeile hängen ließe).
+`last_used_at` wird dabei höchstens einmal pro Minute aktualisiert (dieselbe Schranke wie bei Personal-API-Tokens). Ein abgelehnter Versuch (gefunden, aber widerrufen/deaktiviert/abgelaufen) wird auditiert (`event: introspected_denied`, eine Zeile je Identität, Grund und Stunde mit `count` und `last_seen_at` in den Details); eine unbekannte Token-Zeichenkette nicht (es gibt keine `identity_id`, an die sich diese Zeile hängen ließe).
 
 ## mTLS (Authentifizierung pro Anbindung, Migration 0075)
 
@@ -303,7 +304,7 @@ Jede andere Route antwortet `403` (`scope not granted`, wenn nur der Scope fehlt
 
 Getrennte, sich ergänzende Audit-Spuren:
 
-- **Weave-Ingest** (`technical_identity_audit`-Tabelle): eine Zeile pro Verwaltungsaktion (`created`, `rotated`, `revoked`, `updated` — auch für jede Änderung an `scopes`, `allowed_bots`, `search_defaults`, `rate_limit_per_minute` und `log_search_questions`, mit dem neuen Wert; für den Zertifikatsspeicher `certificate_created`/`certificate_deleted` ohne `identity_id`) mit Akteur (Admin-Username) und Details (nie das Token selbst), sowie pro abgelehntem Introspektions-Versuch (`introspected_denied`). Einsehbar im Admin-Tab „Technische Identitäten" pro Identität.
+- **Weave-Ingest** (`technical_identity_audit`-Tabelle): eine Zeile pro Verwaltungsaktion (`created`, `rotated`, `revoked`, `updated` — auch für jede Änderung an `scopes`, `allowed_bots`, `search_defaults`, `rate_limit_per_minute` und `log_search_questions`, mit dem neuen Wert; für den Zertifikatsspeicher `certificate_created`/`certificate_deleted` ohne `identity_id`) mit Akteur (Admin-Username) und Details (nie das Token selbst), sowie eine Zeile je Identität, Grund und Stunde mit abgelehnten Introspektions-Versuchen (`introspected_denied`; Anzahl in `count`, letzter Versuch in `last_seen_at`). Einsehbar im Admin-Tab „Technische Identitäten" pro Identität, neueste zuerst und höchstens `limit` Einträge (Vorgabe 200, Maximum 500); `events=administration` bzw. `events=denied` grenzt auf Verwaltungsaktionen bzw. Ablehnungen ein.
 - **Weave-Ingest, Dokument-APIs** (Log-Zeile): eine pro Aufruf, `document api call: kind=technical caller=<Identitäts-ID> route=<METHODE Template> params=… collections=… status=<Code>`, geschrieben nach der Antwort. `collections` sind alle freigegebenen Bereiche, nicht nur der angefragte.
 - **Weave-API** (Log-Zeile): eine pro Anfrage einer erkannten technischen Identität, auch bei `403`, `429` und `5xx`, bei Streams nach dem Ende: `gateway call: kind=technical caller=<Identitäts-ID> route=<METHODE Template> bot=… collections=… status=<Code> request_id=<X-Request-Id>`. `collections` sind die wirksamen Bereiche (Freigabe ∩ angefragter Filter).
 - **Weave-Tools** (strukturierte Log-Zeile, `app/services/tools.py`s `_audit`): eine Zeile pro Werkzeugaufruf (`list_collections`/`search`) mit `kind`, `caller` (identity_id/user_id), angefragter Collection und Trefferzahl oder `denied=True` — nie das Bearer-Token, nie Dokumenttext.

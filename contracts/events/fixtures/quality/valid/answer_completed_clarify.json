@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "event_id": "0b7d4f1e-6a55-4c1e-9d55-1b0f3c0a9e01",
+  "event_name": "weave.answer.completed",
+  "occurred_at": "2026-12-21T10:31:00Z",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "5d1c7a0e-2f7b-4f43-8f2c-6b9e4c1d2a10",
+  "trace_id": null,
+  "purpose": "production",
+  "profile": "quality",
+  "collection_scope": [
+    "service"
+  ],
+  "data": {
+    "channel": "chat",
+    "bot_id": "service-assistant",
+    "bot_version": null,
+    "model": null,
+    "index_version": "idx-42",
+    "outcome": "clarify",
+    "guard_reason": "clarify",
+    "duration_ms": 410,
+    "ttft_ms": null,
+    "input_tokens": null,
+    "output_tokens": null,
+    "retrieval": {
+      "result_count": 0,
+      "scorer": null
+    },
+    "sources": []
+  }
+}

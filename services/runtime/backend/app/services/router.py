@@ -229,8 +229,14 @@ _EN_TOPIC_PREPOSITION = r'(?:about|on|regarding|concerning|for|in|of|from)'
 # No topic after the cue, also behind filler words: "Welche Bereiche gibt
 # es denn in der Police?" asks about the policy, not about the spaces.
 _DE_NO_TOPIC_AFTER = (
-    r'(?!\s+(?:(?:denn|eigentlich|so|alles|mir|uns|da|hier|noch)\s+)*'
-    r'(?:' + _DE_TOPIC_PREPOSITION + r'|bezüglich|bezueglich|hinsichtlich|wegen|rund\s+um)\b)'
+    r'(?=(?:\W+(?:denn|eigentlich|so|alles|alle|mir|uns|da|hier|noch|sonst|insgesamt|überhaupt|ueberhaupt|aktuell|'
+    r'derzeit|momentan|gerade|jetzt|bitte|danke|zugriff|zugreifen|informationen|wissen|daten|inhalte|dokumente|'
+    r'nennen|zeigen|anzeigen|auflisten|durchsuchen|nutzen|verwenden|helfen|weiterhelfen|auskunft|geben|'
+    r'zur\s+(?:verfügung|verfuegung|auswahl))\b)*\W*$)'
+)
+_EN_NO_TOPIC_AFTER = (
+    r'(?=(?:\W+(?:access|search|use|to|me|us|right|now|currently|here|please|thanks|thank|you|information|'
+    r'knowledge|documents|data|about|on)\b)*\W*$)'
 )
 _KNOWLEDGE_OVERVIEW_PATTERNS = (
     re.compile(
@@ -267,7 +273,7 @@ _KNOWLEDGE_OVERVIEW_PATTERNS = (
     ),
     re.compile(
         r'\bwhich\s+(?:knowledge\s+)?(?:spaces|areas|collections)\s+(?:do you have|can you access|are available)\b'
-        r'(?!\s+' + _EN_TOPIC_PREPOSITION + r'\b)'
+        + _EN_NO_TOPIC_AFTER
     ),
 )
 

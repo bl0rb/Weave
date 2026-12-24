@@ -6,6 +6,8 @@ Uebersprungen, wenn helm nicht im PATH ist.
 
 from __future__ import annotations
 
+import base64
+import json
 import re
 import shutil
 import subprocess
@@ -29,8 +31,10 @@ ALL_AUTOSCALING = [
 pytestmark = pytest.mark.skipif(shutil.which("helm") is None, reason="helm nicht im PATH")
 
 
-def _render(*sets: str, api_versions: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+def _render(*sets: str, api_versions: tuple[str, ...] = (), values_file: Path | None = None) -> subprocess.CompletedProcess:
     cmd = ["helm", "template", "t", str(CHART), "--set", "secrets.existingSecret=s"]
+    if values_file is not None:
+        cmd += ["-f", str(values_file)]
     for value in sets:
         cmd += ["--set", value]
     for api in api_versions:
@@ -38,8 +42,8 @@ def _render(*sets: str, api_versions: tuple[str, ...] = ()) -> subprocess.Comple
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def _docs(*sets: str, api_versions: tuple[str, ...] = ()) -> list[dict]:
-    proc = _render(*sets, api_versions=api_versions)
+def _docs(*sets: str, api_versions: tuple[str, ...] = (), values_file: Path | None = None) -> list[dict]:
+    proc = _render(*sets, api_versions=api_versions, values_file=values_file)
     assert proc.returncode == 0, proc.stderr
     return [doc for doc in yaml.safe_load_all(proc.stdout) if doc]
 
@@ -86,6 +90,16 @@ def test_connection_budget_overrun_fails_naming_fields_not_values() -> None:
     message = proc.stderr.split("): ", 1)[-1]
     assert "ingestWorker" in message and "postgresql.maxConnections" in message
     assert not any(ch.isdigit() for ch in message)  # no input value, derived or not
+
+
+def test_documented_connection_sum_is_the_budget_boundary() -> None:
+    text = re.sub(r"\s*\n\s*#\s*", " ", (CHART / "values.yaml").read_text(encoding="utf-8"))
+    sums = [int(n) for n in re.findall(r"mit allen Autoscalern (?:am Maximum|an) (\d+)", text)]
+    assert len(sums) == 2 and len(set(sums)) == 1
+    total = sums[0]
+    assert _render(*ALL_AUTOSCALING, f"postgresql.maxConnections={total}").returncode == 0
+    assert "Verbindungsbudget ueberschritten" in _render(
+        *ALL_AUTOSCALING, f"postgresql.maxConnections={total - 1}").stderr
 
 
 def test_keda_needs_the_operator_api() -> None:
@@ -638,6 +652,62 @@ def test_chat_runs_the_image_start_command_and_its_ingress_sets_no_headers() -> 
     compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text())
     chat = compose["services"]["weave-tools-frontend"]
     assert "command" not in chat and "entrypoint" not in chat
+
+
+def test_config_numbers_and_lists_reach_the_container_as_parseable_text(tmp_path: Path) -> None:
+    values = tmp_path / "values.yaml"
+    values.write_text(yaml.safe_dump({"config": {
+        "api": {
+            "MAX_REQUEST_BODY_BYTES": 4194304, "RATE_LIMIT_PER_MINUTE": 60, "NATIVE_LOGIN_ENABLED": True,
+            "QUALITY_EXPORT_COLLECTIONS": ["hr", "it"], "TRUSTED_PROXY_IPS": [],
+        },
+        "runtime": {"LLM_TIMEOUT_SECONDS": 0.5},
+        "tools": {"MCP_ALLOWED_HOSTS": ["mcp.example.org", "weave-tools-mcp:*"]},
+    }}), encoding="utf-8")
+    docs = _docs("config.retrieval.SEARCH_TOP_K=1000000", values_file=values)
+    api = _env(_deployment(docs, "t-weave-api"))
+    assert api["MAX_REQUEST_BODY_BYTES"] == "4194304"
+    assert api["RATE_LIMIT_PER_MINUTE"] == "60"
+    assert api["NATIVE_LOGIN_ENABLED"] == "true"
+    assert json.loads(api["QUALITY_EXPORT_COLLECTIONS"]) == ["hr", "it"]
+    assert api["TRUSTED_PROXY_IPS"] == "[]"
+    assert _env(_deployment(docs, "t-weave-runtime"))["LLM_TIMEOUT_SECONDS"] == "0.5"
+    assert _env(_deployment(docs, "t-weave-retrieval"))["SEARCH_TOP_K"] == "1000000"
+    hosts = _env(_deployment(docs, "t-weave-tools-mcp"))["MCP_ALLOWED_HOSTS"]
+    assert json.loads(hosts) == ["mcp.example.org", "t-weave-tools-mcp:*"]
+
+
+def test_strict_secrets_leave_only_the_switched_off_features_optional() -> None:
+    always_optional = {"OTEL_EXPORTER_OTLP_HEADERS", "QUALITY_EXPORT_TOKEN"}
+    seen = set()
+    for doc in _docs("secrets.optional=false"):
+        if doc["kind"] != "Deployment":
+            continue
+        for container in doc["spec"]["template"]["spec"]["containers"]:
+            for entry in container.get("env", []):
+                ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+                if ref is None:
+                    continue
+                seen.add(ref["key"])
+                assert ref.get("optional", False) is (ref["key"] in always_optional), (doc["metadata"]["name"], ref)
+    assert always_optional < seen
+
+
+def test_search_top_k_above_the_reranker_limit_fails() -> None:
+    too_many = "config.retrieval.SEARCH_TOP_K=80"
+    proc = _render("reranker.enabled=true", too_many)
+    assert proc.returncode != 0
+    assert "config.reranker.RERANKER_MAX_DOCUMENTS" in proc.stderr
+    assert _render("reranker.enabled=true", too_many, "config.reranker.RERANKER_MAX_DOCUMENTS=80").returncode == 0
+    assert _render(too_many).returncode == 0
+
+
+def test_bundled_reranker_address_yields_to_a_configured_one() -> None:
+    env = _env(_deployment(_docs("reranker.enabled=true"), "t-weave-retrieval"))
+    assert env["RERANK_BASE_URL"].startswith("http://t-weave-reranker:")
+    own = "http://rerank.example.org"
+    docs = _docs("reranker.enabled=true", f"config.retrieval.RERANK_BASE_URL={own}", f"config.ingest.RERANK_BASE_URL={own}")
+    assert _env(_deployment(docs, "t-weave-retrieval"))["RERANK_BASE_URL"] == own
 
 
 # ---------------------------------------------------------------------------
@@ -1361,6 +1431,8 @@ def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
     assert warning in notes
     assert "nach etwa 10 Minuten" in notes
     assert "redis.bundled.persistence.enabled" in notes
+    flat = " ".join(notes.split())
+    assert "keinen Watchdog" not in flat and "rollout restart" not in flat
     assert warning not in _notes("redis.bundled.persistence.enabled=true")
     assert warning not in _notes("redis.mode=external", "redis.external.host=redis.example")
 
@@ -1482,6 +1554,17 @@ def test_compose_splits_ocr_and_io_workers() -> None:
         assert local[name]["build"]["dockerfile"] == "worker.Dockerfile"
 
 
+def test_compose_chat_path_waits_for_running_answers() -> None:
+    values = yaml.safe_load((CHART / "values.yaml").read_text(encoding="utf-8"))
+    services = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text())["services"]
+    services |= yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.chat-scale-test.yml").read_text())["services"]
+    for name, key in (
+        ("weave-retrieval", "retrieval"), ("weave-runtime", "runtime"), ("weave-api", "api"),
+        ("weave-tools-frontend", "chat"), ("weave-tools-frontend-2", "chat"),
+    ):
+        assert services[name].get("stop_grace_period") == f"{values[key]['terminationGracePeriodSeconds']}s", name
+
+
 # ---------------------------------------------------------------------------
 # Modell-Warmup im initContainer des OCR-Pools
 # ---------------------------------------------------------------------------
@@ -1518,3 +1601,23 @@ def test_model_warmup_can_be_disabled_and_needs_the_cache() -> None:
     spec = _deployment(_docs("ingestWorker.modelWarmup.required=true"), "t-weave-ingest-worker")["spec"]["template"]["spec"]
     env = {e["name"]: e.get("value") for e in spec["initContainers"][0]["env"]}
     assert env["MODEL_WARMUP_REQUIRED"] == "true" and env["MODEL_WARMUP_PROFILES"] == ""
+
+
+def test_numeric_secret_values_are_not_rewritten(tmp_path) -> None:
+    keys = {"WEAVE_DELEGATION_SECRET": "d" * 40, "WEAVE_N8N_WEBHOOK_SECRET": "n" * 40}
+
+    def render(password: object) -> subprocess.CompletedProcess:
+        values = tmp_path / "values.yaml"
+        values.write_text(yaml.safe_dump({"secrets": {
+            "existingSecret": "", "create": True, "values": {**keys, "POSTGRES_PASSWORD": password},
+        }}))
+        return subprocess.run(["helm", "template", "t", str(CHART), "-f", str(values)], capture_output=True, text=True)
+
+    refused = render(12345678)
+    assert refused.returncode != 0 and "secrets.values.POSTGRES_PASSWORD ist eine Zahl" in refused.stderr
+    assert "12345678" not in refused.stderr and "1.2345678e+07" not in refused.stderr
+    for password in ("12345678", 123456):
+        proc = render(password)
+        assert proc.returncode == 0, proc.stderr
+        secret = next(d for d in yaml.safe_load_all(proc.stdout) if d and d["kind"] == "Secret")
+        assert base64.b64decode(secret["data"]["POSTGRES_PASSWORD"]).decode() == str(password)

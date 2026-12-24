@@ -8,7 +8,7 @@ Weave-Runtime ist der **Bot-Orchestrator** des Weave-Systems. Sie empfängt Nutz
 
 - Intent-Router: Klassifizierung eingehender Queries als conversational, knowledge, document, action oder complex
 - YAML-basierte Bot-Konfiguration (Model, System-Prompt, Retrieval, Tools, Permissions)
-- LLM-Provider-Abstraktion (OpenAI, Anthropic, lokale Modelle)
+- LLM-Provider-Abstraktion: `fake` (Tests) und `openai` (jeder OpenAI-kompatible Endpunkt, auch lokale Modelle), dazu `n8n` als delegierender Bot-Provider (`backend/app/services/llm.py:get_llm`)
 - Response Guard: Erzwingung von Quellenangaben für Knowledge/Document-Responses
 - Koordination von Weave-Retrieval und Weave-Tools Aufrufen
 
@@ -30,14 +30,15 @@ Weave-Runtime ist der **Bot-Orchestrator** des Weave-Systems. Sie empfängt Nutz
 ## Schnittstellen
 
 **Input:**
-- POST `/chat`: Message, Bot-ID, Context (User, Conversation)
+- POST `/internal/chat` und `/internal/chat/stream`: Message, Bot-ID, History, Context (User, optionale Collections, Endpunkt) — von Weave-API (siehe "API" unten)
 
 **Output:**
 - JSON: Answer-Text, Sources (mit Links), Execution-Trace, Warnings
 
 **Abhängigkeiten:**
-- Weave-Retrieval: Knowledge-Suche
-- Weave-Tools: Action-Ausführung
+- Weave-Retrieval: Knowledge-Suche, lesbare Collections, Wissensgedächtnis (`POST /api/v1/memory`)
+- Weave-Tools: Ziel der Delegations-Token, mit denen n8n-Flows im Auftrag des Nutzers suchen
+- Weave-Ingest (optional, `CHAT_CONFIG_BASE_URL`): zentral verwaltete Bots, Chat-Provider und LLM-Endpunkte
 - LLM-Provider: Model-Zugang
 
 ## Bot-Konfiguration
@@ -54,7 +55,7 @@ Lokale Beispiel- und Fallback-Bots sind YAML-Dateien unter `bots/` (Default-Verz
 - **`router_mode`** (optional, `rules` oder `llm`): wie dieser Bot Fragen einordnet; ohne Wert gilt das runtime-weite `ROUTER_MODE`. Der verwendete Modus steht in `trace.router_mode`.
 - **`show_sources`** (Default `true`) / **`disclaimer`** (optional, max. 500 Zeichen): reine Chat-Anzeige, über `GET /internal/bots` durchgereicht. `show_sources: false` blendet Quellenleiste und Quellen-Knöpfe aus (die Antwort trägt `sources` weiterhin); `disclaimer` zeigt der Chat als Hinweis am Eingabefeld, z. B. „Testsystem – keine verbindlichen Aussagen“. Wissens- und Überblicks-Turns melden in `sources` nur die Quellen, die die Antwort als `[N]` zitiert (keine zitiert = alle).
 
-Zwei Beispiel-Bots liegen bereits vor: `bots/general-assistant.yaml` (kein Retrieval, für jedes Team) und `bots/legal-support.yaml` (Retrieval auf `filters.department: legal` und `collections: [vertraege]` eingeschränkt, nur für die Teams `legal`/`management` — das Beispiel aus dem Weave-Konzept für einen quellenpflichtigen, collection-gebundenen Bot mit eingeschränkten Berechtigungen). Ein dritter, `bots/n8n-agent.yaml.example` (absichtlich mit dieser Endung, nicht `.yaml` — siehe die Datei selbst), zeigt `model.provider: n8n`: statt eines direkten LLM-Aufrufs delegiert ein solcher Bot seinen Turn an einen n8n-Agentenflow, der über ein kurzlebiges, signiertes Delegations-Token GENAU den Lese-Umfang des anfragenden Menschen erhält und darüber selbst gegen Weave-Tools sucht/handelt — voller Vertrag in [`contracts/n8n-flow.md`](../../contracts/n8n-flow.md), Settings `WEAVE_DELEGATION_SECRET` (signiert nur das Token, nie in n8n)/`WEAVE_N8N_WEBHOOK_SECRET` (signiert die Anfrage an n8n, eigener Wert; beide zufällig erzeugt und nie gleich, `docs/betrieb.md` 9.0)/`DELEGATION_TOKEN_TTL_SECONDS`/`N8N_ALLOWED_BASE_URLS`/`TOOLS_BASE_URL`.
+Zwei Beispiel-Bots liegen bereits vor: `bots/general-assistant.yaml` (kein Retrieval, für jedes Team) und `bots/legal-support.yaml` (Retrieval auf `filters.department: legal` und `collections: [vertraege]` eingeschränkt, nur für zwei Teams, deren Einträge `PLATZHALTER-team-id-legal`/`PLATZHALTER-team-id-management` vor dem Einsatz durch echte Weave-Ingest-Team-IDs zu ersetzen sind — das Beispiel aus dem Weave-Konzept für einen quellenpflichtigen, collection-gebundenen Bot mit eingeschränkten Berechtigungen). Ein dritter, `bots/n8n-agent.yaml.example` (absichtlich mit dieser Endung, nicht `.yaml` — siehe die Datei selbst), zeigt `model.provider: n8n`: statt eines direkten LLM-Aufrufs delegiert ein solcher Bot seinen Turn an einen n8n-Agentenflow, der über ein kurzlebiges, signiertes Delegations-Token GENAU den Lese-Umfang des anfragenden Menschen erhält und darüber selbst gegen Weave-Tools sucht/handelt — voller Vertrag in [`contracts/n8n-flow.md`](../../contracts/n8n-flow.md), Settings `WEAVE_DELEGATION_SECRET` (signiert nur das Token, nie in n8n)/`WEAVE_N8N_WEBHOOK_SECRET` (signiert die Anfrage an n8n, eigener Wert; beide zufällig erzeugt und nie gleich, `docs/betrieb.md` 9.0)/`DELEGATION_TOKEN_TTL_SECONDS`/`N8N_ALLOWED_BASE_URLS`/`TOOLS_BASE_URL`.
 
 Ein vierter, `bots/research-agent.yaml.example`, zeigt den **Agentenmodus** (`agent.enabled: true`, rollout plan "Schritt 2 -- Tool-Calls und ein Subagent") — ein direkt-LLM-Bot (nie `model.provider: n8n`) konfiguriert einen oder mehrere Subagenten, jeder mit eigener Mission, explizit erlaubten Collections/Filtern, erlaubten Tools (in dieser Version nur `search_knowledge`) und eigenem Such-/Laufzeitbudget. Aktivierung setzt voraus, dass das konfigurierte Modell Tool-Calls unterstützt (`model.supports_tools`, geprüft beim Laden der Bot-Konfiguration — `fake` unterstützt das immer). Mit genau EINEM konfigurierten Subagenten recherchiert dieser über eine gebundene `search_knowledge`-Tool-Aufruf-Schleife (`backend/app/services/agents.py`), bevor das Haupt-Bot-LLM anhand der strukturierten Fakten antwortet. Mit MEHR als einem Subagenten läuft stattdessen die LangGraph-Orchestrator-Worker-Pipeline aus "Agentenmodus (LangGraph)" unten. Vertrag-Ergänzung (`trace.agent`) in [`contracts/internal-chat.md`](../../contracts/internal-chat.md).
 
@@ -94,8 +95,12 @@ Die zentrale Maske verwaltet Anzeigename, Webhook, Timeout, erlaubte Teams, erla
 
 Jede Route unter `/internal/*` verlangt `Authorization: Bearer <RUNTIME_API_TOKEN>` (Weave-API als Aufrufer — siehe `backend/app/core/auth.py`), außer `GET /internal/bot-configs`: Diese nimmt nur Ingests `INGEST_RUNTIME_TOKEN` an (`contracts/technical-identities.md`). `GET /health` ist unauthentifiziert und prüft, ob `BOTS_DIR` lesbar ist und jede darin liegende YAML-Datei gegen `BotConfig` validiert; eine defekte Bot-Datei degradiert den Status, ohne den Prozess selbst als down zu melden.
 
-- `GET /health` — `{status: healthy|degraded, bots: <Anzahl>, detail?}`
-- `GET /internal/bots` — Liste aller Bots (`id`, `name`, `description`, `retrieval.enabled`)
+- `GET /health` — `{status: healthy|degraded, bots: <Anzahl>, invalid_bot_configs?, version}`; Fehlertexte stehen nur im Server-Log, nie in der Antwort; auch eine nicht erreichbare zentrale Bot-Verwaltung meldet `degraded`
+- `GET /internal/bots` — Liste aller Bots (`id`, `name`, `description`, `retrieval.enabled`, `kind`, `teams`, …; `BotSummary` in `backend/app/schemas/bot.py`)
+- `POST /internal/bots/visible` — nur die Bots, mit denen der übergebene Nutzer chatten darf (dieselbe Prüfung wie ein Chat-Turn)
+- `GET /internal/bots/{bot_id}` — die vollständige `BotConfig` eines Bots
+- `GET /internal/bot-configs` — alle Bot-Konfigurationen für den Bot-Editor in Weave-Ingest (nur `INGEST_RUNTIME_TOKEN`)
+- `POST /internal/conversation-title` — erzeugt den Titel einer neuen Unterhaltung
 - `POST /internal/chat` — ein vollständiger Chat-Turn. Vollständiger Feld-für-Feld-Vertrag (Request/Response, Fehlerbilder, Auth, Versionierungsregel) in [`contracts/internal-chat.md`](../../contracts/internal-chat.md). Kurzfassung des Ablaufs in `backend/app/services/chat.py`:
 - `POST /internal/chat/stream` — derselbe Chat-Turn, als `text/event-stream` statt einer einzelnen JSON-Antwort: `trace` (einmal, vor dem ersten Textstück) → `delta` (mehrfach) → `sources` + `done`, oder statt der letzten beiden ein abschließendes `error`, falls die Generierung mittendrin fehlschlägt. Volle Ereignis-/Fehlerdefinition im selben Vertrag, Abschnitt "Streaming".
 - `POST /internal/search-query` — formuliert eine umgangssprachliche Frage für `query_rewrite` von Weave-APIs `POST /v1/search` in einen Suchtext um (`backend/app/services/search_query.py`), nur wenn jeder durchsuchte Wissensbereich das zentrale LLM nutzen darf. Antwortet bei gültiger Anfrage immer `200`; `{"query": null}` heißt: mit der ursprünglichen Frage suchen. Vertrag: [`contracts/internal-chat.md`](../../contracts/internal-chat.md), Abschnitt "Suchfrage umformulieren".

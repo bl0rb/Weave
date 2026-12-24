@@ -4,6 +4,7 @@ mocked -- no real HTTP calls), iter_text_deltas/iter_chat_stream, and
 get_llm().
 """
 
+import json
 import threading
 import time
 from unittest.mock import patch
@@ -417,7 +418,8 @@ def test_openai_compatible_llm_stream_retries_429_then_succeeds(monkeypatch):
     assert mock_stream.call_count == 2
 
 
-def test_openai_compatible_llm_stream_400_raises_llm_error_without_retry():
+def test_openai_compatible_llm_stream_400_raises_llm_error_without_retry(monkeypatch):
+    monkeypatch.setattr(settings, 'llm_stream_include_usage', False)
     ctx = _FakeStreamCtx(_FakeStreamResponse(400, text='bad request'))
     with patch('app.services.llm.httpx.stream', return_value=ctx) as mock_stream:
         with pytest.raises(LLMError) as exc_info:
@@ -754,3 +756,50 @@ def test_chat_stream_cancel_during_retry_backoff_sends_no_second_request(monkeyp
     assert deltas == []
     assert mock_stream.call_count == 1
     assert time.monotonic() - started < 1.0
+
+
+# --- No provider text in errors --------------------------------------------------
+
+_QUOTED = 'Krankschreibung von Erika Mustermann'
+
+
+def _raised_message(call: str, body: str) -> str:
+    provider, messages = _provider(), [{'role': 'user', 'content': 'hi'}]
+    with (
+        patch('app.services.llm.httpx.post', return_value=_FakeResponse(400, text=body)),
+        patch('app.services.llm.httpx.stream', return_value=_FakeStreamCtx(_FakeStreamResponse(400, text=body))),
+        pytest.raises(LLMError) as exc_info,
+    ):
+        if call == 'chat':
+            provider.chat(messages)
+        elif call == 'chat_with_tools':
+            provider.chat_with_tools(messages, tools=[])
+        else:
+            list(provider.chat_stream(messages))
+    assert exc_info.value.status_code == 400 and exc_info.value.transient is False
+    return str(exc_info.value)
+
+
+@pytest.mark.parametrize('call', ['chat', 'chat_with_tools', 'chat_stream'])
+@pytest.mark.parametrize(('body', 'code'), [
+    (json.dumps({'error': {'message': _QUOTED, 'type': 'invalid_request_error', 'code': 'content_filter'}}), 'content_filter'),
+    (json.dumps({'error': {'message': _QUOTED, 'type': 'invalid_request_error', 'code': None}}), 'invalid_request_error'),
+    (json.dumps({'error': {'message': _QUOTED, 'type': 'BadRequestError', 'code': 400}}), 'BadRequestError'),
+    (json.dumps({'error': {'message': 'x', 'code': _QUOTED}}), None),
+    (json.dumps({'error': {'message': 'x', 'code': 'x' * 65}}), None),
+    (json.dumps({'error': _QUOTED}), None),
+    (json.dumps([_QUOTED]), None),
+    (_QUOTED, None),
+])
+def test_a_rejected_request_is_reported_without_the_providers_text(call, body, code):
+    message = _raised_message(call, body)
+    assert _QUOTED not in message and 'xxx' not in message
+    assert 'https://llm.example.com/v1/chat/completions' in message
+    assert message.endswith(f'HTTP 400 ({code})' if code else 'HTTP 400')
+
+
+def test_a_malformed_stream_line_is_reported_without_its_text():
+    ctx = _FakeStreamCtx(_FakeStreamResponse(200, [f'data: {_QUOTED}']))
+    with patch('app.services.llm.httpx.stream', return_value=ctx), pytest.raises(LLMError) as exc_info:
+        list(_provider().chat_stream([{'role': 'user', 'content': 'hi'}]))
+    assert _QUOTED not in str(exc_info.value)

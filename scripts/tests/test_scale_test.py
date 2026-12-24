@@ -429,6 +429,34 @@ def test_missing_token_or_file_is_a_usage_error(tmp_path, monkeypatch, capsys):
     assert "--allow-http" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("out", ["fehlt/x.json", "ordner", "datei/x.json", "gesperrt/x.json", "nur-lesen.json"])
+def test_an_unusable_out_path_is_a_usage_error_before_any_request(server, tmp_path, monkeypatch, capsys, out):
+    monkeypatch.setenv("WEAVE_INGEST_TOKEN", INGEST_TOKEN)
+    monkeypatch.setenv("WEAVE_API_TOKEN", API_TOKEN)
+    pdf = tmp_path / "scan.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    (tmp_path / "ordner").mkdir()
+    (tmp_path / "datei").write_text("alt")
+    (tmp_path / "nur-lesen.json").write_text("alt")
+    denied = {str(tmp_path / "gesperrt"), str(tmp_path / "nur-lesen.json")}
+    (tmp_path / "gesperrt").mkdir()
+    access = st.os.access
+    monkeypatch.setattr(st.os, "access", lambda path, mode: str(path) not in denied and access(path, mode))
+    for args in (["ingest-burst", "--ingest-url", "http://ingest.test", "--files", str(pdf)],
+                 ["chat-load", "--api-url", "http://api.test", "--bot-id", "b", "--message", "hi"]):
+        assert st.main([*args, "--out", str(tmp_path / out)]) == 2
+        assert "--out" in capsys.readouterr().err
+    assert server.requests == []
+
+
+def test_an_existing_out_file_is_not_emptied_by_the_check(tmp_path):
+    out = tmp_path / "x.json"
+    out.write_text("alt")
+    st._require_out(str(out))
+    st._require_out(str(tmp_path / "neu.json"))
+    assert out.read_text() == "alt" and not (tmp_path / "neu.json").exists()
+
+
 def test_files_from_a_directory_are_cycled(tmp_path):
     (tmp_path / "b.pdf").write_bytes(b"b")
     (tmp_path / "a.pdf").write_bytes(b"a")

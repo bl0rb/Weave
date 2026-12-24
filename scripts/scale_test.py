@@ -458,6 +458,14 @@ def pick_files(paths: list[str], count: int | None) -> list[tuple[str, str]]:
     return picked
 
 
+def _require_out(path: str) -> None:
+    target = Path(path)
+    if target.is_dir() or not target.parent.is_dir():
+        raise UsageError(f"--out {path}: Verzeichnis fehlt oder der Pfad ist selbst eines.")
+    if not os.access(target if target.exists() else target.parent, os.W_OK):
+        raise UsageError(f"--out {path}: nicht beschreibbar.")
+
+
 def _write(path: str, data: dict) -> None:
     Path(path).write_text(_redact(json.dumps(data, indent=2, ensure_ascii=False)) + "\n", encoding="utf-8")
 
@@ -467,6 +475,7 @@ def _utc_now() -> str:
 
 
 def ingest_burst(args) -> int:
+    _require_out(args.out)
     if args.interactive and not args.queue_on_upload:
         raise UsageError("--interactive gilt nur mit --queue-on-upload (ein Sammlungsstart nutzt immer die Massenspur).")
     if args.upload_concurrency < 1 or args.poll_concurrency < 1 or args.poll_interval < 0 or args.timeout <= 0:
@@ -615,6 +624,7 @@ def chat_turn(client: Client, bot_id: str, message: str) -> dict:
 
 
 def chat_load(args) -> int:
+    _require_out(args.out)
     client = Client(_base_url(args.api_url, args.allow_http), _token(args.token_env))
     if args.message_file:
         try:

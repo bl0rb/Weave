@@ -38,7 +38,7 @@ Extrahiert aus Weave-Knowledges `backend/app/models/models.py` (`class Document`
 | `markdown_body` | `text` | ja | `NULL` | Vollstaendiger Markdown-Text nach Fetch; `NULL` solange `status='pending'`. |
 | `team` | `varchar(255)`, indexiert | ja | `NULL` | Aus `frontmatter.team` denormalisiert — Zugriffskontroll-Filter. Seit der Umstellung auf Team-IDs die Weave-Ingest-Team-ID (`teams.id`) des Hochladenden, kein Name; Altbestand ohne Neufreigabe traegt noch den frueheren Teamnamen. |
 | `department` | `varchar(255)`, indexiert | ja | `NULL` | Aus `frontmatter.department` denormalisiert — Zugriffskontroll-Filter. |
-| `tags` | `json` (`list[str]`) | nein | `[]` | Aus `frontmatter.tags` denormalisiert. |
+| `tags` | `json` (`list[str]`) | nein | `[]` | Aus `frontmatter.tags` des freigegebenen Snapshots denormalisiert (fehlt der Schluessel, `[]`). Weave-Retrieval gibt sie als `SearchResult.tags` aus (ersatzweise `chunks.meta.tags`); gefiltert wird ueber `chunks.meta.tags`. |
 | `collection_slug` | `varchar(255)`, indiziert | ja | `NULL` | Aus `frontmatter.collection` denormalisiert (siehe Abschnitt "Collections" unten). **Kein FK** auf `collections.slug` — die Registry ist ein synchronisierter Spiegel und darf einem Dokument hinterherhinken. `NULL` heisst "kein Collection-Scope" (Altbestand/unscoped), nicht "unbekannte Collection". |
 | `classification` | `varchar(16)` | ja | `NULL` | Vertraulichkeit als Ausnahme dieses Dokuments: `public` \| `internal` \| `confidential`; `NULL` = es gilt der Wert des Wissensbereichs. Live-Wert von Weave-Ingest, Regel unter "Vertraulichkeit, Pruefstand und Gueltigkeit". |
 | `last_reviewed_at`, `review_due_at` | `timestamptz` | ja | `NULL` | Letzte inhaltliche Pruefung und naechster Prueftermin. Live-Werte von Weave-Ingest wie `classification`; `NULL` = nie geprueft bzw. kein Termin. Wer geprueft hat, steht hier bewusst nicht. |
@@ -79,7 +79,7 @@ Extrahiert aus Weave-Knowledges `backend/app/models/models.py` (`class Chunk`) +
 | `page_start` | `integer` | ja | `NULL` | |
 | `page_end` | `integer` | ja | `NULL` | |
 | `char_count` | `integer` | nein | — | |
-| `meta` | `json` | nein | `{}` | Von `documents` denormalisierte Filter-Metadaten (u.a. `team`/`department`/`collection`). Weave-Retrievals Zugriffskontrolle (`allowed_teams`/`allowed_collections`) liest **nicht** dieses Feld, sondern filtert per Join gegen `documents` auf `documents.team`/`documents.collection_slug` (`app/services/search.py::apply_filters`); ebenso `SearchFilters.team`/`department`/`collection`. Aus `meta` liest Weave-Retrieval nur die reinen Such-Filter `source`/`language`/`document_type`/`tags`; `language` und `document_type` schreibt Weave-Knowledge nicht nach `meta`, dort gilt ersatzweise `documents.frontmatter`. Der optionale S3-Vectors-Index filtert zwar auf seiner Kopie von `team`/`collection` vor, jeder Treffer wird aber in Postgres gegen `documents` nachgeprueft. `meta.collection` ist derselbe Slug wie `documents.collection_slug`, fehlt (kein Key) wenn das Dokument keiner Collection zugeordnet ist. |
+| `meta` | `json` | nein | `{}` | Von `documents` denormalisierte Filter-Metadaten (u.a. `team`/`department`/`collection`). Weave-Retrievals Zugriffskontrolle (`allowed_teams`/`allowed_collections`) liest **nicht** dieses Feld, sondern filtert per Join gegen `documents` auf `documents.team`/`documents.collection_slug` (`app/services/search.py::apply_filters`); ebenso `SearchFilters.team`/`department`/`collection`. Aus `meta` liest Weave-Retrieval nur die reinen Such-Filter `source`/`language`/`document_type`/`tags`; `language` und `document_type` schreibt Weave-Knowledge nicht nach `meta`, dort gilt ersatzweise `documents.frontmatter`; `source` passt auch auf `documents.original_filename`; `tags` passt, wenn mindestens einer der verlangten Tags in `meta.tags` steht (ODER). Der optionale S3-Vectors-Index filtert zwar auf seiner Kopie von `team`/`collection` vor, jeder Treffer wird aber in Postgres gegen `documents` nachgeprueft. `meta.collection` ist derselbe Slug wie `documents.collection_slug`, fehlt (kein Key) wenn das Dokument keiner Collection zugeordnet ist. |
 | `embedding` | `vector(N)` auf Postgres (pgvector-Extension), `json` auf SQLite | ja | `NULL` | `N` = `EMBEDDING_DIMENSION` (aktuell `1536`, siehe Konfiguration beider Services). `NULL` bis zum ersten erfolgreichen Index-Lauf fuer diesen Chunk. |
 | `embedding_model` | `varchar(255)` | ja | `NULL` | Modell-ID fuer **diesen** Chunk (kann waehrend eines Modellwechsels kurzzeitig von `documents.embedding_model` abweichen). |
 | `tsv` | `tsvector`, `GENERATED ALWAYS AS (to_tsvector('simple', text)) STORED` — **nur auf Postgres** | — | — | Kein Wert, den eine Anwendung setzt; automatisch aus `text` abgeleitet. Existiert auf SQLite ueberhaupt nicht (kein Aequivalent) — Weave-Retrievals ORM-Modell bildet diese Spalte deshalb bewusst nicht ab, sondern spricht sie (auf Postgres) nur ueber einen rohen SQL-Ausdruck an. |
@@ -113,7 +113,7 @@ Weave-Ingest (Owner: slug, name, description, visibility, read_teams, read_users
       |  GET /api/v1/collections/registry  (Bearer WEAVE_INGEST_API_TOKEN)
       v
 Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
-      |  ausgeloest durch drei Pfade:
+      |  ausgeloest durch vier Pfade:
       |  1. sofort bei Empfang eines signierten, internen
       |     `collection.updated`-Hinweises (derselbe interne Event-Endpunkt,
       |     aber keine benutzerverwaltete Webhook-Verbindung; siehe
@@ -125,7 +125,11 @@ Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
       |     siehe app/workers/collection_sync_tasks.py) -- faengt einen
       |     verpassten/fehlgeschlagenen Webhook-Versand ab;
       |  3. einmaliger Lazy-Reload bei unbekanntem Slug (app/api/events.py,
-      |     `document.released`-Pfad).
+      |     `document.released`-Pfad);
+      |  4. aus dem API-Prozess (app/workers/collection_sync_tasks.py::
+      |     keep_mirror_fresh), sobald der Spiegel aelter als drei Ticks,
+      |     hoechstens 10 Minuten, ist -- unabhaengig von den Slots des
+      |     Workers.
       |
       |  **Rechteentzug wirkt sofort per Event, spaetestens nach einem Tick**:
       |  ein `collection.updated`-Hinweis startet sofort den Registry-Abruf,
@@ -136,7 +140,8 @@ Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
       |  ueblicherweise COLLECTION_SYNC_TICK_SECONDS, aber keine harte
       |  Grenze: der Tick teilt sich die Slots des Knowledge-Workers auf
       |  weave.knowledge.index mit Index-, Reindex- und Gedaechtnis-Laeufen
-      |  und wartet hinter ihnen; Ingest muss beim Tick erreichbar sein.
+      |  und wartet hinter ihnen, bis Pfad 4 den Spiegel auffrischt; Ingest
+      |  muss dabei erreichbar sein.
       |  Ein `collection.updated`-Event
       |  erzeugt bewusst KEINEN `ingest_events`-Eintrag (kein job_id/
       |  content_sha256 zum Schluesseln, ein doppelter Sync ist harmlos) --
@@ -249,24 +254,16 @@ Additiv und standardmaessig aus (`VECTOR_BACKEND=pgvector`). Mit `VECTOR_BACKEND
 
 ## DB-Rolle (Produktion)
 
-Weave-Retrieval verbindet sich **nie** mit Weave-Knowledges Schreib-Credentials. Stattdessen legt Weave-Knowledge (oder wer immer die `weave_knowledge`-Datenbank administriert) eine eigene, rein lesende Rolle an:
+Weave-Retrieval verbindet sich **nie** mit Weave-Knowledges Schreib-Credentials. Stattdessen gibt es eine eigene, rein lesende Rolle mit festem Namen `weave_retrieval_ro`. Angelegt wird sie von `deploy/postgres-init/01-create-databases.sh` (Compose) bzw. vom Helm-Job `db-bootstrap` (`deploy/charts/weave/templates/db-bootstrap-job.yaml`); die SELECT-Grants auf die Vertragstabellen setzen dieselben Stellen und, bei einer Neuinstallation, Weave-Knowledges Migration `0014_retrieval_read_grants` (nur wenn die Rolle existiert). Sinngemaess:
 
 ```sql
--- Einmalig, von einer Person mit Admin-Rechten auf der weave_knowledge-DB:
 CREATE ROLE weave_retrieval_ro WITH LOGIN PASSWORD '<siehe Secret-Manager, niemals im Repo>';
 GRANT CONNECT ON DATABASE weave_knowledge TO weave_retrieval_ro;
 GRANT USAGE ON SCHEMA public TO weave_retrieval_ro;
-GRANT SELECT ON documents, chunks, collections TO weave_retrieval_ro;
--- Seit ADR-0009 (entfaellt mit der DEFAULT-PRIVILEGES-Zeile unten):
-GRANT SELECT ON knowledge_memory TO weave_retrieval_ro;
--- Seit ADR-0009 §13 (entfaellt ebenso):
-GRANT SELECT ON knowledge_cards TO weave_retrieval_ro;
-
--- Optional, damit ein zukuenftig additiv hinzugefuegtes Read-Model
--- (siehe "Versionierungsregel" unten) nicht erst einen manuellen GRANT
--- braucht, um lesbar zu werden:
-ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO weave_retrieval_ro;
+GRANT SELECT ON collections, documents, chunks, knowledge_memory, knowledge_cards TO weave_retrieval_ro;
 ```
+
+Ein `ALTER DEFAULT PRIVILEGES ... GRANT SELECT ON TABLES` gibt es nicht mehr: Das Init-Skript nimmt ein frueher gesetztes Default-Privileg und alle Grants auf andere (interne) Tabellen zurueck. Eine kuenftige Tabelle, die Teil dieses Vertrags wird, braucht ihren eigenen `GRANT` in ihrer eigenen Weave-Knowledge-Migration und in beiden Bootstrap-Listen.
 
 `weave_retrieval_ro` bekommt **niemals** `INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`/`CREATE`/`DROP` — das ist keine Haertungsmassnahme, sondern die Durchsetzung der Architektur-Entscheidung auf DB-Ebene: selbst ein Bug in Weave-Retrievals eigenem Code kann diese Tabellen so technisch nicht veraendern. `DATABASE_URL` in Weave-Retrievals Konfiguration (`backend/app/core/config.py`) traegt diese Rolle in Produktion, z.B. `postgresql+psycopg://weave_retrieval_ro:...@<host>/weave_knowledge`.
 

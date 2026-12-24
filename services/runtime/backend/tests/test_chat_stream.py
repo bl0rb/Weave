@@ -127,6 +127,8 @@ def test_stream_conversational_flow_emits_trace_then_multiple_deltas_then_source
     assert trace_event['trace']['intent'] == 'conversational'
     assert trace_event['trace']['model'] == 'fake-chat'
     assert trace_event['trace']['guard'] is None
+    assert trace_event['trace']['outcome'] is None
+    assert events[-3]['trace']['outcome'] == 'answered'
     # llm_ms/total_ms cannot be known before the first delta -- see
     # ChatStreamTraceEvent's own docstring.
     assert 'router_ms' in trace_event['trace']['timings_ms']
@@ -217,6 +219,8 @@ def test_stream_guard_flow_streams_the_guard_text_with_empty_sources_no_context(
 
     trace = events[0]['trace']
     assert trace['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert trace['outcome'] is None
+    assert [event for event in events if event['type'] == 'trace'][-1]['trace']['outcome'] == 'no_context'
     assert trace['model'] is None  # no LLM call happens for a guard-triggered turn
 
     reconstructed = ''.join(event['text'] for event in events if event['type'] == 'delta')
@@ -255,6 +259,8 @@ def test_stream_clarify_guard_carries_the_options_in_the_trace_event(monkeypatch
 
     trace = events[0]['trace']
     assert trace['guard'] == {'triggered': True, 'reason': 'clarify', 'topic': None}
+    assert trace['outcome'] is None
+    assert [event for event in events if event['type'] == 'trace'][-1]['trace']['outcome'] == 'clarify'
     assert trace['clarification']['question'] == (
         'Ich bin mir nicht sicher, worauf sich deine Frage bezieht. Meinst du eines dieser Dokumente?'
     )
@@ -282,6 +288,8 @@ def test_stream_guard_flow_streams_the_guard_text_with_empty_sources_no_collecti
 
     trace = events[0]['trace']
     assert trace['guard'] == {'triggered': True, 'reason': 'no_collections', 'topic': None}
+    assert trace['outcome'] is None
+    assert [event for event in events if event['type'] == 'trace'][-1]['trace']['outcome'] == 'no_context'
     assert trace['retrieval'] == {'candidates': 0, 'used': 0, 'collections': [], 'requested_collections': None, 'rewritten_query': None, 'focus_documents': None, 'top_k': None, 'final_k': None, 'rerank': None, 'search': None, 'hits': []}
 
     sources_event = next(event for event in events if event['type'] == 'sources')
@@ -398,7 +406,10 @@ def test_stream_mid_generation_llm_failure_yields_an_error_event_after_partial_d
     assert events[1] == {'type': 'delta', 'text': 'partial '}
     assert events[2] == {'type': 'delta', 'text': 'answer '}
     # A fixed German text, never the LLMError's endpoint URL/body.
-    assert events[3] == {'type': 'error', 'detail': 'Das Sprachmodell hat die Anfrage nicht beantwortet.'}
+    assert events[3] == {
+        'type': 'error', 'detail': 'Das Sprachmodell hat die Anfrage nicht beantwortet.', 'code': 'llm_failed',
+        'stage': 'generation',
+    }
     assert 'llm.internal' not in resp.text and 'upstream-secret-body' not in resp.text
     # Nothing follows the error -- no sources/done event afterward.
     assert len(events) == 4
@@ -426,6 +437,7 @@ def test_stream_llm_failure_before_any_delta_yields_only_trace_then_error(monkey
     events = _parse_sse_events(resp.text)
     assert [event['type'] for event in events] == ['trace', 'error']
     assert events[1]['detail'] == 'Das Sprachmodell ist derzeit nicht erreichbar. Bitte versuche es später erneut.'
+    assert (events[1]['code'], events[1]['stage']) == ('llm_unavailable', 'generation')
     assert 'llm.internal' not in resp.text
 
 

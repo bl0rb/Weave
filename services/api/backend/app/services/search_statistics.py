@@ -85,7 +85,7 @@ class SearchRecord:
     hits: list[tuple[SearchHit, object]] = field(default_factory=list)
 
 
-def start_record(request: Request, user: User, question: str) -> SearchRecord:
+def start_record(request: Request, user: User, question: str, *, kept: bool = True) -> SearchRecord:
     """The record of this request; stored once the answer is out."""
     grant = user.technical
     record = SearchRecord(
@@ -93,9 +93,10 @@ def start_record(request: Request, user: User, question: str) -> SearchRecord:
         user_id=user.id,
         identity_id=None if grant is None else user.id,
         identity_name=None if grant is None else grant.name,
-        question=question if grant is not None and grant.log_search_questions else None,
+        question=question if kept and grant is not None and grant.log_search_questions else None,
     )
-    setattr(request.state, _STATE_KEY, record)
+    if kept:
+        setattr(request.state, _STATE_KEY, record)
     return record
 
 

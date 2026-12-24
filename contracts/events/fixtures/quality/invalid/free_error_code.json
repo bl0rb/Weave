@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "installation_id": "weave-eu-01",
+  "tenant_id": "demo",
+  "answer_id": "6e2d8b1f-3a8c-4054-903d-7c0f5d2e3b21",
+  "purpose": "production",
+  "profile": "quality",
+  "collection_scope": [
+    "service"
+  ],
+  "event_id": "3b4c5d6e-7f80-4912-ab3c-4d5e6f708192",
+  "event_name": "weave.answer.failed",
+  "occurred_at": "2026-12-21T10:35:00Z",
+  "data": {
+    "channel": "openai",
+    "bot_id": "service-assistant",
+    "duration_ms": 30000,
+    "error_code": "Traceback",
+    "stage": "generation"
+  }
+}

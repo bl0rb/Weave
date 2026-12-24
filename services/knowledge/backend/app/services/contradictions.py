@@ -149,7 +149,7 @@ _NOISE_PATTERNS = (
     re.compile(r'\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b', re.IGNORECASE),
     # paths: "/a/b", "~/a/b", "./a/b", "a/b/c", "C:\dir\file"
     re.compile(r'(?<![\w/.])(?:~|\.{1,2})?/(?:[\w.~%+-]+/)+[\w.~%+-]*'),
-    re.compile(r'(?<![\w/.])[\w.~%+-]*[^\W\d_][\w.~%+-]*(?:/[\w.~%+-]+){2,}'),
+    re.compile(r'(?<![\w/.~%+-])[\w.~%+-]*[^\W\d_][\w.~%+-]*(?:/[\w.~%+-]+){2,}'),
     re.compile(r'(?<!\w)[A-Za-z]:\\[^\s,;()]*'),
     re.compile(r'(?<![\w.-])[\w-]+\.(?:' + '|'.join(_FILE_EXTENSIONS) + r')\b', re.IGNORECASE),
     # phone and fax numbers: after a label, international, or leading-zero groups

@@ -12,7 +12,7 @@ from unittest.mock import Mock
 import pytest
 
 from app.schemas.bot import BotConfig
-from app.schemas.chat import ChatRequest
+from app.schemas.chat import ChatRequest, ChatTrace, RetrievalHit, RetrievalSearchTrace, RetrievalTrace
 from app.services import chat as chat_service
 from app.services import llm as llm_service
 from app.services import retrieval_client, space_turns
@@ -230,6 +230,7 @@ def test_a_failing_section_leaves_the_others(world):
     assert 'Antwort von global-model [1]' in response.answer
     assert '### Tier\n\nFür diesen Bereich konnte keine Antwort erzeugt werden.' in response.answer
     assert [section.failed for section in response.trace.sections] == [False, True]
+    assert response.trace.outcome == 'answered'
 
 
 def test_streaming_writes_the_same_answer_with_one_trace_pair(world):
@@ -246,6 +247,7 @@ def test_streaming_when_every_section_fails_ends_in_an_error(world):
     world.failing = {'https://tier.example', 'https://global.example'}
     events = list(chat_service.handle_chat_stream(_ask()))
     assert events[-1].type == 'error' and 'done' not in [event.type for event in events]
+    assert (events[-1].code, events[-1].stage) == ('llm_unavailable', 'generation')
 
 
 def test_closing_the_stream_early_stops_before_the_next_llm(world):
@@ -725,3 +727,60 @@ def test_a_bot_that_is_not_granted_is_denied_before_anything_is_looked_up(techni
     with pytest.raises(chat_service.BotPermissionDenied):
         chat_service.handle_chat(request)
     assert technical.world.searches == technical.world.calls == []
+
+
+def test_every_section_answer_is_answered_and_its_cited_hits_are_marked(world):
+    for trace in (chat_service.handle_chat(_ask()).trace, list(chat_service.handle_chat_stream(_ask()))[-3].trace):
+        assert trace.outcome == 'answered'
+        assert [(hit.collection, hit.cited) for hit in trace.retrieval.hits] == [('allgemein', True), ('tier', True)]
+
+
+def _section_trace(outcome: str | None) -> ChatTrace:
+    return ChatTrace(intent='knowledge', confidence=1.0, needs_retrieval=True, needs_tool=False, router_mode='rules',
+                     outcome=outcome)
+
+
+@pytest.mark.parametrize(('steps', 'outcome'), [
+    ([('add', 'answered'), ('guarded', 'no_context')], 'answered'),
+    ([('fail', None), ('add', 'answered')], 'answered'),
+    ([('guarded', 'no_context'), ('guarded', 'no_context')], 'no_context'),
+    ([('guarded', 'refused'), ('guarded', 'refused')], 'refused'),
+    ([('add', 'other'), ('add', 'other')], 'other'),
+    ([('guarded', 'clarify'), ('guarded', 'no_context')], 'other'),
+    ([('fail', None), ('guarded', 'no_context')], 'other'),
+])
+def test_the_outcome_of_several_sections(steps, outcome):
+    result = space_turns._Sections(_ask(), [], 0.0)
+    scope = chat_service.TurnScope(title='Teil')
+    for step, section_outcome in steps:
+        if step == 'add':
+            result.add(scope, 'Text', [], _section_trace(section_outcome))
+        elif step == 'guarded':
+            result.guarded(_section_trace(section_outcome))
+        else:
+            result.fail(scope)
+    assert result.outcome(_section_trace(None)) == outcome
+
+
+def test_several_sections_report_no_index_version_but_keep_their_cited_hits():
+    def trace(version: str) -> ChatTrace:
+        return _section_trace('answered').model_copy(update={'retrieval': RetrievalTrace(
+            candidates=1, used=1, search=RetrievalSearchTrace(index_version=version),
+            hits=[RetrievalHit(rank=1, document_id=version, chunk_id=1, cited=True)],
+        )})
+
+    scope = chat_service.TurnScope(title='Teil')
+    one = space_turns._Sections(_ask(), [scope], 0.0)
+    one.add(scope, 'Text', [], trace('v1'))
+    assert one.trace(None).retrieval.search.index_version == 'v1'
+
+    for second in ('add', 'guarded'):
+        several = space_turns._Sections(_ask(), [scope, scope], 0.0)
+        several.add(scope, 'Text', [], trace('v1'))
+        if second == 'add':
+            several.add(scope, 'Text', [], trace('v2'))
+        else:
+            several.guarded(trace('v2'))
+        merged = several.trace(None).retrieval
+        assert merged.search.index_version is None
+        assert [hit.cited for hit in merged.hits] == [True] * len(several.traces)

@@ -260,8 +260,8 @@ Am Ende des Gesprächs `call.close()` aufrufen.
 
 - **Frage vor der Suche eigenständig machen:** Gesprochene Fragen beziehen
   sich auf den Kontext („und das kostet?“). Rohe Transkriptfenster liefern
-  schlechte Treffer; Weave-Tools begrenzt die Länge der Suchanfrage nicht,
-  `/v1/search` auf 2000 Zeichen.
+  schlechte Treffer; Weave-Tools und `/v1/search` begrenzen die Suchanfrage
+  auf 2000 Zeichen (länger: per REST `422`, per MCP ein Tool-Fehler).
 - **Nur endgültige Äußerungen:** vorläufige Ergebnisse der Spracherkennung
   verwerfen und kurz entprellen — eine Anfrage pro Frage, nicht pro
   Zwischenstand.

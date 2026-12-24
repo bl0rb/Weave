@@ -123,6 +123,7 @@ class ChatRequest(BaseModel):
     # answer, and a retrieval-enabled bot searches even when the router
     # would have answered without a search. Never widens the rights scope.
     continue_search: bool = False
+    benchmark: bool = False
 
 
 class Source(BaseModel):
@@ -216,6 +217,8 @@ class Source(BaseModel):
     source_job_id: str | None = None
     heading_path: list[str] | None = None
     chunk_index: int | None = None
+    lineage_id: str | None = None
+    citation_id: str | None = None
 
     @field_validator('source_url')
     @classmethod
@@ -254,6 +257,7 @@ class RetrievalSearchTrace(BaseModel):
     semantic_weight: float | None = None
     lexical_weight: float | None = None
     timings_ms: dict[str, float] = Field(default_factory=dict)
+    index_version: str | None = None
 
 
 class RetrievalHitScores(BaseModel):
@@ -277,6 +281,8 @@ class RetrievalHit(BaseModel):
     # Weave-Ingest job id behind the document (see `Source.source_job_id`);
     # None when an older Weave-Retrieval does not send it.
     source_job_id: str | None = None
+    lineage_id: str | None = None
+    citation_id: str | None = None
     original_filename: str | None = None
     title: str | None = None
     collection: str | None = None
@@ -288,8 +294,11 @@ class RetrievalHit(BaseModel):
     language: str | None = None
     document_type: str | None = None
     quality_grade: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    classification: str | None = None
     scores: RetrievalHitScores = Field(default_factory=RetrievalHitScores)
     used: bool = False
+    cited: bool | None = None
 
 
 class RetrievalTrace(BaseModel):
@@ -551,6 +560,14 @@ class SectionTrace(BaseModel):
     failed: bool = False
 
 
+ChatOutcome = Literal['answered', 'clarify', 'no_context', 'refused', 'other']
+
+
+class TokenUsage(BaseModel):
+    input_tokens: int
+    output_tokens: int
+
+
 class ChatTrace(BaseModel):
     intent: str
     confidence: float
@@ -592,6 +609,9 @@ class ChatTrace(BaseModel):
     # earlier answers. More than the cited sources show; `ChatMessage.
     # collections` is built from it. None: an older Weave-Runtime.
     content_spaces: list[str] | None = None
+    outcome: ChatOutcome | None = None
+    usage: TokenUsage | None = None
+    bot_version: str | None = None
 
 
 class ChatResponse(BaseModel):
@@ -671,6 +691,10 @@ class ChatStreamDoneEvent(BaseModel):
     type: Literal['done'] = 'done'
 
 
+StreamErrorCode = Literal['llm_unavailable', 'llm_failed', 'internal']
+StreamErrorStage = Literal['retrieval', 'generation', 'unknown']
+
+
 class ChatStreamErrorEvent(BaseModel):
     """Sent INSTEAD OF `sources`+`done` when generation fails partway
     through a stream that has already committed to `200 OK`/
@@ -684,6 +708,8 @@ class ChatStreamErrorEvent(BaseModel):
 
     type: Literal['error'] = 'error'
     detail: str
+    code: StreamErrorCode | None = None
+    stage: StreamErrorStage | None = None
 
 
 class ChatStreamStatusEvent(BaseModel):

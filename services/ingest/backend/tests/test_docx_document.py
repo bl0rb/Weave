@@ -516,3 +516,21 @@ def test_damaged_archives_and_encodings_are_conversion_errors(tmp_path, damage):
     path.write_bytes(bytes(raw))
     with pytest.raises(RuntimeError):
         docx_to_markdown(path)
+
+
+def test_long_namespace_uri_is_rejected(tmp_path):
+    names = ''.join(f'<x:e{i}/>' for i in range(50))
+    document = _doc(_p('Hallo')).replace('</w:body>', f'<x:x xmlns:x="{{uri}}">{names}</x:x></w:body>')
+    with pytest.raises(RuntimeError, match='namespace URI is longer'):
+        docx_to_markdown(_raw(tmp_path, document.replace('{uri}', 'u' * (ooxml.MAX_NAMESPACE_CHARS + 1))))
+    allowed = document.replace('{uri}', 'u' * ooxml.MAX_NAMESPACE_CHARS)
+    assert docx_to_markdown(_raw(tmp_path, allowed, name='ok.docx')) == 'Hallo\n'
+
+
+def test_different_names_are_bounded_per_package(tmp_path, monkeypatch):
+    monkeypatch.setattr(ooxml, 'MAX_NAMES', 100)
+    elements = ''.join(f'<e{i}/>' for i in range(60))
+    attributes = ''.join(f'<e a{i}=""/>' for i in range(60))
+    assert docx_to_markdown(_raw(tmp_path, _doc(_p('Text') + elements), name='ok.docx')) == 'Text\n'
+    with pytest.raises(RuntimeError, match='different element and attribute names'):
+        docx_to_markdown(_raw(tmp_path, _doc(_p('Text') + elements), {'word/styles.xml': f'<s>{attributes}</s>'}))

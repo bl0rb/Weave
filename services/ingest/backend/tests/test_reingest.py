@@ -129,8 +129,8 @@ def _collection(env, owner: User) -> Collection:
         return collection
 
 
-def _markdown(job_id: str, body: str = BODY) -> str:
-    return f'---\njob_id: {job_id}\nengine: text-md\nprocessed_at: now\n---\n{body}'
+def _markdown(job_id: str, body: str = BODY, author: str = '') -> str:
+    return f'---\njob_id: {job_id}\nengine: text-md\nprocessed_at: now\n{author}---\n{body}'
 
 
 def _job(env, owner: User, collection: Collection, *, released=False, extra_info=None, body=BODY,
@@ -164,7 +164,7 @@ def _job(env, owner: User, collection: Collection, *, released=False, extra_info
         return job
 
 
-def _finish(env, job_id: str, *, body: str, grade: str = 'A', failed: bool = False) -> None:
+def _finish(env, job_id: str, *, body: str, grade: str = 'A', failed: bool = False, author: str = '') -> None:
     """Stand-in for process_job: what it leaves behind."""
     with env.db() as db:
         job = db.get(Job, job_id)
@@ -176,7 +176,7 @@ def _finish(env, job_id: str, *, body: str, grade: str = 'A', failed: bool = Fal
             job.error_message = 'kaputt'
         else:
             job.status = JobStatus.FINISHED
-            job.result_markdown = _markdown(job.id, body)
+            job.result_markdown = _markdown(job.id, body, author)
         db.commit()
 
 
@@ -358,6 +358,34 @@ def test_unchanged_conversion_is_discarded(env):
     with env.db() as db:
         assert db.get(Job, new_id) is None
         assert db.scalar(select(Job.id).where(Job.previous_job_id == released.id)) is None
+
+
+@pytest.mark.parametrize(('old', 'new', 'result'), [
+    ('', "valid_until: '2024-12-31'\ndocument_status: abgelaufen\n", 'released'),
+    ("valid_until: '2024-12-31'\n", "valid_until: '2025-12-31'\n", 'released'),
+    ("valid_until: '2024-12-31'\n", '', 'released'),
+    ('valid_until: 2024-12-31\n', "valid_until: '2024-12-31'\n", 'unchanged'),
+])
+def test_changed_author_frontmatter_is_released_again(env, old, new, result):
+    admin = _user(env, role=UserRole.ADMIN)
+    owner = _user(env)
+    released = _job(env, owner, _collection(env, owner), released=True)
+    with env.db() as db:
+        db.get(Job, released.id).result_markdown = _markdown(released.id, author=old)
+        db.commit()
+    env.knowledge[released.id] = 'indexed'
+    run = _start(_login(admin))
+    reingest.advance_run(run['id'])
+    new_id = _item(env, run['id'], released.id).new_job_id
+
+    _finish(env, new_id, body=BODY, author=new)
+    reingest.advance_run(run['id'])
+    item = _item(env, run['id'], released.id)
+    assert (item.status, item.result) == ('done', result)
+    if result == 'released':
+        with env.db() as db:
+            snapshot = db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == new_id)).markdown_snapshot
+        assert ('valid_until' in snapshot) == bool(new)
 
 
 def test_failed_conversion_keeps_the_released_version(env):

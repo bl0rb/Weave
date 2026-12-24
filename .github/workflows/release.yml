@@ -32,6 +32,10 @@ env:
 permissions:
   contents: read
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
   version:
     name: Resolve version
@@ -39,6 +43,7 @@ jobs:
     outputs:
       value: ${{ steps.v.outputs.value }}
       prerelease: ${{ steps.v.outputs.prerelease }}
+      latest: ${{ steps.published.outputs.latest }}
     steps:
       - name: Derive version and release kind
         id: v
@@ -65,6 +70,32 @@ jobs:
             *-*) echo "prerelease=true"  >> "$GITHUB_OUTPUT" ;;
             *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
           esac
+
+      - name: Check published versions
+        id: published
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.v.outputs.value }}
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
+        run: |
+          TAG="v${VERSION}"
+          REFS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" --jq '.[].ref')
+          if grep -qxF "refs/tags/${TAG}" <<< "$REFS"; then
+            COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq '.sha')
+            if [ "$COMMIT" != "$GITHUB_SHA" ]; then
+              echo "::error::${TAG} already belongs to commit ${COMMIT}, this run would publish ${GITHUB_SHA}"
+              exit 1
+            fi
+          fi
+          LATEST=false
+          if [ "$PRERELEASE" = "false" ]; then
+            STABLE=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
+              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+            HIGHEST=$(printf '%s\n' "$STABLE" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
+            if [ "$HIGHEST" = "$TAG" ]; then LATEST=true; fi
+          fi
+          echo "latest=${LATEST}" >> "$GITHUB_OUTPUT"
 
   ci:
     name: Test everything
@@ -266,7 +297,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}
           tags: |
             type=raw,value=${{ needs.version.outputs.value }}
-            type=raw,value=latest,enable=${{ needs.version.outputs.prerelease == 'false' }}
+            type=raw,value=latest,enable=${{ needs.version.outputs.latest == 'true' }}
 
       - name: Create and push the multi-arch manifest
         shell: bash
@@ -360,6 +391,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.value }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
+          LATEST: ${{ needs.version.outputs.latest }}
         run: |
           TAG="v${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -400,6 +432,7 @@ jobs:
             echo "See the [quick start](https://github.com/${GH_REPO}#quick-start)"
             echo "and the [wiki](https://github.com/${GH_REPO}/wiki)."
           } > notes.md
-          ARGS=(--title "$TAG" --notes-file notes.md)
+          ARGS=(--title "$TAG" --notes-file notes.md "--latest=${LATEST}")
+          [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && ARGS+=(--target "$GITHUB_SHA")
           [ "$PRERELEASE" = "true" ] && ARGS+=(--prerelease)
           gh release create "$TAG" "${ARGS[@]}"

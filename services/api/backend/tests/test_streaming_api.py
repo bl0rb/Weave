@@ -101,7 +101,7 @@ def _done_for(db_session, response) -> dict:
         .filter(Message.conversation_id == conversation_id, Message.role == MessageRole.ASSISTANT)
         .one()
     )
-    return {**DONE_EVENT, 'message_id': message.id}
+    return {**DONE_EVENT, 'message_id': message.id, 'answer_id': str(message.answer_id)}
 
 
 # --- GET /v1/models ----------------------------------------------------------

@@ -23,6 +23,11 @@ pgvector==0.5.1
 pytest==9.2.0
 httpx==0.29.0
 PyYAML==6.0.5
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-http==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-semantic-conventions==0.66b2
 # Optional Amazon S3 Vectors vector index (settings.vector_backend=
 # 's3vectors', see app/services/vector_index.py). Pinned identical to
 # Weave-Ingest's and Weave-Knowledge's boto3; imported lazily, so the

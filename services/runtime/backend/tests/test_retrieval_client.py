@@ -212,6 +212,28 @@ def test_search_maps_source_job_id():
     assert chunk.source_job_id == 'job-42'
 
 
+def test_search_maps_lineage_citation_and_classification():
+    payload = _search_response(_search_result(
+        source_job_id='job-42', lineage_id='lineage-7', citation_id='job-42:9f8e', classification='confidential',
+    ))
+
+    with patch('app.services.retrieval_client.httpx.post', return_value=_FakeResponse(200, payload)):
+        chunk = search('q')[0]
+
+    assert (chunk.lineage_id, chunk.citation_id, chunk.classification) == ('lineage-7', 'job-42:9f8e', 'confidential')
+
+
+@pytest.mark.parametrize('raw', [None, 17, ['x']])
+def test_search_lineage_citation_and_classification_are_none_when_missing_or_not_a_string(raw):
+    result = _search_result()
+    if raw is not None:
+        result.update(lineage_id=raw, citation_id=raw, classification=raw)
+    with patch('app.services.retrieval_client.httpx.post', return_value=_FakeResponse(200, _search_response(result))):
+        chunk = search('q')[0]
+
+    assert (chunk.lineage_id, chunk.citation_id, chunk.classification) == (None, None, None)
+
+
 @pytest.mark.parametrize('raw', [None, 17, ['job']])
 def test_search_source_job_id_is_none_when_missing_or_not_a_string(raw):
     result = _search_result()

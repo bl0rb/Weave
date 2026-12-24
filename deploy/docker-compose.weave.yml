@@ -193,6 +193,13 @@ x-s3vectors-env: &s3vectors-env
   S3VECTORS_ACCESS_KEY_ID: ${S3VECTORS_ACCESS_KEY_ID:-}
   S3VECTORS_SECRET_ACCESS_KEY: ${S3VECTORS_SECRET_ACCESS_KEY:-}
 
+x-otel-env: &otel-env
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+  OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+  OTEL_TRACES_SAMPLER_ARG: ${OTEL_TRACES_SAMPLER_ARG:-1.0}
+  OTEL_DEPLOYMENT_ENVIRONMENT: ${OTEL_DEPLOYMENT_ENVIRONMENT:-}
+  OTEL_SDK_DISABLED: ${OTEL_SDK_DISABLED:-false}
+
 name: weave-ingest
 
 # Shared environment of the two ingest worker services:
@@ -666,7 +673,7 @@ services:
       # embedding spaces (a mismatched model or dimension) is not just
       # less accurate, it is meaningless -- see docs/betrieb.md section 5.
       # Same for the optional S3 Vectors connection (`x-s3vectors-env`).
-      <<: [*embedding-env, *s3vectors-env]
+      <<: [*embedding-env, *s3vectors-env, *otel-env]
       # Optional S3 Vectors mirror (ADR-0010): 'pgvector' (default) changes
       # nothing. This API process deletes vectors on a withdrawal (via the
       # worker's task) and runs `python -m app.cli s3vectors ...`, so it
@@ -747,7 +754,7 @@ services:
       # Same shared `x-embedding-env` anchor as weave-knowledge above --
       # the worker is what actually calls the embedding provider during
       # indexing, so it needs the identical values, not just "similar" ones.
-      <<: [*embedding-env, *s3vectors-env]
+      <<: [*embedding-env, *s3vectors-env, *otel-env]
       # The worker is what writes the S3 Vectors index after each index run
       # -- same switch as weave-knowledge above.
       VECTOR_BACKEND: ${KNOWLEDGE_VECTOR_BACKEND:-pgvector}
@@ -832,7 +839,7 @@ services:
       # merely a convention someone has to remember to keep in sync.
       # The S3 Vectors connection comes from `x-s3vectors-env` for the
       # same reason: it must be the index weave-knowledge writes.
-      <<: [*embedding-env, *s3vectors-env]
+      <<: [*embedding-env, *s3vectors-env, *otel-env]
       # Optional S3 Vectors vector leg (ADR-0010). Its OWN key, not
       # KNOWLEDGE_VECTOR_BACKEND: switch this on only after Knowledge
       # mirrors and `s3vectors sync` finished cleanly -- an empty index is
@@ -1059,6 +1066,7 @@ services:
       # that one route only.
       RUNTIME_API_TOKEN: ${RUNTIME_API_TOKEN:?RUNTIME_API_TOKEN is required}
       INGEST_RUNTIME_TOKEN: ${INGEST_RUNTIME_TOKEN:?INGEST_RUNTIME_TOKEN is required}
+      <<: *otel-env
       # Weave-Runtime is the CALLER here -- its OWN token towards
       # Weave-Retrieval (RUNTIME_RETRIEVAL_TOKEN there), read as
       # RETRIEVAL_API_TOKEN.
@@ -1074,6 +1082,7 @@ services:
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_DEFAULT_MODEL: ${LLM_DEFAULT_MODEL:-}
       LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-60}
+      LLM_STREAM_INCLUDE_USAGE: ${LLM_STREAM_INCLUDE_USAGE:-true}
       # Ingest owns centrally managed provider and n8n-bot configuration.
       # Runtime reads fresh snapshots, preserving stateless horizontal scale.
       CHAT_CONFIG_BASE_URL: ${CHAT_CONFIG_BASE_URL:-http://weave-ingest-backend:8000}
@@ -1082,9 +1091,11 @@ services:
       # 'rules': deterministic keyword/heuristic intent router. 'llm':
       # delegates classification to LLM_PROVIDER above.
       ROUTER_MODE: ${ROUTER_MODE:-rules}
+      RETRIEVAL_QUERY_REWRITE_DEFAULT: ${RETRIEVAL_QUERY_REWRITE_DEFAULT:-true}
       # Default for bots that leave `suggestions` unset: grounded follow-up
       # questions after a sourced answer (one extra LLM call). Off by default.
       CHAT_SUGGESTIONS_DEFAULT: ${CHAT_SUGGESTIONS_DEFAULT:-false}
+      CHAT_SUGGESTIONS_TIMEOUT_SECONDS: ${CHAT_SUGGESTIONS_TIMEOUT_SECONDS:-12}
       # Answer-format guidance appended to every non-n8n bot's system prompt.
       CHAT_ANSWER_FORMAT_DEFAULT: ${CHAT_ANSWER_FORMAT_DEFAULT:-true}
       # ADR-0009: anything but 'off' answers overview questions from the
@@ -1177,6 +1188,7 @@ services:
       WEAVE_API_PUBLIC_BASE_URL: ${WEAVE_API_PUBLIC_BASE_URL:-}
       HISTORY_MAX_MESSAGES: ${HISTORY_MAX_MESSAGES:-20}
       MAX_REQUEST_BODY_BYTES: ${MAX_REQUEST_BODY_BYTES:-1048576}
+      CHAT_MAX_CONCURRENT: ${CHAT_MAX_CONCURRENT:-64}
       # Swagger UI /docs, /redoc, /openapi.json -- see weave.yaml.
       API_DOCS_ENABLED: ${API_DOCS_ENABLED:-true}
       # --- OIDC browser-session login (OPTIONAL, additive -- see
@@ -1259,6 +1271,18 @@ services:
       # How long this gateway keeps a resolved 'wti_...' token (0-60 s);
       # Weave-Tools reads the same line for its own cache.
       TECHNICAL_IDENTITY_CACHE_SECONDS: ${TECHNICAL_IDENTITY_CACHE_SECONDS:-45}
+      QUALITY_EXPORT_ENABLED: ${QUALITY_EXPORT_ENABLED:-false}
+      QUALITY_EXPORT_PROFILE: ${QUALITY_EXPORT_PROFILE:-quality}
+      QUALITY_EXPORT_ENDPOINT: ${QUALITY_EXPORT_ENDPOINT:-}
+      QUALITY_EXPORT_TOKEN: ${QUALITY_EXPORT_TOKEN:-}
+      QUALITY_EXPORT_TENANT_ID: ${QUALITY_EXPORT_TENANT_ID:-}
+      QUALITY_EXPORT_INSTALLATION_ID: ${QUALITY_EXPORT_INSTALLATION_ID:-}
+      QUALITY_EXPORT_COLLECTIONS: ${QUALITY_EXPORT_COLLECTIONS:-[]}
+      QUALITY_EXPORT_METADATA_ALLOWLIST: ${QUALITY_EXPORT_METADATA_ALLOWLIST:-[]}
+      QUALITY_EXPORT_OUTBOX_MAX_AGE_HOURS: ${QUALITY_EXPORT_OUTBOX_MAX_AGE_HOURS:-24}
+      QUALITY_EXPORT_ERASURE_RETENTION_DAYS: ${QUALITY_EXPORT_ERASURE_RETENTION_DAYS:-90}
+      OTEL_TRUST_INCOMING_TRACEPARENT: ${OTEL_TRUST_INCOMING_TRACEPARENT:-false}
+      <<: *otel-env
     depends_on:
       postgres:
         condition: service_healthy
@@ -1434,6 +1458,7 @@ services:
       - ALL
     image: ghcr.io/bl0rb/weave-tools-frontend:${WEAVE_TOOLS_FRONTEND_TAG:-latest}
     restart: always
+    stop_grace_period: 240s
     container_name: weave_tools_frontend
     ports:
       - ${TOOLS_FRONTEND_PORT:-3001}:3000

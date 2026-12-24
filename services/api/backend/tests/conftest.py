@@ -17,12 +17,16 @@ empty database.
 """
 
 import hashlib
+import os
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 
 from app.core.config import settings
 
@@ -142,3 +146,47 @@ def db_session():
 @pytest.fixture
 def expired_timestamp() -> datetime:
     return datetime.now(timezone.utc) - timedelta(days=1)
+
+
+POSTGRES_URL_ENV = 'WEAVE_TEST_DATABASE_URL'
+_LOCAL_HOSTS = {'127.0.0.1', 'localhost', '::1'}
+
+
+def pytest_configure(config):
+    config.addinivalue_line('markers', f'postgres: needs a real PostgreSQL server via {POSTGRES_URL_ENV}')
+
+
+@pytest.fixture
+def postgres_url(monkeypatch):
+    raw = os.environ.get(POSTGRES_URL_ENV)
+    if not raw:
+        message = (
+            f'{POSTGRES_URL_ENV} is not set: start deploy/test/docker-compose.test.yml and export '
+            f'{POSTGRES_URL_ENV}=postgresql+psycopg://weave_test:weave_test@127.0.0.1:55432/postgres'
+        )
+        if os.environ.get('CI'):
+            pytest.fail(message)
+        pytest.skip(message)
+    admin_url = make_url(raw)
+    if admin_url.get_backend_name() != 'postgresql' or admin_url.host not in _LOCAL_HOSTS:
+        pytest.fail(f'{POSTGRES_URL_ENV} must be a postgresql URL on {sorted(_LOCAL_HOSTS)}, got {admin_url!r}')
+
+    name = f'weave_test_api_{uuid.uuid4().hex[:12]}'
+    admin = create_engine(admin_url, isolation_level='AUTOCOMMIT', future=True)
+    try:
+        with admin.connect() as connection:
+            connection.exec_driver_sql(f'CREATE DATABASE "{name}"')
+            connection.exec_driver_sql(f'ALTER DATABASE "{name}" SET lock_timeout = \'10s\'')
+            connection.exec_driver_sql(f'ALTER DATABASE "{name}" SET statement_timeout = \'120s\'')
+    except OperationalError as exc:
+        admin.dispose()
+        pytest.fail(f'PostgreSQL at {admin_url!r} ({POSTGRES_URL_ENV}) is not reachable: {exc}')
+
+    url = admin_url.set(database=name).render_as_string(hide_password=False)
+    monkeypatch.setattr(settings, 'database_url', url)
+    try:
+        yield url
+    finally:
+        with admin.connect() as connection:
+            connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        admin.dispose()

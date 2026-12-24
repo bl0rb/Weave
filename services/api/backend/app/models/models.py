@@ -46,6 +46,7 @@ from sqlalchemy import (
     DateTime,
     Enum,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -311,6 +312,13 @@ class Message(Base):
     sources: Mapped[list | dict | None] = mapped_column(JSON, nullable=True)
     trace: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    answer_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True, unique=True, index=True)
+    feedback_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    quality_exported_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    quality_export_tenant_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    quality_export_installation_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    benchmark_run_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    benchmark_query_id: Mapped[str | None] = mapped_column(String(200), nullable=True)
 
     conversation: Mapped[Conversation] = relationship(back_populates='messages')
 
@@ -387,6 +395,22 @@ class QualitySignalOutbox(Base):
     forwarded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+
+
+class QualityEventOutbox(Base):
+    __tablename__ = 'quality_event_outbox'
+    __table_args__ = (Index('ix_quality_event_outbox_status_next_attempt_at', 'status', 'next_attempt_at'),)
+
+    event_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    answer_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    event_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default='pending')
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_error: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class RateLimitWindow(Base):

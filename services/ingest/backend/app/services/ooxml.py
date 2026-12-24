@@ -15,6 +15,8 @@ Uploads are untrusted, so every limit is enforced here:
   follows the element count, not the bytes); a DOCTYPE is rejected (Office
   never writes one, and internal entities would amplify the input);
   elements nest at most ``MAX_DEPTH`` levels (bounds every recursive walk);
+  a namespace URI has at most ``MAX_NAMESPACE_CHARS`` characters and a
+  package at most ``MAX_NAMES`` different element and attribute names;
 - while rendering: tables have at most ``MAX_TABLE_COLUMNS`` columns and a
   document at most ``MAX_TABLE_CELLS`` cells, charts at most
   ``MAX_CHART_ROWS`` rows and ``MAX_TABLE_COLUMNS - 1`` series, and the
@@ -36,7 +38,7 @@ import posixpath
 import re
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -57,12 +59,17 @@ MAX_ELEMENTS = 2_000_000
 # Word and PowerPoint nest far less (a table in a table in a text box is
 # still below 100 levels).
 MAX_DEPTH = 256
+MAX_NAMESPACE_CHARS = 256
+MAX_NAMES = 50_000
+PARSE_CHUNK = 16 * 1024
 MAX_TABLE_COLUMNS = 64
 MAX_TABLE_CELLS = 1_000_000
 MAX_OUTPUT_CHARS = 64 * 1024 * 1024
 # A chart table is for retrieval, not a data dump.
 MAX_CHART_ROWS = 200
 _MAX_POINT_CHARS = 1_000
+_MAX_CATEGORY_GROUPS = 8
+_MAX_NUMBER_FORMAT_CHARS = 255
 _MAX_SMARTART_DEPTH = 8
 
 A = '{http://schemas.openxmlformats.org/drawingml/2006/main}'
@@ -91,26 +98,47 @@ def _transitional(name: str) -> str:
     return _STRICT_RE.sub(r'{http://schemas.openxmlformats.org/\1/2006/\2}', name, count=1)
 
 
-class _Rejected(Exception):
+class _Rejected(ValueError):
     pass
 
 
-class _Builder(ElementTree.TreeBuilder):
-    """TreeBuilder that refuses DTDs, bounds depth and element count and
-    maps Strict namespaces to Transitional ones."""
-
-    def __init__(self, package: Package) -> None:
+class BoundedBuilder(ElementTree.TreeBuilder):
+    def __init__(self, names: set[str] | None = None) -> None:
         super().__init__()
-        self._package = package
+        self._names = set() if names is None else names
         self._depth = 0
 
-    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
-        raise _Rejected('a DOCTYPE is not allowed in an Office document')
+    def start_ns(self, prefix: str, uri: str) -> None:
+        if len(uri) > MAX_NAMESPACE_CHARS:
+            raise _Rejected(f'a namespace URI is longer than {MAX_NAMESPACE_CHARS} characters')
 
     def start(self, tag: str, attrs: dict[str, str]) -> ElementTree.Element:
         self._depth += 1
         if self._depth > MAX_DEPTH:
             raise _Rejected(f'elements nested deeper than {MAX_DEPTH} levels')
+        self._names.add(tag)
+        self._names.update(attrs)
+        if len(self._names) > MAX_NAMES:
+            raise _Rejected(f'more than {MAX_NAMES} different element and attribute names')
+        return super().start(tag, attrs)
+
+    def end(self, tag: str) -> ElementTree.Element:
+        self._depth -= 1
+        return super().end(tag)
+
+
+class _Builder(BoundedBuilder):
+    """BoundedBuilder that refuses DTDs, bounds the element count and maps
+    Strict namespaces to Transitional ones."""
+
+    def __init__(self, package: Package) -> None:
+        super().__init__(package.xml_names)
+        self._package = package
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise _Rejected('a DOCTYPE is not allowed in an Office document')
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ElementTree.Element:
         self._package.elements += 1
         if self._package.elements > MAX_ELEMENTS:
             raise too_large(self._package.label)
@@ -120,8 +148,15 @@ class _Builder(ElementTree.TreeBuilder):
         return super().start(tag, attrs)
 
     def end(self, tag: str) -> ElementTree.Element:
-        self._depth -= 1
         return super().end(_transitional(tag))
+
+
+def parse_xml(chunks: Iterable[bytes | str], builder: BoundedBuilder) -> ElementTree.Element:
+    parser = ElementTree.XMLParser(target=builder)
+    for chunk in chunks:
+        parser.feed(chunk)
+        parser.flush()
+    return parser.close()
 
 
 def too_large(label: str) -> RuntimeError:
@@ -144,6 +179,7 @@ class Package:
         self._read_bytes = 0
         self._cells = 0
         self.elements = 0
+        self.xml_names: set[str] = set()
         # Per-package memo for parts read by many others (slide layouts).
         self.cache: dict[str, object] = {}
 
@@ -168,7 +204,7 @@ class Package:
         # on a CRC mismatch), so the budget above bounds what is parsed.
         try:
             with self._archive.open(info) as stream:
-                return ElementTree.parse(stream, parser=ElementTree.XMLParser(target=_Builder(self))).getroot()
+                return parse_xml(iter(lambda: stream.read(PARSE_CHUNK), b''), _Builder(self))
         except (ElementTree.ParseError, _Rejected, LookupError, ValueError) as exc:
             # LookupError/ValueError: an unknown or unusable declared encoding.
             raise RuntimeError(f'{self.label} XML is not readable ({name}): {exc}') from exc
@@ -447,7 +483,7 @@ def _formatted(text: str, number_format: str | None, date1904: bool) -> str:
     number with a date format) as ISO dates, percentages with %."""
     if not number_format:
         return text
-    fmt = _FORMAT_LITERALS_RE.sub('', number_format).lower().strip()
+    fmt = _FORMAT_LITERALS_RE.sub('', number_format[:_MAX_NUMBER_FORMAT_CHARS]).lower().strip()
     if fmt in ('general', 'standard', '@'):
         return text
     try:
@@ -504,7 +540,7 @@ def _categories(reference: ElementTree.Element | None, date1904: bool) -> dict[i
     # further one the outer groups, each keyed at the index it starts at.
     leaves = _points(levels[0], f'{C}pt', f'{C}v')
     outer = []
-    for level in levels[1:]:
+    for level in levels[1 : _MAX_CATEGORY_GROUPS + 1]:
         groups = sorted(_points(level, f'{C}pt', f'{C}v').items())
         outer.append(([start for start, _ in groups], [label for _, label in groups]))
     labels: dict[int, str] = {}
@@ -514,7 +550,8 @@ def _categories(reference: ElementTree.Element | None, date1904: bool) -> dict[i
             position = bisect.bisect_right(starts, index) - 1
             if position >= 0 and group_labels[position]:
                 names.append(group_labels[position])
-        labels[index] = ' / '.join([*names, leaves[index]])
+        prefix = ' / '.join(names)[:_MAX_POINT_CHARS]
+        labels[index] = f'{prefix} / {leaves[index]}' if prefix else leaves[index]
     return labels
 
 

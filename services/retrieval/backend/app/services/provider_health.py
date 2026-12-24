@@ -11,6 +11,7 @@ import threading
 import time
 from concurrent.futures import Future
 
+from app.core import telemetry
 from app.core.config import settings
 from app.schemas.health import ProvidersHealth
 from app.services.embeddings import get_provider
@@ -46,8 +47,8 @@ def providers_health() -> ProvidersHealth:
 def _check(deadline: float) -> ProvidersHealth:
     refresh_control_plane_within(deadline)
     reranker = settings.rerank_provider.strip().lower() != 'none'
-    embedding = _stage_pools['embedding'].submit(lambda: get_provider().embed_query(_PROBE))
-    rerank = _stage_pools['rerank'].submit(_rerank_probe) if reranker else None
+    embedding = _stage_pools['embedding'].submit(telemetry.bind(lambda: get_provider().embed_query(_PROBE)))
+    rerank = _stage_pools['rerank'].submit(telemetry.bind(_rerank_probe)) if reranker else None
     return ProvidersHealth(
         embeddings=_outcome('embedding provider', embedding, deadline),
         reranker=_outcome('reranker', rerank, deadline) if rerank is not None else 'disabled',

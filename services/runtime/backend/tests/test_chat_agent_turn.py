@@ -157,12 +157,31 @@ def test_agent_turn_searches_then_answers_with_combined_sources_and_trace(tmp_pa
     assert body['trace']['agent']['subagents'][0]['status'] == 'complete'
     assert body['trace']['agent']['subagents'][0]['searches_used'] == 1
     assert body['trace']['guard'] is None
+    assert body['trace']['outcome'] == 'answered'
+    assert body['trace']['retrieval']['search']['index_version'] is None
+    assert {hit['cited'] for hit in body['trace']['retrieval']['hits']} == {None}
     # Final answer came from the main bot's own LLM call (FakeLLM, its
     # scripted queue already spent on the subagent loop) fed the facts as
     # a numbered context block -- '[context:1]' is FakeLLM's own marker for
     # "one [source N] section was present", confirming the fact reached
     # the final-answer call.
     assert '[context:1]' in body['answer']
+
+
+def test_benchmark_agent_turn_uses_its_read_only_tools(tmp_path, monkeypatch):
+    _write_bot(tmp_path, monkeypatch)
+    _script_fake_llm(monkeypatch, [
+        LLMToolResult(content=None, tool_calls=[_TOOL_CALL], model='fake-chat'),
+        LLMToolResult(content=_FINAL_ANSWER_JSON, tool_calls=None, model='fake-chat'),
+    ])
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', _readable_collections())
+    monkeypatch.setattr('app.services.retrieval_client.httpx.post', _search_post(_search_response(_chunk())))
+
+    response = client.post('/internal/chat', json={**_BODY, 'benchmark': True}, headers=AUTH_HEADERS)
+
+    assert response.status_code == 200
+    assert response.json()['trace']['agent']['subagents'][0]['searches_used'] == 1
+    assert response.json()['sources'][0]['document_id'] == 'doc-1'
 
 
 def test_agent_turn_with_memory_offers_memory_lookup_in_the_subagents_scope(tmp_path, monkeypatch):
@@ -280,6 +299,7 @@ def test_agent_turn_guard_fires_when_subagent_finds_nothing(tmp_path, monkeypatc
     assert body['sources'] == []
     assert body['answer'] == 'Nichts gefunden.'
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
 
 
 def test_agent_turn_scope_enforcement_user_cannot_read_subagent_collection(tmp_path, monkeypatch):
@@ -313,6 +333,7 @@ def test_agent_turn_scope_enforcement_user_cannot_read_subagent_collection(tmp_p
     body = response.json()
     assert body['sources'] == []
     assert body['trace']['guard'] == {'triggered': True, 'reason': 'no_context', 'topic': None}
+    assert body['trace']['outcome'] == 'no_context'
     assert len(captured_payloads) == 1
     assert captured_payloads[0]['allowed_collections'] == []
 
@@ -636,3 +657,14 @@ def test_agent_trace_ors_embedding_error_across_searches():
     # Only `True` counts, the way rerank_error is read: a malformed value
     # from a foreign Retrieval does not mark the turn.
     assert _aggregate_search_trace([record({'embedding_error': 'yes'})]).embedding_error is False
+
+
+def test_agent_search_trace_never_reports_an_index_version():
+    from app.services.chat import _aggregate_search_trace
+
+    def record(trace):
+        return agents_service.SearchRecord(query='q', collections=['it-docs'], returned=1, trace=trace)
+
+    summed = _aggregate_search_trace([record({'index_version': 'v-1'}), record({'index_version': 'v-2'})])
+    assert summed.index_version is None
+    assert _aggregate_search_trace([record({'index_version': 'v-1'})]).index_version is None

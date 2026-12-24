@@ -274,7 +274,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
           setProgress(t('portal.sourceForm.progress', { current: index + 1, total: files.length, name: path }));
           let jobId: string | undefined;
           try {
-            const body = new FormData(); body.append('file', file);
+            const body = new FormData(); body.append('file', file, path);
             if (file.name.toLowerCase().endsWith('.vtt') && transcriptInstructions.trim()) body.append('transcript_instructions', transcriptInstructions.trim());
             // Upload and start in one request: only the newly uploaded document is started, never the
             // other (possibly already approved) files in this collection -- and, unlike a separate

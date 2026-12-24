@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 
 
@@ -52,11 +53,15 @@ def fetch_chat_provider(endpoint: str = DEFAULT_ENDPOINT) -> ChatProviderSnapsho
         raise ChatConfigUnavailable('Zentrale Chat-Konfiguration ist unvollständig.')
 
     try:
-        response = httpx.get(
-            f'{base_url}/api/v1/internal/chat-provider',
-            headers={'Authorization': f'Bearer {token}'},
-            timeout=settings.chat_config_timeout_seconds,
-            **({'params': {'endpoint': endpoint}} if endpoint != DEFAULT_ENDPOINT else {}),
+        url = f'{base_url}/api/v1/internal/chat-provider'
+        response = telemetry.internal_call(
+            telemetry.CONFIG_CHAT_PROVIDER_SPAN, 'GET', url, {'Authorization': f'Bearer {token}'},
+            lambda headers: httpx.get(
+                url,
+                headers=headers,
+                timeout=settings.chat_config_timeout_seconds,
+                **({'params': {'endpoint': endpoint}} if endpoint != DEFAULT_ENDPOINT else {}),
+            ),
         )
     except httpx.HTTPError as exc:
         raise ChatConfigUnavailable('Zentrale Chat-Konfiguration ist vorübergehend nicht erreichbar.') from exc
@@ -93,10 +98,10 @@ def fetch_chat_endpoints() -> list[dict] | None:
     if not base_url or not token:
         return None
     try:
-        response = httpx.get(
-            f'{base_url}/api/v1/internal/chat-provider/endpoints',
-            headers={'Authorization': f'Bearer {token}'},
-            timeout=settings.chat_config_timeout_seconds,
+        url = f'{base_url}/api/v1/internal/chat-provider/endpoints'
+        response = telemetry.internal_call(
+            telemetry.CONFIG_CHAT_ENDPOINTS_SPAN, 'GET', url, {'Authorization': f'Bearer {token}'},
+            lambda headers: httpx.get(url, headers=headers, timeout=settings.chat_config_timeout_seconds),
         )
     except httpx.HTTPError as exc:
         raise ChatConfigUnavailable('LLM-Endpunkte sind vorübergehend nicht erreichbar.') from exc
@@ -127,10 +132,10 @@ def fetch_managed_bots() -> list[dict] | None:
     if not base_url or not token:
         raise ChatConfigUnavailable('Zentrale Bot-Konfiguration ist unvollständig.')
     try:
-        response = httpx.get(
-            f'{base_url}/api/v1/internal/bots',
-            headers={'Authorization': f'Bearer {token}'},
-            timeout=settings.chat_config_timeout_seconds,
+        url = f'{base_url}/api/v1/internal/bots'
+        response = telemetry.internal_call(
+            telemetry.CONFIG_BOTS_SPAN, 'GET', url, {'Authorization': f'Bearer {token}'},
+            lambda headers: httpx.get(url, headers=headers, timeout=settings.chat_config_timeout_seconds),
         )
     except httpx.HTTPError as exc:
         raise ChatConfigUnavailable('Zentrale Bot-Konfiguration ist vorübergehend nicht erreichbar.') from exc
@@ -174,11 +179,12 @@ def fetch_glossary(collections: list[str]) -> list[dict] | None:
 
 def _glossary_part(base_url: str, token: str, collections: list[str]) -> list[dict]:
     try:
-        response = httpx.get(
-            f'{base_url}/api/v1/internal/glossary',
-            headers={'Authorization': f'Bearer {token}'},
-            params={'collections': collections},
-            timeout=settings.chat_config_timeout_seconds,
+        url = f'{base_url}/api/v1/internal/glossary'
+        response = telemetry.internal_call(
+            telemetry.CONFIG_GLOSSARY_SPAN, 'GET', url, {'Authorization': f'Bearer {token}'},
+            lambda headers: httpx.get(
+                url, headers=headers, params={'collections': collections}, timeout=settings.chat_config_timeout_seconds,
+            ),
         )
     except (httpx.HTTPError, httpx.InvalidURL) as exc:
         raise ChatConfigUnavailable('Glossar ist vorübergehend nicht erreichbar.') from exc
@@ -235,11 +241,13 @@ def fetch_space_llm(collections: list[str]) -> SpaceLlmAccess | None:
     memory_mode: str | None = None
     for start in range(0, len(collections), _SLUG_BATCH):
         try:
-            response = httpx.get(
-                f'{base_url}/api/v1/internal/llm-access',
-                headers={'Authorization': f'Bearer {token}'},
-                params={'collections': collections[start:start + _SLUG_BATCH]},
-                timeout=settings.chat_config_timeout_seconds,
+            url = f'{base_url}/api/v1/internal/llm-access'
+            batch = collections[start:start + _SLUG_BATCH]
+            response = telemetry.internal_call(
+                telemetry.CONFIG_LLM_ACCESS_SPAN, 'GET', url, {'Authorization': f'Bearer {token}'},
+                lambda headers: httpx.get(
+                    url, headers=headers, params={'collections': batch}, timeout=settings.chat_config_timeout_seconds,
+                ),
             )
         except (httpx.HTTPError, httpx.InvalidURL) as exc:
             raise ChatConfigUnavailable('LLM-Zugänge der Wissensbereiche sind nicht abrufbar.') from exc

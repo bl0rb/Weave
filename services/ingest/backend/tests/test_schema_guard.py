@@ -96,24 +96,33 @@ def _add_pending(job_id: str) -> None:
         db.commit()
 
 
-def test_process_job_waits_while_the_schema_is_behind(monkeypatch):
+@pytest.mark.parametrize('retries', [0, 3, 50])
+def test_process_job_waits_while_the_schema_is_behind(monkeypatch, retries):
     _add_pending('schema-wait')
     monkeypatch.setattr(tasks, 'SessionLocal', TestingSessionLocal)
     monkeypatch.setattr(schema_guard, 'schema_lag', lambda db: (APPLIED, EXPECTED))
     converted: list[str] = []
     monkeypatch.setattr(tasks, 'convert_to_markdown_with_details', lambda *a, **k: converted.append('x') or ('# x', {}))
-    retries: list[dict] = []
+    sent: list[dict] = []
+    monkeypatch.setattr(tasks.celery_app, 'send_task', lambda name, *a, **k: sent.append({'name': name, **k}))
+    monkeypatch.setattr(
+        tasks.process_job, 'apply_async', lambda *a, **k: sent.append({'name': 'process_job', **k}),
+    )
 
-    def _retry(**kwargs):
-        retries.append(kwargs)
-        return Retry('schema behind')
+    tasks.process_job.push_request(
+        id='task-wait', called_directly=False, retries=retries, args=['schema-wait'], kwargs={},
+        delivery_info={'routing_key': 'weave.ingest.ocr'},
+    )
+    try:
+        with pytest.raises(Retry):
+            tasks.process_job.run('schema-wait')
+    finally:
+        tasks.process_job.pop_request()
 
-    monkeypatch.setattr(tasks.process_job, 'retry', _retry)
-
-    with pytest.raises(Retry):
-        tasks.process_job('schema-wait')
-
-    assert retries == [{'countdown': schema_guard.WAIT_SECONDS, 'max_retries': None}]
+    [message] = sent
+    assert message['name'] == 'process_job'
+    assert message['countdown'] == schema_guard.WAIT_SECONDS
+    assert message['retries'] == retries + 1
     assert converted == []
     with TestingSessionLocal() as db:
         job = db.get(Job, 'schema-wait')

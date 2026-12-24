@@ -21,8 +21,9 @@ import hmac
 import logging
 import secrets
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -71,6 +72,9 @@ router_admin = APIRouter(
 router_internal = APIRouter(prefix='/api/v1/internal/technical-identities', tags=['technical-identities-internal'])
 
 _TOKEN_PREFIX_LEN = 9
+_DENIED_EVENT = 'introspected_denied'
+_AUDIT_LIMIT_DEFAULT = 200
+_AUDIT_LIMIT_MAX = 500
 
 
 def _generate_token() -> str:
@@ -79,6 +83,29 @@ def _generate_token() -> str:
 
 def _audit(db: Session, *, identity_id: str | None, event: str, actor: str | None, details: dict | None = None) -> None:
     db.add(TechnicalIdentityAudit(identity_id=identity_id, event=event, actor=actor, details=details or {}))
+
+
+def _audit_denied(db: Session, identity_id: str, reasons: dict[str, bool]) -> None:
+    db.execute(select(TechnicalIdentity.id).where(TechnicalIdentity.id == identity_id).with_for_update())
+    now = datetime.now(timezone.utc)
+    rows = db.scalars(
+        select(TechnicalIdentityAudit)
+        .where(
+            TechnicalIdentityAudit.identity_id == identity_id,
+            TechnicalIdentityAudit.event == _DENIED_EVENT,
+            TechnicalIdentityAudit.created_at >= now.replace(minute=0, second=0, microsecond=0),
+        )
+        .order_by(TechnicalIdentityAudit.created_at.desc())
+    )
+    row = next((
+        row for row in rows
+        if {name: value for name, value in row.details.items() if name not in ('count', 'last_seen_at')} == reasons
+    ), None)
+    if row is None:
+        row = TechnicalIdentityAudit(identity_id=identity_id, event=_DENIED_EVENT, details={'count': 0}, created_at=now)
+        db.add(row)
+    row.details = {**reasons, 'count': row.details.get('count', 1) + 1, 'last_seen_at': now.isoformat()}
+    db.commit()
 
 
 def _response(identity: TechnicalIdentity) -> TechnicalIdentityResponse:
@@ -367,15 +394,20 @@ def revoke_technical_identity(
 
 @router_admin.get('/{identity_id}/audit', response_model=TechnicalIdentityAuditListResponse)
 def list_technical_identity_audit(
-    identity_id: str, request: Request, db: Session = Depends(get_db),
+    identity_id: str,
+    request: Request,
+    events: Literal['all', 'administration', 'denied'] = Query('all'),
+    limit: int = Query(_AUDIT_LIMIT_DEFAULT, ge=1, le=_AUDIT_LIMIT_MAX),
+    db: Session = Depends(get_db),
 ) -> TechnicalIdentityAuditListResponse:
     enforce_rate_limit(request)
     _get_or_404(db, identity_id)
-    rows = db.scalars(
-        select(TechnicalIdentityAudit)
-        .where(TechnicalIdentityAudit.identity_id == identity_id)
-        .order_by(TechnicalIdentityAudit.created_at.desc())
-    ).all()
+    query = select(TechnicalIdentityAudit).where(TechnicalIdentityAudit.identity_id == identity_id)
+    if events == 'administration':
+        query = query.where(TechnicalIdentityAudit.event != _DENIED_EVENT)
+    elif events == 'denied':
+        query = query.where(TechnicalIdentityAudit.event == _DENIED_EVENT)
+    rows = db.scalars(query.order_by(TechnicalIdentityAudit.created_at.desc()).limit(limit)).all()
     return TechnicalIdentityAuditListResponse(items=[
         {'id': r.id, 'event': r.event, 'actor': r.actor, 'details': r.details, 'created_at': r.created_at}
         for r in rows
@@ -450,8 +482,7 @@ def introspect_technical_identity(
 
     details = denial_reasons(identity, token_presented=payload.token is not None, fingerprint=fingerprint)
     if details is not None:
-        _audit(db, identity_id=identity.id, event='introspected_denied', actor=None, details=details)
-        db.commit()
+        _audit_denied(db, identity.id, details)
         return TechnicalIdentityIntrospectionResponse(active=False)
 
     touch_last_used(db, identity)

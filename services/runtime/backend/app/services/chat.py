@@ -223,6 +223,7 @@ from typing import TypeVar
 
 from pydantic import ValidationError
 
+from app.core import telemetry
 from app.core.answer_images import filter_answer_images
 from app.core.config import settings
 from app.schemas.bot import BotConfig, ModelConfig, SubagentConfig
@@ -262,7 +263,7 @@ from app.services.chat_config_client import (
 from app.services import n8n_client
 from app.services import retrieval_client
 from app.services import router as router_service
-from app.services.botconfig import load_bot
+from app.services.botconfig import bot_version, load_bot
 from app.services.retrieval_client import RetrievedChunk
 from app.services import scope as scope_service
 from app.services.chat_common import (  # noqa: F401 -- re-exported for tests/app.api.internal
@@ -302,6 +303,10 @@ class BotPermissionDenied(Exception):
 
 class LlmEndpointNotAllowed(BotPermissionDenied):
     """The request named an LLM endpoint this bot does not offer."""
+
+
+class BenchmarkSideEffects(Exception):
+    pass
 
 
 def _resolve_llm_endpoint(bot: BotConfig, requested: str | None) -> str:
@@ -1036,7 +1041,7 @@ def _router_llm_call(provider: llm_service.LLMProvider) -> router_service.LLMCal
     """
 
     def _call(messages: list[dict[str, str]], model: str) -> str:
-        return provider.chat(messages, model=model).content
+        return llm_service.counted_chat(provider, messages, model=model).content
 
     return _call
 
@@ -1410,6 +1415,8 @@ def _search_trace_fields(
             document_id=chunk.document_id,
             chunk_id=chunk.chunk_id,
             source_job_id=getattr(chunk, 'source_job_id', None),
+            lineage_id=getattr(chunk, 'lineage_id', None),
+            citation_id=getattr(chunk, 'citation_id', None),
             original_filename=chunk.original_filename,
             title=getattr(chunk, 'title', None),
             collection=chunk.collection,
@@ -1421,6 +1428,8 @@ def _search_trace_fields(
             language=getattr(chunk, 'language', None),
             document_type=getattr(chunk, 'document_type', None),
             quality_grade=getattr(chunk, 'quality_grade', None),
+            tags=list(getattr(chunk, 'tags', None) or []),
+            classification=getattr(chunk, 'classification', None),
             scores=RetrievalHitScores(
                 vector=chunk.scores.vector, fulltext=chunk.scores.fulltext,
                 rrf=chunk.scores.rrf, rerank=chunk.scores.rerank,
@@ -1654,8 +1663,8 @@ def _rewrite_query(
         llm_provider = with_limits(_QUERY_REWRITE_TIMEOUT_SECONDS, _QUERY_REWRITE_MAX_ATTEMPTS)
     provider = llm_provider
     try:
-        raw = call_within(_QUERY_REWRITE_TIMEOUT_SECONDS, 'weave-query-rewrite', lambda: provider.chat(
-            _query_rewrite_messages(message, history), model=bot.model.model, temperature=0.0
+        raw = call_within(_QUERY_REWRITE_TIMEOUT_SECONDS, 'weave-query-rewrite', lambda: llm_service.counted_chat(
+            provider, _query_rewrite_messages(message, history), model=bot.model.model, temperature=0.0
         ).content)
     except CallTimedOut:
         logger.warning(
@@ -1813,8 +1822,9 @@ def _suggestions(
     ):
         return None
     try:
-        raw = llm_provider.chat(
-            _suggestions_messages(message, answer, sources, passages), model=bot.model.model, temperature=0.0
+        raw = llm_service.counted_chat(
+            llm_provider, _suggestions_messages(message, answer, sources, passages), model=bot.model.model,
+            temperature=0.0,
         ).content
     except Exception as exc:  # noqa: BLE001 -- any provider failure only drops the suggestions
         logger.warning('suggestions failed for bot %s: %s', bot.id, exc)
@@ -2305,6 +2315,7 @@ def _content_spaces(bot: BotConfig, request: ChatRequest, scope: TurnScope) -> t
     return tuple(dict.fromkeys(slugs))
 
 
+@telemetry.in_span(telemetry.PREPARE_SPAN)
 def _prepare_context(
     request: ChatRequest, *, streaming: bool, cancel: threading.Event | None = None, scope: TurnScope = TurnScope(),
 ) -> tuple['bot_graph.TurnContext', 'bot_graph.TurnState']:
@@ -2319,7 +2330,8 @@ def _prepare_context(
     from app.services import bot_graph  # the graph imports this module's helpers; see bot_graph.py
 
     total_start = scope.started or time.perf_counter()
-    bot = bot_for_caller(load_bot(request.bot_id), request.user)
+    configured_bot = load_bot(request.bot_id)
+    bot = bot_for_caller(configured_bot, request.user)
 
     # One `list_collections()` call per turn, for two uses: the knowledge
     # overview the bot answers "what do you know about?" from (folded into
@@ -2460,8 +2472,9 @@ def _prepare_context(
         cancel=cancel or threading.Event(),
         intake_pending=intake_state is not None and intake_state.answer is None,
         intake_retry=intake_state is not None and intake_state.retry,
-        continue_search=request.continue_search, space_names=space_names,
+        continue_search=request.continue_search, benchmark=request.benchmark, space_names=space_names,
         spaces_without_llm=scope.spaces_without_llm, section=scope.section, source_offset=scope.source_offset,
+        bot_version=bot_version(configured_bot),
     )
     state = bot_graph.initial_state(message, history, total_start, {'prepare_context_ms': _elapsed_ms(total_start)})
     if scope.decision is not None:

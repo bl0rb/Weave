@@ -58,7 +58,7 @@ another.
 | `services/chat` | Next.js chat interface. It talks only to `services/api` and signs users in through **Sign in with Weave**. |
 | `services/embeddings` | Optional OpenAI-compatible CPU embedding service using `intfloat/multilingual-e5-small` and ONNX Runtime at `/v1/embeddings`. |
 | `services/reranker` | Optional Cohere/Jina-compatible CPU reranking service using `Alibaba-NLP/gte-multilingual-reranker-base` (ONNX, onnxruntime) at `/rerank`. |
-| `contracts/` | Cross-service contracts: `frontmatter.schema.json`, `openapi.json`, `chunk-store.md`, `internal-chat.md`, `n8n-flow.md`, `indexing-status.md`, `technical-identities.md`, and event contracts. |
+| `contracts/` | Cross-service contracts: `frontmatter.schema.json`, `openapi.json`, `chunk-store.md`, `internal-chat.md`, `n8n-flow.md`, `indexing-status.md`, `technical-identities.md`, `bot-document.md` (with its schema), and event contracts. |
 | `deploy/` | Docker Compose stack, local build override, and PostgreSQL initialization. `deploy/.env` is generated and ignored by Git. |
 | `docs/` | Operations guide, knowledge-portal guide, ADRs, browser-readable architecture artifacts, and the screenshot-based user wiki. |
 | `weave.yaml`, `scripts/` | The single configuration source and its `render` and `check` commands. |
@@ -77,6 +77,36 @@ gibt es zu Y?" from it, with sources, and only within what the asking person may
 read ([ADR-0009](docs/adr/0009-wissensgedaechtnis.md)). Admins adjust mode, model and
 limits and watch coverage and LLM usage under *Administration › KI ›
 Wissensgedächtnis*.
+
+### New in v0.7.42: search API for integrations
+
+**`POST /v1/search` on Weave-API** returns passages instead of a bot answer —
+for voice bots, agents and own services, with a personal API token or a
+technical identity (`wti_…`, scope `search`). A request can skip reranking,
+leave out weak hits (`min_score`), choose hybrid, semantic or lexical search,
+set a time budget (`timeout_ms`), return one hit per document, and narrow the
+search with `collections` and `filters` (`tags`, `document_type`, `language`,
+`source`, `document_ids`, `max_classification`, `valid_at`) — never beyond the
+caller's rights. Documents that are not valid today (frontmatter `valid_from`,
+`valid_until` or `valid_to`) are left out unless `filters.valid_at` is `null`. Each hit says
+how it may be used: `classification`, review and validity dates,
+`document_status` and `answer_hint` from the frontmatter, `quality_grade`, and
+a `citation_id` that survives re-indexing.
+
+**Classification.** Owners mark a knowledge space, with exceptions per
+document, as `public` (may be told to customers), `internal` or
+`confidential`. It reaches the search through the signed event
+[`document.metadata`](contracts/events/document.metadata.md) without
+re-indexing and changes nobody's read access. Every existing space starts as
+`internal`, so `max_classification: "public"` finds nothing until owners
+change it. Search statistics per space (`GET /v1/search/statistics`) are
+described in [ADR-0013](docs/adr/0013-such-statistik.md); the full reference
+is [docs/api-referenz.md](docs/api-referenz.md).
+
+Since v0.7.40, no LLM sees a knowledge space unless its owners set up their own
+endpoint or an admin approved the global one
+([ADR-0011](docs/adr/0011-llm-zugang-je-wissensbereich.md)); after that
+upgrade no existing space is approved.
 
 ### New in v0.7.26: feedback, answer quality and freshness
 
@@ -292,7 +322,7 @@ unexplained 401 or 503.
 | Persistent data | PostgreSQL with pgvector; separate `weave_ingest`, `weave_knowledge`, and `weave_api` databases |
 | Queues and coordination | Redis with isolated logical databases and named Celery queues |
 | Retrieval | HNSW vector search, PostgreSQL full-text search, Reciprocal Rank Fusion, cross-encoder reranking |
-| Local CPU models | ONNX Runtime for multilingual E5 embeddings; BGE multilingual cross-encoder for reranking |
+| Local CPU models | ONNX Runtime for multilingual E5 embeddings and the GTE multilingual cross-encoder for reranking |
 | Integrations | Confluence, n8n, OpenAI-compatible chat endpoints, MCP |
 | Deployment target | Container images, local Docker Compose, and Kubernetes/Helm for enterprise operation |
 
@@ -375,8 +405,9 @@ Two warnings follow from this, and both apply to the shipped configuration:
   address, so on a reachable host all five are exposed to the network. Prefix
   them with `127.0.0.1:` where a port only needs to be reachable locally, or
   keep the host behind a firewall.
-- **There is no TLS anywhere.** `deploy/` contains no reverse proxy, no ingress
-  and no certificate handling; every published port and every internal hop is
+- **There is no TLS anywhere.** The Compose stack in `deploy/` contains no reverse
+  proxy, no ingress and no certificate handling (the Helm chart `deploy/charts/weave`
+  can render Ingress objects, off by default and without hosts or TLS); every published port and every internal hop is
   plain HTTP. Terminating TLS in front of the stack is left to the operator
   (see [deploy/README.md](deploy/README.md)).
 
@@ -402,7 +433,7 @@ PostgreSQL and Redis have no host port either and sit only on the internal
 | Tools | Retrieval | Search on the caller's behalf (`/search`, `/collections`, `/collections/lookup`) | `RETRIEVAL_API_TOKEN` (= `WEAVE_TOOLS_RETRIEVAL_TOKEN`, Retrieval: `TOOLS_RETRIEVAL_TOKEN`) |
 | Tools | Weave-API | Resolve who owns a personal token | `INTROSPECTION_SERVICE_TOKEN` |
 | Tools | Ingest | Resolve a technical identity or an MCP OAuth access token to a user and scope | `TOOLS_INTROSPECTION_TOKEN` |
-| Ingest | Knowledge | `document.released` (the only regular indexing trigger), `collection.updated`, indexing status | HMAC-SHA256 over the raw body, `X-Weave-Ingest-Signature` (the key is never sent as a header or bearer) |
+| Ingest | Knowledge | `document.released` (the only regular indexing trigger), `document.metadata` (classification and review dates without re-indexing), `document.withdrawn`, `collection.updated`, indexing status | Events: `X-Weave-Ingest-Signature: v2=…`, an HMAC-SHA256 over timestamp, event id and raw body, with a ±60 s window and replay protection; indexing status: `X-Weave-Status-Signature` with the same key in its own signature context (the key is never sent as a header or bearer) |
 | Knowledge | Ingest | Fetch the released Markdown snapshot and the collection registry | `WEAVE_INGEST_API_TOKEN` (= `WEAVE_KNOWLEDGE_INGEST_API_TOKEN`) |
 | Knowledge | Ingest | Report possible contradictions; read the embedding, memory and chat-provider projections | `WEAVE_INGEST_API_TOKEN` |
 | Knowledge, Retrieval | Embeddings, Reranker | Embed chunks and queries (Knowledge, Retrieval); rerank hits (Retrieval). Only once `EMBEDDING_PROVIDER`/`RERANK_PROVIDER` point at these services; the defaults `fake`/`none` never call them | `EMBEDDING_API_KEY` (Embeddings: `EMBEDDINGS_API_TOKEN`), `RERANK_API_KEY` (Reranker: `RERANKER_API_TOKEN`) |
@@ -563,9 +594,10 @@ several gigabytes per commit.
 | [docs/bauplan.html](docs/bauplan.html) | Transformation plan and implementation status |
 | [docs/glossar.html](docs/glossar.html) | Technical terms and their role in Weave |
 | [docs/wissensportal.md](docs/wissensportal.md) | Knowledge spaces, release workflow, and indexing status |
+| [docs/api-referenz.md](docs/api-referenz.md) | APIs for integrators: chat, OpenAI-compatible access, search, knowledge spaces and documents |
 | [docs/integrations/vscode-mcp-sso.md](docs/integrations/vscode-mcp-sso.md) | Connecting VS Code to Weave-MCP through Entra ID or Keycloak SSO |
 | [docs/plan-skalierung-datenbank.md](docs/plan-skalierung-datenbank.md) | Scaling over PostgreSQL: decisions, connection budget, and what is left for later |
-| [docs/diagrams/](docs/diagrams/) | Standalone platform, document-journey, agent-mode, and external-access diagrams |
+| [docs/diagrams/](docs/diagrams/) | Standalone network-topology, platform, document-journey, agent-mode, external-access, user-flow and coding-agent diagrams |
 | [docs/screenshots/user-wiki/](docs/screenshots/user-wiki/) | Sanitized screenshots covering the user and administrator interfaces |
 | [docs/adr/](docs/adr/) | Architecture decision records |
 | [contracts/](contracts/) | Data and API contracts between services |

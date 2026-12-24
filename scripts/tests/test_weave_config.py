@@ -1057,6 +1057,18 @@ def test_compose_passes_the_webhook_key_only_to_runtime():
     assert "WEAVE_DELEGATION_SECRET" in tools_env and "WEAVE_DELEGATION_SECRET" in mcp_env
 
 
+@pytest.mark.parametrize("compose_service, service, var, default", [
+    ("weave-runtime", "runtime", "RETRIEVAL_QUERY_REWRITE_DEFAULT", "true"),
+    ("weave-runtime", "runtime", "CHAT_SUGGESTIONS_TIMEOUT_SECONDS", "12"),
+    ("weave-api", "api", "CHAT_MAX_CONCURRENT", "64"),
+])
+def test_setting_reaches_compose_and_the_chart(tmp_path, compose_service, service, var, default):
+    compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text(encoding="utf-8"))
+    environment = compose["services"][compose_service]["environment"]
+    assert environment.get(var) == f"${{{var}:-{default}}}"
+    assert _helm_doc(tmp_path, REPO_ROOT / "weave.yaml")["config"][service].get(var) == default
+
+
 def test_compose_hands_each_service_token_only_to_its_caller_and_target():
     """Each deploy/.env key of the service-token matrix reaches
     exactly the caller and the target of its pair, always required (`:?`).
@@ -1126,6 +1138,23 @@ def test_check_flags_a_weak_or_placeholder_secret_without_printing_it(tmp_path, 
     messages = [f.message for f in wc.check(config_path, env_file)]
     assert any(reason in m for m in messages)
     assert all(value not in m for m in messages)
+
+
+def test_check_takes_otlp_headers_as_issued_by_the_collector_not_generated(tmp_path):
+    config_path = tmp_path / "weave.yaml"
+    config_path.write_text(MINIMAL_YAML.replace("services:\n", """  OTEL_EXPORTER_OTLP_HEADERS:
+    secret: true
+    env_var: TEST_OTLP_HEADERS
+    required: false
+    targets:
+      - {service: alpha, var: OTEL_EXPORTER_OTLP_HEADERS}
+      - {service: beta, var: OTEL_EXPORTER_OTLP_HEADERS}
+
+services:\n""", 1), encoding="utf-8")
+    env_file = _chain_env(tmp_path, "OTEL_EXPORTER_OTLP_HEADERS=authorization=Basic%20abc\n")
+    assert [f.message for f in wc.check(config_path, env_file)] == []
+    env_file.write_text(env_file.read_text().replace("Basic%20abc", "changeme"))
+    assert any("Platzhalter" in f.message for f in wc.check(config_path, env_file))
 
 
 def test_render_refuses_one_value_for_two_secrets_without_printing_it(tmp_path, config_path, capsys):

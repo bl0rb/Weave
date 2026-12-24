@@ -21,6 +21,8 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 
+from app.core import telemetry
+
 # Connecting is quick or broken; never spend more of the budget on it.
 _CONNECT_TIMEOUT_SECONDS = 1.0
 # How long an unused connection is kept. A provider may close it earlier (the
@@ -63,7 +65,11 @@ def _post(
     if remaining <= 0:
         raise httpx.TimeoutException('deadline reached before the request was sent')
     timeout = httpx.Timeout(remaining, connect=min(remaining, _CONNECT_TIMEOUT_SECONDS))
-    with client.stream('POST', url, headers=headers, json=json, timeout=timeout, extensions=extensions) as response:
+    with (
+        telemetry.provider_call('POST', url) as current,
+        client.stream('POST', url, headers=headers, json=json, timeout=timeout, extensions=extensions) as response,
+    ):
+        telemetry.record_response(current, response.status_code)
         body = bytearray()
         for chunk in response.iter_raw():
             body.extend(chunk)

@@ -51,6 +51,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
+from app.core import telemetry
 from app.core.config import settings
 from app.schemas.bot import BotConfig, SubagentConfig
 from app.schemas.chat import (
@@ -70,6 +71,7 @@ from app.schemas.chat import (
     RetrievalTrace,
     Source,
     Suggestions,
+    TokenUsage,
 )
 from app.services import agent_graph as agent_graph_service
 from app.services import agents as agents_service
@@ -78,6 +80,7 @@ from app.services import llm as llm_service
 from app.services import n8n_client
 from app.services import router as router_service
 from app.services.chat_common import _elapsed_ms
+from app.services.stream_bridge import stream_error
 
 
 @dataclass(frozen=True)
@@ -105,6 +108,7 @@ class TurnContext:
     # ChatRequest.continue_search: a "Weitersuchen" turn (see `_route` and
     # chat.py's `_run_knowledge_turn(clarify=...)`).
     continue_search: bool = False
+    benchmark: bool = False
     # Slug -> name of the spaces this turn may search (rights scope narrowed
     # by the request's filter); empty when unknown (Retrieval outage, n8n).
     space_names: dict[str, str] = field(default_factory=dict)
@@ -126,6 +130,7 @@ class TurnContext:
     # The bot's agent mode does not apply to a space with its own LLM: what
     # only an agent could answer is searched for instead.
     agent_dropped: bool = False
+    bot_version: str | None = None
     # `perf_counter()` of the first answer `delta` written to the client
     # (`_write_delta`), on whichever path wrote it -- a mutable holder
     # because the n8n and multi-agent nodes write deltas long before they
@@ -258,6 +263,7 @@ def _route(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.ROUTE_SPAN)
 def choose_route(
     ctx: TurnContext, message: str, decision: router_service.RouterDecision | None = None,
 ) -> tuple[router_service.RouterDecision, str, str]:
@@ -303,6 +309,7 @@ def choose_route(
         forced_branch = _choose_branch(bot, forced, intake_pending=ctx.intake_pending, intake_retry=ctx.intake_retry)
         if forced_branch not in _CONTINUE_SEARCH_FORCED_BRANCHES:
             decision, branch = forced, forced_branch
+    telemetry.set_attributes({'weave.intent': decision.intent, 'weave.branch': branch, 'weave.router_mode': router_mode})
     return decision, router_mode, branch
 
 
@@ -324,10 +331,13 @@ def _n8n_smalltalk(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     return {'final_answer': chat_service._N8N_SMALLTALK_REPLY, 'sources': []}
 
 
+@telemetry.in_span(telemetry.N8N_SCOPE_SPAN)
 def _n8n_scope(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     # Runs BEFORE `trace` on purpose: `resolve_collection_scope` can raise
     # RetrievalUnavailable, which must still surface as a pre-stream 503.
     ctx = runtime.context
+    if ctx.benchmark:
+        raise chat_service.BenchmarkSideEffects(ctx.bot.id)
     return {'n8n_scope': chat_service.resolve_collection_scope(
         ctx.bot, ctx.user, ctx.requested_collections, readable=ctx.readable_slugs, llm_spaces=ctx.llm_spaces,
     )}
@@ -409,11 +419,13 @@ def _knowledge_step(state: TurnState, ctx: TurnContext, messages: list[dict[str,
     }
 
 
+@telemetry.in_span(telemetry.CONTEXT_BUILD_SPAN)
 def _knowledge(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     return _knowledge_step(state, ctx, _base_messages(ctx.bot, state['history']), memory=ctx.memory)
 
 
+@telemetry.in_span(telemetry.CONTEXT_BUILD_SPAN)
 def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """ADR-0009: an overview question is answered from the knowledge memory
     first; with nothing there it continues as a regular knowledge turn, or
@@ -459,6 +471,7 @@ def _overview(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.CONTEXT_BUILD_SPAN)
 def _conversational(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     return {
@@ -467,6 +480,7 @@ def _conversational(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.AGENT_PREPARE_SPAN)
 def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """Collections-scope resolution for the agent paths (can raise
     RetrievalUnavailable -> must run before `trace`) plus per-subagent LLM
@@ -529,6 +543,34 @@ def _agent_prepare(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 # --- trace --------------------------------------------------------------------
 
 
+_GUARD_OUTCOMES = {
+    'clarify': 'clarify',
+    'intake': 'clarify',
+    'no_context': 'no_context',
+    'no_collections': 'no_context',
+    'blocked_topic': 'refused',
+    'filter_excluded_all': 'other',
+}
+_FIXED_REPLY_BRANCHES = frozenset({'unsupported', 'n8n_smalltalk'})
+_NUMBERED_SOURCE_BRANCHES = frozenset({'knowledge', 'overview'})
+
+
+def turn_outcome(state: TurnState) -> str:
+    guard = state.get('guard')
+    if guard is not None and guard.triggered:
+        return _GUARD_OUTCOMES.get(guard.reason or '', 'other')
+    if state.get('branch') in _FIXED_REPLY_BRANCHES:
+        return 'other'
+    return 'answered'
+
+
+def _with_cited_hits(retrieval: RetrievalTrace, sources: list[Source]) -> RetrievalTrace:
+    cited = {(source.document_id, source.chunk_id) for source in sources if not source.uncited}
+    return retrieval.model_copy(update={'hits': [
+        hit.model_copy(update={'cited': (hit.document_id, hit.chunk_id) in cited}) for hit in retrieval.hits
+    ]})
+
+
 def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> ChatTrace:
     decision = state['decision']
     retrieval = state.get('retrieval_trace')
@@ -537,6 +579,8 @@ def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> Ch
         retrieval = retrieval.model_copy(update={
             'collections': list(dict.fromkeys([*retrieval.collections, *ctx.searched])),
         })
+    if retrieval is not None and retrieval.hits and state.get('branch') in _NUMBERED_SOURCE_BRANCHES:
+        retrieval = _with_cited_hits(retrieval, state.get('sources') or [])
     return ChatTrace(
         intent=decision.intent,
         confidence=decision.confidence,
@@ -553,7 +597,17 @@ def _build_trace(state: TurnState, ctx: TurnContext, *, model: str | None) -> Ch
         agent=state.get('agent_trace'),
         spaces_without_llm=list(ctx.spaces_without_llm),
         content_spaces=list(dict.fromkeys(content_spaces)),
+        outcome=turn_outcome(state),
+        usage=token_usage(llm_service.current_turn_usage()),
+        bot_version=ctx.bot_version,
     )
+
+
+def token_usage(usage: llm_service.TurnUsage | None) -> TokenUsage | None:
+    totals = usage.totals() if usage is not None else None
+    if totals is None:
+        return None
+    return TokenUsage(input_tokens=totals.prompt_tokens, output_tokens=totals.completion_tokens)
 
 
 def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
@@ -567,7 +621,9 @@ def _trace(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             if state.get('final_answer') is None and state['branch'] in _DIRECT_BRANCHES
             else None
         )
-        opening = _build_trace(state, runtime.context, model=model)
+        opening = _build_trace(state, runtime.context, model=model).model_copy(
+            update={'outcome': None, 'usage': None},
+        )
         if opening.retrieval is not None and opening.retrieval.hits:
             # The hit list goes out once, with the closing trace (`_finish`).
             opening = opening.model_copy(update={'retrieval': opening.retrieval.model_copy(update={'hits': []})})
@@ -589,10 +645,12 @@ def _after_trace(state: TurnState) -> str:
 # --- post-trace work ------------------------------------------------------------
 
 
+@telemetry.in_span(telemetry.N8N_FLOW_SPAN)
 def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     ctx = runtime.context
     bot = ctx.bot
     scope = state['n8n_scope']
+    llm_service.mark_turn_usage_unreported()
     if not ctx.streaming:
         n8n_start = time.perf_counter()
         result = chat_service._run_n8n_flow_blocking(bot, state['message'], state['history'], ctx.user, scope)
@@ -619,6 +677,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     buffered: list[str] = []
     sources: list[Source] = []
     error_detail: str | None = None
+    error_code = 'llm_failed'
     n8n_start = time.perf_counter()
     try:
         if bot.n8n.streaming:
@@ -654,6 +713,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
         # The exception text names the webhook_url and may quote raw n8n
         # response fragments -- fine for the server log, never for a browser.
         chat_service.logger.warning('n8n stream turn failed for bot %s: %s', bot.id, exc)
+        error_code = stream_error(exc)['code']
         if isinstance(exc, n8n_client.N8nUnavailable):
             error_detail = 'Der n8n-Agentenflow ist derzeit nicht erreichbar oder hat nicht rechtzeitig geantwortet.'
         elif isinstance(exc, n8n_client.N8nError):
@@ -663,7 +723,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
 
     timings = _timing(state, 'n8n_ms', n8n_start)
     if error_detail is not None:
-        writer(ChatStreamErrorEvent(detail=error_detail))
+        writer(ChatStreamErrorEvent(detail=error_detail, code=error_code, stage='generation'))
         return {'errored': True, 'streamed': True, 'timings_ms': timings}
 
     kept_sources, dropped_count = chat_service._filter_n8n_sources_by_scope(sources, scope, bot_id=bot.id)
@@ -685,6 +745,7 @@ def _n8n_call(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.AGENT_SINGLE_SPAN)
 def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """ONE subagent's bounded `search_knowledge`
     loop, then the guard on its hits, then the main bot's final answer from
@@ -736,6 +797,7 @@ def _agent_single(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     }
 
 
+@telemetry.in_span(telemetry.AGENT_GRAPH_SPAN)
 def _agent_multi(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     """The LangGraph orchestrator-worker flow
     (app/services/agent_graph.py) as a nested graph. Its `answer` node
@@ -820,13 +882,21 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
     llm_start = time.perf_counter()
     if ctx.streaming:
         parts: list[str] = []
+        streamed = llm_service.LLMStreamResult()
         try:
-            for delta in llm_service.iter_chat_stream(
-                ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
-                cancel=ctx.cancel,
-            ):
-                parts.append(delta)
-                _write_delta(runtime, delta)
+            with telemetry.generation(bot.model.provider, bot.model.model) as generation:
+                for delta in llm_service.iter_chat_stream(
+                    ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+                    cancel=ctx.cancel, result=streamed,
+                ):
+                    parts.append(delta)
+                    _write_delta(runtime, delta)
+                telemetry.record_generation(
+                    generation,
+                    response_model=streamed.model,
+                    input_tokens=streamed.usage.prompt_tokens if streamed.usage else None,
+                    output_tokens=streamed.usage.completion_tokens if streamed.usage else None,
+                )
         except llm_service.LLMError as exc:
             if state['branch'] in _AGENT_BRANCHES:
                 # The agent paths report any failure with their own fixed
@@ -840,7 +910,7 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
                 detail = 'Das Sprachmodell ist derzeit nicht erreichbar. Bitte versuche es später erneut.'
             else:
                 detail = 'Das Sprachmodell hat die Anfrage nicht beantwortet.'
-            writer(ChatStreamErrorEvent(detail=detail))
+            writer(ChatStreamErrorEvent(detail=detail, **stream_error(exc)))
             return {'errored': True, 'streamed': True}
         if ctx.cancel.is_set():
             # The client is gone and the LLM stream was closed early: no
@@ -856,7 +926,16 @@ def _generate(state: TurnState, runtime: Runtime[TurnContext]) -> dict:
             **_cited(state, answer, ctx.source_offset),
         }
 
-    llm_result = ctx.llm_provider.chat(messages, model=bot.model.model, temperature=bot.model.temperature)
+    with telemetry.generation(bot.model.provider, bot.model.model) as generation:
+        llm_result = llm_service.counted_chat(
+            ctx.llm_provider, messages, model=bot.model.model, temperature=bot.model.temperature,
+        )
+        telemetry.record_generation(
+            generation,
+            response_model=llm_result.model,
+            input_tokens=llm_result.usage.prompt_tokens if llm_result.usage else None,
+            output_tokens=llm_result.usage.completion_tokens if llm_result.usage else None,
+        )
     return {
         **_cited(state, llm_result.content, ctx.source_offset),
         'timings_ms': _timing(state, 'llm_ms', llm_start),

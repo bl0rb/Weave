@@ -78,6 +78,7 @@ Once `docker compose ps` shows every service `healthy`:
    ```bash
    curl -sf http://localhost:8000/api/v1/health   # weave-ingest-backend
    curl -sf http://localhost:8004/health          # weave-api (SELECT 1 against weave_api)
+   curl -s 'http://localhost:8004/health?deep=1'  # weave-api: can it search, do embeddings/reranker answer? 503 if no search is possible; not for probes
    # Internal services publish no host port; each one answers from inside its own container
    # (the images have Python, not curl):
    get() { docker compose -f deploy/docker-compose.weave.yml exec "$1" python -c "import sys,urllib.request as u; print(u.urlopen(sys.argv[1], timeout=5).read().decode())" http://localhost:8000/health; }
@@ -85,7 +86,7 @@ Once `docker compose ps` shows every service `healthy`:
    ```
    Any non-2xx here means that service itself is broken, before you even get to cross-service auth.
 
-2. **The shared-secret chain (the failure mode that looks confusing):** if every `/health` above is green but a real request through the stack still 401s/503s, it's almost always one of the four shared secrets drifting between services — see the compose file's "SHARED SECRETS" header comment for exactly which pair to compare. A quick way to check for drift without printing secrets to a terminal:
+2. **The shared-secret chain (the failure mode that looks confusing):** if every `/health` above is green but a real request through the stack still 401s/503s, it's almost always one of the shared secrets drifting between services — see the compose file's "SHARED SECRETS" header comment for exactly which pair to compare. A quick way to check for drift without printing secrets to a terminal:
    ```bash
    # Same value everywhere? (prints only whether they match, not the value)
    for svc in weave-runtime weave-tools-backend; do
@@ -172,7 +173,7 @@ Generate each with `openssl rand -hex 32` — `WEAVE_DELEGATION_SECRET` and `WEA
 - Lange n8n-Streaming-Turns halten den SSE-Body ggf. sehr lange offen: Runtime und API senden dabei alle paar Sekunden (aktuell ein fester Default von 5s, noch nicht als Umgebungsvariable exponiert) eine Keepalive-Zeile, damit kein Proxy dazwischen abbricht. Der ingress-nginx-Controller braucht dafür `proxy-buffering: "off"` sowie `proxy-read-timeout`/`proxy-send-timeout: "3600"` (siehe `ingress.chat.annotations` / `ingress.api.annotations` in `deploy/charts/weave/values.yaml`); die tatsächliche Obergrenze bleibt der Leerlauf-Timeout des jeweiligen n8n-Bots (`timeout_seconds`, siehe `contracts/n8n-flow.md`).
 - `WEAVE_API_TIMEOUT_SECONDS` (10) – HTTP timeout for Weave-Tools' calls into Weave-API's introspection endpoint
 - `RATE_LIMIT_PER_MINUTE` (30), `HISTORY_MAX_MESSAGES` (20), `MAX_REQUEST_BODY_BYTES` (1048576; larger bodies get 413 — raise it for OpenAI-compatible clients replaying long histories) – Weave-API
-- `API_DOCS_ENABLED` (true) – Weave-Ingest und Weave-API: Swagger UI `/docs`, ReDoc `/redoc` und `/openapi.json`; aus = alle drei antworten `404` (z. B. für öffentliche Produktions-Hosts)
+- `API_DOCS_ENABLED` (false in `weave.yaml` and in both services' code; the compose file's own fallback `true` applies only when the value is missing from `.env`) – Weave-Ingest und Weave-API: Swagger UI `/docs`, ReDoc `/redoc` und `/openapi.json`; aus = alle drei antworten `404` (z. B. für öffentliche Produktions-Hosts)
 - `SELF_SERVICE_API_TOKENS_ENABLED` (false) – Weave-API: Selbstverwaltung persönlicher API-Tokens (`/v1/me/tokens`, Knopf „API-Zugang“ im Chat); aus = Knopf ausgeblendet, Endpunkte `403`, bereits ausgestellte Tokens bleiben gültig
 - OCR model warm-up: in the Helm chart the OCR pod's init container `model-warmup` (`ingestWorker.modelWarmup`, on by default, needs `modelCache.enabled`) downloads the models of the admin default profile and its lower-profile retry targets into the model cache before the worker starts (each job still loads its pipeline). In Compose, run it once after an image update: `docker compose -f docker-compose.weave.yml run --rm weave-ingest-worker python -m app.workers.model_warmup` (it fills the `paddlex_models` volume).
 - `WORKER_IO_MEMORY_LIMIT` (1g), `INGEST_IO_WORKER_CONCURRENCY` (2) – Compose only: the IO worker `weave-ingest-worker-io` (queue `weave.ingest.default`; `CELERY_MAX_TASKS_PER_CHILD` fixed at 100 there, stop grace 360 s, the OCR worker 120 s). Helm: `ingestWorkerIo.resources` and `ingestWorkerIo.concurrency`
@@ -243,13 +244,14 @@ The old `weave` role (Compose: the superuser; Helm `cnpg`/`external`: the former
 - **backups** – Admin backup archives of the Weave-Ingest backend (`BACKUP_DIR`). Uploads, results and images live in PostgreSQL; backend and worker share no files, and `weave-ingest-worker` / `weave-knowledge-worker` can be scaled with `docker compose up --scale`.
 - **paddlex_models** – PaddleOCR model cache (Weave-Ingest worker)
 - **runtime_bots** – Weave-Runtime's bot configuration directory (`BOTS_DIR`). Docker seeds a fresh volume from the image's own bundled example bots on first mount — edit/add YAML files here (`docker compose exec weave-runtime sh`, or bind-mount your own directory instead) for a real bot roster; no restart needed, it's re-read per request.
+- **embeddings_models** / **reranker_models** – model caches of `weave-embeddings` and `weave-reranker`, filled from `huggingface.co` on their first start (created even while the `fake`/`none` provider defaults leave both services idle)
 
 All are Docker-managed named volumes. For host-based storage (NAS, dedicated disk), create a `docker-compose.override.yml` overlay or migrate to Kubernetes PersistentVolumes.
 
 ## Production Notes
 
 When deploying to production:
-1. Use external secret management (AWS Secrets Manager, HashiCorp Vault, etc.) instead of `.env` files — especially for the four shared secrets above, where an operator manually copy-pasting the same value into multiple places is exactly the failure mode this file's "Startup order"/"Verifying the chain" sections exist to help debug.
+1. Use external secret management (AWS Secrets Manager, HashiCorp Vault, etc.) instead of `.env` files — especially for the shared secrets above, where an operator manually copy-pasting the same value into multiple places is exactly the failure mode this file's "Startup order"/"Verifying the chain" sections exist to help debug.
 2. Add a reverse proxy (Nginx, Traefik) for TLS termination
 3. Configure resource limits per environment (dev/staging/prod)
 4. Set up monitoring (Prometheus, ELK, etc.)
@@ -418,7 +420,7 @@ gegen eine bereits populierte Instanz ist kein Routine-Rollout.
 - **Redis auth fails**: ensure `REDIS_PASSWORD` matches between the `redis` service's `command` and every `REDIS_URL` that references it
 - **Database won't start**: check `pgdata` volume permissions; `docker volume rm weave-ingest_pgdata` to reset (this also wipes `weave_knowledge`/`weave_api` and re-runs `postgres-init/` from scratch on next start)
 - **`weave-retrieval` never becomes healthy**: its healthcheck runs `SELECT 1` against `weave_knowledge` — check `docker compose logs weave-retrieval` for a Postgres auth/role error first; the most common cause is `RETRIEVAL_DB_PASSWORD` differing between `postgres` (where the init script set the role's actual password) and `weave-retrieval` (where `DATABASE_URL` tries to connect with it). This only matters on a *fresh* volume, though — the password is set once at role creation, so changing `RETRIEVAL_DB_PASSWORD` later requires an `ALTER ROLE ... PASSWORD` by hand, not just an env var edit.
-- **401/503 that isn't a broken health check**: see "Verifying the chain end-to-end" above — almost always one of the four shared secrets drifting between services.
+- **401/503 that isn't a broken health check**: see "Verifying the chain end-to-end" above — almost always one of the shared secrets drifting between services.
 - **n8n-delegated bot turns fail with a generic error**: `WEAVE_DELEGATION_SECRET` differs between `weave-runtime` and `weave-tools-backend` (see "Shared secrets" above) — deliberately the same generic error whether the cause is a mismatch, an expired token, or a wrong format, so check the secret first.
 
 ## Network

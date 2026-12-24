@@ -29,7 +29,9 @@ a short exchange before a large change saves both of us time.
    python scripts/weave_config.py check
    ```
 
-5. If you change an API, regenerate `contracts/openapi.json`. If you change
+5. If you change a Weave-Ingest route or schema, regenerate
+   `contracts/openapi.json` (it is Ingest's OpenAPI export) with
+   `.venv/bin/python scripts/export_openapi.py` in `services/ingest`. If you change
    behaviour that operators or users see, update the relevant guide in
    `docs/`.
 

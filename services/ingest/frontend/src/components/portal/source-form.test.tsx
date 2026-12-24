@@ -65,7 +65,7 @@ it('adds files and whole folders, skips unsupported formats and uploads each wit
   const inFolder = (name: string, path: string) => Object.defineProperty(new File(['x'], name), 'webkitRelativePath', { value: path });
   fireEvent.change(filePicker, { target: { files: [new File(['pdf'], 'Einzeln.pdf')] } });
   fireEvent.change(folderPicker, { target: { files: [
-    inFolder('a.pdf', 'Handbuch/a.pdf'), inFolder('b.docx', 'Handbuch/Kapitel 2/b.docx'),
+    inFolder('b.docx', 'Handbuch/Kapitel 1/b.docx'), inFolder('b.docx', 'Handbuch/Kapitel 2/b.docx'),
     inFolder('notizen.txt', 'Handbuch/notizen.txt'), inFolder('.DS_Store', 'Handbuch/.DS_Store'),
   ] } });
   expect(screen.getByText('3 Datei(en) ausgewählt')).toBeTruthy();
@@ -76,7 +76,7 @@ it('adds files and whole folders, skips unsupported formats and uploads each wit
   fireEvent.submit(screen.getByRole('button', { name: 'Hochladen und verarbeiten' }).closest('form')!);
   await screen.findByRole('heading', { name: 'Upload abgeschlossen' });
   const uploads = api.mock.calls.filter(([path]) => path === '/api/v1/collections/area/upload').map(([, options]) => ((options?.body as FormData).get('file') as File).name);
-  expect(uploads).toEqual(['a.pdf', 'b.docx']);
+  expect(uploads).toEqual(['Handbuch/Kapitel 1/b.docx', 'Handbuch/Kapitel 2/b.docx']);
 });
 
 it('keeps a failed start actionable instead of reporting upload success', async () => {

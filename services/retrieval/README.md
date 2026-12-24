@@ -2,15 +2,15 @@
 
 ## Einordnung
 
-Weave-Retrieval ist der **Hybrid Search Service** des Weave-Systems. Sie bietet eine Unified-API für Vektor- und Volltextsuche mit Metadaten-Filtering und Reranking. Sie wird von Weave-Runtime für Knowledge-Intents aufgerufen und steht nicht im kritischen Pfad jeder Konversation.
+Weave-Retrieval ist der **Hybrid Search Service** des Weave-Systems. Sie bietet eine Unified-API für Vektor- und Volltextsuche mit Metadaten-Filtering und Reranking. Sie wird von Weave-Runtime für Knowledge-Intents, von Weave-API (`POST /v1/search`, Collections, Textstellen) und von Weave-Tools aufgerufen und steht nicht im kritischen Pfad jeder Konversation.
 
 ## Zweck
 
-- POST `/search`-Endpunkt mit Query, Filtern und Top-K-Parameter
+- POST `/api/v1/search`-Endpunkt mit Query, Filtern und Top-K-Parameter
 - Parallele Vector Search (pgvector) und BM25/Fulltext-Suche
 - Reciprocal Rank Fusion zur Kombination von Ranking-Signalen
-- Reranker-Integration (Top 20 → Final 5 Ergebnisse)
-- Metadaten-basierte Zugriffskontrolle (Team, Department, Customer, Language) VOR der Suche
+- Reranker-Integration (Default Top 20 → Final 5 Ergebnisse, `SEARCH_TOP_K`/`SEARCH_FINAL_K`)
+- Zugriffsgrenzen (`allowed_collections`, `allowed_teams`) und Metadaten-Filter (`team`, `department`, `collection`, `document_ids`, `source`, `language`, `document_type`, `tags`, `max_classification`, `valid_at`) VOR dem Ranking
 
 ## Verantwortlichkeiten
 
@@ -24,28 +24,30 @@ Weave-Retrieval ist der **Hybrid Search Service** des Weave-Systems. Sie bietet 
 
 - **Kein Indexieren**: Index-Management ist Aufgabe von Weave-Knowledge
 - **Kein LLM-Aufruf**: Nur Retrieval, kein Ranking durch ein Modell
-- Keine Authentifizierung: Auth erfolgt upstream in Weave-API
+- Keine Endnutzer-Authentifizierung: Nutzer werden upstream (Weave-API, Weave-Runtime, Weave-Tools) aufgelöst; hier gilt nur das Service-Token des Aufrufers (siehe "API")
 - Keine Konversations-History: Stateless Query-Verarbeitung
 
 ## Schnittstellen
 
 **Input:**
-- POST `/search`: Query, Filter-Objekt, Top-K, optionaler Reranker-Toggle
-- POST `/passage`: ein zitierter Chunk plus Nachbar-Chunks („Textstelle öffnen“), mit denselben Sichtbarkeitsregeln wie `/search`
+- POST `/api/v1/search`: Query, Filter-Objekt, Top-K, optionaler Reranker-Toggle
+- POST `/api/v1/passage`: ein zitierter Chunk plus Nachbar-Chunks („Textstelle öffnen“), mit denselben Sichtbarkeitsregeln wie `/search`
 
 **Output:**
-- JSON-Array mit Dokumenten-Chunks: ID, Text, Score, Metadaten, Quelle
+- JSON-Objekt `{ query, results: [...], trace }`; jeder Treffer mit IDs, Text, Scores, Metadaten (u. a. `tags`, `language`, `document_type`, `classification`) und Quelle (siehe "API")
 
 **Abhängigkeiten:**
-- PostgreSQL mit pgvector und pgfts (Fulltext-Indizes)
-- Optionaler Reranker-Service (z.B. Cohere, jina.ai, oder lokal)
+- PostgreSQL mit pgvector und `tsvector`-Volltextindizes (read-only auf der `weave_knowledge`-Datenbank, siehe "Architektur-Entscheidung")
+- Embedding-Provider für die Anfrage (`EMBEDDING_PROVIDER`, dasselbe Modell wie Weave-Knowledge)
+- Optionaler Reranker-Service (z.B. Cohere, jina.ai, oder lokal, etwa Weave-Reranker)
+- Optional Weave-Ingest für die zentrale Trefferzahl und Provider-Einstellungen (`CHAT_CONFIG_BASE_URL`, `INGEST_API_TOKEN`)
 
 ## Suche
 
 `POST /api/v1/search` (siehe "API" unten) durchläuft für jede Anfrage dieselben Stufen, implementiert in `app/services/search.py:search()`:
 
 1. **Embedding**: die Query wird mit `settings.embedding_provider` (`app/services/embeddings.py`) in denselben Vektorraum eingebettet, mit dem Weave-Knowledge `chunks.embedding` befüllt hat.
-2. **Metadaten-Filterung VOR dem Ranking** (`apply_filters()`): `documents.status = 'indexed'` sowie die `allowed_teams`- UND `allowed_collections`-Zugriffsgrenzen (aus `SearchRequest`, propagiert von Weave-API und Weave-Runtime, siehe ADR-0002 bzw. den Collections-Vertrag) werden unconditional angewendet — niemals überspringbar, unabhängig davon, ob `filters.team`/`filters.collection` gesetzt sind. Ist `allowed_collections` eine konkrete Liste, entscheidet sie allein über Dokumente in einem Bereich; `allowed_teams` gilt dann nur noch für Altbestand ohne Collection (ADR 0008 — `documents.team` ist das Hauptteam des Hochladenden, keine Freigabe). Nur ohne `allowed_collections` gilt `allowed_teams` für alle Dokumente. `filters.team`/`filters.department`/`filters.collection` filtern echte `documents`-Spalten; `filters.tags` filtert gegen `chunks.meta`, `filters.source` gegen `source` dort (von Weave-Knowledges `enrichment.py` denormalisiert; bei hochgeladenen Dateien nur ein interner Name) oder gegen `documents.original_filename`, `filters.language`/`document_type` gegen `chunks.meta` und, wo es dort fehlt, gegen `documents.frontmatter` (`enrichment.py` kopiert beide nicht). `filters.max_classification` und `filters.valid_at` filtern nach Vertraulichkeit und Gültigkeit (`contracts/chunk-store.md`, „Vertraulichkeit, Pruefstand und Gueltigkeit“); ohne diese Felder schränkt die Suche nichts ein. Siehe "Collections" unten für die genaue `allowed_collections`-Semantik, insbesondere die Sonderregel für Dokumente ohne Collection.
+2. **Metadaten-Filterung VOR dem Ranking** (`apply_filters()`): `documents.status = 'indexed'` sowie die `allowed_teams`- UND `allowed_collections`-Zugriffsgrenzen (aus `SearchRequest`, propagiert von Weave-API und Weave-Runtime, siehe ADR-0002 bzw. den Collections-Vertrag) werden unconditional angewendet — niemals überspringbar, unabhängig davon, ob `filters.team`/`filters.collection` gesetzt sind. Ist `allowed_collections` eine konkrete Liste, entscheidet sie allein über Dokumente in einem Bereich; `allowed_teams` gilt dann nur noch für Altbestand ohne Collection (ADR 0008 — `documents.team` ist das Hauptteam des Hochladenden, keine Freigabe). Nur ohne `allowed_collections` gilt `allowed_teams` für alle Dokumente. `filters.team`/`filters.department`/`filters.collection` filtern echte `documents`-Spalten; `filters.tags` filtert gegen `chunks.meta['tags']` (mindestens einer der angefragten Tags, exakter Vergleich; Quelle ist das Frontmatter-Feld `tags` des freigegebenen Snapshots), `filters.source` gegen `source` dort (von Weave-Knowledges `enrichment.py` denormalisiert; bei hochgeladenen Dateien nur ein interner Name) oder gegen `documents.original_filename`, `filters.language`/`document_type` gegen `chunks.meta` und, wo es dort fehlt, gegen `documents.frontmatter` (`enrichment.py` kopiert beide nicht). `filters.max_classification` und `filters.valid_at` filtern nach Vertraulichkeit und Gültigkeit (`contracts/chunk-store.md`, „Vertraulichkeit, Pruefstand und Gueltigkeit“); ohne diese Felder schränkt die Suche nichts ein. Siehe "Collections" unten für die genaue `allowed_collections`-Semantik, insbesondere die Sonderregel für Dokumente ohne Collection.
 3. **Parallele Kandidaten-Suche**, je bis zu `top_k` Treffer:
    - **Vektor-Suche** (`vector_search()`): Cosine-Similarity über `chunks.embedding` — auf Postgres pgvectors `<=>`-Operator, exakt über alle Chunks im erlaubten Bereich (sortiert wird nach Distanz und Chunk-ID, dafür nutzt Postgres 16 den HNSW-Index nicht), auf SQLite (lokale Entwicklung/Tests) ein reiner Python-Fallback. Nur Chunks, deren `embedding_model` exakt zu `settings.embedding_model` passt, werden verglichen. Optional liefert stattdessen ein Amazon-S3-Vectors-Index die Kandidaten (siehe "Vektor-Index: pgvector oder S3 Vectors" unten).
    - **Volltext-Suche** (`fulltext_search()`): auf Postgres `websearch_to_tsquery('simple', ...)` gegen die generierte `chunks.tsv`-Spalte, gerankt mit `ts_rank`; auf SQLite ein Fallback über Token-Overlap. Mit `language` (`de`/`en`) zählen zusätzlich Wortstämme über die Ausdrucks-Indexe aus Weave-Knowledges Migration `0016`, bewertet für höchstens 1000 Chunks je Suche (`contracts/chunk-store.md`, „Volltext mit Sprache“); auf SQLite hat das Feld keine Wirkung.
@@ -225,9 +227,9 @@ Nicht sichtbar, unbekannte/ungültige `document_id`, Chunk nicht in diesem Dokum
 
 Weave-Retrieval ist die **Lese-Autorität** des "Collections"-Vertrags (siehe die Vertrag-Definition; Owner der Registry-Werte ist Weave-Ingest, gespiegelt über Weave-Knowledge in derselben `collections`-Tabelle wie `documents`/`chunks`, siehe oben): es beantwortet, welche Collections ein Team lesen darf, und setzt die Zugriffsgrenze bei der Suche durch — schreibt selbst aber keine Zeile dieser Tabelle.
 
-- **`POST /api/v1/memory`** (ADR-0009, `Authorization` wie `/search`): Bereichs-Übersichten und Dokument-Zusammenfassungen aus `knowledge_memory` für Überblicksfragen. Body `{query, allowed_collections, allowed_teams?, collection?, limit?}`; `allowed_collections` ist Pflicht, `null` wird mit `422` abgelehnt. Dokument-Zusammenfassungen laufen durch dieselbe `apply_filters()`-Bedingung wie die Suche und kommen in der Reihenfolge der hybriden Chunk-Suche (im Text genannte Titel/Dateinamen zuerst). Übersichten gibt es nur für erlaubte Bereiche, ihr Text entfällt (`stale: true`), sobald ein Quelldokument nicht mehr indiziert ist.
+- **`POST /api/v1/memory`** (ADR-0009, `Authorization` wie `/search`): Bereichs-Übersichten und Dokument-Zusammenfassungen aus `knowledge_memory` für Überblicksfragen. Body `{query, allowed_collections, allowed_teams?, collection?, limit? (1–50, Default 8), include_chunks?, top_k?, final_k?, rerank?, include_cards?, card_limit? (1–20, Default 5)}` (`app/schemas/memory.py`; `include_chunks` führt in demselben Aufruf die Chunk-Suche mit denselben Parametern wie `/search` aus, `include_cards` liefert Wissenskarten der Bereiche, die sie eingeschaltet haben); `allowed_collections` ist Pflicht, `null` wird mit `422` abgelehnt. Dokument-Zusammenfassungen laufen durch dieselbe `apply_filters()`-Bedingung wie die Suche und kommen in der Reihenfolge der hybriden Chunk-Suche (im Text genannte Titel/Dateinamen zuerst). Übersichten gibt es nur für erlaubte Bereiche, ihr Text entfällt (`stale: true`), sobald ein Quelldokument nicht mehr indiziert ist.
 
-- **`GET /api/v1/collections?team=<weave-ingest-team-id>&user=<weave-ingest-user-id>`** (`Authorization: Bearer` mit dem Aufrufer-Token, wie `/search`) liefert alle Collections, die dieser `team`/`user`-Kontext lesen darf: jede **öffentliche** Collection (`visibility == "public"`, das massgebliche Sichtbarkeits-Flag — siehe `contracts/chunk-store.md`) plus jede `"restricted"` Collection, deren `read_teams` das Team explizit nennt ODER deren `read_users` `user` explizit nennt. Ohne `team`/`teams`-Parameter kommen nur die öffentlichen (plus ggf. per-`user` freigegebenen) zurück; ohne `user`-Parameter gilt nur der öffentliche und der Team-Anteil dieser Regel (kein Platzhalter für "jede Person").
+- **`GET /api/v1/collections?team=<weave-ingest-team-id>&user=<weave-ingest-user-id>`** (`Authorization: Bearer` mit dem Aufrufer-Token, wie `/search`) liefert alle Collections, die dieser `team`/`user`-Kontext lesen darf: jede **öffentliche** Collection (`visibility == "public"`, das massgebliche Sichtbarkeits-Flag — siehe `contracts/chunk-store.md`) plus jede `"restricted"` Collection, deren `read_teams` das Team explizit nennt ODER deren `read_users` `user` explizit nennt. Ohne `team`/`teams`-Parameter kommen nur die öffentlichen (plus ggf. per-`user` freigegebenen) zurück; ohne `user`-Parameter gilt nur der öffentliche und der Team-Anteil dieser Regel (kein Platzhalter für "jede Person"). Mehrere Teams gehen als wiederholtes `teams=`; `explicit=true` lässt öffentliche Bereiche ohne ausdrückliche Freigabe weg, `include_chat_only=true` nimmt „Nur im Chat“-Bereiche auf, die sonst fehlen (`app/api/collections.py`).
 
   ```json
   GET /api/v1/collections?team=5d0b7f3a-...&user=3f7c1e2a-...

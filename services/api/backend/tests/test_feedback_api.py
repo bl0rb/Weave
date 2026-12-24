@@ -327,7 +327,8 @@ def test_chat_stream_done_event_carries_the_persisted_message_id(db_session, mon
         .filter(Message.conversation_id == conversation_id, Message.role == MessageRole.ASSISTANT)
         .one()
     )
-    assert done == {'type': 'done', 'message_id': message.id}
+    assert message.answer_id is not None
+    assert done == {'type': 'done', 'message_id': message.id, 'answer_id': str(message.answer_id)}
 
 
 # --- quality signals queued by feedback ---------------------------------------

@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
 
 from celery import Celery
-from celery.signals import before_task_publish
+from celery.exceptions import WorkerShutdown
+from celery.signals import before_task_publish, worker_init, worker_process_init, worker_process_shutdown
 from celery.worker.control import inspect_command
 
+from app.core import telemetry
 from app.core.config import settings
 from app.core.version import weave_version as _weave_version
 
@@ -81,6 +83,25 @@ def _stamp_enqueued_at(sender=None, headers=None, **kwargs) -> None:
         headers[ENQUEUED_AT_HEADER] = now
     else:
         headers.setdefault(ENQUEUED_AT_HEADER, now)
+
+
+@worker_init.connect(weak=False, dispatch_uid='weave_knowledge_telemetry_config_check')
+def _check_telemetry_config(**kwargs) -> None:
+    if not telemetry.enabled():
+        return
+    problem = telemetry.config_problem()
+    if problem:
+        raise WorkerShutdown(f'{problem} -- refusing to start.')
+
+
+@worker_process_init.connect(weak=False, dispatch_uid='weave_knowledge_telemetry_init')
+def _init_telemetry(**kwargs) -> None:
+    telemetry.init()
+
+
+@worker_process_shutdown.connect(weak=False, dispatch_uid='weave_knowledge_telemetry_shutdown')
+def _shutdown_telemetry(**kwargs) -> None:
+    telemetry.shutdown()
 
 
 # Release version of this worker for Weave-Ingest's admin system status,

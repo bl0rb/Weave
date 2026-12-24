@@ -19,6 +19,11 @@ redis==8.2.1
 pytest==9.2.0
 httpx==0.29.0
 PyYAML==6.0.5
+opentelemetry-api==1.45.2
+opentelemetry-sdk==1.45.2
+opentelemetry-exporter-otlp-proto-http==1.45.2
+opentelemetry-instrumentation-fastapi==0.66b2
+opentelemetry-semantic-conventions==0.66b2
 # Optional Amazon S3 Vectors mirror (VECTOR_BACKEND=s3vectors, see
 # app/services/vector_index.py) -- imported lazily, never in pgvector mode.
 # Same pin as Weave-Ingest's requirements.in; needs the bundled `s3vectors`

@@ -44,6 +44,7 @@ from typing import Protocol
 
 import httpx
 
+from app.core import telemetry
 from app.core.config import settings
 from app.services.outbound import post_json_within
 
@@ -241,6 +242,12 @@ class OpenAICompatibleProvider:
         return settings.embedding_dimension
 
     def embed_query(self, text: str) -> list[float]:
+        with telemetry.span(
+            telemetry.EMBEDDING_SPAN, {'gen_ai.operation.name': 'embeddings', 'gen_ai.request.model': self._model}
+        ):
+            return self._embed_query(text)
+
+    def _embed_query(self, text: str) -> list[float]:
         url = f'{self._base_url}/v1/embeddings'
         headers = {'Authorization': f'Bearer {self._api_key}', 'Content-Type': 'application/json'}
         # input_type is always "query" here -- see this class's own

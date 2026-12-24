@@ -474,3 +474,42 @@ def test_large_charts_stay_cheap(tmp_path):
     assert table[2].startswith('| G0 / L0 | 1 | 0 |') and table[3].startswith('| G0 / L1 |')
     assert len(table) == 2 + ooxml.MAX_CHART_ROWS
     assert table[0].count(' | ') == ooxml.MAX_TABLE_COLUMNS - 1
+
+
+def _chart_deck(tmp_path, category: str, value: str, name: str = 'chart.pptx'):
+    chart = (
+        f'<c:chartSpace {NS}><c:chart><c:plotArea><c:barChart><c:ser><c:cat>{category}</c:cat>'
+        f'<c:val>{value}</c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>'
+    )
+    directory = tmp_path / name
+    directory.mkdir()
+    return _pptx(directory, [_slide(_frame('<c:chart r:id="rId6"/>'))],
+                 slide_rels={1: _rels(('rId6', 'chart', '../charts/c1.xml'))}, extra={'ppt/charts/c1.xml': chart})
+
+
+def test_many_category_levels_do_not_multiply_the_text(tmp_path):
+    leaves = ''.join(f'<c:pt idx="{i}"><c:v>Blatt{i}</c:v></c:pt>' for i in range(200))
+    groups = ''.join(f'<c:lvl><c:pt idx="0"><c:v>{"g" * 1000}</c:v></c:pt></c:lvl>' for _ in range(300))
+    category = f'<c:multiLvlStrRef><c:multiLvlStrCache><c:lvl>{leaves}</c:lvl>{groups}</c:multiLvlStrCache></c:multiLvlStrRef>'
+    body, _ = pptx_to_markdown(_chart_deck(tmp_path, category, '<c:numLit><c:pt idx="0"><c:v>1</c:v></c:pt></c:numLit>'))
+    assert len(body) < 1_000_000
+    rows = [line for line in body.splitlines() if line.startswith('| g')]
+    assert len(rows) == 200
+    assert all(f' / Blatt{i} |' in row for i, row in enumerate(rows))
+
+
+@pytest.mark.parametrize('code', ['[', '"', '\\'])
+def test_long_number_format_is_cheap(code):
+    started = time.monotonic()
+    assert ooxml._formatted('1', code * 100_000, False) == '1'
+    assert time.monotonic() - started < 0.5
+
+
+def test_long_number_format_in_a_chart_is_cheap(tmp_path):
+    points = ''.join(f'<c:pt idx="{i}"><c:v>{i}</c:v></c:pt>' for i in range(20))
+    value = f'<c:numRef><c:numCache><c:formatCode>{"[" * 40_000}</c:formatCode>{points}</c:numCache></c:numRef>'
+    path = _chart_deck(tmp_path, f'<c:strLit>{points}</c:strLit>', value)
+    started = time.monotonic()
+    body, _ = pptx_to_markdown(path)
+    assert time.monotonic() - started < 2
+    assert '| 19 | 19 |' in body

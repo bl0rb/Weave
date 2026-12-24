@@ -56,6 +56,7 @@ class ChatResponse(BaseModel):
     # Id of the persisted assistant Message -- the handle for
     # PUT/DELETE /v1/messages/{message_id}/feedback (app/api/feedback.py).
     message_id: int | None = None
+    answer_id: uuid.UUID | None = None
     answer: str
     sources: list | dict | None = None
     trace: dict | None = None

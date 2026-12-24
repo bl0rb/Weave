@@ -90,6 +90,7 @@ class Settings(BaseSettings):
     # model call, possibly with tool use), so it gets a much longer budget
     # than the retrieval call above.
     llm_timeout_seconds: float = 60.0
+    llm_stream_include_usage: bool = True
 
     # Optional central control plane owned by Weave-Ingest. Both values must
     # be set together. When unset, the existing environment/bot-YAML provider
@@ -220,6 +221,12 @@ class Settings(BaseSettings):
     # default resolves correctly unmodified in both cases; only a genuinely
     # custom layout needs to override it.
     bots_dir: str = './bots'
+
+    otel_exporter_otlp_endpoint: str = ''
+    otel_exporter_otlp_headers: str = ''
+    otel_traces_sampler_arg: float = Field(1.0, ge=0.0, le=1.0)
+    otel_deployment_environment: str = ''
+    otel_sdk_disabled: bool = False
 
 
 settings = Settings()

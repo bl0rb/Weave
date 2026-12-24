@@ -19,7 +19,7 @@ AuthMode = Literal['bearer', 'mtls', 'bearer_mtls']
 # What an identity may use: search and space list (MCP, REST, Weave-API),
 # chat with `allowed_bots`, and this service's document APIs. Everything else
 # -- administration, users, tokens -- is never open to an identity.
-IdentityScope = Literal['search', 'chat', 'documents:read', 'documents:write']
+IdentityScope = Literal['search', 'chat', 'documents:read', 'documents:write', 'benchmark']
 
 
 def _sendable(text: str) -> str:

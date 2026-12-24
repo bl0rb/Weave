@@ -69,7 +69,9 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     conn = op.get_bind()
-    if conn.execute(sa.text("SELECT 1 FROM technical_identities WHERE auth_mode <> 'bearer' LIMIT 1")).first():
+    if conn.execute(sa.text(
+        "SELECT 1 FROM technical_identities WHERE auth_mode <> 'bearer' AND revoked_at IS NULL LIMIT 1"
+    )).first():
         # The previous release only knows bearer tokens: silently turning an
         # mTLS-only connection into a bearer one would widen access.
         raise RuntimeError(
