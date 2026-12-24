@@ -52,7 +52,8 @@ from app.models.models import (
     user_teams,
     VlConnection,
     WebhookConnection,
-    clip_tag_name,
+    inherited_tags,
+    normalize_tags,
 )
 from app.schemas.jobs import (
     ContainerState,
@@ -155,16 +156,10 @@ def _count_active_process_jobs(db: Session) -> int:
 
 
 def _parse_tags(raw_tags: str) -> list[str]:
-    # Upload form field and an import run's `tags`: trimmed, lowercased, cut
-    # to the column width (tags.name), then deduplicated.
-    tags: list[str] = []
-    seen: set[str] = set()
-    for token in raw_tags.replace('\n', ',').split(','):
-        cleaned = clip_tag_name(token.strip().lower())
-        if cleaned and cleaned not in seen:
-            seen.add(cleaned)
-            tags.append(cleaned)
-    return tags
+    # Upload form field and an import run's `tags`: comma or line separated,
+    # then normalize_tags (trimmed, lowercased, cut to the column width,
+    # deduplicated).
+    return normalize_tags(raw_tags.replace('\n', ',').split(','))
 
 
 def _job_to_response(job: Job, user: User, owner: JobOwner | None = None) -> JobResponse:
@@ -1043,6 +1038,8 @@ def create_job_from_upload(
         document_version=(predecessor.document_version + 1) if predecessor else 1,
         previous_job_id=predecessor.id if predecessor else None,
         benchmark_run_id=benchmark_run_id,
+        # A new version keeps the tags of the lineage; the form adds to them.
+        tags=inherited_tags(db, predecessor.id if predecessor else None),
     )
     job.processing_info = _base_processing_info(
         mode=mode,

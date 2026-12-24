@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 
 from app.core.config import settings
 from app.models.models import (
@@ -18,8 +18,11 @@ from app.models.models import (
     Job,
     KnowledgeMetadataUpdate,
     KnowledgeWithdrawal,
+    Tag,
     UserRole,
+    normalize_tags,
 )
+from app.api import routes
 from app.services import document_freshness, security
 from app.services.backup import requeue_releases_for_index_rebuild
 from app.workers import freshness_tasks, publication_tasks
@@ -315,7 +318,7 @@ def test_delivery_sends_the_current_values_and_clears_the_row(sent):
         reviewed = document_freshness.aware(db.get(Job, job_id).last_reviewed_at)
     assert sent == [{
         'event': 'document.metadata', 'job_id': job_id, 'classification': 'public',
-        'last_reviewed_at': reviewed.isoformat(), 'review_due_at': '2030-01-01T00:00:00+00:00',
+        'last_reviewed_at': reviewed.isoformat(), 'review_due_at': '2030-01-01T00:00:00+00:00', 'tags': [],
     }]
     assert _row(job_id) is None
     _deliver(job_id)  # a second queue message is a no-op
@@ -495,3 +498,178 @@ def test_space_classification_is_internal_until_an_owner_changes_it():
         'name': f'Handbuch {uuid.uuid4().hex[:6]}', 'description': 'Zweck', 'classification': 'confidential',
     })
     assert created.status_code == 200 and created.json()['classification'] == 'confidential', created.text
+
+
+# --- tags ----------------------------------------------------------------------
+
+
+def _tag(client, job_id: str, tags):
+    return client.put(f'/api/v1/portal/documents/{job_id}/tags', json={'tags': tags})
+
+
+def _tags(job_id: str) -> list[str]:
+    with TestingSessionLocal() as db:
+        return sorted(tag.name for tag in db.get(Job, job_id).tags)
+
+
+def _attach(job_id: str, *names: str) -> None:
+    """Tags on one version only, as an older version may have them."""
+    with TestingSessionLocal() as db:
+        routes._attach_tags(db, db.get(Job, job_id), list(names))
+        db.commit()
+
+
+def test_normalize_tags_drops_characters_the_database_refuses():
+    assert normalize_tags(['a\0b', 'c\ud800d', '\0']) == ['ab', 'cd']
+
+
+def test_normalize_tags_trims_lowercases_cuts_and_deduplicates():
+    assert normalize_tags([' Vertrag ', 'vertrag', '', '  ', 'ARBEITSRECHT', 'X' * 70, 'x' * 64 + 'y']) == [
+        'vertrag', 'arbeitsrecht', 'x' * 64,
+    ]
+    # One function for the upload form as well.
+    assert routes._parse_tags('Vertrag, vertrag\nArbeitsrecht,,') == ['vertrag', 'arbeitsrecht']
+
+
+def test_everyone_who_operates_the_document_sets_its_tags():
+    space = _space()
+    job_id = _released(space)
+    expected = {'tags': ['arbeitsrecht', 'vertrag'], 'can_edit': True}
+    # A member of the space who did not upload it (unlike the classification).
+    member = login_as(space.member.username)
+    response = _tag(member, job_id, [' Vertrag ', 'vertrag', 'Arbeitsrecht', ''])
+    assert response.status_code == 200, response.text
+    assert response.json() == expected
+    assert member.get(f'/api/v1/portal/documents/{job_id}').json()['tags'] == expected
+    assert _tags(job_id) == ['arbeitsrecht', 'vertrag']
+    for client in (login_as(space.owner.username), login_as(_user('tadmin', UserRole.ADMIN).username)):
+        assert _tag(client, job_id, ['Vertrag']).json() == {'tags': ['vertrag'], 'can_edit': True}
+    for hidden in (space.reader, space.outsider):
+        assert _tag(login_as(hidden.username), job_id, ['fremd']).status_code in (403, 404)
+    assert _tags(job_id) == ['vertrag']
+    assert _tag(member, str(uuid.uuid4()), ['x']).status_code == 404
+
+
+def test_an_uploader_without_a_role_on_the_space_may_still_tag_it_like_review():
+    space = _space()
+    job_id = _released(space)
+    with TestingSessionLocal() as db:
+        db.get(Job, job_id).owner_id = space.member.id
+        db.execute(delete(CollectionGrant).where(
+            CollectionGrant.collection_id == space.id, CollectionGrant.role == CollectionRole.MEMBER
+        ))
+        db.commit()
+    member = login_as(space.member.username)
+    review = member.put(f'/api/v1/portal/documents/{job_id}/review', json={'review_due_at': None}).status_code
+    assert _tag(member, job_id, ['eigen']).status_code == review
+
+
+def test_tags_are_validated_before_they_are_normalized():
+    space = _space()
+    owner = login_as(space.owner.username)
+    job_id = _released(space)
+    assert _tag(owner, job_id, [f't{index}' for index in range(51)]).status_code == 422
+    assert _tag(owner, job_id, ['x' * 201]).status_code == 422
+    assert _tag(owner, job_id, [1]).status_code == 422
+    assert owner.put(f'/api/v1/portal/documents/{job_id}/tags', json={}).status_code == 422
+    assert _tags(job_id) == []
+    assert _tag(owner, job_id, [f't{index}' for index in range(50)]).status_code == 200
+    assert _tag(owner, job_id, ['X' * 200]).json()['tags'] == ['x' * 64]
+    assert _tag(owner, job_id, []).json() == {'tags': [], 'can_edit': True}
+    assert _tags(job_id) == []
+
+
+def test_tags_belong_to_the_lineage_and_reach_knowledge_without_indexing(sent):
+    space = _space()
+    owner = login_as(space.owner.username)
+    v1 = _released(space)
+    draft = make_doc(space, '# Neu\n', previous=v1, version=2)
+    other = _released(space, filename='anderes.pdf')
+    with TestingSessionLocal() as db:
+        before = {job_id: db.get(Job, job_id).updated_at for job_id in (v1, draft)}
+    assert _tag(owner, v1, ['Vertrag', 'arbeitsrecht']).status_code == 200
+    assert _tags(v1) == _tags(draft) == ['arbeitsrecht', 'vertrag']
+    with TestingSessionLocal() as db:
+        assert {job_id: db.get(Job, job_id).updated_at for job_id in (v1, draft)} == before
+    assert _tags(other) == []
+    # Only the released version is known to Knowledge.
+    assert _queued() == {v1}
+    _deliver(v1)
+    assert sent[-1]['event'] == 'document.metadata' and sent[-1]['tags'] == ['arbeitsrecht', 'vertrag']
+    assert _queued() == set()
+
+    # Replaced, not added; set on any version of the lineage.
+    assert _tag(owner, draft, ['neu']).status_code == 200
+    assert _tags(v1) == _tags(draft) == ['neu']
+    assert _queued() == {v1}
+    # The preview (and so the snapshot) shows the tags of job_tags.
+    preview = owner.get(f'/api/v1/portal/documents/{draft}').json()
+    assert preview['tags'] == {'tags': ['neu'], 'can_edit': True}
+    assert '\ntags:\n- neu\n' in preview['markdown']
+
+    release(owner, draft)
+    with TestingSessionLocal() as db:
+        row = db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == draft))
+        assert row.payload['frontmatter']['tags'] == ['neu']
+        release_id = row.id
+    assert _tag(owner, draft, ['später']).status_code == 200
+    publication_tasks.deliver_release.run(release_id)
+    event = sent[-1]
+    # Live at send time, like the classification.
+    assert event['event'] == 'document.released' and event['tags'] == ['später']
+
+    # The superseded version is read-only.
+    assert _tag(owner, v1, ['alt']).status_code == 409
+    assert owner.get(f'/api/v1/portal/documents/{v1}').json()['tags'] == {'tags': ['später'], 'can_edit': False}
+
+
+def test_a_rolled_back_tag_change_queues_nothing():
+    job_id = _released(_space())
+    with TestingSessionLocal() as db:
+        document_freshness.set_tags(db, db.get(Job, job_id), ['zurück'])
+        db.rollback()
+    assert _tags(job_id) == [] and _queued() == set()
+
+
+def test_set_tags_refreshes_the_loaded_versions_and_reuses_tag_rows():
+    space = _space()
+    v1 = _released(space)
+    v2 = make_doc(space, '# Neu\n', previous=v1, version=2)
+    shared = f'geteilt-{uuid.uuid4().hex[:6]}'
+    _attach(make_doc(space, filename='andere.pdf'), shared)
+    with TestingSessionLocal() as db:
+        jobs = [db.get(Job, v1), db.get(Job, v2)]
+        assert [job.tags for job in jobs] == [[], []]  # loaded before the change
+        document_freshness.set_tags(db, jobs[0], [shared, 'eins'])
+        assert [sorted(tag.name for tag in job.tags) for job in jobs] == [sorted([shared, 'eins'])] * 2
+        db.commit()
+        assert db.scalar(select(func.count(Tag.id)).where(Tag.name == shared)) == 1
+
+
+def test_collection_tags_count_the_newest_version_of_every_document():
+    space = _space()
+    owner = login_as(space.owner.username)
+    old = make_doc(space)
+    make_doc(space, '# Neu\n', previous=old, version=2, frontmatter='tags:\n- yaml\n')
+    _attach(old, 'veraltet')  # only on the older version
+    first = make_doc(space, filename='a.pdf')
+    second = make_doc(space, filename='b.pdf')
+    withdrawn = _released(space, filename='weg.pdf')
+    assert _tag(owner, first, ['vertrag', 'zeit']).status_code == 200
+    assert _tag(owner, second, ['vertrag', 'arbeit']).status_code == 200
+    assert _tag(owner, withdrawn, ['geheim']).status_code == 200
+    with TestingSessionLocal() as db:
+        db.add(KnowledgeWithdrawal(job_id=withdrawn, status='sent'))
+        db.commit()
+    elsewhere = _space()
+    _attach(make_doc(elsewhere), 'fremd')
+
+    expected = {'items': [
+        {'name': 'vertrag', 'count': 2}, {'name': 'arbeit', 'count': 1}, {'name': 'zeit', 'count': 1},
+    ]}
+    for user in (space.owner, space.member):
+        response = login_as(user.username).get(f'/api/v1/portal/collections/{space.id}/tags')
+        assert response.status_code == 200, response.text
+        assert response.json() == expected
+    assert login_as(space.outsider.username).get(f'/api/v1/portal/collections/{space.id}/tags').status_code == 404
+    assert owner.get(f'/api/v1/portal/collections/{uuid.uuid4()}/tags').status_code == 404

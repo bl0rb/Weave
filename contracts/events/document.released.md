@@ -38,6 +38,12 @@ Das JSON entspricht `document.processed` einschließlich `event`, `job_id`,
   übernimmt sie beim Anlegen des Dokuments, nicht bei einem Duplikat: spätere
   Änderungen kommen mit `document.metadata`. Fehlen sie (älteres Ingest), gilt
   `null`.
+- `tags` (additiv, optional): die Tags der Dokument-Linie (`job_tags`) zum
+  Sendezeitpunkt, sortiert; Regeln wie in `document.metadata`. Knowledge
+  übernimmt sie beim Anlegen des Dokuments nach `documents.live_tags` und
+  `documents.tags`; der Index-Lauf schreibt sie statt der Snapshot-`tags` in
+  `chunks.meta.tags`. Ein Duplikat ändert nichts. Fehlt das Feld (älteres
+  Ingest), gelten die `tags` des Snapshots wie bisher.
 
 Der Snapshot enthält das serverseitig canonicalisierte Frontmatter und bleibt
 nach der Freigabe byteweise unverändert. `frontmatter.collection` ist daher
@@ -76,13 +82,16 @@ höchste indizierte `document_version`:
   `lineage_id`, oder dieselbe Version derselben Linie unter anderer `job_id` --,
   antwortet Knowledge `409` und ändert nichts. Eine Freigabe für eine
   `SUPERSEDED` Version ebenfalls `409`.
-- `team`, `department`, `tags` und den Gültigkeitszeitraum (`valid_from`,
+- `team`, `department` und den Gültigkeitszeitraum (`valid_from`,
   `valid_until`, ersatzweise `valid_to`) setzt Knowledge beim Empfang
   vorläufig aus dem Event-Feld `frontmatter` und beim Indizieren verbindlich
-  aus dem hash-geprüften Snapshot. Maßgeblich sind also die `tags` des freigegebenen Snapshots, auch wenn sie
-  im Portal-Editor geändert wurden; Ingest prüft beim Snapshot nur, dass es
-  eine Liste von Strings ist. Importierte Seiten (Confluence, Website, API)
-  haben keine `tags` im Snapshot; ihre Auftrags-Tags bleiben in Ingest. `team` ist die Weave-Ingest-Team-ID (`teams.id`)
+  aus dem hash-geprüften Snapshot. Für `tags` gilt dasselbe nur, solange
+  Knowledge keinen Live-Wert hat (`documents.live_tags` ist `NULL`, siehe
+  Top-Level-Feld `tags`); mit Live-Wert ändert ein Index-Lauf die Tags nicht.
+  Die Snapshot-`tags` stempelt Ingest bei der Freigabe aus `job_tags`
+  (sortiert, ohne Tags fehlt der Schlüssel), wie `team` und `uploaded_by`, nie
+  aus dem editierbaren YAML. Das gilt für alle Dokumente, auch für importierte
+  Seiten (Confluence, Website, API). `team` ist die Weave-Ingest-Team-ID (`teams.id`)
   des primären Teams des Besitzers, kein Teamname. Nennt der Snapshot einen anderen Wissensbereich als
   das Event, wird das Dokument `FAILED` statt verschoben.
 
@@ -131,6 +140,8 @@ Material wird dadurch nicht veröffentlicht.
 
 ## Änderungsprotokoll
 
+- 2026-12-21 (additiv, weiterhin v2): Top-Level-Feld `tags`; die
+  Snapshot-`tags` kommen aus `job_tags`, auch bei importierten Seiten.
 - 2026-12-16 (additiv, weiterhin v2): `classification`, `last_reviewed_at`,
   `review_due_at`.
 - v2 (2026-12-07): Pflichtfeld `lineage_id`, gültige Version je

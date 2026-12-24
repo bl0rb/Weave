@@ -540,6 +540,9 @@ export const portal: Record<keyof typeof de, string> = {
   'sourceForm.transcriptInstructionsLabel': 'Clean-up instructions for transcripts (optional)',
   'sourceForm.transcriptInstructionsPlaceholder': 'e.g. Remove the small talk at the start. Shorten “Max Mustermann” to “Max”. Drop filler words like “uh” and “you know”.',
   'sourceForm.transcriptInstructionsHint': 'Applies to the selected .vtt files and is carried out by the central chat provider after boilerplate has been removed automatically. Review the result before releasing.',
+  'sourceForm.tagsLabel': 'Tags (optional)',
+  'sourceForm.tagsPlaceholder': 'e.g. contract, prices',
+  'sourceForm.tagsHint': 'Comma-separated, apply to all selected files. Tags are stored in lower case, at most {max} characters each. Tags can narrow down the search.',
   'sourceForm.connectionLabel': 'Your Confluence connection',
   'sourceForm.chooseConnection': 'Choose a connection',
   'sourceForm.setupConnectionLink': 'Check and manage connections',
@@ -1869,6 +1872,18 @@ export const portal: Record<keyof typeof de, string> = {
   'classification.save': 'Save classification',
   'classification.saving': 'Saving …',
   'classification.savedNotice': 'Classification saved. For released documents it also applies to the search shortly.',
+
+  // The tags of a document, shared by all its versions (document-tags.tsx).
+  'tags.heading': 'Tags',
+  'tags.listLabel': 'Tags of this document',
+  'tags.none': 'No tags.',
+  'tags.remove': 'Remove tag “{name}”',
+  'tags.addLabel': 'Add tag',
+  'tags.addPlaceholder': 'Type a tag, add it with Enter or a comma',
+  'tags.hint': 'Tags apply to all versions of the document. They are stored in lower case, at most {max} characters each. Tags can narrow down the search.',
+  'tags.save': 'Save tags',
+  'tags.saving': 'Saving …',
+  'tags.savedNotice': 'Tags saved. For released documents they also apply to the search shortly.',
 
   // src/components/portal/space-llm-access.tsx
   'llmAccess.title': 'LLM access',

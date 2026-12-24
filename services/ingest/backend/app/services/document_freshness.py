@@ -31,8 +31,9 @@ Writers:
   app/api/review_tasks.py); active tasks of documents that are no longer
   due are dismissed.
 - `queue_metadata_update`: every writer above queues the `document.metadata`
-  event for Knowledge in its own transaction; so does `set_classification`,
-  the third value it carries. `document.released` carries the same
+  event for Knowledge in its own transaction; so do `set_classification`
+  and `set_tags` (the tags of the lineage, job_tags), the other values it
+  carries. `document.released` carries the same
   `metadata_payload`, but an older Knowledge accepts a release and ignores
   these fields. The event of its own waits until Knowledge knows them, so a
   release loses nothing while services are being upgraded.
@@ -46,9 +47,10 @@ shared by the diff endpoint and the change feed.
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import literal, or_, select, text, update
+from sqlalchemy import delete, literal, or_, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, aliased
 
@@ -64,7 +66,9 @@ from app.models.models import (
     ReviewTask,
     ReviewTaskKind,
     ReviewTaskStatus,
+    Tag,
     User,
+    job_tags,
 )
 from app.services import quality_tasks
 from app.services.publications import PublicationValidationError, canonical_snapshot, restore_relative_image_urls
@@ -197,6 +201,7 @@ def metadata_payload(job: Job) -> dict:
         'classification': job.classification,
         'last_reviewed_at': reviewed.isoformat() if reviewed else None,
         'review_due_at': due.isoformat() if due else None,
+        'tags': sorted(tag.name for tag in job.tags),
     }
 
 
@@ -253,6 +258,71 @@ def set_classification(db: Session, job: Job, value: str | None) -> None:
         .values(classification=value, updated_at=Job.updated_at)
         .execution_options(synchronize_session=False)
     )
+    queue_metadata_update(db, Job.lineage_id == job.lineage_id)
+
+
+def _tag_ids(db: Session, names: list[str]) -> list[str]:
+    """Ids of the Tag rows named `names`, creating the missing ones. Safe
+    against a concurrent transaction creating the same name: the insert
+    skips it (waiting for that transaction on PostgreSQL), the select after
+    it then finds the committed row. In name order: two changes that create
+    the same names in another order would otherwise deadlock."""
+    if not names:
+        return []
+    statement = _UPSERT[db.get_bind().dialect.name](Tag).values(
+        [{'id': str(uuid.uuid4()), 'name': name} for name in sorted(names)]
+    )
+    db.execute(statement.on_conflict_do_nothing(index_elements=['name']))
+    ids = dict(db.execute(select(Tag.name, Tag.id).where(Tag.name.in_(names))).all())
+    return [ids[name] for name in names]
+
+
+def lock_tags(db: Session, lineage_id: str) -> None:
+    """The lock set_tags takes first (PostgreSQL; held until the end of the
+    transaction, taking it again is free). A caller that locks a version row
+    before it calls set_tags (the portal editor) takes this one before that
+    row lock, so the two cannot deadlock."""
+    if db.get_bind().dialect.name == 'postgresql':
+        db.execute(
+            text('SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))'),
+            {'key': f'tags:{lineage_id}'},
+        )
+
+
+def set_tags(db: Session, job: Job, tags: list[str]) -> None:
+    """PUT /documents/{id}/tags and the portal editor: replace the tags of
+    the whole lineage (already normalized, see models.normalize_tags), so
+    they also hold for a draft that is released later. job_tags is the
+    single source of the tags Knowledge receives (metadata_payload) and the
+    snapshot stamps (publications.canonical_snapshot)."""
+    names = list(dict.fromkeys(tags))
+    # Pending tag changes of this session must not be flushed over the rows
+    # written below.
+    db.flush()
+    # Same locking as set_classification: one change per lineage at a time,
+    # then the lineage newest first. A version being added right now holds
+    # the lock models.inherited_tags takes on its predecessor, so it is
+    # either read by that version or found by the statements below.
+    lock_tags(db, job.lineage_id)
+    db.execute(
+        select(Job.id).where(Job.lineage_id == job.lineage_id)
+        .order_by(Job.document_version.desc()).with_for_update()
+    ).all()
+    job_ids = list(db.scalars(select(Job.id).where(Job.lineage_id == job.lineage_id)))
+    tag_ids = _tag_ids(db, names)
+    # Only job_tags changes: jobs.updated_at stays (not a change of the
+    # documents themselves).
+    db.execute(delete(job_tags).where(job_tags.c.job_id.in_(job_ids)))
+    if tag_ids:
+        db.execute(job_tags.insert(), [
+            {'job_id': job_id, 'tag_id': tag_id} for job_id in job_ids for tag_id in tag_ids
+        ])
+    # The rows changed behind the ORM: loaded collections are read again.
+    for obj in list(db.identity_map.values()):
+        if isinstance(obj, Job) and obj.id in job_ids:
+            db.expire(obj, ['tags'])
+        elif isinstance(obj, Tag):
+            db.expire(obj, ['jobs'])
     queue_metadata_update(db, Job.lineage_id == job.lineage_id)
 
 

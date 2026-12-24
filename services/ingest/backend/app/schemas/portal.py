@@ -152,6 +152,25 @@ class PortalDocumentClassification(BaseModel):
     can_edit: bool = False
 
 
+class PortalDocumentTags(BaseModel):
+    """The tags of the document's lineage (job_tags), sorted. `can_edit`:
+    the caller may change them (PUT /documents/{id}/tags)."""
+
+    tags: list[str] = Field(default_factory=list)
+    can_edit: bool = False
+
+
+class PortalCollectionTag(BaseModel):
+    name: str
+    count: int
+
+
+class PortalCollectionTagsResponse(BaseModel):
+    """GET /collections/{id}/tags: suggestions, most used first."""
+
+    items: list[PortalCollectionTag]
+
+
 class PortalDocumentDetail(PortalDocumentItem):
     markdown: str
     markdown_sha256: str
@@ -167,6 +186,7 @@ class PortalDocumentDetail(PortalDocumentItem):
     # recorded review (e.g. not released yet).
     review: PortalDocumentReview | None = None
     classification: PortalDocumentClassification
+    tags: PortalDocumentTags
 
 
 class PortalReleaseRequest(BaseModel):

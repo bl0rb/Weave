@@ -167,9 +167,10 @@ def _parse_frontmatter(markdown: str) -> tuple[dict, str]:
 def canonical_snapshot(db, job: Job, collection: Collection) -> tuple[str, str, dict]:
     """Return the exact markdown/hash/frontmatter pair shown by the portal.
 
-    Collection and uploader identity are taken from database rows so edited
-    YAML cannot change the cross-service identity. YAML serialization is
-    deterministic and the body remains byte-for-byte unchanged.
+    Collection and uploader identity -- and the tags -- are taken from
+    database rows so edited YAML cannot change the cross-service identity.
+    YAML serialization is deterministic and the body remains byte-for-byte
+    unchanged.
     """
     markdown = _markdown_from_job(job)
     if not markdown or not markdown.strip():
@@ -246,6 +247,14 @@ def canonical_snapshot(db, job: Job, collection: Collection) -> tuple[str, str, 
         else:
             frontmatter.pop('uploaded_by', None)
         frontmatter.pop('team', None)
+
+    # The lineage's tags (job_tags, see document_freshness.set_tags), never
+    # the editable YAML: preview, snapshot and Knowledge show the same tags.
+    tags = sorted(tag.name for tag in job.tags)
+    if tags:
+        frontmatter['tags'] = tags
+    else:
+        frontmatter.pop('tags', None)
 
     check_frontmatter_contract(frontmatter)
     dumped = yaml.safe_dump(frontmatter, default_flow_style=False, allow_unicode=True, sort_keys=False)

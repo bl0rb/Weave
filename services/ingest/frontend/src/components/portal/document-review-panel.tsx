@@ -5,11 +5,12 @@ import Link from 'next/link';
 import { CalendarCheck, GitCompare } from 'lucide-react';
 import { Button, buttonVariants } from '@/components/ui/button';
 import { ApiError, type JobVersionEntry } from '@/lib/api';
-import { compareLink, confirmDocumentReview, dateInputValue, hasNewerRelease, loadDocumentVersions, setDocumentReviewDue, type DocumentClassification, type DocumentReview } from '@/lib/document-freshness';
+import { compareLink, confirmDocumentReview, dateInputValue, hasNewerRelease, loadDocumentVersions, setDocumentReviewDue, type DocumentClassification, type DocumentReview, type DocumentTags } from '@/lib/document-freshness';
 import { portalError } from '@/lib/portal';
 import { useI18n } from '@/i18n/provider';
 import { DateField } from './date-field';
 import { DocumentClassificationSection } from './document-classification';
+import { DocumentTagsSection } from './document-tags';
 import { Notice } from './shared';
 
 /** Review dates are UTC midnights (app/services/document_freshness.py): format them in UTC so every time zone shows the chosen day. */
@@ -23,7 +24,8 @@ const DUE_DATE_FORMAT: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeZ
  * (PUT/POST /api/v1/portal/documents/{id}/review[/confirm]). Also links to
  * the version comparison (/reviews/[id]/changes) when the caller sees more
  * than one FINISHED version of the document, and shows who the document may
- * be told to (DocumentClassificationSection), drafts included.
+ * be told to (DocumentClassificationSection) and its tags
+ * (DocumentTagsSection), drafts included.
  *
  * A version superseded by a newer release is no longer reviewed (the
  * writers answer 409, `has_newer_release` in app/services/document_freshness.py):
@@ -31,10 +33,16 @@ const DUE_DATE_FORMAT: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeZ
  * the current version. Detected up front from the visible newer versions,
  * and from a 409 for newer versions the caller cannot see.
  */
-export function DocumentReviewPanel({ jobId, review: initialReview, classification, released, canManage }: {
+export function DocumentReviewPanel({ jobId, review: initialReview, classification, tags, tagsReadOnly = false, collectionId, onTagsSaved, released, canManage }: {
   jobId: string;
   review: DocumentReview | null | undefined;
   classification?: DocumentClassification | null;
+  tags?: DocumentTags | null;
+  tagsReadOnly?: boolean;
+  /** The document's space: suggestions for the tags. */
+  collectionId?: string | null;
+  /** Saved tags change the document's snapshot (markdown and hash): the caller reloads them. */
+  onTagsSaved?: () => void;
   /** Review dates only apply to released versions; unreleased ones show just the comparison link. */
   released: boolean;
   /** The caller controls the document (owner, space owner, admin); the backend decides finally (403). */
@@ -86,7 +94,7 @@ export function DocumentReviewPanel({ jobId, review: initialReview, classificati
   // The newest version the caller sees, for the 'superseded' notice.
   const current = versions.find(version => version.job_id !== jobId && version.is_current);
   const showFreshness = released || review || compareHref || superseded;
-  if (!showFreshness && !classification) return null;
+  if (!showFreshness && !classification && !tags) return null;
   const savedDate = dateInputValue(review?.review_due_at);
 
   return <>{showFreshness && <section className="portal-freshness" aria-labelledby={`freshness-${jobId}`}>
@@ -121,5 +129,6 @@ export function DocumentReviewPanel({ jobId, review: initialReview, classificati
     {compareHref && <Link className={buttonVariants({ variant: 'outline', size: 'sm', className: 'w-full' })} href={compareHref}><GitCompare size={15} aria-hidden="true" />{t('portal.freshness.compareVersions')}</Link>}
   </section>}
     {classification && <DocumentClassificationSection jobId={jobId} value={classification} superseded={superseded} onSuperseded={() => setSuperseded(true)} />}
+    {tags && <DocumentTagsSection jobId={jobId} value={tags} readOnly={tagsReadOnly} collectionId={collectionId} superseded={superseded} onSuperseded={() => setSuperseded(true)} onSaved={onTagsSaved} />}
   </>;
 }

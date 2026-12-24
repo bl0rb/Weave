@@ -568,10 +568,115 @@ it('shows who a document may be told to, also before its release, and lets only 
   expect(screen.queryByLabelText('Einstufung dieses Dokuments')).toBeNull();
 });
 
+it('shows the tags of the document with suggestions from its space, also before its release', async () => {
+  api.mockImplementation(async path => path === '/api/v1/portal/config' ? config
+    : path === '/api/v1/portal/collections/area/tags' ? { items: [{ name: 'preise', count: 2 }] }
+      : { ...content, tags: { tags: ['vertrag'], can_edit: true } });
+  const { container, unmount } = render(<ReviewDocument id="doc" />);
+  expect(await screen.findByLabelText('Tag hinzufügen')).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Tag „vertrag“ entfernen' })).toBeTruthy();
+  await waitFor(() => expect((container.querySelector('datalist option') as HTMLOptionElement | null)?.value).toBe('preise'));
+  unmount();
+  mockDocument({ tags: { tags: ['vertrag'], can_edit: false } });
+  render(<ReviewDocument id="doc" />);
+  expect(await screen.findByText('vertrag')).toBeTruthy();
+  expect(screen.queryByLabelText('Tag hinzufügen')).toBeNull();
+});
+
+it('releases with the snapshot hash that includes saved tags', async () => {
+  // The tags are stamped into the snapshot: saving them changes markdown and hash (canonical_snapshot).
+  let stored = { ...content, tags: { tags: ['vertrag'], can_edit: true } };
+  api.mockImplementation(async (path, init) => {
+    if (path === '/api/v1/portal/config') return config;
+    if (path.endsWith('/collections/area/tags')) return { items: [] };
+    if (init?.method === 'PUT') {
+      const tags = [...JSON.parse(init.body as string).tags].sort();
+      stored = { ...stored, markdown: `---\ntags: ${tags.join(', ')}\n---\nGeprüfter Text`, markdown_sha256: 'b'.repeat(64), tags: { tags, can_edit: true } };
+      return stored.tags;
+    }
+    if (path.endsWith('/release')) return { id: 'release', created_at: content.created_at, status: 'pending', error_message: null, released_by: 'anna' };
+    return stored;
+  });
+  render(<ReviewDocument id="doc" />);
+  fireEvent.change(await screen.findByLabelText('Tag hinzufügen'), { target: { value: 'preise' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  expect(await screen.findByText(/^Tags gespeichert\./)).toBeTruthy();
+  await screen.findByText(/tags: preise, vertrag/);
+  fireEvent.click(screen.getByRole('checkbox', { name: /für die Berechtigten des Wissensbereichs/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Geprüften Stand freigeben' }));
+  await screen.findByText('Freigabe gespeichert');
+  const mutation = api.mock.calls.find(([path]) => path.endsWith('/release'));
+  expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({ markdown_sha256: 'b'.repeat(64) });
+});
+
 it('shows no review panel on an unreleased single-version document', async () => {
   render(<ReviewDocument id="doc" />);
   await screen.findByRole('button', { name: 'Geprüften Stand freigeben' });
   await waitFor(() => expect(api.mock.calls.some(([path]) => path === '/api/v1/jobs/doc/versions')).toBe(true));
   expect(screen.queryByRole('heading', { name: 'Prüfung & Aktualität' })).toBeNull();
   expect(screen.queryByRole('link', { name: 'Versionen vergleichen' })).toBeNull();
+});
+
+it('keeps the tags read-only while the markdown editor is open', async () => {
+  // The editor carries the tags in its frontmatter: two places to change them at once could undo each other.
+  api.mockImplementation(async path => path === '/api/v1/portal/config' ? config
+    : path.endsWith('/collections/area/tags') ? { items: [] }
+    : { ...content, can_edit: true, tags: { tags: ['vertrag'], can_edit: true } });
+  render(<ReviewDocument id="doc" />);
+  expect(await screen.findByLabelText('Tag hinzufügen')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+  await waitFor(() => expect(screen.queryByLabelText('Tag hinzufügen')).toBeNull());
+  expect(screen.queryByRole('button', { name: 'Tags speichern' })).toBeNull();
+  expect(screen.getAllByText('vertrag').length).toBeGreaterThan(0);
+});
+
+function mockTaggedDocument(beforeRefresh: () => Promise<void> = async () => undefined) {
+  let stored = { ...content, can_edit: true, markdown: '---\ntags: vertrag\n---\nText', tags: { tags: ['vertrag'], can_edit: true } };
+  let saved = false;
+  api.mockImplementation(async (path, init) => {
+    if (path === '/api/v1/portal/config') return config;
+    if (path.endsWith('/collections/area/tags')) return { items: [] };
+    if (path.endsWith('/edit')) return { document_id: 'doc', document_version: 1, release: null };
+    if (init?.method === 'PUT') {
+      const tags = [...JSON.parse(init.body as string).tags].sort();
+      stored = { ...stored, markdown: `---\ntags: ${tags.join(', ')}\n---\nText`, markdown_sha256: 'b'.repeat(64), tags: { tags, can_edit: true } };
+      saved = true;
+      return stored.tags;
+    }
+    if (saved && path === '/api/v1/portal/documents/doc') await beforeRefresh();
+    return stored;
+  });
+}
+
+it('keeps saved tags when the editor is opened and cancelled', async () => {
+  mockTaggedDocument();
+  render(<ReviewDocument id="doc" />);
+  fireEvent.change(await screen.findByLabelText('Tag hinzufügen'), { target: { value: 'preise' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  await screen.findByText(/^Tags gespeichert\./);
+  fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
+  expect(screen.getByRole('button', { name: 'Tag „preise“ entfernen' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Tag hinzufügen'), { target: { value: 'neu' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  await waitFor(() => expect(api.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(2));
+  const last = api.mock.calls.filter(([, init]) => init?.method === 'PUT')[1];
+  expect(JSON.parse(last[1]!.body as string).tags).toEqual(['preise', 'vertrag', 'neu']);
+});
+
+it('sends the hash of the text the editor was opened with', async () => {
+  let refresh = () => {};
+  mockTaggedDocument(() => new Promise(resolve => { refresh = resolve; }));
+  render(<ReviewDocument id="doc" />);
+  fireEvent.change(await screen.findByLabelText('Tag hinzufügen'), { target: { value: 'preise' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  await screen.findByText(/^Tags gespeichert\./);
+  fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+  const text = screen.getByLabelText('Markdown-Inhalt') as HTMLTextAreaElement;
+  await act(async () => { refresh(); });
+  fireEvent.change(text, { target: { value: `${text.value} neu` } });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern & freigeben' }));
+  await waitFor(() => expect(api.mock.calls.some(([path]) => path.endsWith('/edit'))).toBe(true));
+  const edit = api.mock.calls.find(([path]) => path.endsWith('/edit'));
+  expect(JSON.parse(edit![1]!.body as string).markdown_sha256).toBe(content.markdown_sha256);
 });

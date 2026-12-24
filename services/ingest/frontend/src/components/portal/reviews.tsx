@@ -134,6 +134,7 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
   const [deciding, setDeciding] = useState<'skip' | 'park' | 'unskip' | null>(null);
   const [confirmReindex, setConfirmReindex] = useState(false);
   const [editing, setEditing] = useState(false);
+  const [loads, setLoads] = useState(0);
   const [highlight, setHighlight] = useState(false);
   const [jumpTick, setJumpTick] = useState(0);
   const jumpTo = useRef<string | null>(null);
@@ -146,12 +147,19 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
   const localeRef = useRef(locale);
   useEffect(() => { localeRef.current = locale; }, [locale]);
   const load = useCallback(() => Promise.all([apiJson<DocumentPreview>(`/api/v1/portal/documents/${encodeURIComponent(id)}`), apiJson<PortalConfig>('/api/v1/portal/config')])
-    .then(([content, configuration]) => { setPreview(content); setConfig(configuration);
+    .then(([content, configuration]) => { setPreview(content); setConfig(configuration); setLoads(count => count + 1);
       // `?edit=1` (from the old job page): open the editor once, as soon as the document may be edited.
       if (initialEdit && !editOpened.current && content.can_edit) { editOpened.current = true; setEditing(true); }
       setError(''); setConfirmed(false); setReprocessOpen(false); })
     .catch(err => { setPreview(null); setError(portalError(err, localeRef.current)); }), [id, initialEdit]);
   useEffect(() => { void load(); }, [load]);
+  // Saved tags are stamped into the snapshot (canonical_snapshot): take over its new markdown and
+  // hash, or a release/reprocess with the old hash answers 409.
+  const refreshSnapshot = useCallback(() => {
+    apiJson<DocumentPreview>(`/api/v1/portal/documents/${encodeURIComponent(id)}`)
+      .then(content => setPreview(current => current && current.id === content.id ? { ...current, markdown: content.markdown, markdown_sha256: content.markdown_sha256 } : current))
+      .catch(() => undefined);
+  }, [id]);
   // A finding picked in the release panel scrolls to its line once the line view is rendered.
   useEffect(() => { if (highlight && jumpTo.current) { document.getElementById(jumpTo.current)?.scrollIntoView?.({ block: 'center' }); jumpTo.current = null; } }, [highlight, jumpTick]);
   // Opened from a scrolled list (or via previous/next): start at the top of the document.
@@ -301,8 +309,8 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
             {!deleting && <Button className="w-full" variant="ghost" disabled={saving} onClick={() => setDeleting(true)}><Trash2 size={16} />{t('portal.reviews.deleteDocument')}</Button>}
           </div>}
         </>}
-        {/* Re-keyed on the loaded review dates and classification, so a reload replaces what the panel changed locally. */}
-        <DocumentReviewPanel key={[preview.review?.review_due_at, preview.review?.last_reviewed_at, preview.classification?.classification, preview.classification?.space_classification, preview.classification?.can_edit].join('|')} jobId={id} review={preview.review} classification={preview.classification} released={Boolean(preview.release)} canManage={preview.can_release || Boolean(preview.can_edit)} />
+        {/* Re-keyed on every load, so a reload replaces what the panel changed locally. */}
+        <DocumentReviewPanel key={loads} jobId={id} review={preview.review} classification={preview.classification} tags={preview.tags} tagsReadOnly={editing} collectionId={preview.collection_id} onTagsSaved={refreshSnapshot} released={Boolean(preview.release)} canManage={preview.can_release || Boolean(preview.can_edit)} />
         <TechnicalDetailsButton jobId={id} className="w-full" onJobChanged={load} extraActions={preview.release && user?.role === 'admin' ? <Button className="w-full whitespace-normal h-auto py-3" variant="outline" disabled={downloadingDiagnostics} onClick={() => void downloadDiagnostics()}><Download size={16} />{downloadingDiagnostics ? t('portal.reviews.diagnosticsDownloading') : t('portal.reviews.diagnosticsDownload')}</Button> : undefined} />
       </aside></div></>}
     {deleting && preview && <ConfirmDialog title={t('portal.reviews.deleteDocument')} body={<p>{t('portal.reviews.deleteDialogBodyPrefix')} <strong className="text-slate-950">{preview.original_filename}</strong> {t('portal.reviews.deleteDialogBodySuffix')}</p>} confirmLabel={t('portal.reviews.deleteDocument')} onClose={() => setDeleting(false)} onConfirm={async () => { await apiSend(`/api/v1/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' }); router.replace('/reviews'); router.refresh(); }} />}

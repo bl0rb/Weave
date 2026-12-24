@@ -54,6 +54,7 @@ Das Schema von Weave-API beschreibt die Such-API vollständig mit Grenzen und Au
 | Als Agent/Skript meine lesbaren Collections auflisten | Weave-Tools | MCP `list_collections`, `GET /api/v1/tools/collections` |
 | Einen Wissensbereich anlegen, pflegen, freigeben, löschen | Weave-Ingest | `POST/GET/PATCH/DELETE /api/v1/collections` |
 | Festlegen, ob ein Dokument Kunden gesagt werden darf | Weave-Ingest | `PUT /api/v1/portal/documents/{job_id}/classification` |
+| Die Tags eines Dokuments setzen / die Tags eines Bereichs auflisten | Weave-Ingest | `PUT /api/v1/portal/documents/{job_id}/tags`, `GET /api/v1/portal/collections/{id}/tags` |
 | Dokumente in einen Wissensbereich hochladen und verarbeiten | Weave-Ingest | `POST /api/v1/collections/{id}/upload`, `POST /api/v1/collections/{id}/start` |
 | Den Status eines hochgeladenen Dokuments prüfen | Weave-Ingest | `GET /api/v1/jobs/{id}` |
 | Dokumente auflisten, z. B. nach Tag | Weave-Ingest | `GET /api/v1/jobs?tag=…` |
@@ -86,7 +87,7 @@ Authorization: Bearer wti_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 | `documents:read` | Weave-Ingest | `GET /api/v1/jobs`, `/api/v1/jobs/{id}/versions`, `…/download`, `…/preview`; `GET /api/v1/portal/documents`, `/api/v1/portal/documents/{job_id}`; `GET /api/v1/portal/releases/{release_id}/download` und `…/artifacts/{filename}` |
 | `documents:write` | Weave-Ingest | `POST /api/v1/collections/{id}/upload`; `POST /api/v1/portal/documents/{job_id}/reindex`, `/api/v1/portal/collections/{id}/reindex` |
 
-`GET /v1/me` geht ohne Scope und zeigt die eigenen Rechte und Einstellungen. Alles andere antwortet `403`, insbesondere Token- und Benutzerverwaltung, das Freigeben, Ändern, Einstufen und Löschen von Dokumenten, `/v1/search/statistics` und `/v1/sources/passage`.
+`GET /v1/me` geht ohne Scope und zeigt die eigenen Rechte und Einstellungen. Alles andere antwortet `403`, insbesondere Token- und Benutzerverwaltung, das Freigeben, Ändern, Einstufen, Taggen und Löschen von Dokumenten, die Tag-Liste eines Bereichs, `/v1/search/statistics` und `/v1/sources/passage`.
 
 - **Wissensbereiche:** nur die zugeordneten, sonst nichts — auch keine öffentlichen. Bereiche „Nur im Chat“ bleiben immer gesperrt, Dokumente ohne Wissensbereich ebenso.
 - **Bots:** nur die zugeordneten, auch wenn ein anderer Bot für alle Personen freigegeben ist.
@@ -349,7 +350,7 @@ Hybride Suche über die Wissensbereiche, die der Aufrufer lesen darf — für Cl
 
 | Feld | Typ und Grenzen | Bedeutung | Beispiel |
 |---|---|---|---|
-| `tags` | `list[string]`, höchstens 100 | mindestens einer der Tags, genau wie in `source.tags` (Groß- und Kleinschreibung zählen; Upload-Tags speichert Weave klein). Leere Liste = kein Filter | `"tags": ["hr", "vertrieb"]` |
+| `tags` | `list[string]`, höchstens 100 | mindestens einer der Tags, genau wie in `source.tags` (Groß- und Kleinschreibung zählen; Tags aus Upload, Portal und Editor speichert Weave klein, Tags aus dem Tag-Pfad einer API-Quelle in ihrer Schreibweise). Leere Liste = kein Filter | `"tags": ["hr", "vertrieb"]` |
 | `document_type` | `string`, höchstens 255 Zeichen | genau dieser Wert, wie ihn `source.document_type` zeigt. Dokumente ohne Angabe fallen weg | `"document_type": "vorlage"` |
 | `language` | `string`, höchstens 255 Zeichen | Sprache des Dokuments, genau wie in `source.language`. Dokumente ohne Angabe fallen weg | `"language": "de"` |
 | `source` | `string`, höchstens 2000 Zeichen | genauer Dateiname, wie ihn `source.document` zeigt, oder die Adresse im Frontmatter-Schlüssel `source`. Groß- und Kleinschreibung zählen | `"source": "Vertragsvorlage.pdf"` |
@@ -447,7 +448,7 @@ curl -s -X POST https://weave.example.com/v1/search \
 
 Listen sind leer und übrige Felder `null`, wenn die Angabe fehlt. Zeitpunkte sind ISO 8601 in UTC.
 
-`valid_from`, `valid_until`, `document_status`, `answer_hint`, `document_type` und `language` stammen aus Frontmatter-Schlüsseln mit genau diesem Namen (statt `valid_until` auch `valid_to`). Sie lassen sich im Frontmatter einer hochgeladenen `.md`-Datei, im Markdown-Editor des Portals oder in der Feldzuordnung einer API-Quelle setzen und gelten ab der nächsten Freigabe. Andere Schlüssel einer hochgeladenen Datei, auch `title` und `tags`, verwirft Weave. `source.tags` kommen stattdessen aus dem Formularfeld `tags` des [Uploads](#post-apiv1collectionsidupload); im Markdown-Editor des Portals („Speichern & freigeben“) lassen sie sich im Frontmatter-Schlüssel `tags` ändern. Tags eines Imports (Confluence samt Seitenpfad-Tags, Webseite, API-Quelle) stehen nur am Dokument in Weave-Ingest (`GET /api/v1/jobs?tag=…`), nicht in der Suche; nur per OCR verarbeitete Anhänge tragen die Tags des Importlaufs (ohne Seitenpfad-Tags) auch im Frontmatter. Eine neue Version aus Upload oder Synchronisierung übernimmt nur, was in ihr selbst steht: Werte aus dem Editor dann erneut setzen. Gültigkeiten sind ISO-Daten oder -Zeitpunkte; ein Datum ohne Uhrzeit umfasst den ganzen UTC-Tag. Andere Schreibweisen wie `31.12.2026` gelten als nicht gesetzt.
+`valid_from`, `valid_until`, `document_status`, `answer_hint`, `document_type` und `language` stammen aus Frontmatter-Schlüsseln mit genau diesem Namen (statt `valid_until` auch `valid_to`). Sie lassen sich im Frontmatter einer hochgeladenen `.md`-Datei, im Markdown-Editor des Portals oder in der Feldzuordnung einer API-Quelle setzen und gelten ab der nächsten Freigabe. Andere Schlüssel einer hochgeladenen Datei, auch `title` und `tags`, verwirft Weave. `source.tags` sind die Tags des Dokuments in Weave-Ingest (`GET /api/v1/jobs?tag=…`): aus dem Formularfeld `tags` des [Uploads](#post-apiv1collectionsidupload), aus einem Import (Tags des Laufs, bei Confluence die Seitenpfad-Tags, bei API-Quellen die Tags des Datensatzes) und von Hand gesetzt mit [`PUT …/tags`](#put-apiv1portaldocumentsjob_idtags) oder im Markdown-Editor des Portals (Frontmatter-Schlüssel `tags`). Sie gelten auch für importierte Seiten in der Suche. Eine Änderung erreicht die Suche ohne neue Indizierung, meist innerhalb einer Minute. Die übrigen Schlüssel übernimmt eine neue Version aus Upload oder Synchronisierung nur, wenn sie in ihr selbst stehen: Werte aus dem Editor dann erneut setzen. Tags dagegen übernimmt jede neue Version von ihrer Vorgängerin. Gültigkeiten sind ISO-Daten oder -Zeitpunkte; ein Datum ohne Uhrzeit umfasst den ganzen UTC-Tag. Andere Schreibweisen wie `31.12.2026` gelten als nicht gesetzt.
 
 **Felder von `trace`**
 
@@ -1316,7 +1317,7 @@ curl -s -X PUT https://ingest.example.com/api/v1/collections/coll_7a1c.../glossa
 | Formularfeld | Pflicht | Bedeutung |
 |---|---|---|
 | `file` | ja | die Datei |
-| `tags` | nein | Tags, durch Komma oder Zeilenumbruch getrennt. Weave entfernt Leerzeichen, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen (statt eines Fehlers) und entfernt danach Doppelte. Sie erscheinen in `GET /api/v1/jobs/{id}` und nach der Freigabe in `source.tags` der Suche |
+| `tags` | nein | Tags, durch Komma oder Zeilenumbruch getrennt. Weave entfernt Leerzeichen, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen (statt eines Fehlers) und entfernt danach Doppelte. Sie erscheinen in `GET /api/v1/jobs/{id}` und nach der Freigabe in `source.tags` der Suche. Das Upload-Formular des Portals hat dasselbe Feld |
 | `profile_id` | nein | Verarbeitungsprofil; gesetzt, startet die Verarbeitung sofort (siehe unten) |
 | `interactive` | nein, Default `false` | `true`: Jemand wartet auf das Dokument, es wird bevorzugt verarbeitet |
 | `folder`, `subfolder` | nein | Ablageordner; leer = Vorgabe des Wissensbereichs |
@@ -1362,7 +1363,7 @@ print(resp.json())
 
 Mit `profile_id` kann zusätzlich `start_error` stehen: Die Datei ist gespeichert, aber die Verarbeitung ließ sich nicht einreihen; der Job bleibt `PENDING`.
 
-Eine Datei mit demselben Namen wie ein vorhandenes Dokument im selben Wissensbereich wird dessen neue Version (`document_version` + 1, `previous_job_id`). Tags übernimmt sie nicht: Jede Version trägt nur die Tags ihres eigenen Uploads. Ist der Inhalt identisch mit der neuesten Version, antwortet der Endpunkt mit `409` und `{"detail": "…", "duplicate_of": "<job_id>", "existing_version": <n>}`, ohne etwas zu speichern.
+Eine Datei mit demselben Namen wie ein vorhandenes Dokument im selben Wissensbereich wird dessen neue Version (`document_version` + 1, `previous_job_id`). Sie übernimmt die Tags der Vorgängerin, und die Tags des Uploads kommen hinzu; entfernen lassen sich Tags nur von Hand ([`PUT …/tags`](#put-apiv1portaldocumentsjob_idtags)). Ist der Inhalt identisch mit der neuesten Version, antwortet der Endpunkt mit `409` und `{"detail": "…", "duplicate_of": "<job_id>", "existing_version": <n>}`, ohne etwas zu speichern.
 
 #### `POST /api/v1/collections/{id}/start`
 
@@ -1430,7 +1431,8 @@ Alle sehen nur Dokumente, die der Aufrufer sehen darf; die nötigen Scopes einer
 | `GET /api/v1/jobs/{id}/versions` | alle sichtbaren Versionen des Dokuments, neueste zuerst, mit `is_current` |
 | `GET /api/v1/jobs/{id}/download`, `…/preview` | das erzeugte Markdown samt Frontmatter als Datei bzw. als Text; `download` antwortet `409`, solange der Job nicht `FINISHED` ist |
 | `GET /api/v1/portal/documents` | Prüfliste mit Qualitätsnote und Freigabestatus; u. a. `collection_id`, `q`, `limit` (1–500, Default 50), `offset` |
-| `GET /api/v1/portal/documents/{job_id}` | ein Dokument mit `markdown`, `markdown_sha256` (für die Freigabe), `classification` und Prüfdaten |
+| `GET /api/v1/portal/documents/{job_id}` | ein Dokument mit `markdown`, `markdown_sha256` (für die Freigabe), `classification`, `tags` (`{tags, can_edit}`, siehe [Tags eines Dokuments](#tags-eines-dokuments)) und Prüfdaten |
+| `GET /api/v1/portal/collections/{id}/tags` | die Tags, die im Bereich schon verwendet werden, als `{items: [{name, count}]}`: je Tag die Zahl der Dokumente, gezählt wird nur die neueste Version jedes für den Aufrufer sichtbaren, nicht zurückgezogenen Dokuments. Häufigste zuerst, dann nach Name, höchstens 500. Wer den Bereich nicht lesen darf, bekommt `404` |
 | `GET /api/v1/portal/indexing-status?job_id=…` | für 1–50 Dokumente (Parameter wiederholen) die Freigabe (`release`) und den Stand im Wissensindex (`indexing.state`, z. B. `pending`, `indexed`, `failed`, und `chunk_count`); unsichtbare und passwortgeschützte Dokumente fehlen |
 | `POST /api/v1/portal/documents/{job_id}/reindex`, `POST /api/v1/portal/collections/{id}/reindex` | ein freigegebenes Dokument bzw. alle freigegebenen Dokumente eines Bereichs erneut an den Wissensindex übergeben; `409`, wenn das Dokument nicht freigegeben ist |
 
@@ -1486,6 +1488,33 @@ curl -s -X PUT https://ingest.example.com/api/v1/portal/documents/job_4f9b.../cl
 ```
 
 Bei freigegebenen Dokumenten wirkt die Änderung meist innerhalb einer Minute in der Suche, ohne neue Indizierung. `403`: nicht Besitzer. `404`: Dokument nicht sichtbar. `409`: Eine neuere Version ist freigegeben; die Einstufung an dieser setzen. Den aktuellen Stand zeigt `GET /api/v1/portal/documents/{job_id}` im Feld `classification`.
+
+### Tags eines Dokuments
+
+#### `PUT /api/v1/portal/documents/{job_id}/tags`
+
+Ersetzt die Tags eines Dokuments, für alle seine Versionen; das geht auch vor der Freigabe. Erlaubt ist das Administratoren, der Person, die das Dokument hochgeladen hat, sowie Mitgliedern und Besitzern des Wissensbereichs. Im Portal steht es am Dokument unter „Tags“.
+
+| Feld | Typ | Pflicht | Bedeutung |
+|---|---|---|---|
+| `tags` | `list[string]`, höchstens 50 Einträge, je höchstens 200 Zeichen | ja | die neuen Tags. Weave entfernt Leerzeichen, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen und entfernt leere und doppelte. `[]` entfernt alle Tags |
+
+```bash
+curl -s -X PUT https://ingest.example.com/api/v1/portal/documents/job_4f9b.../tags \
+  -H "Authorization: Bearer $INGEST_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"tags": ["Vertrag", "preise"]}'
+```
+
+**Antwort**
+
+```json
+{ "tags": ["preise", "vertrag"], "can_edit": true }
+```
+
+`tags` ist die gespeicherte, sortierte Liste. Bei freigegebenen Dokumenten wirkt die Änderung meist innerhalb einer Minute in der Suche, ohne neue Indizierung. Weil die Tags der Linie gehören, schreibt der Endpunkt auch Tags aus einem Import in anderer Schreibweise klein, sobald sie mitgeschickt werden. `403`: keine Berechtigung. `404`: Dokument nicht sichtbar. `409`: Eine neuere Version ist freigegeben; die Tags an dieser setzen. `422`: mehr als 50 Einträge oder ein Eintrag über 200 Zeichen. Den aktuellen Stand zeigt `GET /api/v1/portal/documents/{job_id}` im Feld `tags`; `can_edit` sagt dort, ob der Aufrufer sie ändern darf.
+
+Im Markdown-Editor des Portals ändert der Frontmatter-Schlüssel `tags` die Tags ebenso für alle Versionen, und zwar um das, was gegenüber dem geöffneten Text dazukam oder wegfiel. Erlaubt sind eine Liste von Texten oder ein Text mit Kommas, beides wird wie oben bereinigt; Zahlen und `true`/`false` in der Liste (YAML liest `[2024]` als Zahl) gelten als Text. `[]` oder `""` entfernt alle gezeigten. Jeder andere Wert, auch ein leerer Schlüssel (`tags:` ohne Wert), ergibt `422`. Fehlt der Schlüssel oder bleiben die Tags so, wie der Editor sie geöffnet hat, bleiben die Tags unverändert, auch in ihrer Schreibweise. Die Vorschau eines noch nicht freigegebenen Dokuments zeigt die gespeicherten Tags, die eines freigegebenen die Tags seiner Freigabe (die aktuellen stehen in `tags` der Detailansicht). Ändern sich die Tags eines noch nicht freigegebenen Dokuments, ändert sich auch sein `markdown_sha256`: eine vorher geöffnete Vorschau antwortet beim Freigeben oder Speichern mit `409` und muss neu geladen werden.
 
 ### Dokument löschen (inkl. Rückzug aus dem Index)
 

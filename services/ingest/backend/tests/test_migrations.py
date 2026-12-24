@@ -2428,3 +2428,112 @@ def test_0083_identity_search_settings_round_trip(tmp_path, monkeypatch):
     command.upgrade(cfg, 'head')
     assert 'search_defaults' in {c['name'] for c in inspect(engine).get_columns('technical_identities')}
     engine.dispose()
+
+
+def test_0084_document_tags_round_trip(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "document_tags.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0083_identity_search_settings')
+    engine.dispose()
+    now = '2026-12-01 00:00:00'
+    long_tag = 'Lang' + 'x' * 70
+    markdowns = {
+        # Spelling kept, cut to the column width, duplicates once.
+        'a1': f'---\ntitle: A\ntags:\n- Vertrag\n- {long_tag}\n- Vertrag\n- 7\n---\n\nText\n',
+        'a2': '---\ntags: vorhanden, Neu\n---\n\nText\n',
+        'gone': '---\ntags:\n- weg\n---\n\nText\n',
+        # Only the frontmatter counts.
+        'draft': '---\ntitle: B\n---\n\ntags: im Text\n',
+        'broken': '---\ntags: [unclosed\n---\n\nText\n',
+        'bad-date': '---\ntags: [a]\nvalid_from: 2024-13-45\n---\n\nText\n',
+        'nested': f"---\ntags: [a]\nx: {'[' * 3000}{']' * 3000}\n---\n\nText\n",
+        'a3': None,
+        'nul': '---\ntags: ["a\\0b", "c\\uD800d"]\n---\n\nText\n',
+        'yaml-tag': '---\ntags: [a]\nx: !!timestamp foo\n---\n\nText\n',
+        'renamed': '---\ntags: [vertrag]\n---\n\nText\n',
+        'cleared': '---\ntitle: C\n---\n\nText\n',
+        'page': '---\ntags: [vertrag]\n---\n\nText\n',
+        'stored': None,
+    }
+    edited = {
+        'renamed': {'settings': {'mode': 'accurate'}, 'portal_edit': {'by': 'anna'}},
+        'cleared': {'settings': {'mode': 'accurate'}, 'editor': {'version': 1}},
+        'page': {'settings': {'mode': 'import'}, 'portal_edit': {'by': 'anna'}},
+        'stored': {'settings': {'mode': 'accurate'}, 'portal_edit': {'by': 'anna'}},
+    }
+    with engine.begin() as conn:
+        for job_id, lineage, version in (
+            *((job_id, job_id, 1) for job_id in ('nul', 'yaml-tag', *edited)),
+            ('a1', 'a1', 1), ('a2', 'a1', 2), ('a3', 'a3', 1), ('gone', 'gone', 1), ('draft', 'draft', 1),
+            ('broken', 'broken', 1), ('bad-date', 'bad-date', 1), ('nested', 'nested', 1),
+        ):
+            conn.execute(
+                text(
+                    'INSERT INTO jobs (id, original_filename, upload_path, status, lineage_id, document_version,'
+                    ' result_markdown, processing_info, created_at, updated_at)'
+                    f" VALUES ('{job_id}', 'a.pdf', 'a.pdf', 'FINISHED', '{lineage}', {version}, :markdown, :info, '{now}', '{now}')"
+                ),
+                {'markdown': markdowns[job_id], 'info': json.dumps(edited.get(job_id))},
+            )
+        conn.execute(text("INSERT INTO tags (id, name) VALUES ('t-old', 'vorhanden'), ('t-draft', 'entwurf')"))
+        for job_id in edited:
+            conn.execute(text(f"INSERT INTO job_tags (job_id, tag_id) VALUES ('{job_id}', 't-draft')"))
+        conn.execute(text(
+            'INSERT INTO document_releases (id, job_id, created_at, updated_at, markdown_snapshot, markdown_sha256, payload, status)'
+            f" VALUES ('r-stored', 'stored', '{now}', '{now}', '#', 'x', :payload, 'sent')"
+        ), {'payload': json.dumps({'frontmatter': {'tags': ['frist']}})})
+        conn.execute(text("INSERT INTO job_tags (job_id, tag_id) VALUES ('a2', 't-old')"))
+        for job_id, status in (('a1', 'sent'), ('a2', 'pending'), ('a3', 'sent'), ('gone', 'sent')):
+            conn.execute(text(
+                'INSERT INTO document_releases (id, job_id, created_at, updated_at, markdown_snapshot, markdown_sha256, payload, status)'
+                f" VALUES ('r-{job_id}', '{job_id}', '{now}', '{now}', '#', 'x', '{{}}', '{status}')"
+            ))
+        conn.execute(text(
+            f"INSERT INTO knowledge_withdrawals (job_id, status, attempts, created_at) VALUES ('gone', 'sent', 1, '{now}')"
+        ))
+        # A delivery already waiting is kept as it is.
+        conn.execute(text(
+            f"INSERT INTO knowledge_metadata_updates (job_id, requested_at, attempts) VALUES ('a2', '{now}', 3)"
+        ))
+    command.upgrade(cfg, '0084_document_tags')
+
+    def job_tags() -> dict[str, list[str]]:
+        with engine.begin() as conn:
+            rows = conn.execute(text(
+                'SELECT job_tags.job_id, tags.name FROM job_tags JOIN tags ON tags.id = job_tags.tag_id'
+            )).all()
+        result: dict[str, list[str]] = {}
+        for job_id, name in rows:
+            result.setdefault(job_id, []).append(name)
+        return {job_id: sorted(names) for job_id, names in result.items()}
+
+    assert job_tags() == {
+        'a1': sorted(['Vertrag', long_tag[:64]]),
+        'a2': ['Neu', 'vorhanden'],
+        'gone': ['weg'],
+        'nul': ['ab', 'cd'],
+        'renamed': ['vertrag'],
+        'page': ['entwurf', 'vertrag'],
+        'stored': ['frist'],
+    }
+    with engine.begin() as conn:
+        assert conn.execute(text("SELECT count(*) FROM tags WHERE name = 'vorhanden'")).scalar_one() == 1
+        # The current release of each document that is not withdrawn: a2,
+        # whose waiting delivery stays as it was; also a3, released, but
+        # neither the draft nor a1, replaced by a2.
+        assert sorted(conn.execute(text('SELECT job_id, attempts FROM knowledge_metadata_updates')).all()) == [
+            ('a2', 3), ('a3', 0), ('stored', 0),
+        ]
+        assert sorted(conn.execute(text(
+            'SELECT job_id FROM knowledge_metadata_updates WHERE next_attempt_at > requested_at'
+        )).scalars()) == ['a3', 'stored']
+    command.downgrade(cfg, '0083_identity_search_settings')
+    assert job_tags()['a1'] == sorted(['Vertrag', long_tag[:64]])
+    command.upgrade(cfg, 'head')
+    # Running it again adds nothing twice.
+    assert job_tags()['a2'] == ['Neu', 'vorhanden']
+    engine.dispose()

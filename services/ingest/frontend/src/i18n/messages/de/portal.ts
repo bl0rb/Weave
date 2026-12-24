@@ -539,6 +539,9 @@ export const portal = {
   'sourceForm.transcriptInstructionsLabel': 'Aufbereitungs-Anweisungen für Transkripte (optional)',
   'sourceForm.transcriptInstructionsPlaceholder': 'z. B. Entferne den Smalltalk am Anfang. Kürze „Max Mustermann“ zu „Max“. Lass Füllwörter wie „äh“ und „sozusagen“ weg.',
   'sourceForm.transcriptInstructionsHint': 'Gilt für die ausgewählten .vtt-Dateien und wird vom zentralen Chat-Provider angewendet, nachdem Boilerplate automatisch entfernt wurde. Prüfe das Ergebnis vor der Freigabe.',
+  'sourceForm.tagsLabel': 'Tags (optional)',
+  'sourceForm.tagsPlaceholder': 'z. B. vertrag, preise',
+  'sourceForm.tagsHint': 'Kommagetrennt, gelten für alle ausgewählten Dateien. Tags werden kleingeschrieben, je höchstens {max} Zeichen. Über Tags lässt sich die Suche eingrenzen.',
   'sourceForm.connectionLabel': 'Deine Confluence-Verbindung',
   'sourceForm.chooseConnection': 'Verbindung auswählen',
   'sourceForm.setupConnectionLink': 'Verbindungen prüfen und verwalten',
@@ -1867,6 +1870,18 @@ export const portal = {
   'classification.save': 'Einstufung speichern',
   'classification.saving': 'Wird gespeichert …',
   'classification.savedNotice': 'Einstufung gespeichert. Bei freigegebenen Dokumenten gilt sie in Kürze auch für die Suche.',
+
+  // The tags of a document, shared by all its versions (document-tags.tsx).
+  'tags.heading': 'Tags',
+  'tags.listLabel': 'Tags dieses Dokuments',
+  'tags.none': 'Keine Tags.',
+  'tags.remove': 'Tag „{name}“ entfernen',
+  'tags.addLabel': 'Tag hinzufügen',
+  'tags.addPlaceholder': 'Tag eingeben, mit Enter oder Komma übernehmen',
+  'tags.hint': 'Tags gelten für alle Versionen des Dokuments. Sie werden kleingeschrieben, je höchstens {max} Zeichen. Über Tags lässt sich die Suche eingrenzen.',
+  'tags.save': 'Tags speichern',
+  'tags.saving': 'Wird gespeichert …',
+  'tags.savedNotice': 'Tags gespeichert. Bei freigegebenen Dokumenten gelten sie in Kürze auch für die Suche.',
 
   // src/components/portal/space-llm-access.tsx
   'llmAccess.title': 'LLM-Zugang',

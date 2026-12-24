@@ -49,7 +49,7 @@ def test_0001_init_migration_upgrade_downgrade_round_trip(tmp_path, monkeypatch)
         'id', 'source_job_id', 'content_sha256', 'document_version', 'previous_job_id',
         'original_filename', 'engine', 'quality_grade', 'quality_recommendation', 'frontmatter',
         'markdown_body', 'team', 'department', 'tags', 'processed_at', 'indexed_at',
-        'chunk_count', 'embedding_model', 'status', 'error', 'created_at', 'updated_at',
+        'chunk_count', 'embedding_model', 'status', 'error', 'created_at', 'updated_at', 'live_tags',
     } <= document_columns
 
     chunk_columns = {c['name'] for c in insp.get_columns('chunks')}
@@ -430,6 +430,38 @@ def test_0015_document_metadata_round_trip_and_validity_backfill(tmp_path, monke
     }
     command.upgrade(cfg, 'head')
     assert 'valid_until' in {c['name'] for c in inspect(engine).get_columns('documents')}
+
+
+def test_0017_document_live_tags_round_trip(tmp_path, monkeypatch):
+    """Existing rows get no live value (NULL): their snapshot tags stay
+    until Weave-Ingest's migration 0084 sends document.metadata."""
+    db_url = f'sqlite:///{tmp_path / "migration_scratch_0017.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    cfg = _alembic_config()
+    command.upgrade(cfg, '0016_chunks_fts_languages')
+
+    engine = create_engine(db_url, future=True)
+    documents = Table('documents', MetaData(), autoload_with=engine)
+    now = datetime(2026, 12, 1)
+    with engine.begin() as conn:
+        conn.execute(insert(documents).values(
+            id=uuid.uuid4().hex, source_job_id='job', lineage_id='job', content_sha256='b' * 64,
+            engine='paddleocr', frontmatter={'tags': ['alt']}, tags=['alt'], processed_at=now,
+            created_at=now, updated_at=now,
+        ))
+
+    command.upgrade(cfg, 'head')
+    documents = Table('documents', MetaData(), autoload_with=engine)
+    with engine.connect() as conn:
+        row = conn.execute(select(documents)).one()
+    assert (row.tags, row.live_tags, row.updated_at) == (['alt'], None, now)
+
+    command.downgrade(cfg, '0016_chunks_fts_languages')
+    assert 'live_tags' not in {c['name'] for c in inspect(engine).get_columns('documents')}
+    with engine.connect() as conn:
+        assert conn.execute(select(documents.c.tags)).scalar_one() == ['alt']
+    command.upgrade(cfg, 'head')
+    assert 'live_tags' in {c['name'] for c in inspect(engine).get_columns('documents')}
 
 
 def test_upgrade_accepts_a_percent_sign_in_the_database_url(tmp_path, monkeypatch):

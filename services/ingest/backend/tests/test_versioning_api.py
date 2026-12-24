@@ -107,6 +107,40 @@ def test_reupload_with_modified_content_creates_version_two():
     assert v2_detail['content_sha256'] != v1_detail['content_sha256']
 
 
+def test_reupload_keeps_the_tags_of_the_lineage_and_adds_the_forms():
+    """Tags hold for the whole lineage: a new version takes over its
+    predecessor's and adds the ones sent with it (removing is manual)."""
+    create_test_user(username='ver-tags-user', email='ver-tags-user@example.com')
+    client = login_as('ver-tags-user')
+
+    def tags(job_id: str) -> list[str]:
+        return sorted(client.get(f'/api/v1/jobs/{job_id}').json()['tags'])
+
+    first = client.post(
+        '/api/v1/upload',
+        files={'file': ('tagged.pdf', b'%PDF-tags-one', 'application/pdf')},
+        data={'profile_id': 'ppocrv6_tiny', 'tags': 'Vertrag, Alt'},
+    )
+    assert first.status_code == 200
+    job_v1 = first.json()['job_id']
+    second = client.post(
+        '/api/v1/upload',
+        files={'file': ('tagged.pdf', b'%PDF-tags-two', 'application/pdf')},
+        data={'profile_id': 'ppocrv6_tiny', 'tags': 'neu, vertrag'},
+    )
+    assert second.status_code == 200
+    job_v2 = second.json()['job_id']
+    assert client.get(f'/api/v1/jobs/{job_v2}').json()['previous_job_id'] == job_v1
+    assert tags(job_v2) == ['alt', 'neu', 'vertrag']
+    assert tags(job_v1) == ['alt', 'vertrag']
+    third = client.post(
+        '/api/v1/upload',
+        files={'file': ('tagged.pdf', b'%PDF-tags-three', 'application/pdf')},
+        data={'profile_id': 'ppocrv6_tiny'},
+    )
+    assert tags(third.json()['job_id']) == ['alt', 'neu', 'vertrag']
+
+
 def test_identical_reupload_returns_409_and_creates_no_new_job():
     create_test_user(username='ver-dup-user', email='ver-dup-user@example.com')
     client = login_as('ver-dup-user')

@@ -799,6 +799,76 @@ def test_refresh_run_changed_page_creates_chained_job_and_updates_state(sent, cl
     assert state_row.job_id == new_job_id
 
 
+def test_refresh_run_changed_page_keeps_the_tags_of_the_lineage(sent, client_holder) -> None:
+    """A synced new version takes over its predecessor's tags (set by hand,
+    spelling kept) and adds the run's."""
+    owner = _make_owner()
+    source_id = _make_source(owner.id)
+    prior_job_id = _make_prior_job(owner.id, 'P1', version=3)
+    _make_page_state(source_id, 'P1', version=3, job_id=prior_job_id)
+    hand = f'Handarbeit-{uuid.uuid4().hex[:6]}'
+    db = _db()
+    try:
+        import_tasks._attach_tags(db, db.get(Job, prior_job_id), [hand, 'sync'])
+        db.commit()
+    finally:
+        db.close()
+    client_holder['client'] = FakeClient(_page('P1', 'Root Page', '<p>updated body</p>', version=4))
+
+    run_id = _make_refresh_run(owner.id, source_id, scope_value='P1')
+    db = _db()
+    try:
+        run = db.get(ImportRun, run_id)
+        run.options = {**run.options, 'tags': ['sync', 'neu']}
+        db.commit()
+    finally:
+        db.close()
+    import_confluence(run_id, 0)
+
+    new_job_id = _get_run(run_id).state['visited']['P1']
+    assert _get_job(new_job_id).previous_job_id == prior_job_id
+    db = _db()
+    try:
+        assert sorted(tag.name for tag in db.get(Job, new_job_id).tags) == sorted([hand, 'neu', 'sync'])
+        assert sorted(tag.name for tag in db.get(Job, prior_job_id).tags) == sorted([hand, 'sync'])
+    finally:
+        db.close()
+
+
+def test_refresh_run_does_not_add_a_case_variant_of_an_inherited_tag(sent, client_holder) -> None:
+    """A tag lowercased by hand (PUT .../tags) does not come back in the
+    source's spelling on the next sync: the search filter compares exactly."""
+    owner = _make_owner()
+    source_id = _make_source(owner.id)
+    prior_job_id = _make_prior_job(owner.id, 'P1', version=3)
+    _make_page_state(source_id, 'P1', version=3, job_id=prior_job_id)
+    suffix = uuid.uuid4().hex[:6]
+    db = _db()
+    try:
+        import_tasks._attach_tags(db, db.get(Job, prior_job_id), [f'vertrag-{suffix}'])
+        db.commit()
+    finally:
+        db.close()
+    client_holder['client'] = FakeClient(_page('P1', 'Root Page', '<p>updated body</p>', version=4))
+
+    run_id = _make_refresh_run(owner.id, source_id, scope_value='P1')
+    db = _db()
+    try:
+        run = db.get(ImportRun, run_id)
+        run.options = {**run.options, 'tags': [f'Vertrag-{suffix}', f'VERTRAG-{suffix}', f'Neu-{suffix}']}
+        db.commit()
+    finally:
+        db.close()
+    import_confluence(run_id, 0)
+
+    new_job_id = _get_run(run_id).state['visited']['P1']
+    db = _db()
+    try:
+        assert sorted(tag.name for tag in db.get(Job, new_job_id).tags) == sorted([f'vertrag-{suffix}', f'Neu-{suffix}'])
+    finally:
+        db.close()
+
+
 def test_refresh_reimport_carries_confluence_path_context(sent, client_holder) -> None:
     # Spec AUFGABE 4: a changed page's refresh re-import must carry the same
     # space/confluence_path context a manually started run would -- inherited

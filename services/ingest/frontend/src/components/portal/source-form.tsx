@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { ArrowRight, BookOpenText, Braces, CheckCheck, Clock3, FileUp, Globe, Link2, Plus, X } from 'lucide-react';
 import { apiJson } from '@/lib/api';
 import { Button, buttonVariants } from '@/components/ui/button';
-import { jsonBody, loadWritableSpaces, portalError, type KnowledgeSpace } from '@/lib/portal';
+import { jsonBody, loadCollectionTags, loadWritableSpaces, normalizeTags, portalError, TAG_MAX_LENGTH, type KnowledgeSpace } from '@/lib/portal';
 import { accessSummary } from '@/lib/access-summary';
 import { hostOf, originOf, refreshIntervalOptions, sourceKind, type ApiEndpointConfig, type ApiPreset, type CrawlScope, type ImportSource, type ImportRun, type ImportSourceTestResponse } from '@/lib/imports';
 import { attachmentsProblem, initialEndpointConfig, loadApiPresets } from '@/lib/api-sources';
@@ -95,6 +95,9 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const intervalOptions = refreshIntervalOptions(locale);
   const [files, setFiles] = useState<PickedFile[]>([]);
   const [transcriptInstructions, setTranscriptInstructions] = useState('');
+  // Comma-separated tags for every uploaded file; suggestions are the tags already used in the space.
+  const [tags, setTags] = useState('');
+  const [tagSuggestions, setTagSuggestions] = useState<{ collectionId: string; names: string[] }>({ collectionId: '', names: [] });
   const hasTranscripts = files.some(({ file }) => file.name.toLowerCase().endsWith('.vtt'));
   const [sourceId, setSourceId] = useState(() => {
     if (initialSourceId) return initialSourceId;
@@ -242,6 +245,20 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     else if (kind === 'catalog') { void loadSources(null); void loadCatalog(); }
     else if (kind === 'api') { void loadSources('api'); void loadPresets(); }
   }, [kind, loadSources, loadCatalog, loadPresets]);
+  // Optional extra: an older backend or a failed request leaves the tag field without suggestions.
+  useEffect(() => {
+    if (kind !== 'files' || !collectionId) return;
+    const controller = new AbortController();
+    loadCollectionTags(collectionId, controller.signal)
+      .then(items => { if (!controller.signal.aborted) setTagSuggestions({ collectionId, names: items.map(item => item.name) }); })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [kind, collectionId]);
+  // The datalist completes the last tag of the list: each option repeats the tags typed before it.
+  const tagPrefix = tags.slice(0, tags.lastIndexOf(',') + 1);
+  const typedTags = normalizeTags([tagPrefix]);
+  const tagOptions = tagSuggestions.collectionId === collectionId
+    ? tagSuggestions.names.filter(name => !typedTags.includes(name)).map(name => `${tagPrefix}${tagPrefix ? ' ' : ''}${name}`) : [];
   const selected = spaces?.find(space => space.collection_id === collectionId);
   const websiteKind = kind === 'website' || kind === 'catalog';
 
@@ -269,6 +286,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     setSaving(true); setError(''); setResults([]);
     try {
       if (kind === 'files') {
+        const uploadTags = normalizeTags([tags]);
         for (let index = 0; index < files.length; index++) {
           const { file, path } = files[index];
           setProgress(t('portal.sourceForm.progress', { current: index + 1, total: files.length, name: path }));
@@ -276,6 +294,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
           try {
             const body = new FormData(); body.append('file', file, path);
             if (file.name.toLowerCase().endsWith('.vtt') && transcriptInstructions.trim()) body.append('transcript_instructions', transcriptInstructions.trim());
+            if (uploadTags.length) body.append('tags', uploadTags.join(','));
             // Upload and start in one request: only the newly uploaded document is started, never the
             // other (possibly already approved) files in this collection -- and, unlike a separate
             // rate-limited restart per file, a batch of 100+ files never leaves jobs unstarted.
@@ -370,7 +389,10 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
             <ul>{files.map(picked => <li key={`${picked.path}:${picked.file.size}:${picked.file.lastModified}`}><span title={picked.path}>{picked.path}</span><button type="button" aria-label={t('common.fileDrop.remove', { name: picked.path })} onClick={() => setFiles(current => current.filter(other => other !== picked))}><X size={15} aria-hidden="true" /></button></li>)}</ul>
           </div>}
           <p className="portal-field-hint">{t('portal.sourceForm.emailAttachmentsHint')}</p>
-          {hasTranscripts && <div className="portal-form"><label>{t('portal.sourceForm.transcriptInstructionsLabel')}<textarea rows={4} maxLength={4000} value={transcriptInstructions} placeholder={t('portal.sourceForm.transcriptInstructionsPlaceholder')} onChange={event => setTranscriptInstructions(event.target.value)} /></label><p className="portal-field-hint">{t('portal.sourceForm.transcriptInstructionsHint')}</p></div>}</> : kind === 'api' ? apiFields : websiteKind ? <div className="portal-form">
+          {hasTranscripts && <div className="portal-form"><label>{t('portal.sourceForm.transcriptInstructionsLabel')}<textarea rows={4} maxLength={4000} value={transcriptInstructions} placeholder={t('portal.sourceForm.transcriptInstructionsPlaceholder')} onChange={event => setTranscriptInstructions(event.target.value)} /></label><p className="portal-field-hint">{t('portal.sourceForm.transcriptInstructionsHint')}</p></div>}
+          <div className="portal-form"><label>{t('portal.sourceForm.tagsLabel')}<input value={tags} list={tagOptions.length ? 'source-form-tags' : undefined} aria-describedby="source-form-tags-hint" placeholder={t('portal.sourceForm.tagsPlaceholder')} onChange={event => setTags(event.target.value)} /></label>
+            {tagOptions.length > 0 && <datalist id="source-form-tags">{tagOptions.map(option => <option key={option} value={option} />)}</datalist>}
+            <p id="source-form-tags-hint" className="portal-field-hint">{t('portal.sourceForm.tagsHint', { max: TAG_MAX_LENGTH })}</p></div></> : kind === 'api' ? apiFields : websiteKind ? <div className="portal-form">
           {sourceError && <Notice error action={() => loadSources(kind === 'website' ? 'website' : null)}>{sourceError}</Notice>}
           {kind === 'catalog' ? <>
             {catalogError && <Notice error action={loadCatalog}>{catalogError}</Notice>}

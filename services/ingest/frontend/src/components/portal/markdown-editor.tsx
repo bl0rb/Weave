@@ -13,10 +13,11 @@ import { Notice } from './shared';
  * Mitglieder, like a release). The change applies until a changed source --
  * a new upload or a Confluence sync -- is released.
  */
-export function MarkdownEditor({ preview, artifacts, onSaved, onCancel }: {
+export function MarkdownEditor({ preview: initialPreview, artifacts, onSaved, onCancel }: {
   preview: DocumentPreview; artifacts?: JobArtifact[] | null; onSaved: (result: PortalEditResult) => void; onCancel: () => void;
 }) {
   const { t, locale } = useI18n();
+  const [preview] = useState(initialPreview);
   const [draft, setDraft] = useState(preview.markdown);
   const [tab, setTab] = useState<'source' | 'preview'>('source');
   const [saving, setSaving] = useState(false);

@@ -248,6 +248,11 @@ class Document(Base):
     classification: Mapped[str | None] = mapped_column(String(16), nullable=True)
     last_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Weave-Ingest's tags of the lineage, the same list as `tags` once set.
+    # NULL = no live value yet: `tags` then comes from the snapshot
+    # frontmatter, as before Weave-Ingest sent tags. An index run keeps a
+    # live value in `tags` and `chunks.meta['tags']`.
+    live_tags: Mapped[list | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Derived from `frontmatter` (app/services/validity.py), both inclusive;
     # NULL = no limit on that side.
     valid_from: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -6181,6 +6181,44 @@
         "title": "DocumentReviewUpdate",
         "type": "object"
       },
+      "DocumentTagsResponse": {
+        "description": "`{tags, can_edit}`.",
+        "properties": {
+          "can_edit": {
+            "default": false,
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          }
+        },
+        "title": "DocumentTagsResponse",
+        "type": "object"
+      },
+      "DocumentTagsUpdate": {
+        "description": "PUT /documents/{id}/tags: the tags of the whole lineage, replacing\nthe current ones (normalized: trimmed, lowercased, at most 64\ncharacters, duplicates dropped; [] removes all).",
+        "properties": {
+          "tags": {
+            "items": {
+              "maxLength": 200,
+              "type": "string"
+            },
+            "maxItems": 50,
+            "title": "Tags",
+            "type": "array"
+          }
+        },
+        "required": [
+          "tags"
+        ],
+        "title": "DocumentTagsUpdate",
+        "type": "object"
+      },
       "FolderActionResponse": {
         "properties": {
           "deleted_jobs": {
@@ -12688,6 +12726,41 @@
         "title": "PortalCollectionListResponse",
         "type": "object"
       },
+      "PortalCollectionTag": {
+        "properties": {
+          "count": {
+            "title": "Count",
+            "type": "integer"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "count"
+        ],
+        "title": "PortalCollectionTag",
+        "type": "object"
+      },
+      "PortalCollectionTagsResponse": {
+        "description": "GET /collections/{id}/tags: suggestions, most used first.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PortalCollectionTag"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PortalCollectionTagsResponse",
+        "type": "object"
+      },
       "PortalConfigResponse": {
         "properties": {
           "analysis_configured": {
@@ -12934,6 +13007,9 @@
           "status": {
             "title": "Status",
             "type": "string"
+          },
+          "tags": {
+            "$ref": "#/components/schemas/PortalDocumentTags"
           }
         },
         "required": [
@@ -12947,7 +13023,8 @@
           "source",
           "markdown",
           "markdown_sha256",
-          "classification"
+          "classification",
+          "tags"
         ],
         "title": "PortalDocumentDetail",
         "type": "object"
@@ -13214,6 +13291,25 @@
           "label"
         ],
         "title": "PortalDocumentSource",
+        "type": "object"
+      },
+      "PortalDocumentTags": {
+        "description": "The tags of the document's lineage (job_tags), sorted. `can_edit`:\nthe caller may change them (PUT /documents/{id}/tags).",
+        "properties": {
+          "can_edit": {
+            "default": false,
+            "title": "Can Edit",
+            "type": "boolean"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          }
+        },
+        "title": "PortalDocumentTags",
         "type": "object"
       },
       "PortalEditRequest": {
@@ -28292,6 +28388,46 @@
         "summary": "Reindex Collection Documents"
       }
     },
+    "/api/v1/portal/collections/{collection_id}/tags": {
+      "get": {
+        "description": "Tag suggestions for the upload form and the document's tags: the\ndistinct tags of the newest version of every caller-visible, not\nwithdrawn document of the collection, with how many documents carry\neach; most used first, then by name, at most 500.",
+        "operationId": "list_portal_collection_tags_api_v1_portal_collections__collection_id__tags_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "collection_id",
+            "required": true,
+            "schema": {
+              "title": "Collection Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PortalCollectionTagsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Portal Collection Tags"
+      }
+    },
     "/api/v1/portal/config": {
       "get": {
         "operationId": "portal_config_api_v1_portal_config_get",
@@ -28916,7 +29052,7 @@
     },
     "/api/v1/portal/documents/{job_id}/edit": {
       "post": {
-        "description": "Change a document's Markdown and release the change at once.\n\nThe change stays the published version until a changed source -- a new\nupload or a Confluence sync of a changed page -- brings the next one. An\nunreleased version is edited in place; a released one becomes a new\nversion (see _new_edit_version). Save and release share one transaction:\nif the release is refused (quality gate, grade C without confirmation),\nnothing is stored.",
+        "description": "Change a document's Markdown and release the change at once.\n\nThe change stays the published version until a changed source -- a new\nupload or a Confluence sync of a changed page -- brings the next one. An\nunreleased version is edited in place; a released one becomes a new\nversion (see _new_edit_version). Save and release share one transaction:\nif the release is refused (quality gate, grade C without confirmation),\nnothing is stored. A `tags` key in the frontmatter (a list of strings or\none comma-separated string) adds and removes tags of the whole lineage,\ncompared with the tags the editor started from; the snapshot always\ncarries the lineage's tags (job_tags).",
         "operationId": "edit_portal_document_api_v1_portal_documents__job_id__edit_post",
         "parameters": [
           {
@@ -29327,6 +29463,56 @@
           }
         },
         "summary": "Skip Portal Document"
+      }
+    },
+    "/api/v1/portal/documents/{job_id}/tags": {
+      "put": {
+        "description": "Replace the tags of the document, for every version. Reaches the\nsearch with the next publication tick, without indexing the document\nagain.",
+        "operationId": "set_document_tags_api_v1_portal_documents__job_id__tags_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DocumentTagsUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocumentTagsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Document Tags"
       }
     },
     "/api/v1/portal/documents/{job_id}/unskip": {
