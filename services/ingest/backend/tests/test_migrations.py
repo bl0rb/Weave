@@ -2452,21 +2452,40 @@ def test_0084_document_tags_round_trip(tmp_path, monkeypatch):
         'bad-date': '---\ntags: [a]\nvalid_from: 2024-13-45\n---\n\nText\n',
         'nested': f"---\ntags: [a]\nx: {'[' * 3000}{']' * 3000}\n---\n\nText\n",
         'a3': None,
+        'nul': '---\ntags: ["a\\0b", "c\\uD800d"]\n---\n\nText\n',
+        'yaml-tag': '---\ntags: [a]\nx: !!timestamp foo\n---\n\nText\n',
+        'renamed': '---\ntags: [vertrag]\n---\n\nText\n',
+        'cleared': '---\ntitle: C\n---\n\nText\n',
+        'page': '---\ntags: [vertrag]\n---\n\nText\n',
+        'stored': None,
+    }
+    edited = {
+        'renamed': {'settings': {'mode': 'accurate'}, 'portal_edit': {'by': 'anna'}},
+        'cleared': {'settings': {'mode': 'accurate'}, 'editor': {'version': 1}},
+        'page': {'settings': {'mode': 'import'}, 'portal_edit': {'by': 'anna'}},
+        'stored': {'settings': {'mode': 'accurate'}, 'portal_edit': {'by': 'anna'}},
     }
     with engine.begin() as conn:
         for job_id, lineage, version in (
+            *((job_id, job_id, 1) for job_id in ('nul', 'yaml-tag', *edited)),
             ('a1', 'a1', 1), ('a2', 'a1', 2), ('a3', 'a3', 1), ('gone', 'gone', 1), ('draft', 'draft', 1),
             ('broken', 'broken', 1), ('bad-date', 'bad-date', 1), ('nested', 'nested', 1),
         ):
             conn.execute(
                 text(
                     'INSERT INTO jobs (id, original_filename, upload_path, status, lineage_id, document_version,'
-                    ' result_markdown, created_at, updated_at)'
-                    f" VALUES ('{job_id}', 'a.pdf', 'a.pdf', 'FINISHED', '{lineage}', {version}, :markdown, '{now}', '{now}')"
+                    ' result_markdown, processing_info, created_at, updated_at)'
+                    f" VALUES ('{job_id}', 'a.pdf', 'a.pdf', 'FINISHED', '{lineage}', {version}, :markdown, :info, '{now}', '{now}')"
                 ),
-                {'markdown': markdowns[job_id]},
+                {'markdown': markdowns[job_id], 'info': json.dumps(edited.get(job_id))},
             )
-        conn.execute(text("INSERT INTO tags (id, name) VALUES ('t-old', 'vorhanden')"))
+        conn.execute(text("INSERT INTO tags (id, name) VALUES ('t-old', 'vorhanden'), ('t-draft', 'entwurf')"))
+        for job_id in edited:
+            conn.execute(text(f"INSERT INTO job_tags (job_id, tag_id) VALUES ('{job_id}', 't-draft')"))
+        conn.execute(text(
+            'INSERT INTO document_releases (id, job_id, created_at, updated_at, markdown_snapshot, markdown_sha256, payload, status)'
+            f" VALUES ('r-stored', 'stored', '{now}', '{now}', '#', 'x', :payload, 'sent')"
+        ), {'payload': json.dumps({'frontmatter': {'tags': ['frist']}})})
         conn.execute(text("INSERT INTO job_tags (job_id, tag_id) VALUES ('a2', 't-old')"))
         for job_id, status in (('a1', 'sent'), ('a2', 'pending'), ('a3', 'sent'), ('gone', 'sent')):
             conn.execute(text(
@@ -2496,6 +2515,10 @@ def test_0084_document_tags_round_trip(tmp_path, monkeypatch):
         'a1': sorted(['Vertrag', long_tag[:64]]),
         'a2': ['Neu', 'vorhanden'],
         'gone': ['weg'],
+        'nul': ['ab', 'cd'],
+        'renamed': ['vertrag'],
+        'page': ['entwurf', 'vertrag'],
+        'stored': ['frist'],
     }
     with engine.begin() as conn:
         assert conn.execute(text("SELECT count(*) FROM tags WHERE name = 'vorhanden'")).scalar_one() == 1
@@ -2503,8 +2526,11 @@ def test_0084_document_tags_round_trip(tmp_path, monkeypatch):
         # whose waiting delivery stays as it was; also a3, released, but
         # neither the draft nor a1, replaced by a2.
         assert sorted(conn.execute(text('SELECT job_id, attempts FROM knowledge_metadata_updates')).all()) == [
-            ('a2', 3), ('a3', 0),
+            ('a2', 3), ('a3', 0), ('stored', 0),
         ]
+        assert sorted(conn.execute(text(
+            'SELECT job_id FROM knowledge_metadata_updates WHERE next_attempt_at > requested_at'
+        )).scalars()) == ['a3', 'stored']
     command.downgrade(cfg, '0083_identity_search_settings')
     assert job_tags()['a1'] == sorted(['Vertrag', long_tag[:64]])
     command.upgrade(cfg, 'head')

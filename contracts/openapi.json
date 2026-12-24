@@ -29052,7 +29052,7 @@
     },
     "/api/v1/portal/documents/{job_id}/edit": {
       "post": {
-        "description": "Change a document's Markdown and release the change at once.\n\nThe change stays the published version until a changed source -- a new\nupload or a Confluence sync of a changed page -- brings the next one. An\nunreleased version is edited in place; a released one becomes a new\nversion (see _new_edit_version). Save and release share one transaction:\nif the release is refused (quality gate, grade C without confirmation),\nnothing is stored. A `tags` key in the frontmatter (a list of strings or\none comma-separated string) replaces the tags of the whole lineage, unless\nit still holds the tags the editor started from; the snapshot always\ncarries the lineage's tags (job_tags).",
+        "description": "Change a document's Markdown and release the change at once.\n\nThe change stays the published version until a changed source -- a new\nupload or a Confluence sync of a changed page -- brings the next one. An\nunreleased version is edited in place; a released one becomes a new\nversion (see _new_edit_version). Save and release share one transaction:\nif the release is refused (quality gate, grade C without confirmation),\nnothing is stored. A `tags` key in the frontmatter (a list of strings or\none comma-separated string) adds and removes tags of the whole lineage,\ncompared with the tags the editor started from; the snapshot always\ncarries the lineage's tags (job_tags).",
         "operationId": "edit_portal_document_api_v1_portal_documents__job_id__edit_post",
         "parameters": [
           {

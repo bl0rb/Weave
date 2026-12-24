@@ -629,3 +629,54 @@ it('keeps the tags read-only while the markdown editor is open', async () => {
   expect(screen.queryByRole('button', { name: 'Tags speichern' })).toBeNull();
   expect(screen.getAllByText('vertrag').length).toBeGreaterThan(0);
 });
+
+function mockTaggedDocument(beforeRefresh: () => Promise<void> = async () => undefined) {
+  let stored = { ...content, can_edit: true, markdown: '---\ntags: vertrag\n---\nText', tags: { tags: ['vertrag'], can_edit: true } };
+  let saved = false;
+  api.mockImplementation(async (path, init) => {
+    if (path === '/api/v1/portal/config') return config;
+    if (path.endsWith('/collections/area/tags')) return { items: [] };
+    if (path.endsWith('/edit')) return { document_id: 'doc', document_version: 1, release: null };
+    if (init?.method === 'PUT') {
+      const tags = [...JSON.parse(init.body as string).tags].sort();
+      stored = { ...stored, markdown: `---\ntags: ${tags.join(', ')}\n---\nText`, markdown_sha256: 'b'.repeat(64), tags: { tags, can_edit: true } };
+      saved = true;
+      return stored.tags;
+    }
+    if (saved && path === '/api/v1/portal/documents/doc') await beforeRefresh();
+    return stored;
+  });
+}
+
+it('keeps saved tags when the editor is opened and cancelled', async () => {
+  mockTaggedDocument();
+  render(<ReviewDocument id="doc" />);
+  fireEvent.change(await screen.findByLabelText('Tag hinzufügen'), { target: { value: 'preise' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  await screen.findByText(/^Tags gespeichert\./);
+  fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Abbrechen' }));
+  expect(screen.getByRole('button', { name: 'Tag „preise“ entfernen' })).toBeTruthy();
+  fireEvent.change(screen.getByLabelText('Tag hinzufügen'), { target: { value: 'neu' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  await waitFor(() => expect(api.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(2));
+  const last = api.mock.calls.filter(([, init]) => init?.method === 'PUT')[1];
+  expect(JSON.parse(last[1]!.body as string).tags).toEqual(['preise', 'vertrag', 'neu']);
+});
+
+it('sends the hash of the text the editor was opened with', async () => {
+  let refresh = () => {};
+  mockTaggedDocument(() => new Promise(resolve => { refresh = resolve; }));
+  render(<ReviewDocument id="doc" />);
+  fireEvent.change(await screen.findByLabelText('Tag hinzufügen'), { target: { value: 'preise' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Tags speichern' }));
+  await screen.findByText(/^Tags gespeichert\./);
+  fireEvent.click(screen.getByRole('button', { name: 'Bearbeiten' }));
+  const text = screen.getByLabelText('Markdown-Inhalt') as HTMLTextAreaElement;
+  await act(async () => { refresh(); });
+  fireEvent.change(text, { target: { value: `${text.value} neu` } });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern & freigeben' }));
+  await waitFor(() => expect(api.mock.calls.some(([path]) => path.endsWith('/edit'))).toBe(true));
+  const edit = api.mock.calls.find(([path]) => path.endsWith('/edit'));
+  expect(JSON.parse(edit![1]!.body as string).markdown_sha256).toBe(content.markdown_sha256);
+});

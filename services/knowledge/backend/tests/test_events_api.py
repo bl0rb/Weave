@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from unittest.mock import MagicMock, patch
 
 import pytest
+from sqlalchemy import event as sa_event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
@@ -1255,6 +1256,32 @@ def test_release_without_tags_keeps_the_snapshot_tags(monkeypatch, tags):
     assert _post(event).status_code == 202
     document = _get_document(event['job_id'])
     assert (document.tags, document.live_tags) == (['section-1', 'important'], None)
+
+
+@pytest.mark.usefixtures('_cleanup_chunks')
+def test_metadata_event_writes_only_chunks_whose_tags_change(monkeypatch):
+    monkeypatch.setattr(settings, 'weave_ingest_webhook_secret', 'top-secret')
+    event = _event_payload(**_LIVE)
+    job_id = event['job_id']
+    assert _post(event).status_code == 202
+    _add_chunks(job_id, [{'tags': ['neu']}, {'tags': ['alt']}, {'page_start': 2}])
+    written = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith('UPDATE chunks'):
+            written.extend(parameters if executemany else [parameters])
+
+    with TestingSessionLocal() as db:
+        engine = db.get_bind()
+    sa_event.listen(engine, 'before_cursor_execute', count)
+    try:
+        assert _post(_metadata(job_id, {**_LIVE, 'tags': ['neu']})).status_code == 200
+        assert len(written) == 2
+        assert _post(_metadata(job_id, {**_LIVE, 'tags': ['neu']})).status_code == 200
+        assert len(written) == 2
+    finally:
+        sa_event.remove(engine, 'before_cursor_execute', count)
+    assert _tags_state(job_id)[2] == [{'tags': ['neu']}, {'tags': ['neu']}, {'page_start': 2, 'tags': ['neu']}]
 
 
 @pytest.mark.usefixtures('_cleanup_chunks')

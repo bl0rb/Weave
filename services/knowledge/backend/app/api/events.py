@@ -496,7 +496,8 @@ def _set_chunk_tags(db: Session, document_id, tags: list[str]) -> None:
         meta = {key: value for key, value in (stored or {}).items() if key != 'tags'}
         if tags:
             meta['tags'] = tags
-        rows.append({'id': chunk_id, 'meta': meta})
+        if meta != (stored or {}):
+            rows.append({'id': chunk_id, 'meta': meta})
     if rows:
         # Bulk UPDATE by primary key.
         db.execute(update(Chunk), rows)

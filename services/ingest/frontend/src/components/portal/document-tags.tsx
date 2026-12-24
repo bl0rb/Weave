@@ -19,9 +19,10 @@ const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every(
  * Suggestions come from the tags already used in the space, when its id is
  * known; without them the field takes free text.
  */
-export function DocumentTagsSection({ jobId, value: initialValue, collectionId, superseded, onSuperseded, onSaved }: {
+export function DocumentTagsSection({ jobId, value: initialValue, readOnly = false, collectionId, superseded, onSuperseded, onSaved }: {
   jobId: string;
   value: DocumentTags;
+  readOnly?: boolean;
   /** The document's space, for suggestions (GET /api/v1/portal/collections/{id}/tags). */
   collectionId?: string | null;
   /** A newer version has been released: the tags are kept there (the writer answers 409). */
@@ -38,7 +39,7 @@ export function DocumentTagsSection({ jobId, value: initialValue, collectionId, 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
   const [saved, setSaved] = useState(false);
-  const editable = value.can_edit && !superseded;
+  const editable = value.can_edit && !superseded && !readOnly;
   // What a save sends: the chips plus text typed but not yet added.
   const pending = normalizeTags([...draft, input]);
 

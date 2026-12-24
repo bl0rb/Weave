@@ -1466,8 +1466,8 @@ def edit_portal_document(
     version (see _new_edit_version). Save and release share one transaction:
     if the release is refused (quality gate, grade C without confirmation),
     nothing is stored. A `tags` key in the frontmatter (a list of strings or
-    one comma-separated string) replaces the tags of the whole lineage, unless
-    it still holds the tags the editor started from; the snapshot always
+    one comma-separated string) adds and removes tags of the whole lineage,
+    compared with the tags the editor started from; the snapshot always
     carries the lineage's tags (job_tags).
     """
     if not publication_configured():
@@ -1508,21 +1508,24 @@ def edit_portal_document(
     if tags is not None:
         # The tags the editor started from: a released version's are those
         # of its release snapshot, which a later PUT .../tags does not
-        # change. Left as they were, the lineage keeps its current tags (and
-        # their spelling) instead of going back to these.
+        # change. Only what the editor added or removed changes the lineage's
+        # current tags; the rest stays, in its spelling.
         if release is not None:
             shown = _edited_tags(_parse_frontmatter(release.markdown_snapshot.strip())[0]) or []
         else:
             shown = [tag.name for tag in job.tags]
-        if set(tags) == set(normalize_tags(shown)):
-            tags = None
+        before = set(normalize_tags(shown))
+        removed = before - set(tags)
+        kept = [tag.name for tag in job.tags if not removed.intersection(normalize_tags([tag.name]))]
+        added = [tag for tag in tags if tag not in before and tag not in normalize_tags(kept)]
+        tags = [*kept, *added] if added or len(kept) < len(job.tags) else None
 
     now = datetime.now(timezone.utc)
     target = _new_edit_version(db, job) if release is not None else job
     record_markdown_version(db, target, markdown, now)
     if tags is not None:
-        # The editor's `tags` become the lineage's (job_tags); the snapshot
-        # stamps them from there. Without the key they stay as they are.
+        # Stored for the lineage (job_tags); the snapshot stamps them from
+        # there. Without the key they stay as they are.
         document_freshness.set_tags(db, target, tags)
     info = dict(target.processing_info) if isinstance(target.processing_info, dict) else {}
     info['portal_edit'] = {'by': user.username, 'by_id': user.id, 'at': now.isoformat()}

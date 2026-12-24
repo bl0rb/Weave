@@ -3,6 +3,8 @@ no concurrent writers): a new version added at the same moment as a change
 of the lineage's tags gets the new tags, and two changes creating the same
 tag name at once neither fail nor create it twice."""
 
+import importlib.util
+import json
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -72,6 +74,37 @@ def test_set_tags_statements(sessions):
         document_freshness.set_tags(db, db.get(Job, 'v1'), ['vertrag'])
         db.commit()
     assert _tags(sessions, 'v2') == ['vertrag']
+
+
+def test_backfill_takes_edited_tags_and_keeps_imported_ones(sessions):
+    path = BACKEND_DIR / 'alembic' / 'versions' / '0084_document_tags.py'
+    spec = importlib.util.spec_from_file_location('migration_0084', path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+    with sessions() as db:
+        for job_id in ('v2', 'other'):
+            document_freshness.set_tags(db, db.get(Job, job_id), ['entwurf'])
+        for job_id, mode, markdown in (
+            ('v1', 'accurate', '---\ntags: ["a\\0b", vertrag]\n---\n'),
+            ('v2', 'accurate', None),
+            ('other', 'import', '---\ntags: [vertrag]\n---\n'),
+        ):
+            db.execute(text('UPDATE jobs SET result_markdown = :markdown, processing_info = :info WHERE id = :id'), {
+                'id': job_id, 'markdown': markdown,
+                'info': json.dumps({'settings': {'mode': mode}, 'portal_edit': {'by': 'anna'}}),
+            })
+        db.execute(text("UPDATE document_releases SET payload = :payload WHERE job_id = 'v2'"),
+                   {'payload': json.dumps({'frontmatter': {'tags': ['frist']}})})
+        db.execute(text('DELETE FROM knowledge_metadata_updates'))
+        migration._backfill_job_tags(db.connection())
+        migration._queue_metadata_updates(db.connection())
+        db.commit()
+        queued = db.scalars(select(KnowledgeMetadataUpdate)).all()
+        assert {row.job_id for row in queued} == {'v2', 'other'}
+        assert all(row.next_attempt_at > row.requested_at for row in queued)
+    assert _tags(sessions, 'v1') == ['ab', 'vertrag']
+    assert _tags(sessions, 'v2') == ['frist']
+    assert _tags(sessions, 'other') == ['entwurf', 'vertrag']
 
 
 def test_a_version_added_at_the_same_time_gets_the_tags(sessions):

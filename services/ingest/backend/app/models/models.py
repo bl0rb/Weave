@@ -481,7 +481,7 @@ TAG_NAME_MAX_CHARS = 64
 
 
 def clip_tag_name(name: str) -> str:
-    return name[:TAG_NAME_MAX_CHARS].strip()
+    return name.replace('\0', '').encode('utf-8', 'ignore').decode()[:TAG_NAME_MAX_CHARS].strip()
 
 
 def normalize_tags(values: Iterable[str]) -> list[str]:

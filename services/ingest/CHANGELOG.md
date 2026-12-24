@@ -24,8 +24,8 @@ tag change or release. Migrations `0084_document_tags` (Weave-Ingest) and `0017_
   `PUT /api/v1/portal/documents/{job_id}/tags` (admins, the uploader, members and owners of the space; `409` once
   a newer version is released), `GET /api/v1/portal/collections/{id}/tags` (tags in use, most used first, at most
   500) and the field `tags` (`{tags, can_edit}`) in `GET /api/v1/portal/documents/{job_id}`. A `tags` key in the
-  portal editor's frontmatter (a list or one comma-separated string) replaces them too; without the key they
-  stay. Tags set in the portal are lowercased and cut to 64 characters.
+  portal editor's frontmatter (a list or one comma-separated string) adds and removes them too; without the key
+  they stay. Tags set in the portal are lowercased and cut to 64 characters.
 - **Tag changes reach the search without indexing again:** `document.metadata` and `document.released` carry
   the optional field `tags`, and Weave-Knowledge keeps `documents.tags` and the chunks' filter metadata in step
   (new column `documents.live_tags`).
@@ -37,7 +37,7 @@ tag change or release. Migrations `0084_document_tags` (Weave-Ingest) and `0017_
 - **A new version keeps the tags of its predecessor** (re-upload, sync, edit, admin re-ingest) and adds its
   own; tags are removed only by hand. A sync does not add a case variant of a tag the version already has.
 - **Migration `0084_document_tags`** copies the `tags` of existing results' frontmatter into the job's tags (in
-  their spelling; results offloaded to the object store are skipped) and queues one `document.metadata` per
+  their spelling; a document edited by hand gets exactly those) and queues one `document.metadata` per
   current release, so Weave-Knowledge gets the tags without indexing again.
 - **Changing the tags of an unreleased document changes its `markdown_sha256`:** a preview opened before
   (for example in another tab) answers `409` on release or edit and has to be reloaded; the review page

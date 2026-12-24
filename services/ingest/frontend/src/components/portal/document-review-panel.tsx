@@ -33,11 +33,12 @@ const DUE_DATE_FORMAT: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeZ
  * the current version. Detected up front from the visible newer versions,
  * and from a 409 for newer versions the caller cannot see.
  */
-export function DocumentReviewPanel({ jobId, review: initialReview, classification, tags, collectionId, onTagsSaved, released, canManage }: {
+export function DocumentReviewPanel({ jobId, review: initialReview, classification, tags, tagsReadOnly = false, collectionId, onTagsSaved, released, canManage }: {
   jobId: string;
   review: DocumentReview | null | undefined;
   classification?: DocumentClassification | null;
   tags?: DocumentTags | null;
+  tagsReadOnly?: boolean;
   /** The document's space: suggestions for the tags. */
   collectionId?: string | null;
   /** Saved tags change the document's snapshot (markdown and hash): the caller reloads them. */
@@ -128,6 +129,6 @@ export function DocumentReviewPanel({ jobId, review: initialReview, classificati
     {compareHref && <Link className={buttonVariants({ variant: 'outline', size: 'sm', className: 'w-full' })} href={compareHref}><GitCompare size={15} aria-hidden="true" />{t('portal.freshness.compareVersions')}</Link>}
   </section>}
     {classification && <DocumentClassificationSection jobId={jobId} value={classification} superseded={superseded} onSuperseded={() => setSuperseded(true)} />}
-    {tags && <DocumentTagsSection jobId={jobId} value={tags} collectionId={collectionId} superseded={superseded} onSuperseded={() => setSuperseded(true)} onSaved={onTagsSaved} />}
+    {tags && <DocumentTagsSection jobId={jobId} value={tags} readOnly={tagsReadOnly} collectionId={collectionId} superseded={superseded} onSuperseded={() => setSuperseded(true)} onSaved={onTagsSaved} />}
   </>;
 }

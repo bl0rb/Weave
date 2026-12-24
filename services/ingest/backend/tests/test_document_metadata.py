@@ -519,6 +519,10 @@ def _attach(job_id: str, *names: str) -> None:
         db.commit()
 
 
+def test_normalize_tags_drops_characters_the_database_refuses():
+    assert normalize_tags(['a\0b', 'c\ud800d', '\0']) == ['ab', 'cd']
+
+
 def test_normalize_tags_trims_lowercases_cuts_and_deduplicates():
     assert normalize_tags([' Vertrag ', 'vertrag', '', '  ', 'ARBEITSRECHT', 'X' * 70, 'x' * 64 + 'y']) == [
         'vertrag', 'arbeitsrecht', 'x' * 64,

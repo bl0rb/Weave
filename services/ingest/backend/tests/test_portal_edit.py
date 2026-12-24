@@ -244,7 +244,7 @@ def test_editor_tags_become_the_tags_of_the_lineage(monkeypatch):
     assert _tag_names(v5) == ['fest']
     # YAML reads a year or yes/no as a number or bool: still a tag.
     v6 = edit(v5, [2024, True])
-    assert _tag_names(v6) == ['2024', 'true']
+    assert _tag_names(v6) == ['2024', 'fest', 'true']
 
 
 def test_editing_the_text_keeps_tags_changed_after_the_release(monkeypatch):
@@ -278,6 +278,32 @@ def test_editing_the_text_keeps_tags_changed_after_the_release(monkeypatch):
     v2 = response.json()['document_id']
     assert _tag_names(v2) == _tag_names(job.id) == changed
     assert _released_tags(v2) == changed
+
+
+def test_editor_tags_only_change_what_the_editor_changed(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(publication_tasks.deliver_release, 'delay', lambda *args: None)
+    owner = _user('edit-tags-delta')
+    collection = _collection(owner.id)
+    job = _job(owner.id, collection)
+    client = login_as(owner.username)
+    assert client.put(f'/api/v1/portal/documents/{job.id}/tags', json={'tags': ['alt', 'bleibt']}).status_code == 200
+    preview = client.get(f'/api/v1/portal/documents/{job.id}').json()
+    first = client.post(f'/api/v1/portal/documents/{job.id}/release', json={'markdown_sha256': preview['markdown_sha256']})
+    assert first.status_code == 202, first.text
+    imported = f'Handbuch-{uuid.uuid4().hex[:6]}'
+    with _db() as db:
+        stored = db.get(Job, job.id)
+        stored.tags.append(Tag(name=imported))
+        db.commit()
+
+    current = client.get(f'/api/v1/portal/documents/{job.id}').json()
+    assert _frontmatter(current['markdown'])['tags'] == ['alt', 'bleibt']
+    response = _edit(client, job.id, _retag(current['markdown'], ['bleibt', 'wichtig']), current['markdown_sha256'])
+    assert response.status_code == 202, response.text
+    v2 = response.json()['document_id']
+    assert _tag_names(v2) == _tag_names(job.id) == sorted([imported, 'bleibt', 'wichtig'])
+    assert _released_tags(v2) == sorted([imported, 'bleibt', 'wichtig'])
 
 
 def test_editing_the_text_keeps_the_spelling_of_imported_tags(monkeypatch):
