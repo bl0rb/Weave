@@ -1895,39 +1895,89 @@ def test_paddle_settings_timeout_is_the_enforced_soft_limit_and_read_only(monkey
     assert not hasattr(settings, 'paddle_timeout_seconds')
 
 
-def test_paddle_status_reports_queue_when_probe_degraded(monkeypatch, tmp_path):
+@pytest.mark.parametrize('job_status, expected', [(JobStatus.PENDING, 'stopped'), (JobStatus.RUNNING, 'running')])
+def test_paddle_status_reports_queue_when_probe_degraded(monkeypatch, tmp_path, job_status, expected):
+    from datetime import datetime, timezone
+
     from app.api import routes
 
+    upload_object_id = stored_upload(b'q')
     db = TestingSessionLocal()
+    db.query(Job).filter(Job.status == JobStatus.RUNNING).delete()
     db.add(
         Job(
-            id='queue-pending',
+            id=f'queue-{job_status.value.lower()}',
             original_filename='queued.pdf',
             upload_path=str(tmp_path / 'queued.pdf'),
-            upload_object_id=stored_upload(b'q'),
+            upload_object_id=upload_object_id,
             upload_mime_type='application/pdf',
             upload_size_bytes=1,
-            status=JobStatus.PENDING,
+            status=job_status,
+            heartbeat_at=datetime.now(timezone.utc) if job_status == JobStatus.RUNNING else None,
         )
     )
     db.commit()
     db.close()
 
     monkeypatch.setattr(routes, '_paddle_probe_cached', None)
-    monkeypatch.setattr(routes, 'get_paddle_status', lambda: ('stopped', 'Worker unavailable or Paddle probe timed out', None))
+    monkeypatch.setattr(routes, 'get_paddle_status', lambda db: ('stopped', 'No worker serves the OCR queue', None, 0))
 
     response = client.get('/api/v1/paddle/status')
     assert response.status_code == 200
     payload = response.json()
-    assert payload['status'] == 'running'
+    assert payload['status'] == expected
     assert payload['queue_total'] >= 1
-    assert payload['pending_jobs'] >= 1
+    if job_status == JobStatus.PENDING:
+        assert payload['pending_jobs'] >= 1
+    assert payload['running_workers'] == 0
+    assert {item['name']: item for item in payload['containers']}['worker']['state'] == 'degraded'
+
+
+@pytest.mark.parametrize('workers, status, detail, count, runtime_known', [
+    ([('ocr-host', True, True), ('io-host', False, True)], 'running', None, 1, True),
+    ([('new-host', True, True)], 'running', None, 1, False),
+    ([('ocr-host', True, False)], 'stopped', 'PaddleOCR package not available in worker image', 1, False),
+    ([('io-host', False, True)], 'stopped', 'No worker serves the OCR queue', 0, False),
+    ([], 'stopped', 'No worker serves the OCR queue', 0, False),
+])
+def test_paddle_status_comes_from_the_workers_on_an_ocr_queue(monkeypatch, workers, status, detail, count, runtime_known):
+    from datetime import datetime, timedelta, timezone
+
+    from app.api import routes
+    from app.workers import celery_app as celery_app_module
+
+    runtime = {
+        'torch_available': False, 'cuda_available': True, 'selected_device': 'gpu', 'platform': 'linux-x86_64',
+        'no_cuda_reason': None,
+    }
+    upload_object_id = stored_upload(b'q')
+    with TestingSessionLocal() as db:
+        db.query(Job).filter(Job.status == JobStatus.RUNNING).delete()
+        db.add(Job(
+            id='paddle-runtime', original_filename='x.pdf', upload_path='x.pdf', upload_object_id=upload_object_id,
+            status=JobStatus.FINISHED, heartbeat_at=datetime.now(timezone.utc) + timedelta(days=1),
+            processing_info={'runtime': runtime, 'attempts': [{'host': 'ocr-host', 'outcome': 'finished'}]},
+        ))
+        db.commit()
+    monkeypatch.setattr(routes, '_paddle_probe_cached', None)
+    monkeypatch.setattr(celery_app_module.celery_app.control, 'broadcast', lambda command, **kwargs: [
+        {f'celery@{host}': {'host': host, 'serves_ocr': serves, 'paddle_available': paddle}}
+        for host, serves, paddle in workers
+    ] + [{'celery@old-worker': {'error': "KeyError('weave_ocr_status')"}}])
+
+    payload = client.get('/api/v1/paddle/status').json()
+
+    with TestingSessionLocal() as db:
+        db.query(Job).filter(Job.id == 'paddle-runtime').delete()
+        db.commit()
+    assert (payload['status'], payload['detail'], payload['running_workers']) == (status, detail, count)
+    assert payload['runtime'] == (runtime if runtime_known else None)
 
 
 def test_paddle_status_requires_admin(monkeypatch):
     from app.api import routes
 
-    def fail():
+    def fail(db):
         raise AssertionError('probe without admin')
 
     monkeypatch.setattr(routes, 'get_paddle_status', fail)
@@ -1940,21 +1990,24 @@ def test_paddle_status_requires_admin(monkeypatch):
 def test_paddle_status_hides_raw_errors_and_caches_the_probe(monkeypatch):
     from app.api import routes
 
+    from app.workers import celery_app as celery_app_module
+
     secret = 'redis://:hunter2@internal-redis.example:6379/0 refused'
     probes: list[int] = []
 
-    class _Inspect:
-        def ping(self):
-            probes.append(1)
-            return {'celery@worker-host-1': {'ok': 'pong'}}
+    def broadcast(command, **kwargs):
+        probes.append(1)
+        return [
+            {'celery@worker-host-1': {'host': 'worker-host-1', 'serves_ocr': True, 'paddle_available': True}},
+            {'celery@worker-host-2': {'host': 'worker-host-2', 'serves_ocr': False, 'paddle_available': True}},
+        ]
 
     class _BrokenRedis:
         def ping(self):
             raise ConnectionError(secret)
 
     monkeypatch.setattr(routes, '_paddle_probe_cached', None)
-    monkeypatch.setattr(routes, 'get_paddle_status', lambda: ('running', None, None))
-    monkeypatch.setattr(routes.celery_app.control, 'inspect', lambda timeout: _Inspect())
+    monkeypatch.setattr(celery_app_module.celery_app.control, 'broadcast', broadcast)
     monkeypatch.setattr(routes.Redis, 'from_url', lambda *args, **kwargs: _BrokenRedis())
 
     first = client.get('/api/v1/paddle/status')

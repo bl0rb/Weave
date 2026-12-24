@@ -14,8 +14,9 @@ belong to their connection):
 - `rerelease` (only when the admin chose to release again): the head is
   released and live in Knowledge (per Knowledge's own inventory -- a release
   row alone may be superseded or undelivered) -> new version, released again
-  when done (unless the body and quality grade did not change: then the new
-  version is discarded and Knowledge keeps the current one untouched).
+  when done (unless body, author frontmatter and quality grade did not
+  change: then the new version is discarded and Knowledge keeps the current
+  one untouched).
   Without that choice released documents are left as they are: an
   unreleased version on top of a released one would break Knowledge's
   one-hop supersede later.
@@ -76,6 +77,7 @@ from app.services import document_freshness, job_attempts
 from app.services.benchmark_runs import delete_runs_for_document
 from app.services.publications import (
     PublicationValidationError,
+    _json_compatible,
     _parse_frontmatter,
     canonical_snapshot,
     publication_configured,
@@ -994,14 +996,21 @@ def _quality(job: Job) -> tuple[str | None, str | None]:
 
 
 def _unchanged(old: Job, new: Job) -> bool:
-    """Same body (frontmatter differs by design: identity, timestamps) and
-    the same quality rating -- a release would change nothing."""
+    """Same body, same author frontmatter (the rest differs by design:
+    identity, timestamps) and the same quality rating -- a release would
+    change nothing."""
+    from app.services.paddle_service import _AUTHOR_FRONTMATTER_KEYS
+
+    def _content(job: Job) -> tuple[str, dict]:
+        frontmatter, body = _parse_frontmatter(job.result_markdown or '')
+        author = {key: value for key, value in frontmatter.items() if key in _AUTHOR_FRONTMATTER_KEYS}
+        return body.strip(), _json_compatible(author)
+
     try:
-        old_body = _parse_frontmatter(old.result_markdown or '')[1]
-        new_body = _parse_frontmatter(new.result_markdown or '')[1]
+        same_content = _content(old) == _content(new)
     except PublicationValidationError:
         return False
-    return old_body.strip() == new_body.strip() and _quality(old) == _quality(new)
+    return same_content and _quality(old) == _quality(new)
 
 
 def _discard_version(db, job: Job, item: ReingestItem | None = None) -> bool:

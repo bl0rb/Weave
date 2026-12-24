@@ -122,6 +122,7 @@ class Settings(BaseSettings):
     # conversation_title) -- only the two chat calls get this much longer
     # allowance.
     chat_read_timeout_seconds: float = 900.0
+    chat_max_concurrent: int = Field(64, ge=1)
 
     # --- POST /v1/chat request body (app/schemas/chat.py's ChatRequest).
     # Caps a single chat message's length -- both to keep one request's

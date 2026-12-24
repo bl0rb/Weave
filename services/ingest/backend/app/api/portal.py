@@ -753,14 +753,15 @@ def list_portal_documents(
     query = _apply_visible_filter(query, user, db=db)
     if collection_id is not None:
         query = query.where(Collection.id == collection_id)
+    pending_review_conditions = (
+        Job.status == JobStatus.FINISHED,
+        DocumentRelease.id.is_(None),
+        or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
+        # Only the current version waits for a release decision.
+        ~document_freshness.newer_version_exists(),
+    )
     if effective_review_state == 'review':
-        query = query.where(
-            Job.status == JobStatus.FINISHED,
-            DocumentRelease.id.is_(None),
-            or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
-            # Only the current version waits for a release decision.
-            ~document_freshness.newer_version_exists(),
-        )
+        query = query.where(*pending_review_conditions)
     if effective_review_state in _DECIDED_REVIEW_STATES:
         query = query.where(func.lower(review_decision_expr) == effective_review_state, DocumentRelease.id.is_(None))
     elif effective_review_state == 'review':
@@ -787,11 +788,7 @@ def list_portal_documents(
     if collection_id is not None:
         count_query = count_query.where(Collection.id == collection_id)
     if effective_review_state == 'review':
-        count_query = count_query.where(
-            Job.status == JobStatus.FINISHED,
-            DocumentRelease.id.is_(None),
-            or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
-        )
+        count_query = count_query.where(*pending_review_conditions)
     if effective_review_state in _DECIDED_REVIEW_STATES:
         count_query = count_query.where(
             func.lower(review_decision_expr) == effective_review_state, DocumentRelease.id.is_(None)

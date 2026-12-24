@@ -526,6 +526,12 @@ export const admin = {
   'identities.rotateBodySuffix': ' erneuern? Das aktuelle Token wird sofort unwiderruflich ungültig — jede Integration, die es noch verwendet, verliert damit den Zugriff.',
   'identities.auditLoading': 'Audit-Verlauf wird geladen…',
   'identities.auditEmpty': 'Noch keine Audit-Einträge.',
+  'identities.auditFilter': 'Audit-Einträge',
+  'identities.auditFilter.all': 'Alle Einträge',
+  'identities.auditFilter.administration': 'Nur Verwaltung',
+  'identities.auditFilter.denied': 'Nur abgelehnte Zugriffe',
+  'identities.auditAttempts': '{count} Versuche, zuletzt {date}',
+  'identities.auditLimited': 'Angezeigt werden die neuesten {count} Einträge.',
 
   // --- Berechtigungen und Bots technischer Identitäten (technical-identities-tab.tsx) ---
   'identities.scopesLegend': 'Berechtigungen',

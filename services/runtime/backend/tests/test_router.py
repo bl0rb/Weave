@@ -397,12 +397,54 @@ def test_space_questions_with_a_topic_behind_filler_words_stay_knowledge():
     assert route('Welche Bereiche stehen mir zur Verfügung?', _bot(retrieval_enabled=True)).intent == 'conversational'
 
 
+def test_space_questions_about_content_are_searched():
+    for message in (
+        'Welche Bereiche gibt es, in denen Gefahrstoffe gelagert werden?',
+        'Welche Bereiche gibt es mit erhöhter Brandgefahr?',
+        'Welche Bereiche gibt es ohne Rauchmelder?',
+        'Welche Bereiche gibt es, die eine Schutzbrille verlangen?',
+        'Welche Bereiche gibt es laut Hygieneplan?',
+        'Welche Bereiche gibt es nach dem Brandschutzplan?',
+        'Welche Bereiche gibt es? In welchen werden Gefahrstoffe gelagert?',
+        'Welche Bereiche kannst du mir nennen, die abgeschlossen sein müssen?',
+        'Worauf hast du Zugriff, wenn ich krank bin?',
+        'Which areas are available with parking?',
+        'Which areas are available without a badge?',
+        'Which areas are available that allow dogs?',
+    ):
+        for memory in (False, True):
+            decision = route(message, _bot(retrieval_enabled=True), memory=memory)
+            assert decision.intent == 'knowledge' and decision.needs_retrieval, message
+
+
+def test_space_questions_with_only_filler_words_stay_overview_questions():
+    for message in (
+        'Welche Bereiche gibt es?',
+        'Welche Bereiche gibt es denn hier so? Danke!',
+        'Hallo, welche Bereiche kannst du mir nennen?',
+        'Welche Bereiche kannst du durchsuchen?',
+        'Auf welche Bereiche kannst du zugreifen?',
+        'Zu welchen Bereichen kannst du mir Auskunft geben?',
+        'Welche Bereiche stehen mir aktuell zur Verfügung?',
+        'Worauf hast du Zugriff',
+        'Which spaces do you have access to?',
+        'Which areas can you access right now?',
+        'Which collections are available to me?',
+    ):
+        assert route(message, _bot(retrieval_enabled=True)).intent == 'conversational', message
+        assert route(message, _bot(retrieval_enabled=True), memory=True).intent == 'overview', message
+
+
 def test_new_patterns_stay_linear_on_long_input():
     import time
 
     from app.services.router import asks_about_space_contents
 
-    for message in ('gibt es ' + 'x ' * 20_000, 'dokumente ' * 5_000, 'welche bereiche ' + 'denn ' * 20_000 + '?'):
+    for message in (
+        'gibt es ' + 'x ' * 20_000, 'dokumente ' * 5_000, 'welche bereiche ' + 'denn ' * 20_000 + '?',
+        'welche bereiche gibt es ' + 'denn ' * 20_000 + 'x', 'welche bereiche gibt es' + ' ' * 50_000 + 'x',
+        'welche bereiche gibt es ' * 4_000, 'which spaces do you have' + ' , ' * 20_000 + 'x',
+    ):
         start = time.perf_counter()
         route(message, _bot(retrieval_enabled=True), memory=True)
         asks_about_space_contents(message)

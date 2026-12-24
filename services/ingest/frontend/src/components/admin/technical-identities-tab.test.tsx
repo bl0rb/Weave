@@ -31,6 +31,7 @@ const savedIdentity = {
 
 const createdResponse = { ...savedIdentity, token: 'wti_freshraw-token-value' };
 
+const AUDIT_PATH = '/api/v1/auth/admin/technical-identities/ident-1/audit';
 const CERTS_PATH = '/api/v1/auth/admin/client-certificates';
 const certificate = {
   id: 'cert-1',
@@ -544,4 +545,34 @@ it('offers search settings neither for a revoked identity nor with an older back
   render(<TechnicalIdentitiesTab />);
   await screen.findByText('n8n-Integration');
   expect(screen.queryByRole('button', { name: /^Such-Vorgaben/ })).toBeNull();
+});
+
+it('shows how often access was denied and filters the audit history', async () => {
+  const revoked = { id: 'a1', event: 'revoked', actor: 'admin', details: {}, created_at: '2026-12-22T09:00:00Z' };
+  const denied = {
+    id: 'a2', event: 'introspected_denied', actor: null, created_at: '2026-12-22T10:05:00Z',
+    details: { revoked: true, count: 50, last_seen_at: '2026-12-22T10:54:00Z' },
+  };
+  json.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/technical-identities') return { items: [savedIdentity] };
+    if (path === CERTS_PATH) return { items: [certificate] };
+    if (path === '/api/v1/collections') return { items: [] };
+    if (path === `${AUDIT_PATH}?events=all&limit=200`) return { items: Array.from({ length: 200 }, (_, index) => ({ ...denied, id: `d${index}` })) };
+    if (path === `${AUDIT_PATH}?events=administration&limit=200`) return { items: [revoked] };
+    if (path === `${AUDIT_PATH}?events=denied&limit=200`) return { items: [] };
+    throw new Error(`unexpected request: ${path}`);
+  });
+  render(<TechnicalIdentitiesTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Audit-Verlauf von n8n-Integration anzeigen' }));
+  expect((await screen.findAllByText(/50 Versuche, zuletzt .*22\.12\.2026/)).length).toBe(200);
+  expect(screen.getByText('Angezeigt werden die neuesten 200 Einträge.')).toBeTruthy();
+
+  const filter = screen.getByRole('combobox', { name: 'Audit-Einträge' });
+  fireEvent.change(filter, { target: { value: 'administration' } });
+  expect(await screen.findByText('revoked')).toBeTruthy();
+  expect(screen.queryByText(/Versuche/)).toBeNull();
+  expect(screen.queryByText(/Angezeigt werden/)).toBeNull();
+  fireEvent.change(filter, { target: { value: 'denied' } });
+  expect(await screen.findByText('Noch keine Audit-Einträge.')).toBeTruthy();
+  expect(screen.getByRole('combobox', { name: 'Audit-Einträge' })).toBeTruthy();
 });

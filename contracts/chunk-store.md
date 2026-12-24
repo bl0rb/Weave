@@ -113,7 +113,7 @@ Weave-Ingest (Owner: slug, name, description, visibility, read_teams, read_users
       |  GET /api/v1/collections/registry  (Bearer WEAVE_INGEST_API_TOKEN)
       v
 Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
-      |  ausgeloest durch drei Pfade:
+      |  ausgeloest durch vier Pfade:
       |  1. sofort bei Empfang eines signierten, internen
       |     `collection.updated`-Hinweises (derselbe interne Event-Endpunkt,
       |     aber keine benutzerverwaltete Webhook-Verbindung; siehe
@@ -125,7 +125,11 @@ Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
       |     siehe app/workers/collection_sync_tasks.py) -- faengt einen
       |     verpassten/fehlgeschlagenen Webhook-Versand ab;
       |  3. einmaliger Lazy-Reload bei unbekanntem Slug (app/api/events.py,
-      |     `document.released`-Pfad).
+      |     `document.released`-Pfad);
+      |  4. aus dem API-Prozess (app/workers/collection_sync_tasks.py::
+      |     keep_mirror_fresh), sobald der Spiegel aelter als drei Ticks,
+      |     hoechstens 10 Minuten, ist -- unabhaengig von den Slots des
+      |     Workers.
       |
       |  **Rechteentzug wirkt sofort per Event, spaetestens nach einem Tick**:
       |  ein `collection.updated`-Hinweis startet sofort den Registry-Abruf,
@@ -136,7 +140,8 @@ Weave-Knowledge  --  app/services/collection_sync.py::sync_collections()
       |  ueblicherweise COLLECTION_SYNC_TICK_SECONDS, aber keine harte
       |  Grenze: der Tick teilt sich die Slots des Knowledge-Workers auf
       |  weave.knowledge.index mit Index-, Reindex- und Gedaechtnis-Laeufen
-      |  und wartet hinter ihnen; Ingest muss beim Tick erreichbar sein.
+      |  und wartet hinter ihnen, bis Pfad 4 den Spiegel auffrischt; Ingest
+      |  muss dabei erreichbar sein.
       |  Ein `collection.updated`-Event
       |  erzeugt bewusst KEINEN `ingest_events`-Eintrag (kein job_id/
       |  content_sha256 zum Schluesseln, ein doppelter Sync ist harmlos) --

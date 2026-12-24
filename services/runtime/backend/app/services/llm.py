@@ -60,6 +60,7 @@ wire contract's own `finish_reason in {'tool_calls', 'stop'}` split (see
 `_parse_tool_response`'s own docstring for the exact parsing).
 """
 
+import asyncio
 import inspect
 import json
 import logging
@@ -67,18 +68,20 @@ import re
 import threading
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 
 import httpx
 
 from app.core.config import settings
-from app.core.public_transport import PublicOnlyTransport
+from app.core.public_transport import pin_public_address
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar('_T')
 
 
 @dataclass(frozen=True)
@@ -446,6 +449,19 @@ class FakeLLM:
 # app/services/embeddings.py/app/services/reranker.py.
 _DEFAULT_MAX_ATTEMPTS = 3
 _RETRY_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+_ERROR_CODE_RE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
+
+
+def _rejection(response: httpx.Response) -> str:
+    try:
+        error = json.loads(response.text)['error']
+        codes = [error.get('code'), error.get('type')]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        codes = []
+    for code in codes:
+        if isinstance(code, str) and _ERROR_CODE_RE.fullmatch(code):
+            return f'{response.status_code} ({code})'
+    return str(response.status_code)
 
 
 def _backoff_seconds(attempt: int) -> float:
@@ -639,7 +655,7 @@ def _iter_sse_deltas(
         try:
             event = json.loads(data)
         except ValueError as exc:
-            raise LLMError(f'LLM stream from {url!r} sent a non-JSON data line: {data[:200]!r}') from exc
+            raise LLMError(f'LLM stream from {url!r} sent a non-JSON data line') from exc
 
         if result is not None and isinstance(event, dict):
             reported_model = event.get('model')
@@ -690,50 +706,100 @@ _OWNER_STREAM_SECONDS = 600.0
 _OWNER_MAX_BYTES = 8 * 1024 * 1024
 # A stream carries one JSON object per token, reasoning included.
 _OWNER_STREAM_MAX_BYTES = 64 * 1024 * 1024
+_CANCEL_CHECK_SECONDS = 0.1
+
+
+class _TurnCancelled(Exception):
+    pass
 
 
 class _BoundedStream(httpx.SyncByteStream):
     """Raises `LLMError` itself, not an httpx error: asking again would only
     run into the same limit, on the owner's bill."""
 
-    def __init__(self, inner: httpx.SyncByteStream, deadline: float, max_bytes: int) -> None:
+    def __init__(self, transport: '_OwnerEndpointTransport', inner: httpx.AsyncByteStream, deadline: float) -> None:
+        self._transport = transport
         self._inner = inner
         self._deadline = deadline
-        self._max_bytes = max_bytes
 
     def __iter__(self) -> Iterator[bytes]:
         size = 0
-        for chunk in self._inner:
+        chunks = aiter(self._inner)
+        while (chunk := self._transport.run(anext(chunks, None), self._deadline)) is not None:
             size += len(chunk)
-            if size > self._max_bytes:
+            if size > self._transport.max_bytes:
                 raise LLMError('the answer of the LLM is too large', transient=False)
-            if time.monotonic() > self._deadline:
-                raise LLMError('the answer of the LLM took too long', transient=False)
             yield chunk
 
     def close(self) -> None:
-        self._inner.close()
+        self._transport.finish(self._inner.aclose())
 
 
-class _OwnerEndpointTransport(PublicOnlyTransport):
+class _OwnerEndpointTransport(httpx.BaseTransport):
     """For an address a knowledge space's owner entered: public only, and the
     answer has an end (`seconds`) and a size limit."""
 
-    def __init__(self, seconds: float, max_bytes: int) -> None:
-        super().__init__()
+    def __init__(
+        self, *, open_seconds: float, seconds: float, max_bytes: int, cancel: threading.Event | None = None,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self._open_seconds = open_seconds
         self._seconds = seconds
-        self._max_bytes = max_bytes
+        self._cancel = cancel
+        self._inner = httpx.AsyncHTTPTransport()
+        self._connection: Any = None
+        self._loop = asyncio.new_event_loop()
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        deadline = time.monotonic() + self._seconds
+        started = time.monotonic()
         # Uncompressed, or the size limit would not bound what is unpacked.
         request.headers['Accept-Encoding'] = 'identity'
-        response = super().handle_request(request)
+        response = self.run(self._open(request), started + self._open_seconds, transient=True)
         if response.headers.get('Content-Encoding', 'identity').lower() != 'identity':
-            response.close()
+            self.finish(response.aclose())
             raise LLMError('the LLM answered compressed, which was not asked for', transient=False)
-        response.stream = _BoundedStream(response.stream, deadline, self._max_bytes)
+        response.stream = _BoundedStream(self, response.stream, started + self._seconds)
         return response
+
+    async def _open(self, request: httpx.Request) -> httpx.Response:
+        await asyncio.to_thread(pin_public_address, request)
+        request.extensions = {**request.extensions, 'trace': self._keep_connection}
+        return await self._inner.handle_async_request(request)
+
+    async def _keep_connection(self, event: str, info: dict[str, Any]) -> None:
+        if event == 'connection.connect_tcp.complete':
+            self._connection = info['return_value']
+
+    def run(self, step: Awaitable[_T], deadline: float, *, transient: bool = False) -> _T:
+        return self._loop.run_until_complete(self._bounded(step, deadline, transient))
+
+    async def _bounded(self, step: Awaitable[_T], deadline: float, transient: bool) -> _T:
+        task = asyncio.ensure_future(step)
+        try:
+            while not task.done():
+                if self._cancel is not None and self._cancel.is_set():
+                    raise _TurnCancelled
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LLMError('the answer of the LLM took too long', transient=transient)
+                await asyncio.wait({task}, timeout=min(remaining, _CANCEL_CHECK_SECONDS))
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    def finish(self, step: Awaitable[None]) -> None:
+        self._loop.run_until_complete(step)
+
+    def close(self) -> None:
+        try:
+            self.finish(self._inner.aclose())
+            if self._connection is not None:
+                self.finish(self._connection.aclose())
+            self.finish(self._loop.shutdown_asyncgens())
+        finally:
+            self._loop.close()
 
 
 class OpenAICompatibleLLM:
@@ -788,17 +854,24 @@ class OpenAICompatibleLLM:
     def _post(self, url: str, headers: dict[str, str], payload: dict) -> httpx.Response:
         if not self._public_only:
             return httpx.post(url, headers=headers, json=payload, timeout=self._timeout)
-        transport = _OwnerEndpointTransport(self._timeout, _OWNER_MAX_BYTES)
+        transport = _OwnerEndpointTransport(
+            open_seconds=self._timeout, seconds=self._timeout, max_bytes=_OWNER_MAX_BYTES,
+        )
         with httpx.Client(transport=transport, timeout=self._timeout) as client:
             return client.post(url, headers=headers, json=payload)
 
     @contextmanager
-    def _stream(self, url: str, headers: dict[str, str], payload: dict) -> Iterator[httpx.Response]:
+    def _stream(
+        self, url: str, headers: dict[str, str], payload: dict, cancel: threading.Event | None,
+    ) -> Iterator[httpx.Response]:
         if not self._public_only:
             with httpx.stream('POST', url, headers=headers, json=payload, timeout=self._timeout) as response:
                 yield response
             return
-        transport = _OwnerEndpointTransport(max(self._timeout, _OWNER_STREAM_SECONDS), _OWNER_STREAM_MAX_BYTES)
+        transport = _OwnerEndpointTransport(
+            open_seconds=self._timeout, seconds=max(self._timeout, _OWNER_STREAM_SECONDS),
+            max_bytes=_OWNER_STREAM_MAX_BYTES, cancel=cancel,
+        )
         with httpx.Client(transport=transport, timeout=self._timeout) as client:
             with client.stream('POST', url, headers=headers, json=payload) as response:
                 yield response
@@ -852,7 +925,7 @@ class OpenAICompatibleLLM:
             # model, ...) is not retryable -- retrying an unchanged request
             # against an unchanged endpoint would only get the same 4xx back.
             raise LLMError(
-                f'LLM request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}',
+                f'LLM request to {url!r} returned HTTP {_rejection(response)}',
                 transient=False,
                 status_code=response.status_code,
             )
@@ -929,7 +1002,7 @@ class OpenAICompatibleLLM:
                 continue
 
             raise LLMError(
-                f'LLM tool-call request to {url!r} returned HTTP {response.status_code}: {response.text[:500]}',
+                f'LLM tool-call request to {url!r} returned HTTP {_rejection(response)}',
                 transient=False,
                 status_code=response.status_code,
             )
@@ -984,7 +1057,7 @@ class OpenAICompatibleLLM:
                 return
             started = False
             try:
-                with self._stream(url, headers, payload) as response:
+                with self._stream(url, headers, payload, cancel) as response:
                     if response.status_code == 200:
                         if options_rejected and endpoint not in _streams_without_options:
                             _streams_without_options.add(endpoint)
@@ -1026,11 +1099,12 @@ class OpenAICompatibleLLM:
 
                     # Any other 4xx -- not retryable, same reasoning as chat().
                     raise LLMError(
-                        f'LLM streaming request to {url!r} returned HTTP {response.status_code}: '
-                        f'{response.text[:500]}',
+                        f'LLM streaming request to {url!r} returned HTTP {_rejection(response)}',
                         transient=False,
                         status_code=response.status_code,
                     )
+            except _TurnCancelled:
+                return
             except httpx.HTTPError as exc:
                 if started:
                     raise LLMError(f'LLM stream from {url!r} was interrupted: {exc}', transient=True) from exc

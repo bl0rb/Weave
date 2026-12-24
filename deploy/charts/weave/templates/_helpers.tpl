@@ -30,7 +30,17 @@ Datei nachbauen zu muessen.
 {{- $gen := (include "weave.generated" . | fromYaml) -}}
 {{- $g := (get $gen "config") | default dict -}}
 {{- $v := .Values.config | default dict -}}
-{{- toYaml (mergeOverwrite (deepCopy $g) $v) -}}
+{{- $merged := mergeOverwrite (deepCopy $g) (deepCopy $v) -}}
+{{- range $vars := $merged -}}
+{{- if kindIs "map" $vars -}}
+{{- range $var, $val := $vars -}}
+{{- if not (or (kindIs "invalid" $val) (typeIs "string" $val)) -}}
+{{- $_ := set $vars $var (toRawJson $val) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toYaml $merged -}}
 {{- end -}}
 
 {{- define "weave.mergedSecrets" -}}
@@ -519,6 +529,7 @@ Usage:
 {{/* Datenbank- und Redis-Passwort nie optional: ohne Schluessel liefe
      Redis sonst mit dem woertlichen Passwort "$(REDIS_PASSWORD)". */}}
 {{- $neverOptional := list "POSTGRES_PASSWORD" "INGEST_DB_PASSWORD" "KNOWLEDGE_DB_PASSWORD" "API_DB_PASSWORD" "RETRIEVAL_DB_PASSWORD" "REDIS_PASSWORD" -}}
+{{- $alwaysOptional := list "OTEL_EXPORTER_OTLP_HEADERS" "QUALITY_EXPORT_TOKEN" -}}
 {{/* Wie bei weave.env: ohne fuehrenden und abschliessenden Zeilenumbruch,
      damit `| nindent` keine Leerzeile erzeugt. */}}
 {{- $rename := default dict .rename -}}
@@ -534,7 +545,8 @@ Usage:
 {{- end -}}
 {{- include "weave.requireEnvName" (list (printf "weave.secretEnv (%s)" $service) $var) -}}
 {{- include "weave.requireEnvName" (list (printf "weave.secretEnv (%s)" $service) $envName) -}}
-{{- $lines = append $lines (printf "- name: %s\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s%s" ($envName | quote) ($secretName | quote) ($var | quote) (ternary "" $optional (has $var $neverOptional))) -}}
+{{- $keyOptional := ternary "\n      optional: true" $optional (has $var $alwaysOptional) -}}
+{{- $lines = append $lines (printf "- name: %s\n  valueFrom:\n    secretKeyRef:\n      name: %s\n      key: %s%s" ($envName | quote) ($secretName | quote) ($var | quote) (ternary "" $keyOptional (has $var $neverOptional))) -}}
 {{- end -}}
 {{- end -}}
 {{- join "\n" $lines -}}
@@ -999,7 +1011,7 @@ wenn nichts zu setzen ist -- die Aufrufstelle prueft das mit `with`.
 {{- define "weave.rerankBaseUrl" -}}
 {{- $ctx := .ctx -}}
 {{- if $ctx.Values.reranker.enabled -}}
-{{- $cfg := get (default dict $ctx.Values.config) "retrieval" | default dict -}}
+{{- $cfg := get (include "weave.mergedConfig" $ctx | fromYaml) "retrieval" | default dict -}}
 {{- if not (get $cfg "RERANK_BASE_URL") -}}
 {{- include "weave.internalUrl" (dict "ctx" $ctx "component" "reranker") -}}
 {{- end -}}
@@ -1138,8 +1150,9 @@ mitgelieferte Reranker ueberhaupt laeuft.
 */}}
 {{- define "weave.requireRerankerLimits" -}}
 {{- if .Values.reranker.enabled -}}
-{{- $r := get (include "weave.mergedConfig" . | fromYaml) "retrieval" | default dict -}}
-{{- $k := get (default dict .Values.config) "reranker" | default dict -}}
+{{- $cfg := include "weave.mergedConfig" . | fromYaml -}}
+{{- $r := get $cfg "retrieval" | default dict -}}
+{{- $k := get $cfg "reranker" | default dict -}}
 {{- $top := get $r "SEARCH_TOP_K" -}}
 {{- $max := get $k "RERANKER_MAX_DOCUMENTS" -}}
 {{- if and $top $max -}}

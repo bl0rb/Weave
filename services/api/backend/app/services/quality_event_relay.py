@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import ColumnElement, delete, select, update
+from sqlalchemy import ColumnElement, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core import db as db_module
@@ -15,6 +15,7 @@ from app.core.config import settings
 from app.models.models import QualityEventOutbox
 from app.services.answer_events import (
     ERASURE_REQUESTED,
+    FEEDBACK_DELETED,
     STATUS_DELIVERED,
     STATUS_ISOLATED,
     STATUS_PENDING,
@@ -35,6 +36,7 @@ DELIVERED_RETENTION = timedelta(hours=1)
 LAST_ERROR_MAX_LENGTH = 500
 
 DELIVERED_STATUSES = frozenset({200, 202})
+ACKNOWLEDGEMENTS = ('accepted', 'duplicate', 'suppressed')
 ISOLATE_STATUSES = frozenset({400, 409, 413, 415, 422})
 PAUSE_STATUSES = frozenset({401, 403})
 TENANT_MISMATCH_STATUS = 422
@@ -211,9 +213,12 @@ def deliver(client: httpx.Client, event_id: uuid.UUID, payload: dict) -> tuple[s
         return RETRY_TARGET, 'unreachable', None
     status = response.status_code
     if status in DELIVERED_STATUSES:
-        returned = _json_body(response).get('event_id')
+        body = _json_body(response)
+        returned = body.get('event_id')
         if returned is not None and returned != str(event_id):
             return RETRY, f'HTTP {status} acknowledged another event_id', response
+        if returned is None and body.get('status') not in ACKNOWLEDGEMENTS:
+            return RETRY_TARGET, f'HTTP {status} unexpected acknowledgement', response
         return DELIVERED, None, response
     if status == TENANT_MISMATCH_STATUS and _json_body(response).get('code') == TENANT_MISMATCH_CODE:
         currently_configured = (payload.get('tenant_id'), payload.get('installation_id')) == configured_identity()
@@ -315,8 +320,34 @@ def _relay_until(stopped: threading.Event) -> None:
             return
 
 
+def _report_waiting_deletions() -> None:
+    try:
+        with db_module.SessionLocal() as db:
+            prune(db, now())
+            waiting = dict(
+                db.execute(
+                    select(QualityEventOutbox.event_name, func.count())
+                    .where(
+                        QualityEventOutbox.status != STATUS_DELIVERED,
+                        QualityEventOutbox.event_name.in_((ERASURE_REQUESTED, FEEDBACK_DELETED)),
+                    )
+                    .group_by(QualityEventOutbox.event_name)
+                ).all()
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning('quality export: waiting deletions not checked: %r', exc)
+        return
+    if waiting:
+        logger.warning(
+            'quality export is disabled: %d erasure request(s) and %d feedback deletion(s) are waiting and are not '
+            'sent until QUALITY_EXPORT_ENABLED=true',
+            waiting.get(ERASURE_REQUESTED, 0), waiting.get(FEEDBACK_DELETED, 0),
+        )
+
+
 def start_relay() -> threading.Event | None:
     if not settings.quality_export_enabled:
+        threading.Thread(target=_report_waiting_deletions, name='quality-event-report', daemon=True).start()
         return None
     stopped = threading.Event()
     threading.Thread(target=_relay_until, args=(stopped,), name='quality-event-relay', daemon=True).start()

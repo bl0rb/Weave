@@ -16,6 +16,7 @@ from celery import bootsteps
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import celeryd_after_setup, task_prerun, worker_process_init, worker_ready, worker_shutting_down
 from celery.worker import state as worker_state
+from celery.worker.control import inspect_command
 from celery.worker.request import Request
 from redis import Redis
 from sqlalchemy import and_, case, create_engine, func, or_, select, update
@@ -135,6 +136,21 @@ def _owns_claim(db, job_id: str, token: str) -> bool:
         select(Job.claim_token).where(Job.id == job_id).with_for_update()
     ).scalar_one_or_none()
     return current is not None and current == token
+
+
+def _after_result(db, job_id: str, step: str, action) -> None:
+    try:
+        action()
+    except Exception:
+        db.rollback()
+        logger.exception('Job %s: %s failed after its result was committed', job_id, step)
+
+
+def _auto_release(db, job: Job) -> None:
+    if job.import_run_id:
+        from app.workers import publication_tasks
+
+        publication_tasks.auto_release_import_jobs(db, job.import_run_id, [job.id])
 
 
 def _still_owned(db, job: Job, job_id: str, token: str) -> bool:
@@ -754,7 +770,7 @@ def _wait_for_schema(task, job_id: str) -> None:
         'Job %s waits for database migration %s (database is at %s); retrying in %ss',
         job_id, expected, applied, schema_guard.WAIT_SECONDS,
     )
-    raise task.retry(countdown=schema_guard.WAIT_SECONDS, max_retries=None)
+    raise task.retry(countdown=schema_guard.WAIT_SECONDS)
 
 
 def _run_bounded(fn, timeout: float = 5, what: str = 'Worker-loss bookkeeping') -> bool:
@@ -1064,7 +1080,7 @@ class JobRequest(Request):
         return super().on_failure(exc_info, send_failed_event=send_failed_event, return_ok=return_ok)
 
 
-@celery_app.task(name='process_job', bind=True, acks_late=True, reject_on_worker_lost=True, Request=JobRequest)
+@celery_app.task(name='process_job', bind=True, acks_late=True, reject_on_worker_lost=True, max_retries=None, Request=JobRequest)
 def process_job(
     self,
     job_id: str,
@@ -1383,14 +1399,11 @@ def process_job(
         # job.failed. Both commit with FINISHED and are enqueued after it.
         staged = _stage_webhooks(db, job, 'job.finished', 'document.processed')
         db.commit()
-        webhook_tasks.enqueue_deliveries(staged)
+        _after_result(db, job_id, 'webhook delivery', lambda: webhook_tasks.enqueue_deliveries(staged))
         # An attachment of an auto-approved import that finishes after its run.
-        if job.import_run_id:
-            from app.workers import publication_tasks
-
-            publication_tasks.auto_release_import_jobs(db, job.import_run_id, [job_id])
+        _after_result(db, job_id, 'auto-release', lambda: _auto_release(db, job))
         # A job of an admin re-ingest: let the run finalize it and start the next.
-        reingest.nudge_for_job(job)
+        _after_result(db, job_id, 're-ingest nudge', lambda: reingest.nudge_for_job(job))
     except Exception as exc:  # pragma: no cover
         db.rollback()
         # Only the attempt that still holds the claim may fail the job; a
@@ -1404,7 +1417,11 @@ def process_job(
             # The rollback above expires nothing when no transaction was
             # open (the conversion runs outside one): reread what the run
             # recorded, under the row lock _owns_claim took.
-            db.refresh(job, attribute_names=['processing_info'])
+            db.refresh(job, attribute_names=['processing_info', 'status'])
+            if job.status != JobStatus.RUNNING:
+                logger.exception('Job %s failed after its result was committed', job_id)
+                job = None
+        if job is not None:
             failed_now = datetime.now(timezone.utc)
             error, failure_kind = _failure_reason(exc)
             job.status = JobStatus.FAILED
@@ -1565,14 +1582,14 @@ def _failure_reason(exc: BaseException) -> tuple[str, str | None]:
     return str(exc), None
 
 
-@celery_app.task(name='probe_paddle')
-def probe_paddle() -> dict[str, str | None]:
-    if is_paddle_available():
-        return {'status': 'running', 'detail': None, **get_runtime_capability()}
+@inspect_command(name='weave_ocr_status')
+def ocr_status(state) -> dict:
+    consumer = state.consumer.task_consumer
+    consumed = {queue.name for queue in consumer.queues} if consumer else set()
     return {
-        'status': 'stopped',
-        'detail': 'PaddleOCR package not available in worker image',
-        **get_runtime_capability(),
+        'host': log_capture._WORKER_NAME,
+        'serves_ocr': not consumed.isdisjoint((OCR_QUEUE, OCR_INTERACTIVE_QUEUE)),
+        'paddle_available': is_paddle_available(),
     }
 
 

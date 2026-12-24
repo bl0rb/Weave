@@ -39,6 +39,8 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 from markdownify import MarkdownConverter
 
+from app.services.ooxml import PARSE_CHUNK, BoundedBuilder, parse_xml
+
 _TITLE_NAMES = ('title', 'name', 'label', 'heading', 'subject')
 _STRIP_TAGS = ('script', 'style', 'iframe', 'form', 'object', 'embed', 'noscript')
 _INVISIBLE_CHARS = dict.fromkeys(map(ord, '\u200b\u200c\u200d\u2060\ufeff'))
@@ -549,10 +551,29 @@ def _content_export_to_markdown(root) -> str:
     return '\n'.join(lines).rstrip() + '\n'
 
 
+class _Builder(BoundedBuilder):
+    def __init__(self) -> None:
+        super().__init__()
+        self._chars = 0
+
+    def _count(self, chars: int) -> None:
+        self._chars += chars
+        if self._chars > _MAX_XML_CHARS:
+            raise ValueError(f'XML: Inhalt zu groß (mehr als {_MAX_XML_CHARS} Zeichen)')
+
+    def start(self, tag: str, attrs: dict[str, str]) -> ElementTree.Element:
+        self._count(sum(map(len, attrs.values())))
+        return super().start(tag, attrs)
+
+    def data(self, data: str) -> None:
+        self._count(len(data))
+        super().data(data)
+
+
 def xml_to_markdown(text: str) -> str:
     if len(text) > _MAX_XML_CHARS:
         raise ValueError(f'XML: Datei zu groß (mehr als {_MAX_XML_CHARS} Zeichen)')
-    root = ElementTree.fromstring(text)
+    root = parse_xml((text[start : start + PARSE_CHUNK] for start in range(0, len(text), PARSE_CHUNK)), _Builder())
     if any(_has_html(element) for element in root.iter()):
         return _content_export_to_markdown(root)
     lines: list[str] = []

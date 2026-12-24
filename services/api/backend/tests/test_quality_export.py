@@ -1330,6 +1330,46 @@ def test_relay_accepts_a_duplicate_answer_and_retries_a_foreign_ack(db_session, 
     assert 'another event_id' in retried.last_error
 
 
+@pytest.mark.parametrize('status', [200, 202])
+@pytest.mark.parametrize('event_name', [answer_events.ANSWER_COMPLETED, answer_events.ERASURE_REQUESTED])
+@pytest.mark.parametrize(
+    'body',
+    [
+        {'html': '<html>Login</html>'},
+        {'content': b''},
+        {'json': {}},
+        {'json': []},
+        {'json': {'status': 'ok'}},
+        {'json': {'status': ['accepted']}},
+    ],
+    ids=str,
+)
+def test_an_answer_that_acknowledges_nothing_defers_the_target(
+    db_session, export, pulse, caplog, status, event_name, body
+):
+    unconfirmed, following = _queue(db_session, 2, event_name=event_name)
+    pulse.respond(httpx.Response(status, **body))
+
+    quality_event_relay.relay_once(db_session)
+
+    stored = _row(db_session, unconfirmed.event_id)
+    assert (stored.status, stored.attempts) == ('pending', 1)
+    assert stored.last_error == f'HTTP {status} unexpected acknowledgement'
+    assert (_row(db_session, following.event_id).status, len(pulse.requests)) == ('pending', 1)
+    assert quality_event_relay.paused_until() is not None
+    assert 'unexpected acknowledgement' in caplog.text
+
+
+@pytest.mark.parametrize('answer', ['accepted', 'duplicate', 'suppressed'])
+def test_a_contract_status_without_event_id_is_a_delivery(db_session, export, pulse, answer):
+    [row] = _queue(db_session, 1)
+    pulse.respond(httpx.Response(202, json={'status': answer}))
+
+    quality_event_relay.relay_once(db_session)
+
+    assert _row(db_session, row.event_id).status == 'delivered'
+
+
 @pytest.mark.parametrize('status', [400, 409, 413, 415, 422])
 def test_relay_isolates_permanently_rejected_events(db_session, export, pulse, status):
     rejected, following = _queue(db_session, 2)
@@ -1736,14 +1776,59 @@ def test_cli_rejects_an_invalid_requeue_date(capsys):
     assert '--since' in capsys.readouterr().err
 
 
+def _start_without_export(monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'quality_export_enabled', False)
+    before = set(threading.enumerate())
+    assert quality_event_relay.start_relay() is None
+    for thread in set(threading.enumerate()) - before:
+        thread.join(timeout=10)
+
+
 def test_relay_does_nothing_while_export_is_disabled(db_session, export, pulse, monkeypatch):
     _queue(db_session, 1)
     monkeypatch.setattr(settings, 'quality_export_enabled', False)
     pulse.respond(_accepted)
 
     assert quality_event_relay.relay_once(db_session) == 0
-    assert quality_event_relay.start_relay() is None
+    _start_without_export(monkeypatch)
     assert pulse.requests == []
+
+
+def test_a_start_without_export_reports_waiting_deletions_and_prunes(db_session, export, pulse, monkeypatch, caplog):
+    old = answer_events.now() - timedelta(hours=settings.quality_export_outbox_max_age_hours + 1)
+    erasures = _queue(db_session, 2, event_name=answer_events.ERASURE_REQUESTED, created_at=old)
+    [withdrawn] = _queue(db_session, 1, event_name=answer_events.FEEDBACK_DELETED)
+    [delivered] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED)
+    delivered.status, delivered.delivered_at = 'delivered', answer_events.now()
+    db_session.commit()
+    _queue(db_session, 1, created_at=old)
+
+    _start_without_export(monkeypatch)
+
+    [warning] = [record.getMessage() for record in caplog.records if 'waiting' in record.getMessage()]
+    assert '2 erasure request(s) and 1 feedback deletion(s)' in warning
+    remaining = {row.event_id for row in _rows(db_session)}
+    assert remaining == {row.event_id for row in (*erasures, withdrawn, delivered)}
+    assert pulse.requests == []
+
+
+def test_a_start_without_export_and_without_waiting_deletions_is_silent(db_session, export, monkeypatch, caplog):
+    _queue(db_session, 1)
+
+    _start_without_export(monkeypatch)
+
+    assert caplog.records == []
+
+
+def test_a_failing_database_does_not_stop_a_start_without_export(db_session, export, monkeypatch, caplog):
+    def failing(*_args):
+        raise RuntimeError('database down')
+
+    monkeypatch.setattr(quality_event_relay, 'prune', failing)
+
+    _start_without_export(monkeypatch)
+
+    assert 'database down' in caplog.text
 
 
 def test_frozen_payload_is_sent_as_queued(db_session, runtime, export, pulse, monkeypatch):

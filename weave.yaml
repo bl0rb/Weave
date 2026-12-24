@@ -1397,6 +1397,11 @@ services:
         type: string
         required: false
         comment: "'rules': deterministic keyword router. 'llm': delegates classification to LLM_PROVIDER."
+      RETRIEVAL_QUERY_REWRITE_DEFAULT:
+        secret: false
+        value: true
+        type: bool
+        required: false
       CHAT_SUGGESTIONS_DEFAULT:
         secret: false
         value: false
@@ -1408,6 +1413,11 @@ services:
           proposes follow-up questions whose answer is in that turn's
           retrieved passages. Off by default; a bot (or the portal bot
           editor, "Wissen" step) opts in per bot.
+      CHAT_SUGGESTIONS_TIMEOUT_SECONDS:
+        secret: false
+        value: 12
+        type: float
+        required: false
       CHAT_ANSWER_FORMAT_DEFAULT:
         secret: false
         value: true
@@ -1482,6 +1492,11 @@ services:
           Request bodies above this many bytes get 413 (1 MiB). Raise it for
           OpenAI-compatible clients that replay long histories or large
           pasted documents on POST /v1/chat/completions.
+      CHAT_MAX_CONCURRENT:
+        secret: false
+        value: 64
+        type: int
+        required: false
       OIDC_ISSUER:
         secret: false
         value: ""

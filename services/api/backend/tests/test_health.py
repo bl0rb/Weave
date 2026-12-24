@@ -7,8 +7,7 @@ import httpx
 import pytest
 from sqlalchemy.exc import OperationalError
 
-from app.core.db import get_db
-from app.main import app
+from app.core import db as db_module
 from app.services import deep_health, retrieval_client
 from tests.conftest import client
 
@@ -113,16 +112,20 @@ def test_without_a_search_the_answer_is_503(retrieval, answer, status):
     assert len(retrieval.calls) == 1
 
 
-def test_without_its_database_the_gateway_is_unavailable(retrieval):
+def test_without_its_database_the_gateway_is_unavailable(retrieval, monkeypatch):
     class Down:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
         def execute(self, *_args):
             raise OperationalError('SELECT 1', {}, Exception('db.internal refused'))
 
-    app.dependency_overrides[get_db] = Down
-    try:
+    with monkeypatch.context() as patch:
+        patch.setattr(db_module, 'SessionLocal', Down)
         response = client.get('/health?deep=1')
-    finally:
-        del app.dependency_overrides[get_db]
     assert response.status_code == 503
     assert 'internal' not in response.text
     assert retrieval.calls == []

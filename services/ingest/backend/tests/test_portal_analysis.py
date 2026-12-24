@@ -4,6 +4,7 @@ import uuid
 import pytest
 
 from app.models.models import ChatProviderConfig, Job
+from app.services import document_analysis
 from app.services import safe_fetch as safe_fetch_module
 from app.services import security
 from tests.conftest import approve_global_llm
@@ -210,3 +211,21 @@ def test_a_space_without_llm_access_is_never_sent_to_the_global_llm(monkeypatch)
     response = login_as(user.username).post(f'/api/v1/portal/documents/{job.id}/analysis', json={})
     assert (response.status_code, response.json()['detail']) == (409, 'analysis_not_configured')
     assert calls == []
+
+
+def test_analysis_ends_the_read_transaction_before_the_provider_call(monkeypatch):
+    _provider()
+    space = _collection(_user().id)
+    seen = []
+
+    def fake(url, **kwargs):
+        seen.append((db.in_transaction(), kwargs['timeout'], json.loads(kwargs['body'])['model']))
+        return _answer(_GOOD)
+
+    monkeypatch.setattr(safe_fetch_module, 'safe_fetch', fake)
+    with _db() as db:
+        result = document_analysis.analyze_document(
+            db, collection_id=space.id, quality={}, findings=[], markdown='# Guide', locale='de',
+        )
+    assert result.summary == 'Looks fine.'
+    assert seen == [(False, 60.0, 'test-model')]

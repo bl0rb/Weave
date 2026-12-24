@@ -1,12 +1,13 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
+import anyio
+import anyio.to_thread
+from fastapi import FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.auth import router as auth_router
@@ -23,9 +24,10 @@ from app.api.portal_artifacts import router as portal_artifacts_router
 from app.api.search import router as search_router
 from app.api.search_statistics import router as search_statistics_router
 from app.api.sources import router as sources_router
+from app.core import db as db_module
 from app.core import telemetry
+from app.core.chat_limit import ChatLimitMiddleware, worker_threads
 from app.core.config import insecure_secret_key_reason, quality_export_config_problem, settings
-from app.core.db import get_db
 from app.core.request_id import RequestIdMiddleware
 from app.core.technical_audit import TechnicalAuditMiddleware
 from app.core.version import weave_version
@@ -99,7 +101,7 @@ class BodySizeLimitMiddleware:
         try:
             await self.app(scope, limited_receive, tracking_send)
         except _BodyTooLarge:
-            # Only reached if a route read the body outside FastAPI's own
+            # Only reached if the body was read outside FastAPI's own
             # exception handling; too late to answer once it has started.
             if response_started:
                 raise
@@ -123,6 +125,7 @@ def api_docs_urls(enabled: bool) -> dict[str, str | None]:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    anyio.to_thread.current_default_thread_limiter().total_tokens = worker_threads()
     telemetry.init(app)
     cleanup = start_cleanup()
     relay = start_relay()
@@ -134,6 +137,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=settings.app_name, lifespan=lifespan, **api_docs_urls(settings.api_docs_enabled))
+app.add_middleware(ChatLimitMiddleware)
 app.add_middleware(BodySizeLimitMiddleware)
 app.add_middleware(TechnicalAuditMiddleware)
 # The id exists before the audit line and is also on the 413 of the size limit.
@@ -159,28 +163,40 @@ async def invalid_request(request: Request, exc: RequestValidationError) -> Resp
         return JSONResponse({'detail': errors}, status_code=status.HTTP_422_UNPROCESSABLE_CONTENT)
 
 
+_HEALTH_LIMITER = anyio.CapacityLimiter(2)
+
+
+def _ping_database() -> None:
+    with db_module.SessionLocal() as db:
+        # Actually round-trips to the database -- a fresh SELECT 1 catches a
+        # missing/unreachable weave_api database, not just "the process is up".
+        db.execute(text('SELECT 1'))
+
+
+def _deep_health() -> DeepHealthResponse:
+    with db_module.SessionLocal() as db:
+        return search_health(db)
+
+
 # Unversioned and unauthenticated on purpose -- a liveness/readiness probe
 # has no bearer token to present and shouldn't have to care about API
 # versioning either; contrast with the versioned, auth+ratelimit-guarded
 # /v1 surface registered below.
 @app.get('/health', response_model=HealthResponse | DeepHealthResponse, responses={503: {'model': DeepHealthResponse}})
-def healthcheck(
+async def healthcheck(
     response: Response,
     deep: bool = Query(default=False, description=(
         'Also report whether a search is possible and whether the embeddings and the reranker answer. The state can '
         'be up to about a minute old. 503 when no search is possible.'
     )),
-    db: Session = Depends(get_db),
 ) -> HealthResponse | DeepHealthResponse:
     if deep:
         # Never for a probe: a slow reranker must not get healthy pods restarted.
-        health = search_health(db)
+        health = await anyio.to_thread.run_sync(_deep_health)
         if health.status == 'unavailable':
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
         return health
-    # Actually round-trips to the database -- a fresh SELECT 1 catches a
-    # missing/unreachable weave_api database, not just "the process is up".
-    db.execute(text('SELECT 1'))
+    await anyio.to_thread.run_sync(_ping_database, limiter=_HEALTH_LIMITER)
     return HealthResponse(status='healthy', version=weave_version())
 
 

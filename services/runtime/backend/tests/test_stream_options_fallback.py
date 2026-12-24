@@ -117,7 +117,7 @@ def test_other_endpoints_and_models_keep_reporting_usage(other):
 @pytest.mark.parametrize('status_code', [400, 422])
 def test_a_rejection_with_another_cause_is_repeated_once_and_not_remembered(status_code):
     rejecting = _Server(lambda payload: _FakeStreamResponse(status_code, text='context too long'))
-    with pytest.raises(LLMError, match='context too long') as raised:
+    with pytest.raises(LLMError, match=f'returned HTTP {status_code}$') as raised:
         _turn(rejecting, max_attempts=3)
     assert raised.value.status_code == status_code
     assert raised.value.transient is False

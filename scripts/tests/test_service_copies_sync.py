@@ -17,6 +17,10 @@ OUTCOME_FILES = (
     "runtime/backend/app/services/bot_graph.py",
     "runtime/backend/app/schemas/chat.py",
 )
+PUBLIC_TRANSPORT_FILES = (
+    "runtime/backend/app/core/public_transport.py",
+    "knowledge/backend/app/core/public_transport.py",
+)
 
 
 def _source(services: Path, service: str, module: str) -> Path:
@@ -26,6 +30,7 @@ def _source(services: Path, service: str, module: str) -> Path:
 COMPARED_FILES = (
     *(_source(Path(), service, module) for service in TELEMETRY_SERVICES for module in (SDK_MODULE, TELEMETRY_MODULE)),
     *map(Path, OUTCOME_FILES),
+    *map(Path, PUBLIC_TRANSPORT_FILES),
 )
 
 
@@ -128,6 +133,18 @@ def outcome_problems(services: Path) -> list[str]:
     if not set(mapping.values()) <= outcomes:
         problems.append("GUARD_OUTCOMES names an unknown outcome")
     return problems
+
+
+def _without_docstring(path: Path) -> str:
+    tree = _parse(path)
+    if ast.get_docstring(tree) is not None:
+        del tree.body[0]
+    return ast.dump(tree)
+
+
+def public_transport_problems(services: Path) -> list[str]:
+    runtime, knowledge = (_without_docstring(services / relative) for relative in PUBLIC_TRANSPORT_FILES)
+    return [] if runtime == knowledge else ["public_transport differs between runtime and knowledge"]
 
 
 @pytest.fixture
@@ -256,6 +273,26 @@ def test_a_change_to_one_outcome_copy_is_reported(
     assert f"{expected} differs between api and runtime" in outcome_problems(copied_services)
 
 
+def test_public_transport_is_the_same_in_runtime_and_knowledge() -> None:
+    assert public_transport_problems(SERVICES_DIR) == []
+
+
+@pytest.mark.parametrize("relative", PUBLIC_TRANSPORT_FILES)
+@pytest.mark.parametrize(
+    "change",
+    [
+        _set_body("_is_public", "return address.is_global"),
+        _set_body("pin_public_address", "pass"),
+        _append("_NAT64 = None"),
+    ],
+)
+def test_a_change_to_one_public_transport_copy_is_reported(
+    copied_services: Path, relative: str, change: Callable[[ast.Module], None]
+) -> None:
+    _change(copied_services / relative, change)
+    assert public_transport_problems(copied_services) == ["public_transport differs between runtime and knowledge"]
+
+
 def test_layout_order_and_comments_do_not_count_as_a_difference(copied_services: Path) -> None:
     telemetry = _source(copied_services, "api", TELEMETRY_MODULE)
     tree = _parse(telemetry)
@@ -268,4 +305,7 @@ def test_layout_order_and_comments_do_not_count_as_a_difference(copied_services:
     api = copied_services / OUTCOME_FILES[0]
     _change(api, _set_constant("GUARD_OUTCOMES", lambda value: dict(reversed(value.items()))))
     assert telemetry_problems(copied_services) == []
+    transport = copied_services / PUBLIC_TRANSPORT_FILES[0]
+    transport.write_text(ast.unparse(_parse(transport)), encoding="utf-8")
     assert outcome_problems(copied_services) == []
+    assert public_transport_problems(copied_services) == []

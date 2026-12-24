@@ -26,6 +26,7 @@ gave a piece of feedback.
 
 import logging
 from datetime import datetime, timedelta, timezone
+from itertools import batched
 
 import httpx
 from sqlalchemy import delete, select, update
@@ -49,6 +50,8 @@ UNFORWARDED_RETENTION = timedelta(days=30)
 # Upper bound of batches one flush drains, so an outage backlog is sent in
 # one go without a single background task running unbounded.
 MAX_FLUSH_BATCHES = 50
+LOAD_BLOCK_SIZE = 100
+RETRACT_BLOCK_SIZE = 500
 # Weave-Runtime's NO_COLLECTION_SENTINEL ("documents without a collection"),
 # which may appear in `trace.retrieval.collections` -- never a real slug.
 NO_COLLECTION_SENTINEL = '__none__'
@@ -249,33 +252,37 @@ def retract_conversation_signals(db: Session, conversation_ids: list) -> int:
     rows rewritten or created."""
     if not conversation_ids:
         return 0
-    messages = db.execute(
-        select(Message.id, Message.trace, Conversation.bot_id)
-        .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(
-            Message.conversation_id.in_(conversation_ids),
-            Message.role == MessageRole.ASSISTANT,
-            Message.benchmark_run_id.is_(None),
-        )
-    ).all()
-    if not messages:
-        return 0
-    message_ids = [message_id for message_id, _trace, _bot in messages]
-    bot_by_message = {message_id: bot_id for message_id, _trace, bot_id in messages}
+    answers = (
+        Message.conversation_id.in_(conversation_ids),
+        Message.role == MessageRole.ASSISTANT,
+        Message.benchmark_run_id.is_(None),
+    )
     # Every key that may have reached Weave-Ingest: (signal key, kind, bot).
     signals = [
         (f'unanswered:{message_id}', 'unanswered', bot_id)
-        for message_id, trace, bot_id in messages
+        for message_id, trace, bot_id in db.execute(
+            select(Message.id, Message.trace, Conversation.bot_id)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(*answers)
+            .execution_options(yield_per=LOAD_BLOCK_SIZE)
+        )
         if is_unanswered(trace)
     ]
     signals += [
-        (f'feedback:{feedback_id}', 'feedback', bot_by_message.get(message_id))
-        for feedback_id, message_id in db.execute(
-            select(MessageFeedback.id, MessageFeedback.message_id).where(MessageFeedback.message_id.in_(message_ids))
+        (f'feedback:{feedback_id}', 'feedback', bot_id)
+        for feedback_id, bot_id in db.execute(
+            select(MessageFeedback.id, Conversation.bot_id)
+            .join(Message, Message.id == MessageFeedback.message_id)
+            .join(Conversation, Conversation.id == Message.conversation_id)
+            .where(*answers)
         )
     ]
+    return sum(_retract(db, block) for block in batched(signals, RETRACT_BLOCK_SIZE))
+
+
+def _retract(db: Session, signals: tuple[tuple[str, str, str], ...]) -> int:
     keys = [key for key, _kind, _bot in signals]
-    rows = db.scalars(select(QualitySignalOutbox).where(QualitySignalOutbox.signal_key.in_(keys))).all() if keys else []
+    rows = db.scalars(select(QualitySignalOutbox).where(QualitySignalOutbox.signal_key.in_(keys))).all()
     present = {row.signal_key for row in rows}
     for key, kind, bot_id in signals:
         if key not in present:

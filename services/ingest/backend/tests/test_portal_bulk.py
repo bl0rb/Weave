@@ -57,6 +57,27 @@ def test_review_state_review_excludes_released_job(monkeypatch):
     assert job.id not in [item['id'] for item in listing['items']]
 
 
+def test_review_total_ignores_superseded_versions(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(publication_tasks.deliver_release, 'delay', lambda *args: None)
+    user = create_test_user(username=f'revtotal-{uuid.uuid4().hex[:8]}', email=f'revtotal-{uuid.uuid4().hex[:8]}@example.com')
+    collection = _collection(user.id)
+    first = _job(user.id, collection)
+    second = _job(user.id, collection, previous=first)
+    authed = login_as(user.username)
+
+    def review():
+        listing = authed.get('/api/v1/portal/documents', params={'review_state': 'review'}).json()
+        badge = authed.get('/api/v1/portal/sidebar-summary').json()['review_documents']
+        return [item['id'] for item in listing['items']], listing['total'], badge
+
+    assert review() == ([second.id], 1, 1)
+    preview = authed.get(f'/api/v1/portal/documents/{second.id}').json()
+    released = authed.post(f'/api/v1/portal/documents/{second.id}/release', json={'markdown_sha256': preview['markdown_sha256']})
+    assert released.status_code == 202, released.text
+    assert review() == ([], 0, 0)
+
+
 def test_skip_then_bulk_release_excludes_from_skipped_filter(monkeypatch):
     """Regression: skip -> bulk-release must not leave the job listed under
     review_state=skipped once it has an issued release."""
