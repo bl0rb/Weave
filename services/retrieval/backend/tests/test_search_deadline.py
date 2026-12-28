@@ -164,7 +164,7 @@ def test_a_slow_embedding_leaves_the_fulltext_hits(slow_embedding, monkeypatch, 
 
 def test_a_short_deadline_starts_no_cooldown_for_the_other_callers(slow_embedding):
     _in_time(100)
-    assert embeddings._cooldown is None
+    assert embeddings.query_vector_at_hand(_QUERY) is None
     _in_time(100)
     assert len(slow_embedding) == 2  # asked again, not skipped
 
