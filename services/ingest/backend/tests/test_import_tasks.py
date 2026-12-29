@@ -899,11 +899,10 @@ def test_finalize_backstop_send_failure_does_not_abort_other_children_or_run(mon
 
 
 def test_a_sync_keeps_the_classification_of_an_attachment(sent, client_holder) -> None:
-    """A changed page brings its attachments as new documents. Without the
+    """A changed page brings its changed attachments as new documents. Without the
     owner's exception a confidential one would take the value of its space,
     which here allows telling it to customers."""
     client = _three_page_tree()
-    client.attachments['101'].append(_attachment('101', 'plain.pdf', PDF_BYTES))
     client_holder['client'] = client
     owner = _make_owner()
     source_id = _make_source(owner.id)
@@ -915,7 +914,10 @@ def test_a_sync_keeps_the_classification_of_an_attachment(sent, client_holder) -
         db.commit()
         space_id = space.id
 
-    def sync(version: int) -> dict[str, Job]:
+    def sync(version: int, *, files: bool = True) -> dict[str, Job]:
+        client.attachments['101'] = [
+            _attachment('101', name, PDF_BYTES + str(version).encode()) for name in ('report.pdf', 'plain.pdf')
+        ] if files else []
         client.pages['101'] = replace(client.pages['101'], version=version, html=f'<p>version {version}</p>')
         run_id = _make_run(owner.id, source_id, options={
             'ocr_attachments': True, 'ocr_profile_id': 'ppocrv6_small', 'collection_id': space_id,
@@ -937,10 +939,7 @@ def test_a_sync_keeps_the_classification_of_an_attachment(sent, client_holder) -
     assert second['plain.pdf'].classification is None
 
     # Also after a sync that could not fetch the file.
-    attachments = client.attachments['101']
-    client.attachments['101'] = []
-    assert 'report.pdf' not in sync(3)
-    client.attachments['101'] = attachments
+    assert 'report.pdf' not in sync(3, files=False)
     fourth = sync(4)
     assert fourth['report.pdf'].classification == 'confidential'
 
@@ -954,6 +953,65 @@ def test_a_sync_keeps_the_classification_of_an_attachment(sent, client_holder) -
     # An exception taken back stays taken back.
     classify(sync(6)['report.pdf'], None)
     assert sync(7)['report.pdf'].classification is None
+
+
+def test_an_unchanged_attachment_is_not_imported_again_with_a_changed_page(sent, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+    owner = _make_owner()
+    source_id = _make_source(owner.id)
+
+    def sync(version: int, data: bytes = PDF_BYTES) -> tuple[Job, list[Job]]:
+        client.pages['101'] = replace(client.pages['101'], version=version, html=f'<p>version {version}</p>')
+        client.attachments['101'] = [_attachment('101', 'report.pdf', data)]
+        run_id = _make_run(owner.id, source_id, options={
+            'ocr_attachments': True, 'ocr_profile_id': 'ppocrv6_small', 'is_refresh': version > 1,
+        })
+        import_confluence(run_id, 0)
+        _drain_continuations(sent)
+        jobs = _run_jobs(run_id)
+        [page] = [job for job in jobs if job.processing_info['settings']['import']['source_page_id'] == '101'
+                  and job.processing_info['settings']['mode'] == 'import']
+        return page, [job for job in jobs if job.processing_info['settings']['mode'] == 'import_attachment']
+
+    def artifacts(job: Job) -> list[str]:
+        with _db() as db:
+            return list(db.scalars(select(JobArtifact.filename).where(JobArtifact.job_id == job.id)))
+
+    _, [first] = sync(1)
+    for version in (2, 3):
+        page, children = sync(version)
+        assert page.document_version == version
+        assert artifacts(page) == ['report.pdf']
+        assert children == []
+
+    changed = PDF_BYTES + b' changed'
+    _, [second] = sync(4, changed)
+    assert (second.document_version, second.previous_job_id) == (1, None)
+    assert sync(5, changed)[1] == []
+
+    with _db() as db:
+        db.get(Job, second.id).status = JobStatus.FAILED
+        db.commit()
+    assert len(sync(6, changed)[1]) == 1
+
+
+def test_a_forced_reimport_chains_an_attachment_that_later_page_versions_skipped(sent, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+    owner = _make_owner()
+    source_id = _make_source(owner.id)
+    options = {'ocr_attachments': True, 'ocr_profile_id': 'ppocrv6_small'}
+
+    def run(**extra) -> list[Job]:
+        run_id = _make_run(owner.id, source_id, options={**options, **extra})
+        import_confluence(run_id, 0)
+        _drain_continuations(sent)
+        return [job for job in _run_jobs(run_id) if job.processing_info['settings']['mode'] == 'import_attachment']
+
+    [first] = run()
+    client.pages['101'] = replace(client.pages['101'], version=4, html='<p>new</p>')
+    assert run(is_refresh=True) == []
+    [forced] = run(is_refresh=True, force_reimport=True)
+    assert (forced.document_version, forced.previous_job_id) == (2, first.id)
 
 
 def test_attachment_rules_svg_never_image_and_magic_bytes_enforced(sent, client_holder) -> None:

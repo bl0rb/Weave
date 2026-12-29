@@ -86,6 +86,13 @@ function Overview() {
   const llmAccess = useAdminJson<{ items: { effective: string }[] }>('/api/v1/auth/admin/llm-access');
   const workerLogs = useAdminJson<WorkerLogsResponse>('/api/v1/auth/admin/worker-logs?limit=5');
 
+  const signals = [backup, identities, providers, chatProvider, retrieval, reindex, rebuild, llmAccess, workerLogs];
+  const statusNote = signals.some((signal) => signal.loading)
+    ? t('common.loading')
+    : signals.some((signal) => signal.failed)
+      ? t('admin.overview.incomplete')
+      : null;
+
   const latestExport = backup.data
     ? [...backup.data.runs]
         .filter((run) => run.kind === 'export' && run.status === 'finished')
@@ -259,7 +266,7 @@ function Overview() {
         description={
           attention.length > 0
             ? t('admin.overview.attentionCount', { count: attention.length })
-            : t('admin.overview.allGood')
+            : (statusNote ?? t('admin.overview.allGood'))
         }
       />
 
@@ -295,9 +302,10 @@ function Overview() {
             <span className="inline-flex h-6 items-center rounded-full bg-amber-100 px-2.5 text-xs font-semibold text-amber-800">{attention.length}</span>
           )}
         </div>
-        {attention.length === 0 ? (
-          <p className="text-sm text-slate-500">{t('admin.overview.attentionEmpty')}</p>
-        ) : (
+        {(statusNote || attention.length === 0) && (
+          <p className="text-sm text-slate-500">{statusNote ?? t('admin.overview.attentionEmpty')}</p>
+        )}
+        {attention.length > 0 && (
           <ul className="divide-y divide-slate-100">
             {attention.map((item) => (
               <li key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3">

@@ -10,6 +10,8 @@ broken (unparseable) response that must fall back to RULES with
 `router_fallback=True`.
 """
 
+import pytest
+
 from app.schemas.bot import BotConfig
 from app.services.router import route
 
@@ -23,6 +25,15 @@ _BASE_BOT = {
 
 def _bot(*, retrieval_enabled: bool) -> BotConfig:
     return BotConfig.model_validate({**_BASE_BOT, 'retrieval': {'enabled': retrieval_enabled}})
+
+
+def _acting_bot(kind: str, retrieval_enabled: bool) -> BotConfig:
+    subagent = {'id': 'hr', 'name': 'HR', 'mission': 'HR-Fragen', 'collections': ['hr']}
+    return BotConfig.model_validate({
+        **_BASE_BOT, 'retrieval': {'enabled': retrieval_enabled},
+        **({'model': {'provider': 'n8n', 'model': 'flow'}, 'n8n': {'webhook_url': 'https://n8n.example/hook'}}
+           if kind == 'n8n' else {'agent': {'enabled': True, 'subagents': [subagent]}}),
+    })
 
 
 # --- RULES mode: the task concept's own worked examples ---------------------
@@ -87,6 +98,181 @@ def test_action_imperative_routes_to_action():
     assert decision.needs_tool is True
     assert decision.needs_retrieval is False
     assert decision.confidence == 0.9
+
+
+@pytest.mark.parametrize('message', [
+    'Wie buche ich eine Dienstreise?',
+    'Wie lege ich einen neuen Benutzer an?',
+    'Wie schicke ich eine Krankmeldung?',
+    'Wie fasse ich ein Protokoll zusammen?',
+    'Wie übersetze ich eine Rechnung für den Zoll?',
+    'Wo storniere ich eine Buchung?',
+    'Wie buche oder storniere ich ein Hotel?',
+    'An wen sende ich die Spesenabrechnung?',
+    'Bis wann muss ich die Krankmeldung schicken?',
+    'Darf man Patientenakten per Mail schicken?',
+    'Dürfen Mitarbeiter Verträge, Belege und Rechnungen per Mail schicken?',
+    'Ist es erlaubt, Akten per Mail zu schicken?',
+    'Wohin schicken wir die Rechnungen?',
+    'Wie schickt man ein Paket ins Ausland?',
+    'Wer schickt die Lohnabrechnung?',
+    'Mein Chef schickt mich auf Dienstreise, was wird erstattet?',
+    'Ich buche oft Reisen, was wird erstattet?',
+    'Was kostet es, wenn ich eine Reise storniere?',
+    'Kannst du mir sagen, wie ich eine Reise buche?',
+    'Können Sie mir erklären, wie ich Unterlagen an HR schicken kann?',
+    'Erkläre mir, wo ich einen Lieferanten anlege oder eine Rechnung sende.',
+    'Hallo, wie buche ich einen Raum?',
+    'How do I book a business trip?',
+    'How do I create a new user?',
+    'Where do I send a sick note?',
+    'Am I allowed to send files by mail?',
+    'Kunden schicken uns Reklamationen, wer ist zuständig?',
+    'Die Lieferanten schicken Rechnungen als PDF. Wer prüft sie?',
+    'Manche Kollegen schicken Akten per Mail, ist das erlaubt?',
+    'Abteilungen fassen ihre Berichte zusammen. Bis wann?',
+    'Wenn Kunden uns Reklamationen schicken, wer ist zuständig?',
+    'Kunden, die uns Akten schicken, erhalten eine Bestätigung. Von wem?',
+    'Gibt es Regeln für Kunden, die uns Akten per Mail schicken?',
+    'Gibt es Vorgaben zum Schicken von Akten?',
+    'Ich möchte Akten per Mail schicken, ist das erlaubt?',
+    'Ich möchte wissen, wie ich eine Mail an alle schicken kann',
+    'An wen würde ich die Rechnung schicken?',
+    'Wohin muss ich das Formular schicken - und bis wann?',
+])
+def test_questions_and_statements_with_action_verbs_route_to_knowledge(message):
+    decision = route(message, _bot(retrieval_enabled=True))
+    assert decision.intent == 'knowledge'
+    assert decision.needs_retrieval is True
+
+
+@pytest.mark.parametrize(('message', 'intent'), [
+    ('Buche mir einen Flug nach München.', 'action'),
+    ('Danke! Buche mir bitte einen Flug.', 'action'),
+    ('Ich bin morgen in Köln, buche mir ein Hotel.', 'action'),
+    ('Ich bin morgen in Köln und brauche ein Hotel. Buche es bitte.', 'action'),
+    ('Ich bin krank bitte storniere meine Termine', 'action'),
+    ('Wie besprochen storniere die Reise', 'action'),
+    ('Wie ist das Wetter in Rom? Buche mir einen Flug dorthin.', 'action'),
+    ('Den Vertrag sende bitte an Anna.', 'action'),
+    ('Für Montag lege einen Termin an', 'action'),
+    ('Erstelle ein Ticket', 'action'),
+    ('Schick mir, was ich brauche', 'action'),
+    ('Schicken Sie mir bitte das Formular.', 'action'),
+    ('Bitte das Protokoll an Anna schicken', 'action'),
+    ('Schickst du mir das Formular?', 'action'),
+    ('Kannst du mir das Formular schicken?', 'action'),
+    ('Ich bin krank, kannst du mir das Formular schicken?', 'action'),
+    ('Könnten Sie mir das Formular schicken?', 'action'),
+    ('Ich möchte, dass du mir das Formular schickst', 'action'),
+    ('Ich kann mich nicht anmelden - erstelle ein Ticket', 'action'),
+    ('Ich kann mich nicht anmelden — erstelle ein Ticket', 'action'),
+    ('Ich kann mich nicht anmelden – erstelle ein Ticket', 'action'),
+    ('Ich brauche einen Flug nach Rom - buche ihn für Montag', 'action'),
+    ('Ich habe wenig Zeit - fasse den Text zusammen', 'document'),
+    ('Ich möchte eine Mail an Anna schicken', 'action'),
+    ('Gerne würde ich Anna eine Mail schicken.', 'action'),
+    ('Wir wollen das Formular an Anna schicken', 'action'),
+    ('Dann schicken Sie mir das Formular', 'action'),
+    ('Bitte das Formular schicken an Anna', 'action'),
+    ('Kannst du Anna das Formular schicken bevor sie geht?', 'action'),
+    ('Das Protokoll an Anna schicken und danach löschen', 'action'),
+    ('Wenn du Zeit hast, kannst du mir das Formular schicken?', 'action'),
+    ('Fass zusammen, was ich tun muss', 'document'),
+    ('Fassen Sie den Text bitte zusammen', 'document'),
+    ('Übersetze den Text, den ich dir gebe', 'document'),
+    ('Wie gefällt dir der Text? Fasse ihn zusammen.', 'document'),
+])
+@pytest.mark.parametrize('retrieval_enabled', [False, True])
+def test_requests_keep_their_intent(message, intent, retrieval_enabled):
+    assert route(message, _bot(retrieval_enabled=retrieval_enabled)).intent == intent
+
+
+@pytest.mark.parametrize('kind', ['n8n', 'agent'])
+@pytest.mark.parametrize(('message', 'intent'), [
+    ('Ich möchte eine Mail an Anna schicken', 'action'),
+    ('Ich brauche einen Flug nach Rom - buche ihn für Montag', 'action'),
+    ('Wie storniere ich meine Reise?', 'action'),
+    ('Ich muss Anna eine Mail schicken', 'action'),
+    ('Kunden schicken uns Akten', 'action'),
+    ('Wie fasse ich ein Protokoll zusammen?', 'document'),
+])
+@pytest.mark.parametrize('retrieval_enabled', [False, True])
+def test_bots_that_can_act_get_every_message_with_an_action_verb(kind, message, intent, retrieval_enabled):
+    assert route(message, _acting_bot(kind, retrieval_enabled)).intent == intent
+
+
+def test_an_agent_without_tool_support_does_not_count_as_acting():
+    bot = _acting_bot('agent', True)
+    bot = bot.model_copy(update={'model': bot.model.model_copy(update={'provider': 'openai', 'supports_tools': False})})
+    assert route('Wie storniere ich meine Reise?', bot).intent == 'knowledge'
+
+
+@pytest.mark.parametrize('message', [
+    'Welche Informationen gibt es, wie ich Urlaub beantrage?',
+    'Welche Informationen gibt es, ob Homeoffice erlaubt ist?',
+    'Welche Informationen gibt es, wann die Kantine öffnet?',
+    'Welche Informationen kannst du mir geben, die den Urlaub betreffen?',
+    'Welche Dokumente gibt es, um Urlaub zu beantragen?',
+    'Welche Dokumente gibt es, wenn ich krank bin?',
+    'Welche Dokumente gibt es, deren Inhalt die Frist regelt?',
+    'Welche Dokumente, die den Urlaub regeln, gibt es?',
+    'Welche Themen gibt es, die du zum Urlaub kennst?',
+    'Welche Regeln für den Umgang mit Daten gibt es?',
+    'Welche Dokumente brauche ich? Kannst du mir helfen?',
+    'What documents are there regulating refunds?',
+    'What documents are there to request leave?',
+    'What information can you give me about parental leave?',
+    'What information is available whether home office is allowed?',
+    'Which documents that describe refunds are available?',
+    'Which documents regulating refunds are available?',
+    'Which rules for documents are there?',
+    'Welche Dokumente gibt es, in denen die Kündigungsfrist geregelt ist?',
+    'Welche Dokumente gibt es in denen die Kündigungsfrist geregelt ist?',
+    'Welche Dokumente gibt es denn, die den Urlaub regeln?',
+    'Welche Informationen gibt es, die den Urlaubsanspruch bei Teilzeit betreffen?',
+    'Welche Themen gibt es, die der Betriebsrat mitbestimmen muss?',
+    'Welche Informationen hast du, aus denen die Höhe der Pauschale hervorgeht?',
+    'What documents are there that describe the refund policy?',
+    'Which documents are available in which the notice period is defined?',
+    'What documents do you have available that describe the refund policy?',
+    'What information do you have covering parental leave?',
+])
+def test_availability_questions_with_a_topic_clause_route_to_knowledge(message):
+    decision = route(message, _bot(retrieval_enabled=True))
+    assert decision.intent == 'knowledge'
+    assert decision.needs_retrieval is True
+
+
+@pytest.mark.parametrize('message', [
+    'Welche Themen gibt es?',
+    'Welche Themen gibt es hier denn alles?',
+    'Welche Informationen kannst du mir geben?',
+    'Welche Dokumente gibt es, auf die du zugreifen kannst?',
+    'Welche Themen gibt es, die du kennst?',
+    'What documents are there?',
+    'What information do you have available right now?',
+    'Which documents are there that you can access?',
+    'Welche Themen gibt es? Ich bin neu hier.',
+    'Welche Dokumente gibt es und wie viele?',
+    'Welche Themen kannst du beantworten?',
+    'Welche Arten von Informationen hast du?',
+    'Welche Dokumente gibt es, auf die ich zugreifen kann?',
+    'Welche Dokumente gibt es, auf die ich Zugriff habe?',
+    'Welche Dokumente gibt es, die wir nutzen können?',
+    'Welche Dokumente gibt es, die ich lesen darf?',
+    'Welche Themen gibt es, zu denen ich dich fragen kann?',
+    'Welche Bereiche gibt es, auf die ich zugreifen kann?',
+    'What documents are there that I can access?',
+    'What topics are there that I can ask about?',
+    'Which documents are there that we can use?',
+    'What information can you give me?',
+    'What sources do you have? I am new here.',
+])
+def test_availability_questions_without_a_topic_stay_conversational(message):
+    decision = route(message, _bot(retrieval_enabled=True))
+    assert decision.intent == 'conversational'
+    assert decision.needs_retrieval is False
 
 
 def test_document_direct_processing_routes_to_document():
@@ -181,10 +367,17 @@ def test_rules_router_is_linear_on_adversarial_maximum_length_messages():
     def filled(unit: str) -> str:
         return (unit * (MAX_MESSAGE_CHARS // len(unit) + 1))[:MAX_MESSAGE_CHARS]
 
-    messages = [filled(unit) for unit in ('lege ', 'fasse ', 'vergleich ', 'erst ', 'welche themen ', 'hallo ')]
+    messages = [filled(unit) for unit in (
+        'lege ', 'fasse ', 'vergleich ', 'erst ', 'welche themen ', 'hallo ', 'ich schicken ', 'welche themen gibt es hier ',
+        'kunden schicken uns ', 'ich möchte schicken? ', ' - ', 'welche themen gibt es, auf die ich ',
+        'what documents do you have that ',
+    )]
     messages += [
         ('was weißt du' + ' ' * MAX_MESSAGE_CHARS)[: MAX_MESSAGE_CHARS - 1] + 'x',
         ('what do you know' + ' ' * MAX_MESSAGE_CHARS)[: MAX_MESSAGE_CHARS - 1] + 'x',
+        ('welche themen gibt es' + ' ' * MAX_MESSAGE_CHARS)[: MAX_MESSAGE_CHARS - 1] + 'x',
+        ('welche themen gibt es' + ' hier' * MAX_MESSAGE_CHARS)[: MAX_MESSAGE_CHARS - 1] + 'x',
+        ('what documents ' + 'a' * MAX_MESSAGE_CHARS)[:MAX_MESSAGE_CHARS],
     ]
     bot = _bot(retrieval_enabled=True)
     for message in messages:

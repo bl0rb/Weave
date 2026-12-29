@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ApiError, apiJson } from '@/lib/api';
 import { sourceKind, TEST_COOLDOWN_FALLBACK_MS, type ImportSource, type ImportSourceTestResponse } from '@/lib/imports';
 import { backendText } from '@/i18n/backend';
@@ -99,4 +99,13 @@ export function useImportSourceTest() {
   }
 
   return { test, testingId, cooldownSecondsFor };
+}
+
+export function useHandOver(onCreated: (source: ImportSource) => void | Promise<void>) {
+  const done = useRef(false);
+  return async (source: ImportSource) => {
+    if (done.current) return;
+    done.current = true;
+    await onCreated(source);
+  };
 }

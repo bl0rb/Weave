@@ -15,6 +15,7 @@ import hashlib
 import json
 import tarfile
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,9 @@ from app.models.models import (
     KnowledgeMetadataUpdate,
     KnowledgeWithdrawal,
     ManagedBot,
+    QualitySignal,
     RetrievalProviderConfig,
+    ReviewTask,
     Session as SessionModel,
     Team,
     User,
@@ -592,11 +595,34 @@ def test_oversized_manifest_and_member_flood_are_refused_before_reading(monkeypa
         backup.inspect_backup(path, 'pw')
 
     path = tmp_path / 'flood.weave-backup'
-    _write_minimal_archive(path, 'pw', {}, members={f'junk/{index}': b'' for index in range(20)})
-    backup.inspect_backup(path, 'pw')  # 21 members: fine with the real cap
-    monkeypatch.setattr(backup, '_MAX_ARCHIVE_MEMBERS', 10)
-    with pytest.raises(backup.IncompatibleArchiveError, match='mehr als 10'):
+    _write_minimal_archive(path, 'pw', {'teams': []}, members={f'junk/{index}': b'' for index in range(20)})
+    with pytest.raises(backup.IncompatibleArchiveError, match='mehr als 2 Einträge'):
         backup.inspect_backup(path, 'pw')
+
+
+def test_member_limit_follows_the_rows_and_size_of_the_archive():
+    rows = {'stored_objects': 300_000, 'stored_object_chunks': 900_000}
+    assert backup._max_members({'tables': rows}, 0) == 1_200_003
+    assert backup._max_members({'tables': {}}, 10 * backup._MIN_CHUNK_BYTES) == 11
+    for tables in ([], {'jobs': -1}, {'jobs': '5'}, {'jobs': True}):
+        with pytest.raises(backup.IncompatibleArchiveError, match='ungültig'):
+            backup._max_members({'tables': tables}, 0)
+
+
+def test_archive_members_are_found_without_scanning_the_archive(monkeypatch, tmp_path):
+    path = tmp_path / 'members.tar'
+    with tarfile.open(path, 'w') as tar:
+        for index in range(20):
+            backup._add_bytes(tar, f'blobs/x/{index}.bin', b'%d' % index)
+
+    def scan(*_args, **_kwargs):
+        raise AssertionError('linear scan')
+
+    monkeypatch.setattr(tarfile.TarFile, '_getmember', scan)
+    with backup._ArchiveTar.open(path, 'r:') as tar:
+        assert [backup._read_member(tar, f'blobs/x/{index}.bin') for index in range(20)] == [b'%d' % index for index in range(20)]
+        with pytest.raises(KeyError):
+            tar.getmember('blobs/x/missing.bin')
 
 
 def _stored_object_row(object_id: str, **overrides) -> dict:
@@ -776,6 +802,86 @@ def test_pre_visibility_archive_keeps_team_restricted_collections_restricted(mon
         assert not any('unbekannte Spalte' in warning for warning in report['warnings'])
     finally:
         target_db.close()
+
+
+@pytest.mark.parametrize('archived,managed', [
+    ({'embedding_provider': 'openai', 'embedding_model': 'e5'}, True),
+    ({'embedding_provider': 'fake', 'embedding_model': 'fake-embed', 'embedding_base_url': ''}, False),
+])
+def test_older_archive_keeps_a_saved_retrieval_configuration(monkeypatch, tmp_path, archived, managed):
+    archive_path = tmp_path / 'pre-0085.weave-backup'
+    _write_minimal_archive(archive_path, 'pw', {'retrieval_provider_config': [{'id': 'default', 'updated_by_id': None, **archived}]})
+    target_engine, TargetSession = _new_engine(tmp_path, 'target_pre_0085.db')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_pre_0085')
+    with TargetSession() as db:
+        admin = User(username='bootstrap', email='bootstrap@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
+        db.add(admin)
+        db.commit()
+        _import(db, archive_path, 'pw', admin.id)
+        db.commit()
+        assert db.get(RetrievalProviderConfig, 'default').managed is managed
+
+
+def test_restore_keeps_an_unconfirmed_provider_assignment_and_defaults_it_for_older_archives(monkeypatch, tmp_path):
+    archive_path = tmp_path / 'assignments.weave-backup'
+    _write_minimal_archive(archive_path, 'pw', {
+        'auth_providers': [_archive_provider()],
+        'users': [
+            _archive_user(oidc_provider_id='archived-provider', oidc_subject='s1', oidc_assignment_pending=True),
+            _archive_user(id='older', username='older', email='older@example.com'),
+        ],
+    })
+    _, TargetSession = _new_engine(tmp_path, 'target_assignments.db')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_assignments')
+    with TargetSession() as db:
+        admin = User(username='bootstrap', email='bootstrap@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
+        db.add(admin)
+        db.commit()
+        _import(db, archive_path, 'pw', admin.id)
+        db.commit()
+        assert dict(db.execute(select(User.username, User.oidc_assignment_pending)).all()) == {
+            'archived': True, 'older': False, 'bootstrap': False,
+        }
+
+
+def test_older_archive_loses_answer_excerpts_shared_between_spaces(monkeypatch, tmp_path):
+    archive_path = tmp_path / 'pre-0086.weave-backup'
+    payload = {'answer_excerpt': 'geteilt', 'question': 'Q', 'collections': []}
+    seen = {'first_seen_at': '2026-12-01T00:00:00+00:00', 'last_seen_at': '2026-12-01T00:00:00+00:00'}
+    _write_minimal_archive(archive_path, 'pw', {
+        'collections': [
+            {'id': 'c-a', 'slug': 'a', 'name': 'A', 'description': '', 'visibility': 'restricted'},
+            {'id': 'c-b', 'slug': 'b', 'name': 'B', 'description': '', 'visibility': 'restricted'},
+        ],
+        'review_tasks': [{
+            'id': 't-a', 'collection_id': 'c-a', 'kind': 'answer_feedback', 'status': 'done', 'title': 'T', 'cluster_key': 'k',
+            'details': {'samples': [{'answer_excerpt': excerpt} for excerpt in ('geteilt', 'nur A', 'ohne Bereich')]}, **seen,
+        }],
+        'quality_signals': [
+            {'id': 's-a', 'signal_key': 'f1|a', 'kind': 'feedback', 'collection_id': 'c-a', 'task_id': 't-a', 'payload': payload},
+            {'id': 's-b', 'signal_key': 'f1|b', 'kind': 'feedback', 'collection_id': 'c-b', 'payload': payload},
+            {
+                'id': 's-single', 'signal_key': 'f2|a', 'kind': 'feedback', 'collection_id': 'c-a', 'task_id': 't-a',
+                'payload': {'answer_excerpt': 'nur A', 'collections': ['a']},
+            },
+            {
+                'id': 's-unplaced', 'signal_key': 'f3|a', 'kind': 'feedback', 'collection_id': 'c-a', 'task_id': 't-a',
+                'payload': {'answer_excerpt': 'ohne Bereich', 'collections': ['a'], 'sources': [{'source_job_id': 'j', 'collection': None}]},
+            },
+        ],
+    })
+    target_engine, TargetSession = _new_engine(tmp_path, 'target_pre_0086.db')
+    _use_backup_dir(monkeypatch, tmp_path, 'target_pre_0086')
+    with TargetSession() as db:
+        admin = User(username='bootstrap', email='bootstrap@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
+        db.add(admin)
+        db.commit()
+        _import(db, archive_path, 'pw', admin.id)
+        db.commit()
+    with TargetSession() as db:
+        rows = {row.id: row.payload['answer_excerpt'] for row in db.scalars(select(QualitySignal))}
+        assert rows == {'s-a': None, 's-b': None, 's-single': 'nur A', 's-unplaced': None}
+        assert [sample['answer_excerpt'] for sample in db.get(ReviewTask, 't-a').details['samples']] == [None, 'nur A', None]
 
 
 def test_pre_bot_grants_archive_turns_bot_teams_into_user_grants(monkeypatch, tmp_path):
@@ -1049,13 +1155,13 @@ def test_restore_reads_the_verified_plain_tar_directly(monkeypatch, tmp_path):
         'teams': [{'id': f'team-{index}', 'name': f'Team {index}'} for index in range(3000)],
     })
     modes = []
-    real_open = tarfile.open
+    real_open = backup._ArchiveTar.open
 
     def spy(*args, **kwargs):
         modes.append(kwargs.get('mode', args[1] if len(args) > 1 else 'r'))
         return real_open(*args, **kwargs)
 
-    monkeypatch.setattr(backup.tarfile, 'open', spy)
+    monkeypatch.setattr(backup._ArchiveTar, 'open', spy)
     _, TargetSession = _new_engine(tmp_path, 'target_linear.db')
     db, admin = _bootstrap_admin(TargetSession)
     try:
@@ -1266,5 +1372,99 @@ def test_key_change_by_export_and_forced_import_into_the_same_database(monkeypat
                 assert values, f'{table_name}.{column_name} has no row to check'
                 for value in values:
                     assert decrypt(value) == plain(table_name, column_name), f'{table_name}.{column_name}'
+    finally:
+        db.close()
+
+
+_SSO_PROVIDER = {
+    'display_name': 'SSO', 'issuer_url': 'https://idp.example.com/realm', 'client_id': 'weave', 'enabled': True,
+}
+
+
+def _sso_only_admin(SessionFactory):
+    db = SessionFactory()
+    provider = AuthProvider(slug='target-sso', client_secret_encrypted=encrypt_client_secret('x'), **_SSO_PROVIDER)
+    db.add(provider)
+    db.flush()
+    admin = User(
+        username='sso-admin', email='sso-admin@example.com', role=UserRole.ADMIN,
+        oidc_provider_id=provider.id, oidc_subject='subject-1', oidc_object_id='object-1',
+        oidc_validated_at=datetime.now(timezone.utc),
+    )
+    db.add(admin)
+    db.commit()
+    return db, admin
+
+
+def _archive_provider(**overrides) -> dict:
+    return {
+        'id': 'archived-provider', 'slug': 'archived-sso', 'client_secret_encrypted': '', **_SSO_PROVIDER, **overrides,
+    }
+
+
+def _archive_user(**overrides) -> dict:
+    return {
+        'id': 'archived-user', 'username': 'archived', 'email': 'archived@example.com', 'role': 'user',
+        'password_hash': 'archived-hash', **overrides,
+    }
+
+
+@pytest.mark.parametrize(('providers', 'users', 'expected'), [
+    (
+        [], [_archive_user(email='SSO-Admin@example.com')],
+        {'id': 'archived-user', 'password_hash': 'archived-hash', 'oidc_provider_id': None, 'oidc_subject': None},
+    ),
+    (
+        [_archive_provider()], [_archive_user(email='sso-admin@example.com')],
+        {'id': 'archived-user', 'password_hash': 'archived-hash', 'oidc_provider_id': 'archived-provider', 'oidc_subject': 'subject-1'},
+    ),
+    (
+        [_archive_provider()], [_archive_user()],
+        {'username': 'sso-admin', 'password_hash': None, 'oidc_provider_id': 'archived-provider', 'oidc_subject': 'subject-1'},
+    ),
+    (
+        [_archive_provider()],
+        [
+            _archive_user(id='local', username='sso-admin', email='local@example.com'),
+            _archive_user(password_hash=None, oidc_provider_id='archived-provider', oidc_subject='subject-1'),
+        ],
+        {'id': 'archived-user', 'password_hash': None, 'oidc_provider_id': 'archived-provider', 'oidc_subject': 'subject-1'},
+    ),
+    (
+        [_archive_provider()],
+        [_archive_user(oidc_provider_id='archived-provider', oidc_subject='subject-1', oidc_assignment_pending=True)],
+        {'id': 'archived-user', 'oidc_subject': 'subject-1', 'oidc_assignment_pending': False},
+    ),
+])
+def test_restore_keeps_the_sign_in_of_an_admin_without_password(monkeypatch, tmp_path, providers, users, expected):
+    _use_backup_dir(monkeypatch, tmp_path, 'sso')
+    path = tmp_path / 'sso.weave-backup'
+    _write_minimal_archive(path, 'pw', {'auth_providers': providers, 'users': users})
+    _, TargetSession = _new_engine(tmp_path, 'target_sso.db')
+    db, admin = _sso_only_admin(TargetSession)
+    try:
+        _import(db, path, 'pw', admin.id, force=True)
+        db.expire_all()
+        restored = db.scalars(select(User).where(User.role == UserRole.ADMIN)).one()
+        assert {key: getattr(restored, key) for key in expected} == expected
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize('providers', [
+    [], [_archive_provider(client_id='other')], [_archive_provider(enabled=False)],
+])
+def test_restore_that_would_lock_out_an_admin_without_password_changes_nothing(monkeypatch, tmp_path, providers):
+    _use_backup_dir(monkeypatch, tmp_path, 'sso-refused')
+    path = tmp_path / 'sso-refused.weave-backup'
+    _write_minimal_archive(path, 'pw', {'auth_providers': providers, 'users': [_archive_user()]})
+    _, TargetSession = _new_engine(tmp_path, 'target_sso_refused.db')
+    db, admin = _sso_only_admin(TargetSession)
+    try:
+        with pytest.raises(backup.BackupError, match='nicht mehr anmelden'):
+            _import(db, path, 'pw', admin.id, force=True)
+        db.expire_all()
+        assert db.scalars(select(User.username)).all() == ['sso-admin']
+        assert db.scalars(select(AuthProvider.slug)).all() == ['target-sso']
     finally:
         db.close()

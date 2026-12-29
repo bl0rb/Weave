@@ -950,6 +950,27 @@ def test_collection_list_reports_size_of_current_versions_for_every_role():
     assert detail['document_count'] is None and detail['total_upload_bytes'] is None
 
 
+def test_opening_a_collection_loads_no_documents():
+    owner = _user('open-space')
+    client = login_as(owner.username)
+    space, other = (_create(client, f'Offen {uuid.uuid4().hex[:8]}').json()['collection_id'] for _ in range(2))
+    job = _space_job(owner.id, space, 1)
+    _space_job(owner.id, other, 1)
+
+    statements: list[str] = []
+
+    def record(conn, cursor, statement, *args):
+        statements.append(statement)
+
+    event.listen(Engine, 'before_cursor_execute', record)
+    try:
+        response = client.get(f'/api/v1/collections/{space}')
+    finally:
+        event.remove(Engine, 'before_cursor_execute', record)
+    assert response.json()['job_ids'] == [job.id]
+    assert statements and not any('jobs.original_filename' in statement for statement in statements)
+
+
 def test_collection_list_size_is_one_aggregate_query_ready_for_postgres():
     """No N+1: one aggregate statement however many spaces are listed, and
     the PostgreSQL rendering groups by the extracted text only, never by a

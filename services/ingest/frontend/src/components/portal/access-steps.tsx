@@ -37,7 +37,7 @@ export function useAccessDraft({ initialMode, initialPersons, initialTeamRoles, 
   const [directoryClosed, setDirectoryClosed] = useState(false);
   const [teamsError, setTeamsError] = useState('');
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<DirectoryUser[]>([]);
+  const [results, setResults] = useState<{ query: string; items: DirectoryUser[] } | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -61,15 +61,15 @@ export function useAccessDraft({ initialMode, initialPersons, initialTeamRoles, 
     const controller = new AbortController();
     const timer = setTimeout(() => {
       searchDirectoryUsers(trimmed, controller.signal)
-        .then(data => setResults(data.items))
+        .then(data => setResults({ query: trimmed, items: data.items }))
         .catch(() => { /* a failed search stays silent -- the field itself isn't required to save */ });
     }, SEARCH_DEBOUNCE_MS);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [query, directoryClosed]);
 
   const teams = useMemo(() => directoryTeams ?? (directoryClosed ? fallbackTeams ?? [] : []), [directoryTeams, directoryClosed, fallbackTeams]);
-  // Cleared as soon as the query itself is empty, so a stale `results` batch from a just-cleared search never flashes back in.
-  const visibleResults = useMemo(() => query.trim() ? results.filter(user => !persons.some(person => person.id === user.id)) : [], [query, results, persons]);
+  const hits = results && results.query === query.trim() ? results.items : null;
+  const visibleResults = useMemo(() => (hits ?? []).filter(user => !persons.some(person => person.id === user.id)), [hits, persons]);
   const teamNames = useMemo(() => new Set(teams.filter(team => teamRoles[team.id]).map(team => team.name)), [teams, teamRoles]);
   const selectedTeams = teams.filter(team => teamRoles[team.id]);
   const hasOwner = persons.some(person => person.role === 'owner');
@@ -91,7 +91,7 @@ export function useAccessDraft({ initialMode, initialPersons, initialTeamRoles, 
   function addPerson(user: DirectoryUser) {
     setPersons(current => current.some(existing => existing.id === user.id) ? current : [...current, { id: user.id, username: user.username, team: user.team, role: 'reader' }]);
     setQuery('');
-    setResults([]);
+    setResults(null);
   }
   function onSearchKeyDown(event: KeyboardEvent<HTMLInputElement>) {
     if (event.key === 'Enter') {
@@ -102,7 +102,7 @@ export function useAccessDraft({ initialMode, initialPersons, initialTeamRoles, 
 
   return {
     mode, setMode, persons, teamRoles, teams, selectedTeams, teamNames, teamsError, directoryClosed,
-    query, setQuery, visibleResults, onSearchKeyDown, addPerson, hasOwner, summary,
+    query, setQuery, visibleResults, noResults: hits !== null && !visibleResults.length, onSearchKeyDown, addPerson, hasOwner, summary,
     setPersonRole: (id: string, role: CollectionRole) => setPersons(current => current.map(person => person.id === id ? { ...person, role } : person)),
     removePerson: (id: string) => setPersons(current => current.filter(person => person.id !== id)),
     toggleTeam: (id: string, checked: boolean) => setTeamRoles(current => {
@@ -185,7 +185,7 @@ export function AccessPersonsStep({ draft, disabled }: { draft: AccessDraft; dis
                 <span>{user.username}<small>{user.team ? `${t('portal.access.team', { team: user.team })}${draft.teamNames.has(user.team) ? ` · ${t('portal.access.dialog.hasTeamAccessSuffix')}` : ''}` : ''}</small></span>
               </button>
             </li>)}
-            {draft.query.trim() && !draft.visibleResults.length && <li className="portal-access-no-hit">{t('portal.access.dialog.noResults')}</li>}
+            {draft.noResults && <li className="portal-access-no-hit">{t('portal.access.dialog.noResults')}</li>}
           </ul>
         </div>
         <p className="portal-field-hint" id="access-hint">{t('portal.access.dialog.searchHint')}</p>

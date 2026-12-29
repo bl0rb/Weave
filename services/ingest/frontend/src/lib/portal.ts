@@ -145,8 +145,8 @@ export function loadDirectoryTeams(signal?: AbortSignal): Promise<{ items: Direc
   return apiJson('/api/v1/directory/teams', { signal });
 }
 
-/** PATCH /api/v1/collections/{id} scoped to the access dialog's fields -- `grants` replaces the whole list and needs an owner; 422 on an unknown team/user id, 403 unless the caller owns the collection. */
-export function updateCollectionAccess(collectionId: string, access: { visibility: 'public' | 'restricted'; grants: GrantInput[] }): Promise<KnowledgeSpace> {
+/** PATCH /api/v1/collections/{id} scoped to the access dialog's fields -- `grants` replaces the whole list and needs an owner; 409 when the stored list no longer equals `expected_grants`; 422 on an unknown team/user id, 403 unless the caller owns the collection. */
+export function updateCollectionAccess(collectionId: string, access: { visibility?: 'public' | 'restricted'; grants?: GrantInput[]; expected_grants?: GrantInput[] }): Promise<KnowledgeSpace> {
   return apiJson(`/api/v1/collections/${encodeURIComponent(collectionId)}`, { ...jsonBody(access), method: 'PATCH' });
 }
 

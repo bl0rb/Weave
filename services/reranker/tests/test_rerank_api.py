@@ -238,7 +238,10 @@ def test_health_reports_warm_false_while_loading(monkeypatch):
 def test_failed_model_load_reports_error_and_is_never_ready(monkeypatch):
     """A load() that raises on the loader thread is recorded and
     surfaced -- /health says "error" (still 200: liveness), /ready stays 503."""
+    stop = threading.Event()
+
     def broken_load():
+        stop.set()
         raise OSError('weights download failed')
 
     monkeypatch.setattr(reranker_model, 'load_error', None)
@@ -247,7 +250,7 @@ def test_failed_model_load_reports_error_and_is_never_ready(monkeypatch):
     was_warm = reranker_model.warm
     reranker_model._ready.clear()
     try:
-        main_module._load_model_in_background()
+        main_module._load_model_in_background(stop)
         test_client = TestClient(app)
         health = test_client.get('/health')
         ready = test_client.get('/ready')
@@ -258,6 +261,38 @@ def test_failed_model_load_reports_error_and_is_never_ready(monkeypatch):
     assert reranker_model.load_error == 'weights download failed'
     assert health.status_code == 200 and health.json()['status'] == 'error'
     assert ready.status_code == 503 and ready.json() == {'status': 'error', 'version': None}
+
+
+def test_model_load_is_retried_with_a_growing_pause_until_it_succeeds(monkeypatch):
+    outcomes = [OSError('hub unreachable'), OSError('hub still unreachable'), None]
+    pauses, errors_while_waiting = [], []
+
+    def flaky_load():
+        outcome = outcomes.pop(0)
+        if outcome is not None:
+            raise outcome
+        reranker_model._ready.set()
+
+    class _Stop(threading.Event):
+        def wait(self, timeout=None):
+            pauses.append(timeout)
+            errors_while_waiting.append(reranker_model.load_error)
+            return False
+
+    monkeypatch.setattr(reranker_model, 'load_error', None)
+    monkeypatch.setattr(reranker_model, 'load', flaky_load)
+    was_warm = reranker_model.warm
+    reranker_model._ready.clear()
+    try:
+        main_module._load_model_in_background(_Stop())
+        health = TestClient(app).get('/health').json()
+    finally:
+        if not was_warm:
+            reranker_model._ready.clear()
+
+    assert errors_while_waiting == ['hub unreachable', 'hub still unreachable']
+    assert pauses == [10.0, 20.0]
+    assert health['status'] == 'ok' and health['warm'] is True
 
 
 def test_ready_is_503_while_loading_and_200_once_warm():

@@ -50,7 +50,7 @@ import logging
 import uuid
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import delete, literal, or_, select, text, update
+from sqlalchemy import and_, delete, literal, or_, select, text, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session, aliased
 
@@ -60,7 +60,10 @@ from app.models.models import (
     REVIEW_TASK_CLOSED_STATUSES,
     Collection,
     DocumentRelease,
+    ImportRun,
+    ImportRunStatus,
     Job,
+    JobStatus,
     KnowledgeMetadataUpdate,
     KnowledgeWithdrawal,
     ReviewTask,
@@ -72,6 +75,7 @@ from app.models.models import (
 )
 from app.services import quality_tasks
 from app.services.publications import PublicationValidationError, canonical_snapshot, restore_relative_image_urls
+from app.services.webhooks import RELEASE_REFUSALS
 
 logger = logging.getLogger(__name__)
 
@@ -368,6 +372,13 @@ def newer_release_exists():
     )
 
 
+def reset_release_error(release: DocumentRelease, user_id: str | None) -> None:
+    if release.error_message not in RELEASE_REFUSALS:
+        release.error_message = None
+    elif user_id is not None:
+        release.owner_id = user_id
+
+
 def newer_version_exists():
     """Correlated EXISTS: Job is not the head of its lineage. SQL form of
     has_newer_version."""
@@ -376,6 +387,15 @@ def newer_version_exists():
         select(newer.id)
         .where(newer.lineage_id == Job.lineage_id, newer.document_version > Job.document_version)
         .exists()
+    )
+
+
+def awaiting_review_conditions() -> tuple:
+    return (
+        Job.status == JobStatus.FINISHED,
+        DocumentRelease.id.is_(None),
+        or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
+        ~newer_version_exists(),
     )
 
 
@@ -394,6 +414,10 @@ def in_chat_conditions() -> list:
         ~newer_release_exists(),
         ~withdrawn_exists(),
     ]
+
+
+def failed_condition():
+    return or_(Job.status == JobStatus.FAILED, and_(DocumentRelease.status == 'failed', ~newer_release_exists()))
 
 
 def review_due_conditions(now: datetime) -> list:

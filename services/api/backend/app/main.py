@@ -34,6 +34,7 @@ from app.core.version import weave_version
 from app.schemas.health import DeepHealthResponse, HealthResponse
 from app.services.deep_health import search_health
 from app.services.quality_event_relay import start_relay
+from app.services.quality_signals import start_flush
 from app.services.search_statistics import SearchStatisticsMiddleware, start_cleanup
 
 # Fail at startup, not at the first forged login state: SECRET_KEY signs
@@ -129,8 +130,10 @@ async def lifespan(app: FastAPI):
     telemetry.init(app)
     cleanup = start_cleanup()
     relay = start_relay()
+    signals = start_flush()
     yield
     cleanup.set()
+    signals.set()
     if relay is not None:
         relay.set()
     telemetry.shutdown()

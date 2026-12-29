@@ -311,7 +311,8 @@ class Settings(BaseSettings):
     # error (429/5xx/network) -- counted per run across the stale-run reaper
     # (app/workers/tasks.py) and the worker's own transient-retry deferrals
     # (app/workers/import_tasks.py); beyond this the run is failed with a
-    # clear message instead of looping forever.
+    # clear message instead of looping forever (single pages: counted as
+    # failed without a further retry).
     import_max_recoveries: int = 5
     # DB-backed cooldown between /import/sources/{id}/test probes (429 inside
     # the window); holds even when the Redis rate limiter fails open.

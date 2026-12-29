@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, CircleCheck, CircleX, LoaderCircle, Pencil, PlugZap, Plus, Trash2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
@@ -85,6 +85,7 @@ export function VlConnectionsTab() {
   const [editing, setEditing] = useState<AdminVlConnection | null>(null);
   const [deleting, setDeleting] = useState<AdminVlConnection | null>(null);
   const [testing, setTesting] = useState<string | null>(null);
+  const testRun = useRef(0);
   const [testResults, setTestResults] = useState<Record<string, VlConnectionTestResponse>>({});
 
   const reload = useCallback(async () => {
@@ -112,6 +113,7 @@ export function VlConnectionsTab() {
 
   async function testConnection(id: string) {
     setTesting(id);
+    const run = ++testRun.current;
     setTestResults((prev) => {
       const next = { ...prev };
       delete next[id];
@@ -119,12 +121,21 @@ export function VlConnectionsTab() {
     });
     try {
       const res = await apiJson<VlConnectionTestResponse>(`${BASE}/${id}/test`, { method: 'POST' });
-      setTestResults((prev) => ({ ...prev, [id]: res }));
+      if (run === testRun.current) setTestResults((prev) => ({ ...prev, [id]: res }));
     } catch (err) {
-      setTestResults((prev) => ({ ...prev, [id]: { ok: false, detail: errorMessage(err) } }));
+      if (run === testRun.current) setTestResults((prev) => ({ ...prev, [id]: { ok: false, detail: errorMessage(err) } }));
     } finally {
       setTesting(null);
     }
+  }
+
+  function discardTestResult(id: string) {
+    if (testing === id) testRun.current += 1;
+    setTestResults((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   }
 
   return (
@@ -241,6 +252,7 @@ export function VlConnectionsTab() {
           onClose={() => setEditing(null)}
           onSaved={async () => {
             setEditing(null);
+            discardTestResult(editing.id);
             await reload();
           }}
         />

@@ -42,6 +42,7 @@ from app.services.mail_ingest import (
     _parse_bytes as _parse_eml_bytes,
     _walk_tree,
     _extract_envelope,
+    body_text,
 )
 
 if TYPE_CHECKING:
@@ -2177,14 +2178,10 @@ def _eml_to_markdown(
     if chosen_body is not None:
         content_type = chosen_body.get_content_type()
         if content_type == 'text/html':
-            html_content = chosen_body.get_content()
-            if not isinstance(html_content, str):
-                html_content = html_content.decode('utf-8', errors='replace')
             # Use the same HTML->markdown conversion as mail_ingest
-            rendered, _images, _links = html_to_markdown(html_content, base_url='', capture_attachments=False)
+            rendered, _images, _links = html_to_markdown(body_text(chosen_body), base_url='', capture_attachments=False)
         else:
-            text_content = chosen_body.get_content()
-            rendered = text_content if isinstance(text_content, str) else text_content.decode('utf-8', errors='replace')
+            rendered = body_text(chosen_body)
 
         if rendered.strip():
             sections.append(rendered.strip())

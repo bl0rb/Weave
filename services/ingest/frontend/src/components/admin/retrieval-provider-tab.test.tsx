@@ -293,3 +293,9 @@ it('warns without blocking when top_k exceeds the reranker candidate limit', asy
   expect(screen.getByText(warning)).toBeTruthy();
   expect((screen.getByRole('button', { name: /Speichern/ }) as HTMLButtonElement).disabled).toBe(false);
 });
+
+it('asks for a stored key again when it can no longer be read', async () => {
+  respond({ '/api/v1/auth/admin/retrieval-provider': { ...config, embedding_key_source: 'unreadable' } });
+  render(<RetrievalProviderTab />);
+  expect(await screen.findAllByText(/API-Key ist nicht mehr lesbar/)).toHaveLength(1);
+});

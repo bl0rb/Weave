@@ -26,7 +26,7 @@ from authlib.common.security import generate_token
 from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
-from sqlalchemy import delete, func, or_, select, text, update
+from sqlalchemy import and_, delete, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -281,6 +281,8 @@ def _user_response(user: User, db: Session) -> UserResponse:
         team_roles=roles,
         is_active=user.is_active,
         oidc_provider_id=user.oidc_provider_id,
+        oidc_provider_missing=user.oidc_subject is not None and user.oidc_provider_id is None,
+        oidc_assignment_pending=user.oidc_assignment_pending,
         role_from_oidc=user.role_from_oidc,
         created_at=user.created_at,
         locale=user.locale,
@@ -317,11 +319,33 @@ def _provider_response(provider: AuthProvider) -> ProviderAdminResponse:
     )
 
 
-def _count_active_admins(db: Session, *, exclude_user_id: str | None = None) -> int:
-    query = select(func.count()).select_from(User).where(User.role == UserRole.ADMIN, User.is_active.is_(True))
+def _count_active_admins(
+    db: Session, *, exclude_user_id: str | None = None, exclude_provider_id: str | None = None
+) -> int:
+    query = (
+        select(func.count()).select_from(User).outerjoin(AuthProvider, AuthProvider.id == User.oidc_provider_id)
+        .where(
+            User.role == UserRole.ADMIN, User.is_active.is_(True),
+            or_(
+                and_(User.oidc_subject.is_(None), User.password_hash.is_not(None)),
+                and_(AuthProvider.enabled.is_(True), User.oidc_validated_at.is_not(None)),
+            ),
+        )
+    )
     if exclude_user_id:
         query = query.where(User.id != exclude_user_id)
+    if exclude_provider_id:
+        query = query.where(or_(AuthProvider.id.is_(None), AuthProvider.id != exclude_provider_id))
     return db.scalar(query) or 0
+
+
+def _require_admin_without_provider(db: Session, provider: AuthProvider) -> None:
+    linked = db.scalar(select(User.id).where(User.oidc_provider_id == provider.id).limit(1))
+    if linked is not None and _count_active_admins(db, exclude_provider_id=provider.id) < 1:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='No active admin could sign in without this provider. Set up another admin account first.',
+        )
 
 
 def _log_auth_event(db: Session, level: str, message: str) -> None:
@@ -489,6 +513,13 @@ def login(payload: LoginRequest, request: Request, response: Response, db: Sessi
         # doesn't cover an unknown identifier or an already-locked account
         # -- commit explicitly here so this line is never lost.
         _log_auth_event(db, 'WARNING', f'failed sign-in for identifier {identifier}')
+        db.commit()
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid credentials')
+
+    if not identity_is_current(user, now):
+        _log_auth_event(
+            db, 'WARNING', f'sign-in refused for user {user.username}: not confirmed by the identity provider recently'
+        )
         db.commit()
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail='Invalid credentials')
 
@@ -888,6 +919,11 @@ def _claimed_groups(value: object) -> list[str] | None:
     return list(dict.fromkeys(groups))
 
 
+def _groups_overage(claims: dict, claim: str) -> bool:
+    claim_names = claims.get('_claim_names')
+    return (isinstance(claim_names, dict) and claim in claim_names) or (claim == 'groups' and bool(claims.get('hasgroups')))
+
+
 def _unique_team_name(db: Session, base: str, provider: AuthProvider) -> str:
     candidate = base
     suffix = 1
@@ -907,7 +943,7 @@ def _sync_oidc_groups(db: Session, provider: AuthProvider, user: User, claims: d
     name: a group of the same name at the IdP must not inherit
     that team's grants. A team is linked to a group only by this sync. Only
     memberships this provider synced are ever removed; hand-assigned ones
-    stay. A missing claim (e.g. Entra's groups overage) leaves everything
+    stay. Unknown groups (e.g. Entra's groups overage) leave everything
     as it is instead of emptying the user's teams."""
     groups = _claimed_groups(claims.get(provider.groups_claim))
     if groups is None:
@@ -973,8 +1009,8 @@ def _sync_oidc_role(db: Session, provider: AuthProvider, user: User, claims: dic
     """Derive the role from the provider's admin/bot-admin group.
 
     A role set by hand is only ever raised, never lowered; a role the
-    provider granted (User.role_from_oidc) follows the groups both ways. A
-    missing claim changes nothing, and the last active admin is never
+    provider granted (User.role_from_oidc) follows the groups both ways.
+    Unknown groups change nothing, and the last active admin is never
     demoted, so a misconfigured IdP cannot lock everyone out."""
     groups = _claimed_groups(claims.get(provider.groups_claim))
     if groups is None:
@@ -1035,6 +1071,7 @@ def _deny_oidc_access(
     `access_denied_message` or its default wording."""
     revoked = ''
     if existing is not None:
+        existing.oidc_validated_at = None
         sessions = db.execute(delete(SessionModel).where(SessionModel.user_id == existing.id)).rowcount
         tokens = db.execute(delete(ApiToken).where(ApiToken.user_id == existing.id)).rowcount
         revoked = f' (user {existing.username}: {sessions} sessions and {tokens} api tokens revoked)'
@@ -1193,7 +1230,7 @@ def oidc_callback(
     access_token = tokens.get('access_token')
     userinfo_fetched = False
     uses_groups = provider.sync_groups or bool(provider.access_group or provider.admin_group or provider.bot_admin_group)
-    groups_missing = uses_groups and provider.groups_claim not in claims
+    groups_missing = uses_groups and claims.get(provider.groups_claim) is None
     if (
         (not resolved_email or not claims.get('preferred_username') or groups_missing)
         and userinfo_endpoint and access_token
@@ -1363,6 +1400,16 @@ def oidc_callback(
             db.rollback()
             raise HTTPException(status_code=409, detail='OIDC object identity already assigned') from None
 
+    if (
+        (provider.sync_groups or provider.admin_group or provider.bot_admin_group)
+        and claims.get(provider.groups_claim) is None
+        and (userinfo_fetched or not userinfo_endpoint)
+        and not _groups_overage(claims, provider.groups_claim)
+    ):
+        _log_auth_event(
+            db, 'WARNING', f'oidc login of user {user.username} without claim {provider.groups_claim!r}: treated as no groups',
+        )
+        claims = {**claims, provider.groups_claim: []}
     if provider.sync_groups:
         _sync_oidc_groups(db, provider, user, claims)
     if provider.admin_group or provider.bot_admin_group:
@@ -1370,6 +1417,7 @@ def oidc_callback(
     # The identity provider confirmed this person just now: their
     # credentials are honoured for the next revalidation window.
     user.oidc_validated_at = datetime.now(timezone.utc)
+    user.oidc_assignment_pending = False
     db.commit()
 
     _log_auth_event(db, 'INFO', f'oidc login succeeded: provider={slug} user={user.username} {login_diagnostic}')
@@ -1510,6 +1558,10 @@ def handoff_start(
     enforce_rate_limit(request)
     if not _handoff_enabled():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Login handoff is not configured')
+    if (request.headers.get('authorization') or '').lower().startswith('bearer '):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail='API tokens cannot start a chat sign-in; use a browser session'
+        )
     _log_auth_event(db, 'INFO', f'login handoff started for user {user.username}')
     return _issue_handoff_redirect(db, user, state=state)
 
@@ -1693,7 +1745,36 @@ def admin_update_user(
         if conflict is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Email already exists')
         user.email = email
+    provider_missing = user.oidc_subject is not None and (user.oidc_provider_id is None or user.oidc_assignment_pending)
+    if payload.oidc_provider_id is not None:
+        if not provider_missing:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail='Only an account without a confirmed provider can be assigned to a provider'
+            )
+        if db.get(AuthProvider, payload.oidc_provider_id) is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Provider not found')
+        if db.scalar(select(User.id).where(
+            User.id != user.id,
+            User.oidc_provider_id == payload.oidc_provider_id,
+            or_(
+                User.oidc_subject == user.oidc_subject,
+                and_(User.oidc_object_id.is_not(None), User.oidc_object_id == user.oidc_object_id),
+            ),
+        )) is not None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT, detail='This identity already belongs to another account of the provider'
+            )
+        user.oidc_provider_id = payload.oidc_provider_id
+        user.oidc_validated_at = None
+        user.oidc_assignment_pending = True
     if payload.password is not None:
+        if provider_missing and payload.oidc_provider_id is None:
+            user.oidc_provider_id = None
+            user.oidc_subject = None
+            user.oidc_object_id = None
+            user.oidc_validated_at = None
+            user.oidc_assignment_pending = False
+            user.role_from_oidc = False
         user.password_hash = hash_password(payload.password)
         # A reset password signs the person out everywhere and revokes their
         # personal API tokens (same transaction). An admin resetting their
@@ -1946,10 +2027,17 @@ def admin_update_provider(
     provider = db.get(AuthProvider, provider_id)
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Provider not found')
+    if payload.enabled is False and provider.enabled:
+        _require_admin_without_provider(db, provider)
     if payload.display_name is not None:
         provider.display_name = payload.display_name.strip()
     if payload.issuer_url is not None:
-        provider.issuer_url = payload.issuer_url.strip()
+        issuer_url = payload.issuer_url.strip()
+        if issuer_url.rstrip('/') != provider.issuer_url.rstrip('/') and not payload.client_secret:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='A new issuer URL requires the client secret to be re-entered'
+            )
+        provider.issuer_url = issuer_url
     if payload.client_id is not None:
         provider.client_id = payload.client_id.strip()
     if payload.client_secret is not None:
@@ -1981,6 +2069,7 @@ def admin_delete_provider(provider_id: str, db: Session = Depends(get_db)) -> di
     provider = db.get(AuthProvider, provider_id)
     if provider is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Provider not found')
+    _require_admin_without_provider(db, provider)
     db.delete(provider)
     db.commit()
     return {'status': 'deleted'}
@@ -2091,7 +2180,12 @@ def admin_update_vl_connection(
     if payload.name is not None:
         connection.name = payload.name.strip()
     if payload.base_url is not None:
-        connection.base_url = _normalize_vl_base_url(payload.base_url)
+        base_url = _normalize_vl_base_url(payload.base_url)
+        if base_url != connection.base_url and not payload.api_key:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='A new base URL requires the API key to be re-entered'
+            )
+        connection.base_url = base_url
     if payload.model is not None:
         connection.model = payload.model.strip()
     # Write-only update contract: omitted or null api_key keeps the stored one.

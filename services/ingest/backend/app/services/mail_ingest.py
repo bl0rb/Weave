@@ -484,6 +484,18 @@ def _frontmatter_meta(envelope: Envelope, *, content_sha256: str, ingested_by: s
     }
 
 
+def body_text(part: EmailMessage) -> str:
+    try:
+        content = part.get_content()
+    except LookupError:
+        content = part.get_payload(decode=True) or b''
+        try:
+            return content.decode('utf-8')
+        except UnicodeDecodeError:
+            return content.decode('latin-1')
+    return content if isinstance(content, str) else content.decode('utf-8', errors='replace')
+
+
 def _render_body(
     chosen_body: EmailMessage | None,
     leaves: list[_Leaf],
@@ -499,18 +511,14 @@ def _render_body(
     content_type = chosen_body.get_content_type()
     if content_type == 'text/html':
         cid_to_filename = {leaf.content_id: leaf.filename for leaf in leaves if leaf.outcome == 'inline' and leaf.content_id}
-        html = chosen_body.get_content()
-        if not isinstance(html, str):
-            html = html.decode('utf-8', errors='replace')
-        html = _replace_cid_references(html, cid_to_filename)
+        html = _replace_cid_references(body_text(chosen_body), cid_to_filename)
         # base_url='': no page origin exists for mail; capture_attachments=False
         # so confluence_markdown's Confluence-attachment image rewrite
         # (artifacts/{name}) never fires here -- external/embedded images
         # that aren't cid: references stay absolute image links.
         rendered, _images, _links = html_to_markdown(html, base_url='', capture_attachments=False)
     else:
-        text = chosen_body.get_content()
-        rendered = text if isinstance(text, str) else text.decode('utf-8', errors='replace')
+        rendered = body_text(chosen_body)
 
     meta = _frontmatter_meta(envelope, content_sha256=content_sha256, ingested_by=ingested_by, ingested_at=ingested_at)
     return MailBody(format=content_type, markdown=render_frontmatter(meta) + rendered)

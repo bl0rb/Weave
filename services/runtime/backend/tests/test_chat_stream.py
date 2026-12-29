@@ -11,7 +11,10 @@ then either `sources`+`done`, or a single terminal `error` in place of both.
 
 import json
 
-from tests.conftest import AUTH_HEADERS, client
+import pytest
+from fastapi.testclient import TestClient
+
+from tests.conftest import AUTH_HEADERS, app, client
 
 
 class _FakeResponse:
@@ -367,6 +370,39 @@ def test_stream_retrieval_unavailable_surfaces_as_503_without_any_sse_body(monke
     assert resp.status_code == 503
     assert not resp.headers['content-type'].startswith('text/event-stream')
     assert resp.json()['detail']
+
+
+@pytest.mark.parametrize('path', ['/internal/chat', '/internal/chat/stream'])
+def test_a_failed_retrieval_names_code_and_stage(monkeypatch, path):
+    import httpx
+
+    def _connection_refused(url, headers=None, json=None, timeout=None):
+        raise httpx.ConnectError('connection refused')
+
+    monkeypatch.setattr('app.services.retrieval_client.httpx.get', lambda *a, **k: _readable_collections_response())
+    monkeypatch.setattr('app.services.retrieval_client.httpx.post', _connection_refused)
+
+    resp = client.post(path, json=_LEGAL_BODY, headers=AUTH_HEADERS)
+    assert resp.status_code == 503
+    body = resp.json()
+    assert isinstance(body['detail'], str)
+    assert (body['code'], body['stage']) == ('internal', 'retrieval')
+
+
+@pytest.mark.parametrize('transient, code', [(True, 'llm_unavailable'), (False, 'llm_failed')])
+def test_a_failed_generation_without_a_stream_names_code_and_stage(monkeypatch, transient, code):
+    import app.services.llm as llm_service
+
+    def _broken(self, messages, model=None, temperature=None):
+        raise llm_service.LLMError('upstream-secret-body', transient=transient)
+
+    monkeypatch.setattr(llm_service.FakeLLM, 'chat', _broken)
+    with TestClient(app, raise_server_exceptions=False) as runtime:
+        resp = runtime.post(
+            '/internal/chat', json={'bot_id': 'general-assistant', 'message': 'Hallo!'}, headers=AUTH_HEADERS
+        )
+    assert resp.status_code == 500
+    assert resp.json() == {'detail': 'Internal Server Error', 'code': code, 'stage': 'generation'}
 
 
 def test_stream_missing_auth_returns_401_without_any_sse_body():

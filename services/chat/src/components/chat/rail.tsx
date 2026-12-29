@@ -108,9 +108,15 @@ export function Rail({
 
   const [apiAccessOpen, setApiAccessOpen] = useState(false);
   const [desktopSetupOpen, setDesktopSetupOpen] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
 
   async function logout() {
-    await fetch('/api/session/logout', { method: 'POST' }).catch(() => {});
+    setLogoutFailed(false);
+    const response = await fetch('/api/session/logout', { method: 'POST' }).catch(() => null);
+    if (!response?.ok) {
+      setLogoutFailed(true);
+      return;
+    }
     router.replace('/login');
     router.refresh();
   }
@@ -176,7 +182,8 @@ export function Rail({
                 <History className="h-3.5 w-3.5" aria-hidden="true" />
                 {t('chat.rail.loading')}
               </p>
-            ) : conversations.length === 0 ? (
+            ) : null}
+            {conversations === null ? null : conversations.length === 0 ? (
               <p className="px-1 text-xs text-[var(--muted)]">{t('chat.rail.empty')}</p>
             ) : (
               groups.map(([label, items]) => (
@@ -241,6 +248,7 @@ export function Rail({
               </Button>
             </div>
           </div>
+          {logoutFailed ? <p role="alert" className="text-xs text-[var(--err)]">{t('chat.logoutFailed')}</p> : null}
           <LanguageSwitch className="self-start" persist />
         </div>
       </aside>

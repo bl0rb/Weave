@@ -19,6 +19,7 @@ from email.message import EmailMessage
 import pytest
 import yaml
 
+from app.services import paddle_service
 from app.services.mail_ingest import (
     MailParseError,
     compute_content_sha256,
@@ -395,3 +396,30 @@ def test_compute_content_sha256_matches_hashlib():
 
     raw = b'some raw bytes'
     assert compute_content_sha256(raw) == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize(('body', 'expected'), [
+    ('Grüße aus Köln'.encode('utf-8'), 'Grüße aus Köln'),
+    ('Grüße aus Köln'.encode('latin-1'), 'Grüße aus Köln'),
+])
+@pytest.mark.parametrize('subtype', ['plain', 'html'])
+@pytest.mark.parametrize('encoding', ['8bit', 'base64'])
+def test_unknown_charset_is_decoded_as_utf8_or_latin1(tmp_path, body, expected, subtype, encoding):
+    raw = (
+        f'Subject: Test\r\nFrom: a@example.com\r\nMIME-Version: 1.0\r\n'
+        f'Content-Type: text/{subtype}; charset="unknown-8bit-x"\r\nContent-Transfer-Encoding: {encoding}\r\n\r\n'
+    ).encode() + (base64.b64encode(body) if encoding == 'base64' else body) + b'\r\n'
+    assert expected in _parse(raw).body.markdown
+    path = tmp_path / 'mail.eml'
+    path.write_bytes(raw)
+    markdown, _pages = paddle_service._eml_to_markdown(path, 'ppocrv6_medium', {})
+    assert expected in markdown
+
+
+def test_malformed_link_does_not_fail_the_mail(tmp_path):
+    msg = EmailMessage()
+    msg['From'] = 'alice@partner.example'
+    msg.set_content('<p><a href="http://[server]/pfad">Zum Server</a></p>', subtype='html')
+    path = tmp_path / 'mail.eml'
+    path.write_bytes(msg.as_bytes())
+    assert 'Zum Server' in paddle_service._eml_to_markdown(path, 'ppocrv6_medium', {})[0]

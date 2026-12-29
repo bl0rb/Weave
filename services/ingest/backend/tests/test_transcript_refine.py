@@ -147,3 +147,27 @@ def test_load_refinement_requires_an_enabled_default_provider():
         db.query(ChatProviderConfig).delete()
         db.commit()
         db.close()
+
+
+def test_a_long_turn_is_split_at_sentence_or_word_boundaries():
+    sentences = [f'Das ist Satz Nummer {index} von vielen.' for index in range(200)]
+    turn = '**A** [00:00:00]: ' + ' '.join(sentences)
+    chunks = split_into_chunks('# Titel\n\n' + turn + '\n\n**B** [01:00:00]: Ende', max_chars=500)
+    assert all(len(chunk) <= 500 for chunk in chunks)
+    assert ' '.join(' '.join(chunks).split()) == ' '.join(f'# Titel {turn} **B** [01:00:00]: Ende'.split())
+    assert all(chunk.endswith(('.', 'Titel', 'Ende')) for chunk in chunks)
+
+    unpunctuated = split_into_chunks('**Dr. A** [00:00:00]: ' + 'wort ' * 100, max_chars=100)
+    assert unpunctuated[0].startswith('**Dr. A** [00:00:00]: wort')
+
+    words = split_into_chunks('wort ' * 100, max_chars=33)
+    assert ' '.join(words).split() == ['wort'] * 100
+    assert ''.join(split_into_chunks('x' * 100, max_chars=33)) == 'x' * 100
+
+
+@pytest.mark.parametrize('content', ['Nur der Anfang', '', None])
+def test_an_answer_cut_off_at_the_token_limit_fails(monkeypatch, content):
+    body = json.dumps({'choices': [{'finish_reason': 'length', 'message': {'content': content}}]}).encode()
+    _capture(monkeypatch, lambda payload: _Response(200, body))
+    with pytest.raises(RuntimeError, match='Token-Limit'):
+        transcript_refine.refine_transcript('**A** [00:00:01]: hallo', _refinement())

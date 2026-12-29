@@ -41,6 +41,10 @@ def _row(db: Session) -> RetrievalProviderConfig:
     return row
 
 
+def _managed(row: RetrievalProviderConfig) -> bool:
+    return row.managed or row.updated_by_id is not None
+
+
 _EMBEDDING_FIELDS = ('embedding_provider', 'embedding_base_url', 'embedding_model', 'embedding_dimension', 'embedding_batch_size')
 
 
@@ -49,7 +53,7 @@ def _effective_embedding(row: RetrievalProviderConfig) -> dict[str, object]:
     while nobody has saved one -- what the admin UI shows and sends back,
     so a save compares against the same values (a raw row of an install
     never saved through the UI holds column defaults, e.g. dimension 1536)."""
-    override = row.updated_by_id is not None
+    override = _managed(row)
     return {field: getattr(row, field) if override else getattr(settings, field) for field in _EMBEDDING_FIELDS}
 
 
@@ -73,11 +77,20 @@ def _same_target(a: str, b: str) -> bool:
 
 
 def _effective_url(row: RetrievalProviderConfig, field: str) -> str:
-    return getattr(row, field) if row.updated_by_id is not None else getattr(settings, field)
+    return getattr(row, field) if _managed(row) else getattr(settings, field)
+
+
+def _key(encrypted: str | None, env_key: str) -> tuple[str, str]:
+    if not encrypted:
+        return env_key, 'env/vault' if env_key else 'none'
+    try:
+        return decrypt_retrieval_provider_api_key(encrypted), 'admin'
+    except ValueError:
+        return '', 'unreadable'
 
 
 def _effective(row: RetrievalProviderConfig) -> dict[str, object]:
-    override = row.updated_by_id is not None
+    override = _managed(row)
     values = {
         'embedding_provider': row.embedding_provider if override else settings.embedding_provider,
         'embedding_base_url': row.embedding_base_url if override else settings.embedding_base_url,
@@ -99,12 +112,8 @@ def _effective(row: RetrievalProviderConfig) -> dict[str, object]:
     # target, never an admin-chosen one.
     env_embedding_key = settings.embedding_api_key if _same_target(values['embedding_base_url'], settings.embedding_base_url) else ''
     env_rerank_key = settings.rerank_api_key if _same_target(values['rerank_base_url'], settings.rerank_base_url) else ''
-    embedding_key = decrypt_retrieval_provider_api_key(row.embedding_api_key_encrypted) if row.embedding_api_key_encrypted else env_embedding_key
-    rerank_key = decrypt_retrieval_provider_api_key(row.rerank_api_key_encrypted) if row.rerank_api_key_encrypted else env_rerank_key
-    values['embedding_key'] = embedding_key
-    values['rerank_key'] = rerank_key
-    values['embedding_key_source'] = 'admin' if row.embedding_api_key_encrypted else ('env/vault' if embedding_key else 'none')
-    values['rerank_key_source'] = 'admin' if row.rerank_api_key_encrypted else ('env/vault' if rerank_key else 'none')
+    values['embedding_key'], values['embedding_key_source'] = _key(row.embedding_api_key_encrypted, env_embedding_key)
+    values['rerank_key'], values['rerank_key_source'] = _key(row.rerank_api_key_encrypted, env_rerank_key)
     return values
 
 
@@ -175,6 +184,7 @@ def update_retrieval_provider(payload: RetrievalProviderUpdateRequest, request: 
     if {'search_top_k', 'search_final_k'} & payload.model_fields_set:
         row.search_top_k = payload.search_top_k
         row.search_final_k = payload.search_final_k
+    row.managed = True
     row.updated_by_id = admin.id
     if payload.embedding_api_key and payload.embedding_api_key.strip():
         row.embedding_api_key_encrypted = encrypt_retrieval_provider_api_key(payload.embedding_api_key.strip())
@@ -224,7 +234,7 @@ def reindex_vectors_status(request: Request, db: Session = Depends(get_db)) -> R
     enforce_rate_limit(request)
     embedding = _effective_embedding(_row(db))
     if not settings.portal_knowledge_base_url:
-        raise HTTPException(status_code=503, detail='Der Status der Neuberechnung konnte nicht abgerufen werden. Der Wissensdienst ist nicht konfiguriert.')
+        raise HTTPException(status_code=404, detail='Der Status der Neuberechnung konnte nicht abgerufen werden. Der Wissensdienst ist nicht konfiguriert.')
     try:
         result = httpx.get(
             f'{settings.portal_knowledge_base_url.rstrip("/")}/api/v1/internal/reindex/status',
@@ -249,10 +259,11 @@ def reindex_vectors_status(request: Request, db: Session = Depends(get_db)) -> R
 def internal_retrieval_provider(response: Response, db: Session = Depends(get_db)) -> RetrievalProviderInternalResponse:
     response.headers['Cache-Control'] = 'no-store'
     row = _row(db)
-    try:
-        effective = _effective(row)
-    except ValueError as exc:
-        raise HTTPException(status_code=503, detail='stored credential unavailable') from exc
+    effective = _effective(row)
+    if effective['embedding_key_source'] == 'unreadable' or (
+        effective['rerank_key_source'] == 'unreadable' and effective['rerank_provider'] != 'none'
+    ):
+        raise HTTPException(status_code=503, detail='stored credential unavailable')
     embedding_key = effective['embedding_key']
     rerank_key = effective['rerank_key']
     return RetrievalProviderInternalResponse(

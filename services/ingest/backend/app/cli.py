@@ -38,6 +38,7 @@ from app.models.models import User, UserRole
 from app.services import backup, object_store, storage_migration
 
 _PASSPHRASE_ENV_VAR = 'WEAVE_BACKUP_PASSPHRASE'
+_INCOMPLETE_BACKUP_EXIT_CODE = 3
 
 
 def _require_passphrase() -> str | None:
@@ -50,9 +51,8 @@ def _require_passphrase() -> str | None:
 
 def run_backup_export(*, out: str) -> int:
     """Export every included table + the on-disk upload/result trees to
-    `out`. Fails with exit code 1 on any BackupError (currently only a
-    missing/empty passphrase can occur here -- export never rejects on
-    format/schema grounds the way import does)."""
+    `out`. Fails with exit code 1 on any BackupError; exit code 3 means the
+    archive was written, but stored objects are in it without their content."""
     passphrase = _require_passphrase()
     if passphrase is None:
         return 1
@@ -70,7 +70,9 @@ def run_backup_export(*, out: str) -> int:
         row_total = sum(manifest.get('tables', {}).values())
         table_total = len(manifest.get('tables', {}))
         print(f'export written to {out_path} ({row_total} rows across {table_total} tables)')
-        return 0
+        for warning in manifest.get('warnings', []):
+            print(f'warning: {warning}', file=sys.stderr)
+        return _INCOMPLETE_BACKUP_EXIT_CODE if manifest.get('missing_objects') else 0
     except backup.BackupError as exc:
         db.rollback()
         print(f'error: {exc.detail}', file=sys.stderr)
@@ -172,7 +174,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     backup_parser = subparsers.add_parser('backup', help='Disaster-recovery export/import (see app/services/backup.py)')
     backup_subparsers = backup_parser.add_subparsers(dest='backup_command', required=True)
 
-    export_parser = backup_subparsers.add_parser('export', help='Export all Ingest data to an encrypted .weave-backup archive')
+    export_parser = backup_subparsers.add_parser(
+        'export', help='Export all Ingest data to an encrypted .weave-backup archive',
+        epilog='Exit code 0: complete archive. 1: failed, no archive. 3: archive written, but stored objects are in it '
+        'without their content (listed on stderr).',
+    )
     export_parser.add_argument('--out', required=True, help='Path to write the archive to')
 
     import_parser = backup_subparsers.add_parser('import', help='Import an archive, restoring all Ingest data')

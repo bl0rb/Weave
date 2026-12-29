@@ -338,6 +338,9 @@ class _FakeStreamResponse:
     def iter_lines(self):
         return iter(self._lines)
 
+    def iter_text(self):
+        return (f'{line}\n' for line in self.iter_lines())
+
     def read(self) -> None:
         pass
 
@@ -385,6 +388,26 @@ def test_openai_compatible_llm_stream_ignores_blank_and_non_data_lines():
     with patch('app.services.llm.httpx.stream', return_value=ctx):
         deltas = list(_provider().chat_stream([{'role': 'user', 'content': 'hi'}]))
     assert deltas == ['ok']
+
+
+@pytest.mark.parametrize('error', [
+    {'error': {'message': 'upstream-secret-body', 'type': 'server_error', 'code': 500}},
+    {'error': 'upstream-secret-body'},
+    {'object': 'error', 'message': 'upstream-secret-body', 'type': 'BadRequestError', 'code': 400},
+])
+@pytest.mark.parametrize('first', [[], ['data: {"choices":[{"delta":{"content":"Teil"}}],"error":null}']])
+def test_openai_compatible_llm_stream_fails_on_an_error_event(first, error):
+    lines = [*first, f'data: {json.dumps(error)}', 'data: [DONE]']
+    ctx = _FakeStreamCtx(_FakeStreamResponse(200, lines))
+    deltas = []
+    with patch('app.services.llm.httpx.stream', return_value=ctx) as mock_stream:
+        with pytest.raises(LLMError) as exc_info:
+            for delta in _provider().chat_stream([{'role': 'user', 'content': 'hi'}]):
+                deltas.append(delta)
+    assert deltas == ['Teil'] * len(first)
+    assert exc_info.value.transient is True
+    assert 'upstream-secret-body' not in str(exc_info.value)
+    assert mock_stream.call_count == 1
 
 
 def test_openai_compatible_llm_stream_skips_choices_with_no_content():

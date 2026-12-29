@@ -1468,7 +1468,7 @@ Antwort `202 Accepted`; `status` läuft asynchron über `pending` → `sent`/`fa
 
 #### `PUT /api/v1/portal/documents/{job_id}/classification`
 
-Legt für ein Dokument eine Ausnahme von der Einstufung seines Wissensbereichs fest. Sie darf strenger oder lockerer sein, gilt für alle Versionen und lässt sich schon vor der Freigabe setzen. Eine Synchronisierung behält sie, auch für Anhänge mit demselben Dateinamen. Anhänge sind aber nach jeder Synchronisierung eigene Dokumente: Wartet schon eine neuere Fassung des Anhangs auf Freigabe, muss die Ausnahme auch dort gesetzt werden. Ein neu gestarteter Import legt eigene Dokumente ohne Ausnahme an. Nur Besitzer des Wissensbereichs und Administratoren; im Portal steht sie am Dokument unter „Weitergabe an Kunden“.
+Legt für ein Dokument eine Ausnahme von der Einstufung seines Wissensbereichs fest. Sie darf strenger oder lockerer sein, gilt für alle Versionen und lässt sich schon vor der Freigabe setzen. Eine Synchronisierung behält sie, auch für Anhänge mit demselben Dateinamen. Geänderte Anhänge sind aber nach jeder Synchronisierung eigene Dokumente: Wartet schon eine neuere Fassung des Anhangs auf Freigabe, muss die Ausnahme auch dort gesetzt werden. Ein neu gestarteter Import legt eigene Dokumente ohne Ausnahme an. Nur Besitzer des Wissensbereichs und Administratoren; im Portal steht sie am Dokument unter „Weitergabe an Kunden“.
 
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
@@ -1497,7 +1497,7 @@ Ersetzt die Tags eines Dokuments, für alle seine Versionen; das geht auch vor d
 
 | Feld | Typ | Pflicht | Bedeutung |
 |---|---|---|---|
-| `tags` | `list[string]`, höchstens 50 Einträge, je höchstens 200 Zeichen | ja | die neuen Tags. Weave entfernt Leerzeichen, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen und entfernt leere und doppelte. `[]` entfernt alle Tags |
+| `tags` | `list[string]`, höchstens 200 Einträge, je höchstens 200 Zeichen | ja | die neuen Tags. Weave entfernt Leerzeichen, schreibt alles klein, kürzt jeden Tag auf 64 Zeichen und entfernt leere und doppelte. `[]` entfernt alle Tags |
 
 ```bash
 curl -s -X PUT https://ingest.example.com/api/v1/portal/documents/job_4f9b.../tags \
@@ -1512,7 +1512,7 @@ curl -s -X PUT https://ingest.example.com/api/v1/portal/documents/job_4f9b.../ta
 { "tags": ["preise", "vertrag"], "can_edit": true }
 ```
 
-`tags` ist die gespeicherte, sortierte Liste. Bei freigegebenen Dokumenten wirkt die Änderung meist innerhalb einer Minute in der Suche, ohne neue Indizierung. Weil die Tags der Linie gehören, schreibt der Endpunkt auch Tags aus einem Import in anderer Schreibweise klein, sobald sie mitgeschickt werden. `403`: keine Berechtigung. `404`: Dokument nicht sichtbar. `409`: Eine neuere Version ist freigegeben; die Tags an dieser setzen. `422`: mehr als 50 Einträge oder ein Eintrag über 200 Zeichen. Den aktuellen Stand zeigt `GET /api/v1/portal/documents/{job_id}` im Feld `tags`; `can_edit` sagt dort, ob der Aufrufer sie ändern darf.
+`tags` ist die gespeicherte, sortierte Liste. Bei freigegebenen Dokumenten wirkt die Änderung meist innerhalb einer Minute in der Suche, ohne neue Indizierung. Weil die Tags der Linie gehören, schreibt der Endpunkt auch Tags aus einem Import in anderer Schreibweise klein, sobald sie mitgeschickt werden. `403`: keine Berechtigung. `404`: Dokument nicht sichtbar. `409`: Eine neuere Version ist freigegeben; die Tags an dieser setzen. `422`: mehr als 200 Einträge oder ein Eintrag über 200 Zeichen. Den aktuellen Stand zeigt `GET /api/v1/portal/documents/{job_id}` im Feld `tags`; `can_edit` sagt dort, ob der Aufrufer sie ändern darf.
 
 Im Markdown-Editor des Portals ändert der Frontmatter-Schlüssel `tags` die Tags ebenso für alle Versionen, und zwar um das, was gegenüber dem geöffneten Text dazukam oder wegfiel. Erlaubt sind eine Liste von Texten oder ein Text mit Kommas, beides wird wie oben bereinigt; Zahlen und `true`/`false` in der Liste (YAML liest `[2024]` als Zahl) gelten als Text. `[]` oder `""` entfernt alle gezeigten. Jeder andere Wert, auch ein leerer Schlüssel (`tags:` ohne Wert), ergibt `422`. Fehlt der Schlüssel oder bleiben die Tags so, wie der Editor sie geöffnet hat, bleiben die Tags unverändert, auch in ihrer Schreibweise. Die Vorschau eines noch nicht freigegebenen Dokuments zeigt die gespeicherten Tags, die eines freigegebenen die Tags seiner Freigabe (die aktuellen stehen in `tags` der Detailansicht). Ändern sich die Tags eines noch nicht freigegebenen Dokuments, ändert sich auch sein `markdown_sha256`: eine vorher geöffnete Vorschau antwortet beim Freigeben oder Speichern mit `409` und muss neu geladen werden.
 

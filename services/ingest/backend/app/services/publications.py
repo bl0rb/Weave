@@ -11,6 +11,7 @@ from urllib.parse import quote, unquote
 import yaml
 
 from app.core.config import settings
+from app.core.yaml_errors import YAML_ERRORS
 from app.models.models import Collection, Job, User
 from app.services.technical_identity import identity_names
 from app.services.webhooks import build_document_processed_payload
@@ -157,7 +158,7 @@ def _parse_frontmatter(markdown: str) -> tuple[dict, str]:
         raise PublicationValidationError('Document has no valid YAML frontmatter')
     try:
         frontmatter = yaml.safe_load(markdown[4:end + 1])
-    except yaml.YAMLError as exc:
+    except YAML_ERRORS as exc:
         raise PublicationValidationError('Document has invalid YAML frontmatter') from exc
     if not isinstance(frontmatter, dict):
         raise PublicationValidationError('Document has invalid YAML frontmatter')

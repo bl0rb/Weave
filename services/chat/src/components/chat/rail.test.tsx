@@ -7,13 +7,16 @@
 // file opts into jsdom via a per-file pragma while the rest of the suite
 // stays plain Node.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { Rail, groupConversations } from '@/components/chat/rail';
 import { I18nProvider } from '@/i18n/provider';
+import { mappedError } from '@/lib/errors';
 import type { ConversationSummary } from '@/types/weave-api';
 
+const { replaceMock } = vi.hoisted(() => ({ replaceMock: vi.fn() }));
+
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: () => {}, refresh: () => {} }),
+  useRouter: () => ({ replace: replaceMock, refresh: () => {} }),
 }));
 
 beforeEach(() => {
@@ -33,7 +36,10 @@ beforeEach(() => {
     })) as unknown as typeof window.matchMedia);
 });
 
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 function conversation(overrides: Partial<ConversationSummary>): ConversationSummary {
   return { id: 'c', bot_id: 'faq-bot', title: 'T', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z', ...overrides };
@@ -103,6 +109,38 @@ describe('Rail', () => {
   it('shows "no conversations" once loaded empty', () => {
     render(<Rail {...baseProps()} conversations={[]} />);
     expect(screen.getByText('Noch keine gespeicherten Konversationen.')).toBeTruthy();
+  });
+
+  it('keeps a loaded list visible next to an error', () => {
+    render(<Rail {...baseProps()} conversationsError={mappedError('gateway_unreachable')} />);
+    expect(screen.getByRole('alert').textContent).toContain('Weave-API ist gerade nicht erreichbar');
+    expect(screen.getByText('VPN-Frage')).toBeTruthy();
+  });
+
+  it('shows only the error while no list was ever loaded', () => {
+    render(<Rail {...baseProps()} conversations={null} conversationsError={mappedError('gateway_unreachable')} />);
+    expect(screen.getByRole('alert')).toBeTruthy();
+    expect(screen.queryByText('Verlauf wird geladen…')).toBeNull();
+  });
+
+  it('goes to the login page only after a successful logout', async () => {
+    replaceMock.mockClear();
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(new Response(null, { status: 403 }))
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(new Response('{"ok":true}', { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    render(<Rail {...baseProps()} />);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      fireEvent.click(screen.getByRole('button', { name: 'Abmelden' }));
+      expect((await screen.findByRole('alert')).textContent).toContain('Die Abmeldung ist fehlgeschlagen');
+      expect(replaceMock).not.toHaveBeenCalled();
+    }
+
+    fireEvent.click(screen.getByRole('button', { name: 'Abmelden' }));
+    await waitFor(() => expect(replaceMock).toHaveBeenCalledWith('/login'));
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('calls onSelectConversation when an entry is clicked, and marks the active one as pressed', () => {

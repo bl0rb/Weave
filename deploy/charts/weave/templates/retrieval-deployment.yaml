@@ -156,7 +156,7 @@ spec:
           {{- end }}
           {{- if $r.probes.readiness.enabled }}
           # GET /health dieses Dienstes fragt die Datenbank an (main.py:
-          # healthcheck mit Depends(get_db)). Die Probe faellt hier also
+          # _ping_database). Die Probe faellt hier also
           # auch dann aus, wenn nur Postgres weg ist -- gewollt: ein
           # Retrieval ohne Chunk-Store kann keine Suche beantworten.
           readinessProbe:

@@ -12,6 +12,7 @@ import uuid
 from datetime import datetime, timezone
 
 import pytest
+from sqlalchemy import inspect
 
 import app.cli as cli_module
 from app.cli import main, reindex
@@ -98,6 +99,35 @@ def test_reindex_updates_embedding_and_model_for_indexed_documents():
             assert chunk.embedding_model == provider.model_name
             assert chunk.embedding != [0.1, 0.2, 0.3, 0.4]
             assert len(chunk.embedding) == provider.dimension
+    finally:
+        db.close()
+
+
+def test_reindex_never_loads_the_markdown_bodies(monkeypatch):
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(db, markdown_body='# Handbuch', error='embedding request to x returned HTTP 503')
+        _add_chunk(db, document, 0, 'first chunk text')
+        document_id = document.id
+    finally:
+        db.close()
+
+    unloaded = []
+    mirror = cli_module.vector_index.mirror_document
+
+    def _recording_mirror(session, target):
+        unloaded.append('markdown_body' in inspect(target).unloaded)
+        mirror(session, target)
+
+    monkeypatch.setattr(cli_module.vector_index, 'mirror_document', _recording_mirror)
+    assert reindex() == 0
+    assert unloaded == [True]
+
+    db = TestingSessionLocal()
+    try:
+        refreshed = db.get(Document, document_id)
+        assert refreshed.markdown_body == '# Handbuch'
+        assert refreshed.error is None
     finally:
         db.close()
 

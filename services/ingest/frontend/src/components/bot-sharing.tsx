@@ -25,7 +25,7 @@ export function BotSharing({ isPublic, onPublicChange, grants, onGrantsChange, t
 }) {
   const { t } = useI18n();
   const [query, setQuery] = useState('');
-  const [results, setResults] = useState<DirectoryUser[]>([]);
+  const [results, setResults] = useState<{ query: string; items: DirectoryUser[] } | null>(null);
   const persons = grants.filter(grant => grant.user_id);
   const teamIds = new Set(grants.filter(grant => grant.team_id).map(grant => grant.team_id));
 
@@ -35,21 +35,22 @@ export function BotSharing({ isPublic, onPublicChange, grants, onGrantsChange, t
     const controller = new AbortController();
     const timer = setTimeout(() => {
       searchDirectoryUsers(trimmed, controller.signal)
-        .then(data => setResults(data.items))
+        .then(data => setResults({ query: trimmed, items: data.items }))
         .catch(() => { /* a failed search stays silent -- the field itself isn't required to save */ });
     }, SEARCH_DEBOUNCE_MS);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [query]);
 
+  const hits = results && results.query === query.trim() ? results.items : null;
   const visibleResults = useMemo(
-    () => query.trim() ? results.filter(user => !persons.some(person => person.user_id === user.id)) : [],
-    [query, results, persons],
+    () => (hits ?? []).filter(user => !persons.some(person => person.user_id === user.id)),
+    [hits, persons],
   );
 
   function addPerson(user: DirectoryUser) {
     onGrantsChange([...grants, { user_id: user.id, team_id: null, role: 'user', name: user.username, team: user.team }]);
     setQuery('');
-    setResults([]);
+    setResults(null);
   }
   function setRole(userId: string, role: BotRole) {
     onGrantsChange(grants.map(grant => grant.user_id === userId ? { ...grant, role } : grant));
@@ -98,7 +99,7 @@ export function BotSharing({ isPublic, onPublicChange, grants, onGrantsChange, t
       </div>
       <ul className="portal-access-results" aria-live="polite" aria-label={t('portal.access.dialog.resultsAriaLabel')}>
         {visibleResults.map(user => <li key={user.id}><button type="button" onClick={() => addPerson(user)}><span>{user.username}<small>{user.team ?? ''}</small></span></button></li>)}
-        {query.trim() && !visibleResults.length && <li className="portal-access-no-hit">{t('portal.access.dialog.noResults')}</li>}
+        {hits && !visibleResults.length && <li className="portal-access-no-hit">{t('portal.access.dialog.noResults')}</li>}
       </ul>
     </div>
     <p className="portal-field-hint">{t('portal.bots.sharing.searchHint')}</p>

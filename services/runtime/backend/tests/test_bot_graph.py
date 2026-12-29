@@ -77,6 +77,22 @@ def test_branch_selection_per_bot_kind_and_intent():
     assert bot_graph._choose_branch(no_tools, _decision('knowledge', needs_retrieval=True)) == 'knowledge'
 
 
+@pytest.mark.parametrize('message', [
+    'Ich möchte eine Mail an Anna schicken',
+    'Ich brauche einen Flug nach Rom - buche ihn für Montag',
+    'Wie storniere ich meine Reise?',
+])
+def test_an_action_verb_reaches_the_flow_and_the_agents_without_retrieval(message):
+    n8n = _bot(
+        model={'provider': 'n8n', 'model': 'flow'}, n8n={'webhook_url': 'https://n8n.example/hook'},
+        retrieval={'enabled': False},
+    )
+    subagents = [{'id': name, 'name': name, 'mission': name, 'collections': [name]} for name in ('hr', 'it')]
+    agent = _bot(agent={'enabled': True, 'subagents': subagents}, retrieval={'enabled': False})
+    assert bot_graph._choose_branch(n8n, router_service.route(message, n8n)) == 'n8n'
+    assert bot_graph._choose_branch(agent, router_service.route(message, agent)) == 'multi_agent'
+
+
 def test_topic_block_and_intake_branches_come_first():
     blocked = replace(_decision('knowledge', needs_retrieval=True), blocked_topic='Politik')
     plain = _bot()

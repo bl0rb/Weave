@@ -19,6 +19,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.api.deps import aware_utc, get_api_artifact_reader, get_current_user, get_knowledge_reader
 from app.api.import_routes import _can_edit_run
+from app.api.http_utils import EXPORT_SPOOL_BYTES, EXPORTS_PER_MINUTE, stream_spooled_file
 from app.api.routes import (
     _ARTIFACT_INLINE_CONTENT_TYPES,
     _active_process_job_ids,
@@ -119,8 +120,6 @@ router = APIRouter(prefix='/api/v1/portal')
 _ANALYSIS_LLM_CALLS_PER_MINUTE = 10
 _COLLECTION_REINDEX_PER_MINUTE = 2
 knowledge_router = APIRouter(prefix='/api/v1/portal')
-_EXPORT_CHUNK_BYTES = 1024 * 1024
-_EXPORT_SPOOL_BYTES = 8 * 1024 * 1024
 
 
 def _settings_for_job(job: Job) -> dict:
@@ -643,14 +642,6 @@ def _export_markdown(db, job: Job, collection: Collection, release: DocumentRele
         return markdown
 
 
-def _stream_spooled_file(file):
-    try:
-        while chunk := file.read(_EXPORT_CHUNK_BYTES):
-            yield chunk
-    finally:
-        file.close()
-
-
 def _require_publishable(job: Job, collection: Collection, db, user: User, supplied_hash: str, accept_quality_warning: bool = False) -> tuple[str, str, dict]:
     if db.get(KnowledgeWithdrawal, job.id) is not None:
         raise HTTPException(status_code=409, detail='Document was withdrawn from Knowledge; import a new version')
@@ -759,13 +750,7 @@ def list_portal_documents(
     query = _apply_visible_filter(query, user, db=db)
     if collection_id is not None:
         query = query.where(Collection.id == collection_id)
-    pending_review_conditions = (
-        Job.status == JobStatus.FINISHED,
-        DocumentRelease.id.is_(None),
-        or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
-        # Only the current version waits for a release decision.
-        ~document_freshness.newer_version_exists(),
-    )
+    pending_review_conditions = document_freshness.awaiting_review_conditions()
     if effective_review_state == 'review':
         query = query.where(*pending_review_conditions)
     if effective_review_state in _DECIDED_REVIEW_STATES:
@@ -773,7 +758,7 @@ def list_portal_documents(
     elif effective_review_state == 'review':
         query = query.where(or_(review_decision_expr.is_(None), func.lower(review_decision_expr).not_in(_DECIDED_REVIEW_STATES)))
     elif effective_review_state == 'failed':
-        query = query.where(or_(Job.status == JobStatus.FAILED, DocumentRelease.status == 'failed'))
+        query = query.where(document_freshness.failed_condition())
     elif effective_review_state == 'in_chat':
         # Searched in chat -- the Übersicht's `in_chat`.
         query = query.where(*document_freshness.in_chat_conditions())
@@ -802,7 +787,7 @@ def list_portal_documents(
     elif effective_review_state == 'review':
         count_query = count_query.where(or_(review_decision_expr.is_(None), func.lower(review_decision_expr).not_in(_DECIDED_REVIEW_STATES)))
     elif effective_review_state == 'failed':
-        count_query = count_query.where(or_(Job.status == JobStatus.FAILED, DocumentRelease.status == 'failed'))
+        count_query = count_query.where(document_freshness.failed_condition())
     elif effective_review_state == 'in_chat':
         count_query = count_query.where(*document_freshness.in_chat_conditions())
     elif effective_review_state == 'review_due':
@@ -873,12 +858,10 @@ def portal_stats(db=Depends(get_db), user: User = Depends(get_current_user)) -> 
     collection_id_expr = Job.processing_info['settings']['collection_id'].as_string()
     review_decision_expr = Job.processing_info['portal_review']['decision'].as_string()
     review_expr = and_(
-        Job.status == JobStatus.FINISHED,
-        DocumentRelease.id.is_(None),
-        or_(ImportRun.id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
+        *document_freshness.awaiting_review_conditions(),
         or_(review_decision_expr.is_(None), func.lower(review_decision_expr).not_in(_DECIDED_REVIEW_STATES)),
     )
-    failed_expr = or_(Job.status == JobStatus.FAILED, DocumentRelease.status == 'failed')
+    failed_expr = document_freshness.failed_condition()
 
     def visible(query):
         query = (
@@ -1137,6 +1120,7 @@ def unskip_portal_document(job_id: str, db=Depends(get_db), user: User = Depends
 @router.get('/collections/{collection_id}/markdown.zip')
 def download_collection_markdown(
     collection_id: str,
+    request: Request,
     db=Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> StreamingResponse:
@@ -1145,10 +1129,11 @@ def download_collection_markdown(
     if collection is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Collection not found')
     _require_visible_collection(db, collection, user)
+    enforce_rate_limit(request, bucket=f'portal-export:{user.id}', per_minute=EXPORTS_PER_MINUTE)
 
     collection_id_expr = Job.processing_info['settings']['collection_id'].as_string()
     query = (
-        select(Job, DocumentRelease)
+        select(Job.id, DocumentRelease.id)
         .outerjoin(ImportRun, ImportRun.id == Job.import_run_id)
         .outerjoin(DocumentRelease, DocumentRelease.job_id == Job.id)
         .where(
@@ -1157,16 +1142,19 @@ def download_collection_markdown(
             Job.password_hash.is_(None),
             or_(Job.import_run_id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
         )
-        .options(defer(DocumentRelease.payload))
         .order_by(Job.created_at.asc(), Job.id.asc())
     )
     rows = db.execute(_apply_visible_filter(query, user, db=db)).all()
 
-    archive = tempfile.SpooledTemporaryFile(max_size=_EXPORT_SPOOL_BYTES, mode='w+b')
+    archive = tempfile.SpooledTemporaryFile(max_size=EXPORT_SPOOL_BYTES, mode='w+b')
     used_names: set[str] = set()
     exported_files = 0
     with zipfile.ZipFile(archive, mode='w', compression=zipfile.ZIP_DEFLATED) as zip_file:
-        for job, release in rows:
+        for job_id, release_id in rows:
+            release = db.get(DocumentRelease, release_id, options=[defer(DocumentRelease.payload)]) if release_id else None
+            job = db.get(Job, job_id, options=[defer(Job._result_markdown)] if release is not None else [])
+            if job is None:
+                continue
             markdown = _export_markdown(db, job, collection, release)
             if markdown is None:
                 continue
@@ -1191,7 +1179,7 @@ def download_collection_markdown(
     archive.seek(0)
     archive_filename = _safe_markdown_filename(f'{collection.name}.md', collection.slug)[:-3] + '-markdown.zip'
     return StreamingResponse(
-        _stream_spooled_file(archive),
+        stream_spooled_file(archive),
         media_type='application/zip',
         headers=_download_headers(archive_filename),
     )
@@ -1557,7 +1545,7 @@ def bulk_portal_documents(
     releases: list[DocumentRelease] = []
     withdrawals: list[str] = []
     requeued: list[tuple[str, tuple[str | None, str | None, str | None, str | None]]] = []
-    for job_id in payload.job_ids:
+    for job_id in dict.fromkeys(payload.job_ids):
         try:
             job = db.get(Job, job_id, with_for_update=True)
             if job is None or job.benchmark_run_id is not None:
@@ -1772,7 +1760,7 @@ def retry_release(release_id: str, db=Depends(get_db), user: User = Depends(get_
     if job is not None and document_freshness.has_newer_release(db, job):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=_SUPERSEDED_RELEASE)
     release.status = 'pending'
-    release.error_message = None
+    document_freshness.reset_release_error(release, user.id)
     release.next_attempt_at = datetime.now(timezone.utc)
     release.attempts = 0
     if release.lease_until is None or aware_utc(release.lease_until) <= datetime.now(timezone.utc):
@@ -1818,7 +1806,7 @@ def reindex_portal_document(job_id: str, db=Depends(get_db), user: User = Depend
         db.get(User, release.owner_id).username if release.owner_id and technical_grant(user) is None else None
     )
     release.status = 'pending'
-    release.error_message = None
+    document_freshness.reset_release_error(release, user.id if technical_grant(user) is None else None)
     release.next_attempt_at = datetime.now(timezone.utc)
     release.attempts = 0
     if release.lease_until is None or aware_utc(release.lease_until) <= datetime.now(timezone.utc):
@@ -1855,7 +1843,9 @@ def reindex_collection_documents(
     if user.role != UserRole.ADMIN and not _can_manage_collection(db, collection, user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail='User cannot reindex this collection')
     enforce_rate_limit(request, bucket=f'portal-reindex:{user.id}', per_minute=_COLLECTION_REINDEX_PER_MINUTE)
-    release_ids = requeue_collection_releases_for_reindex(db, collection.id)
+    release_ids = requeue_collection_releases_for_reindex(
+        db, collection.id, user.id if technical_grant(user) is None else None,
+    )
     db.commit()
     for release_id in release_ids:
         try:

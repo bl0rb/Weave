@@ -5,7 +5,7 @@ import type { ComponentType, KeyboardEvent, ReactNode } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { ShieldAlert } from 'lucide-react';
 
-import { apiJson } from '@/lib/api';
+import { ApiError, apiJson } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { useI18n } from '@/i18n/provider';
 
@@ -219,14 +219,14 @@ export function oldTabRedirectUrl(tab: string): string | null {
 }
 
 /**
- * Fetches a single JSON resource once on mount. Errors (including 404s for
- * not-yet-deployed endpoints) are swallowed — `data` simply stays null, so
- * callers treat a missing signal as "not available" rather than an error to
- * surface, matching the Übersicht page's no-fake-data rule.
+ * Fetches a single JSON resource once on mount. Errors leave `data` null and
+ * set `failed`, except 404s for endpoints not deployed or not configured: callers treat
+ * those as "not available", matching the Übersicht page's no-fake-data rule.
  */
-export function useAdminJson<T>(path: string): { data: T | null; loading: boolean } {
+export function useAdminJson<T>(path: string): { data: T | null; loading: boolean; failed: boolean } {
   const [data, setData] = useState<T | null>(null);
   const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -234,8 +234,8 @@ export function useAdminJson<T>(path: string): { data: T | null; loading: boolea
       .then((value) => {
         if (!cancelled) setData(value);
       })
-      .catch(() => {
-        // Signal simply omitted — see doc comment above.
+      .catch((err) => {
+        if (!cancelled) setFailed(!(err instanceof ApiError && err.status === 404));
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -245,5 +245,5 @@ export function useAdminJson<T>(path: string): { data: T | null; loading: boolea
     };
   }, [path]);
 
-  return { data, loading };
+  return { data, loading, failed };
 }

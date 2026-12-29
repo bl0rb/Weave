@@ -170,6 +170,23 @@ def test_one_subagent_failing_names_the_gap_while_the_other_still_answers():
     assert hr_trace.status in ('failed', 'partial')
 
 
+def test_an_agent_with_facts_in_any_result_is_no_gap():
+    def result(agent_id, status, *facts):
+        return agents_service.SubagentResult(
+            agent_id=agent_id, status=status, facts=[agents_service.Fact(text=text) for text in facts],
+            open_points=[], hits=[], searches_used=1,
+        )
+
+    subagents = {subagent.id: subagent for subagent in _bot().agent.subagents}
+    with_fact, failed = result('hr', 'complete', 'HR fact.'), result('hr', 'failed')
+
+    assert ag._gap_notes([with_fact, failed], subagents) == []
+    assert ag._gap_notes([failed, with_fact], subagents) == []
+    assert ag._gap_notes([failed, failed, result('it', 'complete', 'IT fact.')], subagents) == [
+        'Für den Bereich HR liegen keine Ergebnisse vor; die Recherche war unvollständig.'
+    ]
+
+
 # --- every subagent fails: the existing require_sources guard applies -------
 
 def test_all_subagents_failing_triggers_the_require_sources_guard():

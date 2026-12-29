@@ -32,6 +32,8 @@ class UserResponse(BaseModel):
     team_roles: dict[str, str] = Field(default_factory=dict)
     is_active: bool
     oidc_provider_id: str | None = None
+    oidc_provider_missing: bool = False
+    oidc_assignment_pending: bool = False
     # The role comes from the provider's admin/bot-admin group.
     role_from_oidc: bool = False
     created_at: datetime
@@ -112,6 +114,7 @@ class AdminUserUpdateRequest(BaseModel):
     # clearing explicit.
     clear_team: bool = False
     is_active: bool | None = None
+    oidc_provider_id: str | None = None
 
 
 class AdminUserListResponse(BaseModel):

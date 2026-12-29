@@ -28,12 +28,17 @@ env:
   REGISTRY: ghcr.io
   IMAGE_OWNER: bl0rb
   OCI_REPO: ghcr.io/bl0rb/charts
+  IMAGES: >-
+    weave-ingest-backend weave-ingest-worker weave-ingest-frontend
+    weave-knowledge weave-retrieval weave-runtime weave-api
+    weave-tools-backend weave-tools-frontend
+    weave-embeddings weave-reranker
 
 permissions:
   contents: read
 
 concurrency:
-  group: release
+  group: release-${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -43,7 +48,6 @@ jobs:
     outputs:
       value: ${{ steps.v.outputs.value }}
       prerelease: ${{ steps.v.outputs.prerelease }}
-      latest: ${{ steps.published.outputs.latest }}
     steps:
       - name: Derive version and release kind
         id: v
@@ -72,12 +76,10 @@ jobs:
           esac
 
       - name: Check published versions
-        id: published
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.v.outputs.value }}
-          PRERELEASE: ${{ steps.v.outputs.prerelease }}
         run: |
           TAG="v${VERSION}"
           REFS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" --jq '.[].ref')
@@ -88,14 +90,6 @@ jobs:
               exit 1
             fi
           fi
-          LATEST=false
-          if [ "$PRERELEASE" = "false" ]; then
-            STABLE=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases" \
-              --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
-            HIGHEST=$(printf '%s\n' "$STABLE" "$TAG" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)
-            if [ "$HIGHEST" = "$TAG" ]; then LATEST=true; fi
-          fi
-          echo "latest=${LATEST}" >> "$GITHUB_OUTPUT"
 
   ci:
     name: Test everything
@@ -212,7 +206,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}
           # Without tags here the generated version label would be the git ref
           # ("v1.2.3", or the branch name on a manual run); pin it to the
-          # release number instead. Tags are set by the manifests job only.
+          # release number instead. Tags are set by the manifests and latest jobs only.
           labels: |
             org.opencontainers.image.version=${{ needs.version.outputs.value }}
 
@@ -249,9 +243,33 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  tag:
+    name: Reserve version
+    needs: [version, images]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the released commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.value }}
+        run: |
+          TAG="v${VERSION}"
+          REFS=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${TAG}" --jq '.[].ref')
+          if ! grep -qxF "refs/tags/${TAG}" <<< "$REFS"; then
+            gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f "ref=refs/tags/${TAG}" -f "sha=${GITHUB_SHA}" --silent
+          fi
+          COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${TAG}" --jq '.sha')
+          if [ "$COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::${TAG} already belongs to commit ${COMMIT}, this run would publish ${GITHUB_SHA}"
+            exit 1
+          fi
+
   manifests:
     name: ${{ matrix.image }}
-    needs: [version, images]
+    needs: [version, tag]
     runs-on: ubuntu-26.04
     timeout-minutes: 15
     permissions:
@@ -297,7 +315,6 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_OWNER }}/${{ matrix.image }}
           tags: |
             type=raw,value=${{ needs.version.outputs.value }}
-            type=raw,value=latest,enable=${{ needs.version.outputs.latest == 'true' }}
 
       - name: Create and push the multi-arch manifest
         shell: bash
@@ -316,7 +333,7 @@ jobs:
 
   chart:
     name: Helm ${{ matrix.name }}
-    needs: [version, ci]
+    needs: [version, tag]
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -391,7 +408,6 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.version.outputs.value }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
-          LATEST: ${{ needs.version.outputs.latest }}
         run: |
           TAG="v${VERSION}"
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -402,10 +418,7 @@ jobs:
             echo "## Container images"
             echo
             echo '```'
-            for i in weave-ingest-backend weave-ingest-worker weave-ingest-frontend \
-                     weave-knowledge weave-retrieval weave-runtime weave-api \
-                     weave-tools-backend weave-tools-frontend \
-                     weave-embeddings weave-reranker; do
+            for i in $IMAGES; do
               echo "ghcr.io/${{ env.IMAGE_OWNER }}/${i}:${VERSION}"
             done
             echo '```'
@@ -432,7 +445,43 @@ jobs:
             echo "See the [quick start](https://github.com/${GH_REPO}#quick-start)"
             echo "and the [wiki](https://github.com/${GH_REPO}/wiki)."
           } > notes.md
-          ARGS=(--title "$TAG" --notes-file notes.md "--latest=${LATEST}")
+          ARGS=(--title "$TAG" --notes-file notes.md --latest=false)
           [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && ARGS+=(--target "$GITHUB_SHA")
           [ "$PRERELEASE" = "true" ] && ARGS+=(--prerelease)
           gh release create "$TAG" "${ARGS[@]}"
+
+  latest:
+    name: Move latest
+    needs: [version, release]
+    if: needs.version.outputs.prerelease == 'false'
+    runs-on: ubuntu-26.04
+    concurrency:
+      group: release-latest
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point latest at the highest stable release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          STABLE=$(gh api --paginate "repos/${GH_REPO}/releases" \
+            --jq '.[] | select((.draft or .prerelease) | not) | .tag_name')
+          HIGHEST=$(grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$STABLE" | sort -V | tail -n 1)
+          for i in $IMAGES; do
+            docker buildx imagetools create -t "${REGISTRY}/${IMAGE_OWNER}/${i}:latest" "${REGISTRY}/${IMAGE_OWNER}/${i}:${HIGHEST#v}"
+          done
+          gh release edit "$HIGHEST" --latest

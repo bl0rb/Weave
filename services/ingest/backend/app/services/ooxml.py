@@ -44,6 +44,7 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Self
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 MAX_MEMBERS = 10_000
 MAX_PART_BYTES = 64 * 1024 * 1024
@@ -152,11 +153,41 @@ class _Builder(BoundedBuilder):
 
 
 def parse_xml(chunks: Iterable[bytes | str], builder: BoundedBuilder) -> ElementTree.Element:
-    parser = ElementTree.XMLParser(target=builder)
-    for chunk in chunks:
-        parser.feed(chunk)
-        parser.flush()
-    return parser.close()
+    parser = expat.ParserCreate(namespace_separator='}')
+    parser.buffer_text = True
+    names: dict[str, str] = {}
+
+    def qualified(name: str) -> str:
+        if '}' not in name:
+            return name
+        return names.setdefault(name, f'{{{name}')
+
+    def start(tag: str, attrs: dict[str, str]) -> None:
+        builder.start(qualified(tag), {qualified(key): value for key, value in attrs.items()})
+
+    def end(tag: str) -> None:
+        builder.end(qualified(tag))
+
+    def undefined_entity(text: str) -> None:
+        if text.startswith('&'):
+            raise ElementTree.ParseError(f'undefined entity {text}')
+
+    parser.StartNamespaceDeclHandler = lambda prefix, uri: builder.start_ns(prefix or '', uri or '')
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    parser.CharacterDataHandler = builder.data
+    parser.CommentHandler = lambda _text: None
+    parser.ProcessingInstructionHandler = lambda _target, _text: None
+    parser.DefaultHandlerExpand = undefined_entity
+    if hasattr(builder, 'doctype'):
+        parser.StartDoctypeDeclHandler = lambda name, system, pubid, _internal: builder.doctype(name, pubid, system)
+    try:
+        for chunk in chunks:
+            parser.Parse(chunk)
+        parser.Parse(b'', True)
+    except expat.ExpatError as exc:
+        raise ElementTree.ParseError(str(exc)) from exc
+    return builder.close()
 
 
 def too_large(label: str) -> RuntimeError:

@@ -18,6 +18,7 @@ from typing import Literal
 import yaml
 from pydantic import ValidationError
 
+from app.core.yaml_errors import YAML_ERRORS
 from app.models.models import ManagedBot
 from app.schemas.bot_document import (
     DEFAULT_BLOCKED_TOPIC_REPLY,
@@ -168,7 +169,7 @@ def parse_document(raw: bytes, filename: str) -> BotDocument:
         raise BotDocumentError([f'{filename}: Die Datei ist kein UTF-8-Text.']) from None
     try:
         data = yaml.safe_load(text)
-    except yaml.YAMLError as exc:
+    except YAML_ERRORS as exc:
         raise BotDocumentError([f'{filename}: Ungültiges YAML/JSON ({exc}).']) from exc
     if not isinstance(data, dict):
         raise BotDocumentError([f'{filename}: Erwartet wird ein Bot-Dokument (Objekt auf oberster Ebene).'])

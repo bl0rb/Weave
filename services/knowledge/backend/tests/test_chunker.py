@@ -499,3 +499,11 @@ def test_blocks_under_the_split_floor_stay_whole_under_a_tiny_max():
     assert 100 < len(table) < 1000
     chunks = chunk_body(table, max_chars=50, overlap_chars=0)
     assert [c.text for c in chunks] == [table]
+
+
+def test_overlong_heading_is_clipped_in_the_heading_path_only():
+    title = 'q' * 20_000
+    _, chunks = chunk_markdown(f'# {title}\n\n## Teil\n\nText.\n', max_chars=2000, overlap_chars=0)
+    assert len(chunks) > 5
+    assert {tuple(chunk.heading_path) for chunk in chunks} == {('q' * 300,), ('q' * 300, 'Teil')}
+    assert ''.join(chunk.text for chunk in chunks).count('q') == 20_000

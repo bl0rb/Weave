@@ -146,6 +146,9 @@ spec:
             # einer Replik migrieren sonst mehrere Pods gleichzeitig.
             - name: RUN_ALEMBIC_ON_STARTUP
               value: {{ $k.runAlembicOnStartup | quote }}
+          {{- with include "weave.startupProbe" $k.probes }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- if $k.probes.liveness.enabled }}
           livenessProbe:
             httpGet:

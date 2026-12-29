@@ -161,6 +161,7 @@ def test_the_next_call_never_reads_the_late_answer_of_the_one_before(start_serve
 def test_a_changed_provider_configuration_counts_with_the_next_call(start_server, monkeypatch):
     old, new = start_server(), start_server()
     monkeypatch.setattr(settings, 'embedding_provider', 'openai')
+    monkeypatch.setattr(settings, 'embedding_dimension', 2)
     monkeypatch.setattr(settings, 'embedding_query_cache_size', 0)
     monkeypatch.setattr(settings, 'embedding_base_url', old.url)
     monkeypatch.setattr(settings, 'embedding_api_key', 'old-key')
@@ -177,6 +178,7 @@ def test_a_changed_provider_configuration_counts_with_the_next_call(start_server
 def test_a_provider_that_is_gone_is_still_a_failure(start_server, monkeypatch):
     server = start_server()
     monkeypatch.setattr(settings, 'embedding_provider', 'openai')
+    monkeypatch.setattr(settings, 'embedding_dimension', 2)
     monkeypatch.setattr(settings, 'embedding_base_url', server.url)
     monkeypatch.setattr(settings, 'embedding_api_key', 'k')
     monkeypatch.setattr(embeddings, '_RETRY_BACKOFF_SECONDS', 0.0)

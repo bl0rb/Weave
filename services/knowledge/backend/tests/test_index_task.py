@@ -1004,6 +1004,75 @@ def test_reindex_flag_re_embeds_the_documents_cards():
         db.close()
 
 
+@pytest.mark.parametrize('fetch_error, embed_error, attempts', [
+    (ingest_client.PermanentFetchError('fetching x returned HTTP 404'), None, {}),
+    (ingest_client.TransientFetchError('fetching x returned HTTP 503'), None,
+     {'index_attempts': tasks_module._MAX_ATTEMPTS - 1}),
+    (None, embeddings_module.EmbeddingProviderError('embedding request to x returned HTTP 401'), {}),
+    (None, embeddings_module.EmbeddingProviderError('embedding request to x returned HTTP 503', transient=True),
+     {'embedding_attempts': settings.embedding_max_attempts - 1}),
+])
+def test_failed_reindex_keeps_the_index_and_records_the_error(fetch_error, embed_error, attempts):
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.INDEXED,
+            chunk_count=1, indexed_at=datetime.now(timezone.utc), **attempts,
+        )
+        db.add(Chunk(document_id=document.id, chunk_index=0, text='kept chunk', heading_path=[], char_count=10, meta={}))
+        db.commit()
+    finally:
+        db.close()
+
+    markdown = _sample_markdown(SAMPLE_FRONTMATTER)
+    with (
+        patch('app.workers.tasks.ingest_client.fetch_released_markdown', side_effect=fetch_error, return_value=markdown),
+        patch('app.workers.tasks.embed_chunks', side_effect=embed_error),
+        patch.object(tasks_module.celery_app, 'send_task') as mock_send_task,
+    ):
+        index_document(str(document.id), reindex=True)
+
+    mock_send_task.assert_not_called()
+    db = TestingSessionLocal()
+    try:
+        refreshed = db.get(Document, document.id)
+        assert refreshed.status == DocumentStatus.INDEXED
+        assert refreshed.error == str(fetch_error or embed_error)
+        assert (refreshed.index_attempts, refreshed.embedding_attempts) == (0, 0)
+        assert [chunk.text for chunk in db.query(Chunk).filter_by(document_id=document.id)] == ['kept chunk']
+    finally:
+        db.close()
+
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown):
+        index_document(str(document.id), reindex=True)
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Document, document.id).error is None
+    finally:
+        db.close()
+
+
+def test_reindex_refuses_a_snapshot_of_another_space_even_with_a_live_index():
+    db = TestingSessionLocal()
+    try:
+        document = _make_document(
+            db, frontmatter=SAMPLE_FRONTMATTER, status=DocumentStatus.INDEXED, collection_slug='raum',
+            chunk_count=1, indexed_at=datetime.now(timezone.utc),
+        )
+    finally:
+        db.close()
+
+    markdown = _sample_markdown({**SAMPLE_FRONTMATTER, 'collection': 'anderer-raum'})
+    with patch('app.workers.tasks.ingest_client.fetch_released_markdown', return_value=markdown):
+        index_document(str(document.id), reindex=True)
+
+    db = TestingSessionLocal()
+    try:
+        assert db.get(Document, document.id).status == DocumentStatus.FAILED
+    finally:
+        db.close()
+
+
 def test_without_reindex_flag_an_already_indexed_document_is_left_untouched():
     db = TestingSessionLocal()
     try:

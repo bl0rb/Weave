@@ -512,3 +512,28 @@ it('stores the team id, not the name, as a subagent team filter', async () => {
   const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
   expect(body.agent.subagents[0].filters).toEqual({ team: 'team-1' });
 });
+
+it('takes several tags with spaces for a subagent filter while typing', async () => {
+  render(<BotsTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Bot hinzufügen' }));
+  fireEvent.change(screen.getByRole('textbox', { name: /^Bot-ID/ }), { target: { value: 'agent-bot' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Anzeigename' }), { target: { value: 'Agent Bot' } });
+  step(/Verhalten/);
+  fireEvent.change(screen.getByRole('textbox', { name: 'System-Prompt' }), { target: { value: 'Antworte anhand der Recherche.' } });
+  step(/Subagenten/);
+  fireEvent.click(screen.getByRole('switch', { name: /Agentenmodus/ }));
+  fireEvent.click(screen.getByRole('button', { name: 'Subagent hinzufügen' }));
+  fireEvent.change(screen.getByRole('textbox', { name: 'Name' }), { target: { value: 'IT Support' } });
+  fireEvent.change(screen.getByRole('textbox', { name: 'Fachlicher Auftrag' }), { target: { value: 'Beantwortet IT-Fragen.' } });
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Servicewissen' }));
+
+  const tags = screen.getByRole('textbox', { name: /^Tags/ }) as HTMLInputElement;
+  for (const character of 'home office, reise,') fireEvent.change(tags, { target: { value: tags.value + character } });
+  expect(tags.value).toBe('home office, reise,');
+
+  step(/Überprüfen/);
+  fireEvent.click(screen.getByRole('button', { name: 'Bot speichern' }));
+  await waitFor(() => expect(json.mock.calls.some(([, init]) => init?.method === 'POST')).toBe(true));
+  const body = JSON.parse(json.mock.calls.find(([, init]) => init?.method === 'POST')?.[1]?.body as string);
+  expect(body.agent.subagents[0].filters).toEqual({ tags: ['home office', 'reise'] });
+});

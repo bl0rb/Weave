@@ -140,7 +140,12 @@ def test_admin_collection_inventory_includes_empty_rows_and_sql_counts():
 
     _job(owner.id, filename=f'{marker}-pending.pdf', collection_id=collection.id, status=JobStatus.PENDING)
     _job(owner.id, filename=f'{marker}-running.pdf', collection_id=collection.id, status=JobStatus.RUNNING)
-    _job(owner.id, filename=f'{marker}-review.pdf', collection_id=collection.id)
+    replaced = _job(owner.id, filename=f'{marker}-review.pdf', collection_id=collection.id)
+    current = _job(owner.id, filename=f'{marker}-review.pdf', collection_id=collection.id)
+    with TestingSessionLocal() as db:
+        row = db.get(Job, current.id)
+        row.previous_job_id, row.lineage_id, row.document_version = replaced.id, replaced.id, 2
+        db.commit()
     _job(
         owner.id,
         filename=f'{marker}-blocked.pdf',
@@ -180,7 +185,7 @@ def test_admin_collection_inventory_includes_empty_rows_and_sql_counts():
     item = by_name[f'Management {marker}']
     assert item['created_by'] == {'id': owner.id, 'username': owner.username}
     assert [(grant['user_id'], grant['role']) for grant in item['grants'] if grant['user_id']] == [(owner.id, 'owner')]
-    assert item['document_count'] == 7
+    assert item['document_count'] == 8
     assert item['pending_count'] == 1
     assert item['running_count'] == 1
     assert item['review_count'] == 1

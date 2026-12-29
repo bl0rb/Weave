@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import { apiJson } from '@/lib/api';
@@ -47,4 +47,16 @@ it('hides edit-and-rerun from an admin who does not own the run but keeps sync n
   await screen.findByRole('link', { name: 'Servicehandbuch' });
   expect(screen.queryByRole('link', { name: 'Import bearbeiten' })).toBeNull();
   expect(screen.getByRole('button', { name: 'Jetzt synchronisieren' })).toBeTruthy();
+});
+
+it('loads older runs on request until all are shown', async () => {
+  const older = { ...run, id: 'run-0', root_page_title: 'Altes Handbuch' };
+  api.mockImplementation(async path => path.includes('offset=1') ? { items: [run, older], total: 2 } : { items: [run], total: 2 });
+  render(<ImportsPage />);
+  await screen.findByRole('link', { name: 'Servicehandbuch' });
+  expect(screen.getByText('2 Lauf/Läufe')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'Ältere Läufe laden' }));
+  await screen.findByRole('link', { name: 'Altes Handbuch' });
+  expect(screen.getAllByRole('link', { name: 'Servicehandbuch' })).toHaveLength(1);
+  expect(screen.queryByRole('button', { name: 'Ältere Läufe laden' })).toBeNull();
 });

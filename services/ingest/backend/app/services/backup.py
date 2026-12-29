@@ -31,7 +31,10 @@ forced to admin and its password hash is overwritten with the importing
 admin's *current* hash, so the person keeps working with the credentials
 they just used to log in -- its id is otherwise left untouched. Otherwise
 the importing admin's pre-import account is inserted alongside the restored
-data as an additional admin. Either way, `import_backup` always wipes the
+data as an additional admin. An importing admin without a password keeps the
+link to the identity provider instead, if the archive has that provider (same
+issuer and client); an archived password hash then stays, and without the
+provider or a matching user the import is refused. Either way, `import_backup` always wipes the
 `users` table before re-populating it (see below), which -- in a real
 Postgres deployment -- cascades to `sessions` and `api_tokens` even though
 neither table is itself in the import's table list. Chasing the narrower
@@ -99,7 +102,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-from sqlalchemy import DateTime, LargeBinary, Table, and_, delete, func, select, text, update
+from sqlalchemy import DateTime, LargeBinary, Table, and_, delete, exists, func, select, text, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -116,6 +119,8 @@ from app.models.models import (
     ImportRunStatus,
     Job,
     KnowledgeWithdrawal,
+    StoredObject,
+    StoredObjectChunk,
     Team,
     User,
     UserRole,
@@ -123,6 +128,7 @@ from app.models.models import (
 from app.services import document_freshness, object_store, security
 from app.services.collection_access import backfill_legacy_grants
 from app.services.import_syncs import backfill_import_syncs
+from app.services.quality_tasks import redact_shared_excerpts
 from app.workers import publication_tasks
 
 logger = logging.getLogger(__name__)
@@ -168,7 +174,6 @@ _ROW_BATCH_SIZE = 500
 # are read whole: the member count, the manifest, every single member and
 # every (decompressed) JSONL line are capped; object metadata from the archive is checked before it drives
 # a loop (chunk_bytes 0 never ended rechunk).
-_MAX_ARCHIVE_MEMBERS = 200_000
 _MAX_MANIFEST_BYTES = 1024 * 1024
 # Above any object chunk or blob (mail originals are capped by the upload limit).
 _MAX_MEMBER_BYTES = 256 * 1024 * 1024
@@ -503,7 +508,7 @@ def decrypt_archive(source: BinaryIO, passphrase: str, *, max_bytes: int | None 
             if reader.read(1):
                 raise IncompatibleArchiveError(_TAMPERED_DETAIL)
         try:
-            with tarfile.open(path, 'r:') as tar:
+            with _ArchiveTar.open(path, 'r:') as tar:
                 manifest = _read_manifest(tar)
         except tarfile.TarError as exc:
             raise IncompatibleArchiveError('Das Archiv ist kein gültiges Sicherungsarchiv.') from exc
@@ -512,6 +517,15 @@ def decrypt_archive(source: BinaryIO, passphrase: str, *, max_bytes: int | None 
     except BaseException:
         path.unlink(missing_ok=True)
         raise
+
+
+class _ArchiveTar(tarfile.TarFile):
+    _members_by_name: dict[str, tarfile.TarInfo] | None = None
+
+    def getmember(self, name: str) -> tarfile.TarInfo:
+        if self._members_by_name is None:
+            self._members_by_name = {member.name: member for member in self.getmembers()}
+        return self._members_by_name[name]
 
 
 def open_archive(path: Path, passphrase: str) -> VerifiedArchive:
@@ -555,16 +569,24 @@ def _table_member(tar: tarfile.TarFile, table_name: str):
     return gzip.GzipFile(fileobj=raw, mode='rb') if raw is not None else None
 
 
+def _max_members(manifest: dict, archive_bytes: int) -> int:
+    tables = manifest.get('tables', {})
+    if not isinstance(tables, dict) or not all(
+        isinstance(rows, int) and not isinstance(rows, bool) and rows >= 0 for rows in tables.values()
+    ):
+        raise IncompatibleArchiveError('Die manifest.json des Archivs ist ungültig.')
+    full_object_parts = archive_bytes // _MIN_CHUNK_BYTES
+    return 1 + len(tables) + sum(tables.values()) + full_object_parts
+
+
 def _read_manifest(tar: tarfile.TarFile) -> dict:
-    # The first lookup reads every member header anyway; counted here so a
-    # flood of tiny members fails before it fills memory.
-    for count, _member in enumerate(tar, start=1):
-        if count > _MAX_ARCHIVE_MEMBERS:
-            raise IncompatibleArchiveError(f'Das Archiv enthält mehr als {_MAX_ARCHIVE_MEMBERS} Einträge.')
-    try:
-        data = _read_member(tar, 'manifest.json', _MAX_MANIFEST_BYTES)
-    except KeyError:
-        data = None
+    first = tar.next()
+    data = None
+    if first is not None and first.name == 'manifest.json':
+        if first.size > _MAX_MANIFEST_BYTES:
+            raise IncompatibleArchiveError('Der Archiveintrag manifest.json ist zu groß.')
+        extracted = tar.extractfile(first)
+        data = extracted.read() if extracted is not None else None
     if data is None:
         raise IncompatibleArchiveError(
             'Das Archiv enthält keine manifest.json und ist kein gültiges Sicherungsarchiv.'
@@ -572,6 +594,12 @@ def _read_manifest(tar: tarfile.TarFile) -> dict:
     manifest = json.loads(data.decode('utf-8'))
     if not isinstance(manifest, dict):
         raise IncompatibleArchiveError('Die manifest.json des Archivs ist ungültig.')
+    # Counted before any lookup reads every member header, so a flood of
+    # tiny members fails before it fills memory.
+    limit = _max_members(manifest, os.fstat(tar.fileobj.fileno()).st_size)
+    for count, _member in enumerate(tar, start=1):
+        if count > limit:
+            raise IncompatibleArchiveError(f'Das Archiv enthält mehr als {limit} Einträge.')
     return manifest
 
 
@@ -771,6 +799,23 @@ def _add_bytes(tar: tarfile.TarFile, arcname: str, data: bytes) -> None:
 # --- Objects in S3 ---------------------------------------------------------------
 
 _OBJECT_PARTS_KEY = '$object_parts'
+_OBJECT_MISSING_KEY = '$object_missing'
+_MAX_LISTED_IDS = 20
+
+
+def _id_list(ids: list[str]) -> str:
+    return ', '.join(ids[:_MAX_LISTED_IDS]) + (' …' if len(ids) > _MAX_LISTED_IDS else '')
+
+
+def _objects_without_chunks(db: Session) -> list[str]:
+    return list(db.scalars(
+        select(StoredObject.id)
+        .where(
+            StoredObject.backend == 'db', StoredObject.size_bytes > 0,
+            ~exists().where(StoredObjectChunk.object_id == StoredObject.id),
+        )
+        .order_by(StoredObject.id)
+    ))
 
 
 def _iter_object_parts(tar: tarfile.TarFile, object_id: str, parts: int) -> Iterator[bytes]:
@@ -793,7 +838,7 @@ def _check_object_metadata(row: dict, parts) -> None:
     if not (
         bounded(row.get('chunk_bytes'), _MIN_CHUNK_BYTES, _MAX_MEMBER_BYTES)
         and bounded(row.get('size_bytes'), 0, 2**63 - 1)
-        and (parts is None or bounded(parts, 0, _MAX_ARCHIVE_MEMBERS))
+        and (parts is None or bounded(parts, 0, row['size_bytes']))
     ):
         raise IncompatibleArchiveError('Das Archiv ist beschädigt (ungültige Objekt-Metadaten).')
 
@@ -973,7 +1018,8 @@ def _iter_export_backup(
     piece, from one consistent snapshot (see _begin_consistent_snapshot).
     Nothing is stored: the caller streams the pieces to an HTTP response or
     a file. `manifest_out`, if given, receives the manifest written into the
-    archive.
+    archive and, at the end, the `warnings` and the number of
+    `missing_objects` of the export.
 
     Table rows are fetched from the database in batches (`yield_per`, see
     `_ROW_BATCH_SIZE`) rather than loaded all at once; each table's JSONL is
@@ -1012,6 +1058,8 @@ def _iter_export_backup(
     if manifest_out is not None:
         manifest_out.update(manifest)
 
+    missing_objects = _objects_without_chunks(db)
+    s3_objects = s3_missing = 0
     sink = _ChunkSink()
 
     def sealed() -> bytes:
@@ -1034,12 +1082,19 @@ def _iter_export_backup(
                             # Part by part, handing out the sink in between,
                             # so a large object is never buffered whole.
                             parts = 0
-                            for part in object_store.s3_iter(mapping['storage_key'], mapping['chunk_bytes']):
-                                _add_bytes(tar, f"objects/{mapping['id']}/{parts}.bin", part)
-                                parts += 1
-                                if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
-                                    yield piece
-                            data[_OBJECT_PARTS_KEY] = parts
+                            s3_objects += 1
+                            try:
+                                for part in object_store.s3_iter(mapping['storage_key'], mapping['chunk_bytes']):
+                                    _add_bytes(tar, f"objects/{mapping['id']}/{parts}.bin", part)
+                                    parts += 1
+                                    if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
+                                        yield piece
+                                data[_OBJECT_PARTS_KEY] = parts
+                            except object_store.ObjectNotFoundError as exc:
+                                logger.warning('backup export: object %s has no content: %s', mapping['id'], exc)
+                                missing_objects.append(mapping['id'])
+                                s3_missing += 1
+                                data[_OBJECT_MISSING_KEY] = True
                         handle.write(json.dumps(data, ensure_ascii=False))
                         handle.write('\n')
                         rows_done += 1
@@ -1047,11 +1102,22 @@ def _iter_export_backup(
                             progress_cb(table.name, rows_done)
                         if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
                             yield piece
+                if table.name == 'stored_objects' and s3_objects and s3_missing == s3_objects:
+                    raise BackupError(
+                        f'Keines der {s3_objects} Objekte im S3-Speicher wurde gefunden. Bitte Bucket und Endpunkt '
+                        '(S3_BUCKET, S3_ENDPOINT_URL) prüfen. Es wurde keine Sicherung erstellt.'
+                    )
                 tar.add(str(jsonl_path), arcname=f'tables/{table.name}.jsonl.gz')
                 jsonl_path.unlink(missing_ok=True)
                 progress_cb(table.name, rows_done)
                 if sink.size >= _STREAM_CHUNK_BYTES and (piece := sealed()):
                     yield piece
+    if manifest_out is not None:
+        manifest_out['missing_objects'] = len(missing_objects)
+        manifest_out['warnings'] = [
+            f'{len(missing_objects)} Objekt(e) fehlen im Objektspeicher und sind nur ohne Inhalt in der Sicherung: '
+            f'{_id_list(missing_objects)}'
+        ] if missing_objects else []
     # Closing the tar above flushed its last blocks; the final segment
     # seals the rest (always present, possibly empty).
     yield sealed() + encryptor.finalize()
@@ -1065,7 +1131,8 @@ def export_backup(
     progress_cb: Callable[[str, int], None] | None = None,
 ) -> dict:
     """Write the archive of iter_export_backup to `out_path` (the CLI's
-    path). Returns the manifest that was written into it."""
+    path). Returns the manifest that was written into it, plus `warnings` and
+    `missing_objects`."""
     manifest: dict = {}
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_out = out_path.with_name(out_path.name + '.part')
@@ -1096,7 +1163,44 @@ def _is_admin_identity_match(row: dict, importing_admin: dict) -> bool:
     email = row.get('email')
     same_username = isinstance(username, str) and username.strip().lower() == importing_admin['username'].strip().lower()
     same_email = isinstance(email, str) and email.strip().lower() == importing_admin['email'].strip().lower()
-    return same_username or same_email
+    return same_username or same_email or _is_same_sso_identity(row, importing_admin)
+
+
+def _is_same_sso_identity(row: dict, importing_admin: dict) -> bool:
+    sso = importing_admin['sso']
+    return bool(sso) and all(row.get(key) == sso[key] for key in ('oidc_provider_id', 'oidc_subject'))
+
+
+def _archived_sso_identity(tar: tarfile.TarFile, admin: User) -> dict:
+    provider = admin.oidc_provider
+    archived = _table_member(tar, 'auth_providers')
+    if admin.password_hash is not None or provider is None or not admin.oidc_subject or archived is None:
+        return {}
+    for row in _jsonl_rows(archived):
+        if (
+            row.get('enabled') and row.get('client_id') == provider.client_id
+            and str(row.get('issuer_url')).rstrip('/') == provider.issuer_url.rstrip('/')
+        ):
+            return {
+                'oidc_provider_id': row['id'],
+                'oidc_subject': admin.oidc_subject,
+                'oidc_object_id': admin.oidc_object_id,
+                'oidc_validated_at': admin.oidc_validated_at,
+                'oidc_assignment_pending': False,
+            }
+    return {}
+
+
+def _require_admin_sign_in(tar: tarfile.TarFile, importing_admin: dict) -> None:
+    if importing_admin['password_hash'] is not None or importing_admin['sso']:
+        return
+    users = _table_member(tar, 'users')
+    if users is None or not any(_is_admin_identity_match(row, importing_admin) for row in _jsonl_rows(users)):
+        raise BackupError(
+            'Ihr Konto hat kein lokales Passwort, und das Archiv enthält weder dieses Konto noch einen aktiven '
+            'Eintrag seines Identitätsanbieters. Nach der Wiederherstellung könnten Sie sich nicht mehr anmelden. '
+            'Bitte verwenden Sie ein Administratorkonto mit lokalem Passwort. Es wurden keine Daten geändert.'
+        )
 
 
 # --- Transient/lease state reset --------------------------------------------
@@ -1156,7 +1260,7 @@ def requeue_releases_for_index_rebuild(db: Session) -> int:
     withdrawn from Knowledge, through the existing publication outbox (see
     app/services/publications.py, app/workers/publication_tasks.py) -- the
     stored event payload/markdown snapshot digest is left untouched, only
-    the outbox state (`status`, `attempts`, `next_attempt_at`) is reset, so
+    the outbox state (`status`, `attempts`, `error_message`, `next_attempt_at`) is reset, so
     Knowledge re-indexes everything the next time a worker processes the
     outbox with no separate rebuild code path.
 
@@ -1197,7 +1301,7 @@ def requeue_releases_for_index_rebuild(db: Session) -> int:
     result = db.execute(
         releases.update()
         .where(eligible)
-        .values(status='pending', attempts=0, next_attempt_at=datetime.now(timezone.utc))
+        .values(status='pending', attempts=0, error_message=None, next_attempt_at=datetime.now(timezone.utc))
     )
     # A document Knowledge still has ignores the repeated release, its
     # restored classification and review dates included.
@@ -1220,7 +1324,9 @@ def requeue_releases_for_index_rebuild(db: Session) -> int:
 _requeue_releases_for_index_rebuild = requeue_releases_for_index_rebuild
 
 
-def requeue_collection_releases_for_reindex(db: Session, collection_id: str) -> list[str]:
+def requeue_collection_releases_for_reindex(
+    db: Session, collection_id: str, user_id: str | None = None,
+) -> list[str]:
     """Re-queue delivery for every non-withdrawn DocumentRelease of one
     collection and mark each for a forced re-index (2026-09-22 incident
     follow-up: 'Wissensbereich neu indizieren').
@@ -1265,7 +1371,7 @@ def requeue_collection_releases_for_reindex(db: Session, collection_id: str) -> 
         release.next_attempt_at = now
         # Clear a stale error from a prior failure, matching reindex_portal_document
         # and retry_release's outbox resets.
-        release.error_message = None
+        document_freshness.reset_release_error(release, user_id)
         payload = release.payload if isinstance(release.payload, dict) else {}
         payload['reindex'] = True
         release.payload = payload
@@ -1328,7 +1434,7 @@ def _import_backup(
     _lock_import(db)
 
     # A plain, seekable tar: every member is read directly at its offset.
-    with tarfile.open(archive.path, 'r:') as tar:
+    with _ArchiveTar.open(archive.path, 'r:') as tar:
         manifest = _read_manifest(tar)
         _validate_format(manifest)
         archive_fernet = archive.secret_fernet
@@ -1358,7 +1464,9 @@ def _import_backup(
             'username': importing_admin.username,
             'email': importing_admin.email,
             'password_hash': importing_admin.password_hash,
+            'sso': _archived_sso_identity(tar, importing_admin),
         }
+        _require_admin_sign_in(tar, importing_admin_snapshot)
 
         report: dict = {
             'tables': {},
@@ -1428,7 +1536,7 @@ def _import_backup(
                 # when two unrelated archived accounts each match on a
                 # different field (see module docstring). Prefer the row
                 # that is literally the importing admin's own pre-import
-                # account (matching id); otherwise the first match in
+                # account (matching identity at the provider or id); otherwise the first match in
                 # archive order; any other matching row keeps its own
                 # archived role/hash unmodified.
                 decoded_rows = []
@@ -1441,10 +1549,10 @@ def _import_backup(
                 ]
                 chosen_index = None
                 if matched_indices:
-                    chosen_index = next(
-                        (i for i in matched_indices if decoded_rows[i].get('id') == importing_admin_snapshot['id']),
-                        matched_indices[0],
-                    )
+                    chosen_index = min(matched_indices, key=lambda i: (
+                        not _is_same_sso_identity(decoded_rows[i], importing_admin_snapshot),
+                        decoded_rows[i].get('id') != importing_admin_snapshot['id'],
+                    ))
                     if len(matched_indices) > 1:
                         report['warnings'].append(
                             f'{len(matched_indices)} archivierte Benutzerkonten stimmen im Benutzernamen oder in '
@@ -1457,7 +1565,9 @@ def _import_backup(
                     if i == chosen_index:
                         row = dict(row)
                         row['role'] = UserRole.ADMIN.value
-                        row['password_hash'] = importing_admin_snapshot['password_hash']
+                        if importing_admin_snapshot['password_hash'] is not None:
+                            row['password_hash'] = importing_admin_snapshot['password_hash']
+                        row.update(importing_admin_snapshot['sso'])
                         # The archived row may be a formerly deactivated or
                         # lockout-throttled account -- reset these alongside
                         # role/password_hash so it can never block the
@@ -1485,11 +1595,15 @@ def _import_backup(
                         legacy_bot_teams[data.get('id')] = teams
                         data.setdefault('public', not teams)
                     object_parts = data.pop(_OBJECT_PARTS_KEY, None)
+                    object_missing = data.pop(_OBJECT_MISSING_KEY, False)
                     row = _decode_row(table, data, tar, archive_fernet, report['warnings'])
                     restore_chunks = None
                     if table.name == 'stored_objects':
                         _check_object_metadata(row, object_parts)
-                    if table.name == 'stored_objects' and row.get('backend') == 's3':
+                    if table.name == 'stored_objects' and object_missing:
+                        row['backend'] = 'db'
+                        row['storage_key'] = None
+                    elif table.name == 'stored_objects' and row.get('backend') == 's3':
                         restore_chunks = _restore_s3_object(tar, row, object_parts)
                     if table.name == 'collections' and 'visibility' not in row:
                         # Archive from before 0032_collection_visibility: same
@@ -1497,6 +1611,14 @@ def _import_backup(
                         # model's fail-closed default for a formerly public row.
                         legacy_acl = (legacy_collection_acl or {}).get(row.get('id')) or {}
                         row['visibility'] = 'restricted' if legacy_acl.get('read_teams') else 'public'
+                    if table.name == 'retrieval_provider_config' and 'managed' not in row:
+                        row['managed'] = any(
+                            row.get(name) not in (None, '', unsaved) for name, unsaved in (
+                                ('updated_by_id', None), ('embedding_api_key_encrypted', None), ('rerank_api_key_encrypted', None),
+                                ('embedding_provider', 'fake'), ('embedding_base_url', ''), ('embedding_model', 'fake-embed'),
+                                ('rerank_provider', 'none'), ('rerank_base_url', ''), ('rerank_model', ''),
+                            )
+                        )
                     if table.name == 'import_page_states' and 'collection_id' not in row:
                         legacy_page_states = True
                     if table.name == 'jobs' and not row.get('lineage_id'):
@@ -1525,6 +1647,7 @@ def _import_backup(
                     email=importing_admin_snapshot['email'],
                     password_hash=importing_admin_snapshot['password_hash'],
                     role=UserRole.ADMIN.value,
+                    **importing_admin_snapshot['sso'],
                 ))
                 rows_done += 1
 
@@ -1542,6 +1665,13 @@ def _import_backup(
                     f'Tabelle {table.name}: {rows_done} Zeile(n) importiert, {expected} im Archiv erwartet.'
                 )
 
+        missing_objects = _objects_without_chunks(db)
+        report['missing_objects'] = len(missing_objects)
+        if missing_objects:
+            report['warnings'].append(
+                f'{len(missing_objects)} Objekt(e) fehlten schon bei der Sicherung und wurden ohne Inhalt '
+                f'wiederhergestellt: {_id_list(missing_objects)}'
+            )
         if legacy_collection_acl:
             backfill_legacy_grants(db, legacy_collection_acl)
         if legacy_bot_teams:
@@ -1552,6 +1682,7 @@ def _import_backup(
             backfill_import_syncs(db.connection())
         if legacy_job_lineage:
             _backfill_legacy_job_lineage(db)
+        redact_shared_excerpts(db.connection())
 
     # 3. Reset transient/lease state that must not resume unattended and
     # re-queue index delivery -- after the tar is closed, they only touch

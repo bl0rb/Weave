@@ -10,6 +10,9 @@ import { useI18n } from '@/i18n/provider';
 import { Notice } from './shared';
 
 const sameTags = (a: string[], b: string[]) => a.length === b.length && a.every(tag => b.includes(tag));
+const withTyped = (tags: string[], text: string, suggestions: string[]) => [
+  ...tags, ...(suggestions.includes(text) ? [text] : normalizeTags([text])).filter(tag => !tags.some(other => other.toLowerCase() === tag.toLowerCase())),
+];
 
 /**
  * The tags of a document, part of DocumentReviewPanel: shared by all its
@@ -41,7 +44,7 @@ export function DocumentTagsSection({ jobId, value: initialValue, readOnly = fal
   const [saved, setSaved] = useState(false);
   const editable = value.can_edit && !superseded && !readOnly;
   // What a save sends: the chips plus text typed but not yet added.
-  const pending = normalizeTags([...draft, input]);
+  const pending = withTyped(draft, input, suggestions);
 
   // Optional extra: an older backend or a failed request leaves the field without suggestions.
   useEffect(() => {
@@ -54,11 +57,11 @@ export function DocumentTagsSection({ jobId, value: initialValue, readOnly = fal
   }, [editable, collectionId]);
 
   function add(text: string) {
-    const added = normalizeTags([text]);
-    if (added.length) { setDraft(current => normalizeTags([...current, ...added])); setSaved(false); }
+    if (normalizeTags([text]).length) { setDraft(current => withTyped(current, text, suggestions)); setSaved(false); }
   }
 
   function change(text: string) {
+    if (text.includes(',') && suggestions.includes(text)) { add(text); setInput(''); return; }
     // A comma completes the tags before it; the rest stays in the field.
     const cut = text.lastIndexOf(',');
     if (cut >= 0) { add(text.slice(0, cut)); setInput(text.slice(cut + 1).trimStart()); } else setInput(text);

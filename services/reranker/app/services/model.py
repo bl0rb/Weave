@@ -57,7 +57,7 @@ class RerankerModel:
         self._ready = threading.Event()
         self.load_seconds: float | None = None
         # Set by app/main.py's loader thread when load() raised; GET /health
-        # then reports status "error" (the model will never become warm).
+        # then reports status "error" until a later attempt succeeds.
         self.load_error: str | None = None
 
     @property

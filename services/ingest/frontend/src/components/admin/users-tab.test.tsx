@@ -92,3 +92,80 @@ it('keeps deletion disabled and shows the error when the ownership lookup fails'
   const confirm = screen.getAllByRole('button', { name: 'Nutzer löschen' }).at(-1) as HTMLButtonElement;
   expect(confirm.disabled).toBe(true);
 });
+
+async function savedBody(edit: () => void) {
+  render(<UsersTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'alice bearbeiten' }));
+  edit();
+  fireEvent.click(screen.getByRole('button', { name: 'Änderungen speichern' }));
+  await waitFor(() => expect(api.mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(true));
+  return JSON.parse(api.mock.calls.find(([, options]) => options?.method === 'PATCH')?.[1]?.body as string);
+}
+
+it('leaves an unchanged login-group role and placeholder address out of the update', async () => {
+  const ssoAdmin = { ...user, role: 'admin', role_from_oidc: true, email: 'abc@entra.oidc.invalid' };
+  api.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/users') return { items: [ssoAdmin] };
+    if (path === '/api/v1/auth/admin/teams') return { items: [{ id: 'a', name: 'Legal' }, { id: 'b', name: 'Finance' }] };
+    return ssoAdmin;
+  });
+  expect(await savedBody(() => fireEvent.click(screen.getByRole('checkbox', { name: 'Finance' }))))
+    .toEqual({ team_ids: ['a', 'b'], team_roles: { a: 'member', b: 'member' } });
+});
+
+it('deactivates an account without sending its other fields', async () => {
+  expect(await savedBody(() => fireEvent.click(screen.getByRole('switch', { name: 'Aktiv' })))).toEqual({ is_active: false });
+});
+
+it('sends a changed role and address', async () => {
+  expect(await savedBody(() => {
+    fireEvent.change(screen.getByRole('combobox', { name: /^Rolle/ }), { target: { value: 'admin' } });
+    fireEvent.change(screen.getByRole('textbox', { name: 'E-Mail' }), { target: { value: 'alice@example.org' } });
+  })).toEqual({ role: 'admin', email: 'alice@example.org' });
+});
+
+it('assigns an account whose provider was deleted to another provider', async () => {
+  api.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/users') return { items: [{ ...user, oidc_provider_missing: true }] };
+    if (path === '/api/v1/auth/admin/teams') return { items: [] };
+    if (path === '/api/v1/auth/admin/providers') return { items: [{ id: 'p-new', display_name: 'Firmen-Login' }] };
+    return user;
+  });
+  render(<UsersTab />);
+  expect(await screen.findByText('Anbieter gelöscht')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'alice bearbeiten' }));
+  await screen.findByRole('option', { name: 'Firmen-Login' });
+  fireEvent.change(screen.getByRole('combobox', { name: /^Neuer Anbieter/ }), { target: { value: 'p-new' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Änderungen speichern' }));
+  await waitFor(() => expect(api.mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(true));
+  const mutation = api.mock.calls.find(([, options]) => options?.method === 'PATCH');
+  expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({ oidc_provider_id: 'p-new' });
+});
+
+it.each([
+  ['p-right', '', { oidc_provider_id: 'p-right' }],
+  ['', 'NewPassword1', { password: 'NewPassword1' }],
+  ['p-wrong', 'NewPassword1', { password: 'NewPassword1', oidc_provider_id: 'p-wrong' }],
+])('lets an assignment without a sign-in be changed to "%s" with the password "%s"', async (provider, password, expected) => {
+  const pending = { ...user, oidc_provider_id: 'p-wrong', oidc_assignment_pending: true };
+  api.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/users') return { items: [pending] };
+    if (path === '/api/v1/auth/admin/teams') return { items: [] };
+    if (path === '/api/v1/auth/admin/providers') {
+      return { items: [{ id: 'p-wrong', display_name: 'Falsch' }, { id: 'p-right', display_name: 'Richtig' }] };
+    }
+    return pending;
+  });
+  render(<UsersTab />);
+  expect(await screen.findByText('Anmeldung ausstehend')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: 'alice bearbeiten' }));
+  await screen.findByRole('option', { name: 'Richtig' });
+  const field = screen.getByRole('combobox', { name: /^Neuer Anbieter/ }) as HTMLSelectElement;
+  expect(field.value).toBe('p-wrong');
+  fireEvent.change(field, { target: { value: provider } });
+  fireEvent.change(document.querySelector('input[type="password"]') as HTMLInputElement, { target: { value: password } });
+  fireEvent.click(screen.getByRole('button', { name: 'Änderungen speichern' }));
+  await waitFor(() => expect(api.mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(true));
+  const mutation = api.mock.calls.find(([, options]) => options?.method === 'PATCH');
+  expect(JSON.parse(mutation?.[1]?.body as string)).toEqual(expected);
+});

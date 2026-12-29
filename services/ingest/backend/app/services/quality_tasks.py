@@ -66,6 +66,7 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+import sqlalchemy as sa
 from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
@@ -546,6 +547,68 @@ def _targets(db: Session, payload: dict) -> list[_Target]:
     return list(targets.values())
 
 
+def _named_spaces(payload: dict) -> set[str]:
+    return set(payload.get('collections') or []) | {
+        source['collection'] for source in payload.get('sources') or [] if source.get('collection')
+    }
+
+
+def _cites_no_space(payload: dict, placed_job_ids: set[str]) -> bool:
+    return any(
+        not source.get('collection') and source.get('source_job_id') not in placed_job_ids
+        for source in payload.get('sources') or []
+    )
+
+
+def redact_shared_excerpts(conn: sa.Connection) -> None:
+    signals = sa.table(
+        'quality_signals', sa.column('id'), sa.column('signal_key'), sa.column('kind'), sa.column('collection_id'),
+        sa.column('job_id'), sa.column('task_id'), sa.column('payload', sa.JSON),
+    )
+    collections = sa.table('collections', sa.column('id'), sa.column('slug'))
+    tasks = sa.table('review_tasks', sa.column('id'), sa.column('kind'), sa.column('details', sa.JSON))
+
+    spaces: dict[str, set[str]] = {}
+    placed: dict[str, set[str]] = {}
+    for signal_key, slug, job_id in conn.execute(
+        select(signals.c.signal_key, collections.c.slug, signals.c.job_id)
+        .join(collections, collections.c.id == signals.c.collection_id)
+        .where(signals.c.kind == 'feedback')
+    ):
+        spaces.setdefault(base_signal_key(signal_key), set()).add(slug)
+        if job_id is not None:
+            placed.setdefault(base_signal_key(signal_key), set()).add(job_id)
+    kept: dict[str, set[str]] = {}
+    for signal_id in conn.scalars(select(signals.c.id).where(signals.c.kind == 'feedback')).all():
+        signal_key, task_id, payload = conn.execute(
+            select(signals.c.signal_key, signals.c.task_id, signals.c.payload).where(signals.c.id == signal_id)
+        ).one()
+        if not isinstance(payload, dict) or not payload.get('answer_excerpt'):
+            continue
+        base_key = base_signal_key(signal_key)
+        if (
+            len(spaces.get(base_key, set()) | _named_spaces(payload)) > 1
+            or _cites_no_space(payload, placed.get(base_key, set()))
+        ):
+            conn.execute(
+                signals.update().where(signals.c.id == signal_id).values(payload={**payload, 'answer_excerpt': None})
+            )
+        elif task_id is not None:
+            kept.setdefault(task_id, set()).add(payload['answer_excerpt'])
+    for task_id in conn.scalars(select(tasks.c.id).where(tasks.c.kind == ReviewTaskKind.ANSWER_FEEDBACK.value)).all():
+        details = conn.scalar(select(tasks.c.details).where(tasks.c.id == task_id))
+        samples = details.get('samples') if isinstance(details, dict) else None
+        if not isinstance(samples, list):
+            continue
+        redacted = [
+            {**sample, 'answer_excerpt': None}
+            if isinstance(sample, dict) and sample.get('answer_excerpt') not in kept.get(task_id, set()) else sample
+            for sample in samples
+        ]
+        if redacted != samples:
+            conn.execute(tasks.update().where(tasks.c.id == task_id).values(details={**details, 'samples': redacted}))
+
+
 def _rows_for(db: Session, signal_key: str) -> list[QualitySignal]:
     return list(db.scalars(
         select(QualitySignal).where(
@@ -656,6 +719,12 @@ def ingest_signal(db: Session, signal_key: str, raw_payload: dict, gap_cache: di
     payload = _sanitize(raw_payload)
     seen_at = _parse_time(payload['created_at']) or _now()
     targets = _targets(db, payload)
+    placed_job_ids = {target.job.id for target in targets if target.job is not None}
+    if (
+        len({target.collection.slug for target in targets} | _named_spaces(payload)) > 1
+        or _cites_no_space(payload, placed_job_ids)
+    ):
+        payload.pop('answer_excerpt', None)
     existing = {row.signal_key: row for row in _rows_for(db, signal_key)}
     touched: dict[str, ReviewTask] = {}
     current_keys: set[str] = set()

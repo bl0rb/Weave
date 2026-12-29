@@ -8,6 +8,7 @@ delay -- long enough to reliably observe the "still starting" window, short
 enough to keep this test fast.
 """
 
+import threading
 import time
 
 import pytest
@@ -98,6 +99,32 @@ def test_startup_failure_is_reported_as_error_status(monkeypatch):
         assert body['warm'] is False
 
     reset_encoder_state()
+
+
+def test_model_load_is_retried_with_a_growing_pause_until_it_succeeds(monkeypatch):
+    outcomes = [OSError('hub unreachable')] * 7 + [_SlowFakeEmbedder()]
+    pauses, statuses_while_waiting = [], set()
+
+    def _flaky_build_embedder(settings):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    class _Stop(threading.Event):
+        def wait(self, timeout=None):
+            pauses.append(timeout)
+            statuses_while_waiting.add(main_module.health().status)
+            return False
+
+    monkeypatch.setattr(main_module.encoder_module, 'build_embedder', _flaky_build_embedder)
+    main_module._load_model_in_background(_Stop())
+
+    assert statuses_while_waiting == {'error'}
+    assert pauses == [10.0, 20.0, 40.0, 80.0, 160.0, 300.0, 300.0]
+    health = main_module.health()
+    assert health.status == 'ok' and health.warm is True
+    assert main_module.ready().status_code == 200
 
 
 # --- Hugging Face revision pinning -----------------------------------------

@@ -253,3 +253,27 @@ def test_migration_hook_references_only_pre_existing_objects() -> None:
 def test_examples_render(example: Path) -> None:
     docs = _docs(values_file=example)
     assert "t-weave-ingest-default-deny-ingress" in _by_kind(docs, "NetworkPolicy")
+
+
+def test_large_numbers_from_a_values_file_render_as_integers(tmp_path) -> None:
+    values = tmp_path / "values.yaml"
+    values.write_text(yaml.safe_dump({
+        "backend": {"maxUploadBytes": 209715200},
+        "worker": {"celery": {
+            "taskSoftTimeLimitSeconds": 1000000, "taskTimeLimitSeconds": 2000000, "visibilityTimeoutSeconds": 3000000,
+        }},
+    }), encoding="utf-8")
+    pods = _pod_specs(_docs(values_file=values))
+    assert _env(pods["t-weave-ingest-backend"])["MAX_UPLOAD_BYTES"]["value"] == "209715200"
+    worker = _env(pods["t-weave-ingest-worker"])
+    assert worker["CELERY_TASK_SOFT_TIME_LIMIT_SECONDS"]["value"] == "1000000"
+    assert worker["CELERY_TASK_TIME_LIMIT_SECONDS"]["value"] == "2000000"
+    assert worker["CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS"]["value"] == "3000000"
+    assert "MAX_UPLOAD_BYTES" not in _env(_pod_specs(_docs())["t-weave-ingest-backend"])
+
+
+def test_backend_that_migrates_at_start_is_not_restarted_by_liveness_for_an_hour() -> None:
+    container = _pod_specs(_docs())["t-weave-ingest-backend"]["containers"][0]
+    startup = container["startupProbe"]
+    assert startup["httpGet"] == container["livenessProbe"]["httpGet"]
+    assert startup["periodSeconds"] * startup["failureThreshold"] == 3600

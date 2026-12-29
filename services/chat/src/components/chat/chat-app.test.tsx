@@ -15,8 +15,10 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { ChatApp } from '@/components/chat/chat-app';
 import { I18nProvider } from '@/i18n/provider';
 
+const { replaceMock } = vi.hoisted(() => ({ replaceMock: vi.fn() }));
+
 vi.mock('next/navigation', () => ({
-  useRouter: () => ({ replace: vi.fn(), refresh: vi.fn() }),
+  useRouter: () => ({ replace: replaceMock, refresh: vi.fn() }),
 }));
 
 const BOTS = [
@@ -49,7 +51,7 @@ describe('ChatApp turn lifecycle', () => {
       })) as unknown as typeof window.matchMedia);
 
     // jsdom does not implement scrollIntoView either; MessageList calls it
-    // on every message-list change to keep the transcript scrolled down.
+    // on message-list changes to keep the transcript scrolled down.
     Element.prototype.scrollIntoView = Element.prototype.scrollIntoView ?? vi.fn();
   });
 
@@ -583,6 +585,19 @@ describe('ChatApp conversation link', () => {
     expect(await screen.findByText('Alte Frage aus dem Desktop')).toBeTruthy();
     expect(window.location.search).toBe('');
   });
+
+  it('carries the linked conversation to the login page when the session was revoked', async () => {
+    window.history.replaceState(null, '', '/?conversation=conv-1');
+    replaceMock.mockClear();
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(
+      JSON.stringify({ kind: 'auth_expired', message: 'abgelaufen', detail: null }),
+      { status: 401, headers: { 'content-type': 'application/json' } },
+    ))));
+
+    render(<I18nProvider initialLocale="de"><ChatApp /></I18nProvider>);
+
+    await waitFor(() => expect(replaceMock).toHaveBeenCalledWith('/login?conversation=conv-1'));
+  });
 });
 
 describe('ChatApp sources panel and bot notices', () => {
@@ -855,6 +870,202 @@ describe('ChatApp answer feedback', () => {
     // One feedback row: the user message never gets one.
     expect(screen.getAllByRole('group', { name: 'Wie hilfreich war diese Antwort?' })).toHaveLength(1);
   });
+});
+
+describe('ChatApp switching conversations', () => {
+  const CONVERSATIONS = [
+    { id: 'conv-a', bot_id: 'bot-a', title: 'Gespräch A', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' },
+    { id: 'conv-b', bot_id: 'bot-a', title: 'Gespräch B', created_at: '2026-01-01T00:00:00Z', updated_at: '2026-01-01T00:00:00Z' },
+  ];
+  const stored = (id: string, text: string) => jsonResponse({
+    id, bot_id: 'bot-a', title: id,
+    messages: [{ id: `${id}-m1`, role: 'user', content: text, sources: null, trace: null, created_at: 'x', feedback: null }],
+  });
+  const unreachable = () => new Response(
+    JSON.stringify({ kind: 'gateway_unreachable', message: 'nicht erreichbar', detail: null }),
+    { status: 502, headers: { 'content-type': 'application/json' } },
+  );
+
+  function stubApi(handle: (url: string, init?: RequestInit) => Promise<Response> | null) {
+    vi.stubGlobal('fetch', vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>((input, init) => {
+      const url = String(input);
+      const handled = handle(url, init);
+      if (handled) return handled;
+      if (url.endsWith('/api/bots')) return Promise.resolve(jsonResponse([BOTS[0]]));
+      if (url.endsWith('/api/conversations')) return Promise.resolve(jsonResponse(CONVERSATIONS));
+      return Promise.resolve(jsonResponse([]));
+    }));
+  }
+
+  beforeEach(() => {
+    window.matchMedia = window.matchMedia ?? ((() => ({
+      matches: false, media: '', onchange: null, addListener: () => {}, removeListener: () => {},
+      addEventListener: () => {}, removeEventListener: () => {}, dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia);
+    Element.prototype.scrollIntoView = Element.prototype.scrollIntoView ?? vi.fn();
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('ends the running answer and names the reason when the other conversation cannot be opened', async () => {
+    stubApi((url, init) => {
+      if (url.endsWith('/api/conversations/conv-b')) return Promise.resolve(unreachable());
+      if (!url.endsWith('/api/chat/stream')) return null;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: {"type":"delta","text":"Halbe Antwort"}\n\n'));
+          init?.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')));
+        },
+      });
+      return Promise.resolve(new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }));
+    });
+
+    render(<ChatApp />);
+    const idleTitle = document.title;
+    await screen.findByRole('option', { name: 'Bot A' });
+    fireEvent.change(await screen.findByPlaceholderText('Nachricht schreiben…'), { target: { value: 'Frage' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Nachricht senden' }));
+    await screen.findByText('Halbe Antwort');
+    expect(document.title).not.toBe(idleTitle);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Gespräch B' }));
+
+    expect(await screen.findByText(/Verbindung wurde während der Antwort unterbrochen/)).toBeTruthy();
+    expect(document.title).toBe(idleTitle);
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(screen.getByText(/Weave-API ist gerade nicht erreichbar/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Gespräch B' })).toBeTruthy();
+  });
+
+  const answering = (init?: RequestInit) => Promise.resolve(new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('data: {"type":"delta","text":"Halbe Antwort"}\n\n'));
+      init?.signal?.addEventListener('abort', () => controller.error(new DOMException('aborted', 'AbortError')));
+    },
+  }), { status: 200, headers: { 'content-type': 'text/event-stream', 'x-conversation-id': 'conv-neu' } }));
+
+  async function ask(question: string) {
+    await screen.findByRole('option', { name: 'Bot A' });
+    fireEvent.change(await screen.findByPlaceholderText('Nachricht schreiben…'), { target: { value: question } });
+    fireEvent.click(screen.getByRole('button', { name: 'Nachricht senden' }));
+    await screen.findByText('Halbe Antwort');
+  }
+
+  it('ends an answer started before a linked conversation turns out to be missing', async () => {
+    window.history.replaceState(null, '', '/?conversation=conv-weg');
+    let finishHistory: () => void = () => {};
+    stubApi((url, init) => {
+      if (url.endsWith('/api/chat/stream')) return answering(init);
+      if (url.endsWith('/api/conversations/conv-weg')) return Promise.resolve(new Response('{}', { status: 404 }));
+      if (url.endsWith('/api/conversations')) {
+        return new Promise((resolve) => { finishHistory = () => resolve(jsonResponse(CONVERSATIONS)); });
+      }
+      return null;
+    });
+
+    render(<ChatApp />);
+    const idleTitle = document.title;
+    await ask('Frage');
+    expect(document.title).not.toBe(idleTitle);
+    await act(async () => finishHistory());
+
+    expect(await screen.findByText(/Verbindung wurde während der Antwort unterbrochen/)).toBeTruthy();
+    expect(screen.getByText('Halbe Antwort')).toBeTruthy();
+    expect(document.title).toBe(idleTitle);
+  });
+
+  it.each([['the start view', false], ['an old conversation', true]])(
+    'keeps a new conversation started from %s while the history is being deleted',
+    async (_from, opened) => {
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      let finishDelete: () => void = () => {};
+      let signal: AbortSignal | null | undefined;
+      stubApi((url, init) => {
+        if (init?.method === 'DELETE') {
+          return new Promise((resolve) => { finishDelete = () => resolve(new Response(null, { status: 204 })); });
+        }
+        if (url.endsWith('/api/conversations/conv-a')) return Promise.resolve(stored('conv-a', 'Text A'));
+        if (!url.endsWith('/api/chat/stream')) return null;
+        signal = init?.signal;
+        return answering(init);
+      });
+
+      render(<ChatApp />);
+      const old = await screen.findByRole('button', { name: 'Gespräch A' });
+      if (opened) {
+        fireEvent.click(old);
+        await screen.findByText('Text A');
+      }
+      fireEvent.click(screen.getByRole('button', { name: 'Verlauf löschen' }));
+      if (opened) fireEvent.click(screen.getByRole('button', { name: 'Neues Gespräch' }));
+      await ask('Neue Frage');
+      await act(async () => finishDelete());
+
+      expect(screen.getByText('Neue Frage')).toBeTruthy();
+      expect(screen.getByText('Halbe Antwort')).toBeTruthy();
+      expect(signal?.aborted).toBe(false);
+    },
+  );
+
+  it('clears the open conversation with the history even after another question in it', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    let finishDelete: () => void = () => {};
+    stubApi((url, init) => {
+      if (init?.method === 'DELETE') {
+        return new Promise((resolve) => { finishDelete = () => resolve(new Response(null, { status: 204 })); });
+      }
+      if (url.endsWith('/api/conversations/conv-a')) return Promise.resolve(stored('conv-a', 'Text A'));
+      return url.endsWith('/api/chat/stream') ? Promise.resolve(new Response('data: {"type":"delta","text":"Halbe Antwort"}\n\n', {
+        status: 200, headers: { 'content-type': 'text/event-stream', 'x-conversation-id': 'conv-a' },
+      })) : null;
+    });
+
+    render(<ChatApp />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Gespräch A' }));
+    await screen.findByText('Text A');
+    fireEvent.click(screen.getByRole('button', { name: 'Verlauf löschen' }));
+    await ask('Nachfrage');
+    await act(async () => finishDelete());
+
+    expect(screen.queryByText('Text A')).toBeNull();
+    expect(screen.queryByText('Nachfrage')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Gespräch A' })).toBeNull();
+  });
+
+  it.each([['loaded', true], ['still loading', false]])(
+    'keeps a conversation that is %s when the delete of the previous one finishes',
+    async (_state, loadedFirst) => {
+      vi.spyOn(window, 'confirm').mockReturnValue(true);
+      let finishDelete: () => void = () => {};
+      let finishLoad: () => void = () => {};
+      stubApi((url, init) => {
+        if (init?.method === 'DELETE') {
+          return new Promise((resolve) => { finishDelete = () => resolve(new Response(null, { status: 204 })); });
+        }
+        if (url.endsWith('/api/conversations/conv-a')) return Promise.resolve(stored('conv-a', 'Text A'));
+        if (url.endsWith('/api/conversations/conv-b')) {
+          return new Promise((resolve) => { finishLoad = () => resolve(stored('conv-b', 'Text B')); });
+        }
+        return null;
+      });
+
+      render(<ChatApp />);
+      fireEvent.click(await screen.findByRole('button', { name: 'Gespräch A' }));
+      await screen.findByText('Text A');
+      fireEvent.click(screen.getAllByRole('button', { name: 'Konversation löschen' })[0]);
+      fireEvent.click(screen.getByRole('button', { name: 'Gespräch B' }));
+
+      const steps = loadedFirst ? [() => finishLoad(), () => finishDelete()] : [() => finishDelete(), () => finishLoad()];
+      for (const step of steps) await act(async () => step());
+
+      await waitFor(() => expect(screen.queryByRole('button', { name: 'Gespräch A' })).toBeNull());
+      expect(screen.getByText('Text B')).toBeTruthy();
+    },
+  );
 });
 
 describe('ChatApp no-access screen', () => {

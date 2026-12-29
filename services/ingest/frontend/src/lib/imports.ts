@@ -315,6 +315,8 @@ export function friendlySyncError(error: string, locale: Locale = DEFAULT_LOCALE
   return key ? `${translate(locale, key)} (${backendText(error, locale)})` : backendText(error, locale);
 }
 
+export const DEFAULT_REFRESH_INTERVAL_SECONDS = 86400;
+
 /**
  * Auto-refresh cadence choices surfaced in the Sources UI, in seconds. The
  * server clamps below its configured minimum
@@ -334,8 +336,7 @@ export function refreshIntervalOptions(locale: Locale = DEFAULT_LOCALE): { value
  * Label for a refresh_interval_seconds value not covered by
  * REFRESH_INTERVAL_OPTIONS -- notably the server's own floor default
  * (confluence_refresh_min_interval_seconds, 900s) that PATCH /import/sources
- * applies when a source is enabled via the toggle alone, without the caller
- * ever picking one of the options above. Without this, the Sources select
+ * applies when a source is enabled without an interval. Without this, the Sources select
  * would carry a `value` matching none of its `<option>`s and render blank.
  */
 export function formatRefreshInterval(seconds: number, locale: Locale = DEFAULT_LOCALE): string {
@@ -387,6 +388,7 @@ export type ImportRun = {
 
 export type ImportRunListResponse = {
   items: ImportRun[];
+  total: number;
 };
 
 export type ImportRunError = {

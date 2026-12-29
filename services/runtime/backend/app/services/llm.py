@@ -78,6 +78,7 @@ import httpx
 
 from app.core.config import settings
 from app.core.public_transport import pin_public_address
+from app.core.stream_lines import iter_stream_lines
 
 logger = logging.getLogger(__name__)
 
@@ -632,7 +633,8 @@ def _iter_sse_deltas(
     marker every OpenAI-compatible streaming endpoint sends, per that API's
     own convention.
 
-    Raises LLMError for a data line that isn't valid JSON -- there is no
+    Raises LLMError for an error the provider reports inside the stream, and
+    for a data line that isn't valid JSON -- there is no
     retry-worthy classification for a malformed body, exactly like
     `_parse_chat_response`'s identical JSON failure above; any other
     exception (in practice, an httpx transport error while reading the next
@@ -643,7 +645,7 @@ def _iter_sse_deltas(
     that carry no content (reasoning deltas, role-only deltas, comments):
     once set, the generator ends, also while the model is still "thinking".
     """
-    for raw_line in response.iter_lines():
+    for raw_line in iter_stream_lines(response):
         if cancel is not None and cancel.is_set():
             return
         line = raw_line.strip()
@@ -656,6 +658,9 @@ def _iter_sse_deltas(
             event = json.loads(data)
         except ValueError as exc:
             raise LLMError(f'LLM stream from {url!r} sent a non-JSON data line') from exc
+
+        if isinstance(event, dict) and (event.get('error') or event.get('object') == 'error'):
+            raise LLMError(f'LLM stream from {url!r} reported an error', transient=True)
 
         if result is not None and isinstance(event, dict):
             reported_model = event.get('model')

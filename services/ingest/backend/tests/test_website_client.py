@@ -23,6 +23,8 @@ START = 'https://docs.example.com/handbuch/index.html'
     ('http://host:8080/x', 'http://host:8080/x'),
     ('http://[fd00::5]:8080/x', 'http://[fd00::5]:8080/x'),
     ('http://host:0/x', None),
+    ('https://h/geb\u00fchren 2024.pdf?q=\u00e4 b', 'https://h/geb%C3%BChren%202024.pdf?q=%C3%A4%20b'),
+    ("https://h/a%20b/%C3%BC/(x)|y[1]'", "https://h/a%20b/%C3%BC/(x)|y[1]'"),
     ('mailto:someone@example.com', None),
     ('javascript:void(0)', None),
     ('https://user:pw@host/x', None),
@@ -366,3 +368,56 @@ def test_unsupported_auth_type_is_refused():
     with pytest.raises(ConfluenceError):
         website.auth_headers(ImportAuthType.PAT_BEARER, '', 'x')
     assert website.auth_headers(ImportAuthType.NONE, '', '') == {}
+
+
+@pytest.mark.parametrize('name', ['Content-Type', 'content-type'])
+def test_a_response_that_is_no_html_is_no_page(monkeypatch, name):
+    def fetch(url, **kwargs):
+        return SafeFetchResponse(status_code=200, headers={name: 'application/pdf'}, body=b'%PDF-1.4', final_url=url)
+
+    monkeypatch.setattr(website, 'safe_fetch', fetch)
+    with pytest.raises(website.NotHtmlPage, match='application/pdf'):
+        _client().fetch_page(START)
+    ok, detail, _ = website.probe(
+        START, auth_type=ImportAuthType.NONE, auth_username='', credential='', allowed_private_hosts=frozenset(), timeout=5, max_bytes=1000,
+    )
+    assert ok and 'not an HTML page (application/pdf)' in detail
+
+
+def test_a_linked_document_is_asked_for_changes_with_its_validators(monkeypatch):
+    url = 'https://docs.example.com/handbuch/anleitung.pdf'
+    seen: list[dict] = []
+
+    class ConditionalFetch(FakeFetch):
+        def __call__(self, target, *, headers=None, **kwargs):
+            if target != url:
+                return super().__call__(target, headers=headers, **kwargs)
+            seen.append(dict(headers or {}))
+            if (headers or {}).get('If-None-Match') == '"v1"':
+                return SafeFetchResponse(status_code=304, headers={}, body=b'', final_url=target)
+            return SafeFetchResponse(
+                status_code=200, headers={'ETag': '"v1"', 'Last-Modified': 'Mon, 01 Jan 2024 00:00:00 GMT'}, body=b'%PDF-1.4 x', final_url=target,
+            )
+
+    monkeypatch.setattr(website, 'safe_fetch', ConditionalFetch())
+    client = _client()
+    client.fetch_page(START)
+    [document] = [item for item in client.iter_attachments(START) if item.id == url]
+    assert document.fetch_bytes() == b'%PDF-1.4 x'
+    assert document.validators == {'etag': '"v1"', 'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT'}
+    assert 'If-None-Match' not in seen[0]
+    assert document.fetch_changed(document.validators) is None
+    assert seen[1]['If-Modified-Since'] == 'Mon, 01 Jan 2024 00:00:00 GMT'
+    assert document.fetch_changed({}) == b'%PDF-1.4 x'
+
+
+def test_a_document_excluded_by_robots_is_not_asked_for_changes(monkeypatch):
+    pages = {**PAGES, 'https://docs.example.com/robots.txt': 'User-agent: *\nDisallow: /handbuch/anleitung.pdf\n'}
+    fake = FakeFetch(pages)
+    monkeypatch.setattr(website, 'safe_fetch', fake)
+    client = _client()
+    client.fetch_page(START)
+    [document] = [item for item in client.iter_attachments(START) if item.filename == 'anleitung.pdf']
+    calls = len(fake.calls)
+    assert document.fetch_changed({}) is None
+    assert len(fake.calls) == calls

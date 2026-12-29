@@ -788,6 +788,7 @@ class ImportRunResponse(BaseModel):
 
 class ImportRunListResponse(BaseModel):
     items: list[ImportRunResponse]
+    total: int
 
 
 class ImportRunError(BaseModel):

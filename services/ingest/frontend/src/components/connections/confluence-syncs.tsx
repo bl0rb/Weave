@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { ConfirmDialog, Toggle, apiSend, errorMessage } from '@/components/admin/admin-shared';
 import { apiJson } from '@/lib/api';
 import {
+  DEFAULT_REFRESH_INTERVAL_SECONDS,
   formatRefreshInterval,
   friendlySyncError,
   refreshIntervalOptions,
@@ -165,12 +166,12 @@ function SyncRow({ sync, confluence, onChanged, onRemove }: { sync: ImportSync; 
       <div className="mt-2 flex flex-wrap items-center gap-3">
         <Toggle
           checked={sync.enabled}
-          onChange={(next) => void patch({ enabled: next })}
+          onChange={(next) => void patch({ enabled: next, ...(next && sync.interval_seconds == null ? { interval_seconds: DEFAULT_REFRESH_INTERVAL_SECONDS } : {}) })}
           label={t('portal.connections.confluence.autoRefresh')}
           disabled={busy !== null}
         />
         <select
-          value={sync.interval_seconds ?? intervalOptions[2].value}
+          value={sync.interval_seconds ?? DEFAULT_REFRESH_INTERVAL_SECONDS}
           onChange={(event) => void patch({ interval_seconds: Number(event.target.value) })}
           disabled={!sync.enabled || busy !== null}
           aria-label={t('portal.connections.confluence.syncIntervalAria')}

@@ -279,7 +279,18 @@ def _parse_embeddings_response(response: httpx.Response, *, expected_count: int)
             raise EmbeddingProviderError(f'embedding response item has out-of-range index {index!r}')
         if not isinstance(embedding, list) or not embedding:
             raise EmbeddingProviderError(f'embedding response item {index} has no embedding vector')
-        ordered[index] = [float(value) for value in embedding]
+        try:
+            vector = [float(value) for value in embedding]
+        except (TypeError, ValueError) as exc:
+            raise EmbeddingProviderError(f'embedding response item {index} contains a non-numeric value') from exc
+        if len(vector) != settings.embedding_dimension:
+            raise EmbeddingProviderError(
+                f'embedding response has the wrong length: expected {settings.embedding_dimension} dimensions, '
+                f'got {len(vector)}'
+            )
+        if not all(map(math.isfinite, vector)):
+            raise EmbeddingProviderError(f'embedding response item {index} contains a non-finite value')
+        ordered[index] = vector
 
     if any(vector is None for vector in ordered):
         raise EmbeddingProviderError('embedding response is missing one or more expected vectors')
@@ -296,7 +307,8 @@ class OpenAICompatibleProvider:
 
     Retry policy per request: a 429, a 5xx, or a transport-level failure
     (connection refused, timeout, ...) is retried with backoff up to
-    `max_attempts` times total; any other 4xx (bad request, bad API key,
+    `max_attempts` times total; a 413 for more than one input is sent again
+    in halves; any other 4xx (bad request, bad API key,
     unknown model, ...) raises immediately -- retrying it changes nothing.
 
     Why `input_type` is a request field, not a second model name: this
@@ -414,6 +426,13 @@ class OpenAICompatibleProvider:
                 )
                 time.sleep(wait_seconds)
                 continue
+
+            if response.status_code == 413 and len(batch) > 1:
+                logger.warning(
+                    'embedding request to %r with %d input(s) returned HTTP 413; retrying in halves', url, len(batch),
+                )
+                middle = len(batch) // 2
+                return self._embed_one_batch(batch[:middle]) + self._embed_one_batch(batch[middle:])
 
             # Any other 4xx (400 bad request, 401/403 bad key, 404 unknown
             # model, ...) is not retryable -- retrying an unchanged request

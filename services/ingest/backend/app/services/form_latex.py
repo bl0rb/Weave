@@ -21,7 +21,7 @@ Drei Gates muessen ALLE passieren, sonst bleibt der Span unveraendert:
      Sicherheitsnetz (_is_unsafe) auf, das auf uebrig gebliebene '\\', '{', '}',
      '$' prueft.
   3. Positivbeleg -- ohne Unterstreichungs-Makro, Checkmark oder Formularvokabular
-     wird nichts angefasst (verhindert z.B., dass ein Waehrungs-$-Paar in
+     in LaTeX-Syntax wird nichts angefasst (verhindert z.B., dass ein Waehrungs-$-Paar in
      normalem Fliesstext faelschlich freigegeben wird).
 """
 
@@ -57,6 +57,7 @@ _FORM_VOCAB = (
     'Bezeichnung',
 )
 _FORM_VOCAB_RE = re.compile(r'\b(?:' + '|'.join(re.escape(w) for w in _FORM_VOCAB) + r')\b')
+_LATEX_SYNTAX_RE = re.compile(r'[\\{_]')
 _POSITIVE_MACRO_RE = re.compile(r'\\(?:underline|overline|underbrace|checkmark)\b')
 
 # --- Strukturelles Entfernen (VOR Gate 2 / vor dem Flatten) ------------------
@@ -125,7 +126,7 @@ def _has_hard_veto(raw: str) -> bool:
 
 
 def _has_positive_evidence(raw: str) -> bool:
-    return bool(_POSITIVE_MACRO_RE.search(raw) or _FORM_VOCAB_RE.search(raw))
+    return bool(_POSITIVE_MACRO_RE.search(raw) or (_FORM_VOCAB_RE.search(raw) and _LATEX_SYNTAX_RE.search(raw)))
 
 
 def _strip_structural(s: str) -> str:

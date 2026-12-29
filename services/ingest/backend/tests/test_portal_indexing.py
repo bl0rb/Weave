@@ -343,3 +343,41 @@ def test_redis_outage_fails_open_without_grace(publication, monkeypatch):
     _upstream(monkeypatch, [reference], failure=httpx.ReadTimeout('busy'))
     indexing = _get(authed, reference['job_id']).json()['items'][0]['indexing']
     assert indexing['state'] == 'unavailable' and indexing['stale'] is False and indexing['retrying'] is False
+
+
+def _release_newer_version(job_id: str) -> None:
+    with TestingSessionLocal() as db:
+        job = db.get(Job, job_id)
+        newer = Job(
+            previous_job_id=job.id, document_version=2, original_filename=job.original_filename, upload_path=job.upload_path,
+            status=job.status, owner_id=job.owner_id, result_markdown=job.result_markdown, processing_info=job.processing_info,
+        )
+        db.add(newer)
+        db.flush()
+        db.add(DocumentRelease(job_id=newer.id, owner_id=job.owner_id, markdown_snapshot='x', markdown_sha256='b' * 64, payload={}, status='sent'))
+        db.commit()
+
+
+def test_a_version_released_again_under_a_new_job_is_shown_as_replaced(publication, monkeypatch):
+    user, reference = publication
+    _upstream(monkeypatch, [reference], response={'items': [{**reference, 'state': 'not_received', 'indexed_at': None, 'chunk_count': 0}]})
+    authed = login_as(user.username)
+    assert _get(authed, reference['job_id']).json()['items'][0]['indexing']['state'] == 'not_received'
+    _release_newer_version(reference['job_id'])
+    assert _get(authed, reference['job_id']).json()['items'][0]['indexing']['state'] == 'superseded'
+
+
+@pytest.mark.parametrize('state', ['not_received', 'superseded', 'failed'])
+def test_failed_release_is_shown_as_replaced_only_after_a_newer_release(publication, monkeypatch, state):
+    user, reference = publication
+    _upstream(monkeypatch, [reference], response={'items': [{**reference, 'state': state, 'indexed_at': None, 'chunk_count': 0}]})
+    with TestingSessionLocal() as db:
+        release = db.get(DocumentRelease, reference['release_id'])
+        release.status, release.error_message = 'failed', 'HTTP 409'
+        db.commit()
+    authed = login_as(user.username)
+    item = _get(authed, reference['job_id']).json()['items'][0]
+    assert (item['release']['status'], item['release']['error_message']) == ('failed', 'HTTP 409')
+    assert item['indexing']['state'] == ('failed' if state == 'failed' else 'not_received')
+    _release_newer_version(reference['job_id'])
+    assert _get(authed, reference['job_id']).json()['items'][0]['indexing']['state'] == 'superseded'

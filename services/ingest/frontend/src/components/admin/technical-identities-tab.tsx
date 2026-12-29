@@ -590,15 +590,23 @@ function TokenDisplay({ identity, onClose }: { identity: TechnicalIdentityCreate
 }
 
 function AuditList({ identityId }: { identityId: string }) {
-  const { t, formatDate } = useI18n();
+  const { t } = useI18n();
   const [events, setEvents] = useState<AuditEvents>('all');
-  const audit = useAdminList<AuditEntry>(`${BASE_PATH}/${encodeURIComponent(identityId)}/audit?events=${events}&limit=${AUDIT_LIMIT}`);
-  if (audit.loading) return <p className="mt-2 pl-6 text-xs text-slate-400">{t('admin.identities.auditLoading')}</p>;
-  const date = (value: string) => formatDate(value, { dateStyle: 'medium', timeStyle: 'short' });
   return <div className="mt-3 border-t border-slate-100 pl-6 pt-3 text-xs text-slate-500">
     <select aria-label={t('admin.identities.auditFilter')} className={`${inputClass} mb-2 max-w-xs`} value={events} onChange={event => setEvents(event.target.value as AuditEvents)}>
       {AUDIT_EVENTS.map(value => <option key={value} value={value}>{t(`admin.identities.auditFilter.${value}`)}</option>)}
     </select>
+    <AuditEntries key={events} path={`${BASE_PATH}/${encodeURIComponent(identityId)}/audit?events=${events}&limit=${AUDIT_LIMIT}`} />
+  </div>;
+}
+
+function AuditEntries({ path }: { path: string }) {
+  const { t, formatDate } = useI18n();
+  const audit = useAdminList<AuditEntry>(path);
+  if (audit.loading) return <p className="text-slate-400">{t('admin.identities.auditLoading')}</p>;
+  if (audit.error) return <ErrorNotice message={audit.error} />;
+  const date = (value: string) => formatDate(value, { dateStyle: 'medium', timeStyle: 'short' });
+  return <>
     {!audit.items.length && <p className="text-slate-400">{t('admin.identities.auditEmpty')}</p>}
     <ul className="space-y-1">
       {audit.items.map(entry => <li key={entry.id}>
@@ -610,5 +618,5 @@ function AuditList({ identityId }: { identityId: string }) {
       </li>)}
     </ul>
     {audit.items.length === AUDIT_LIMIT && <p className="mt-2 text-slate-400">{t('admin.identities.auditLimited', { count: AUDIT_LIMIT })}</p>}
-  </div>;
+  </>;
 }

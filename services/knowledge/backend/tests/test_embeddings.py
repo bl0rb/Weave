@@ -103,7 +103,13 @@ def _provider(**overrides) -> OpenAICompatibleProvider:
     return OpenAICompatibleProvider(**defaults)
 
 
-def test_openai_provider_batches_at_batch_size():
+@pytest.fixture
+def one_dimension(monkeypatch):
+    monkeypatch.setattr(settings, 'embedding_dimension', 1)
+
+
+def test_openai_provider_batches_at_batch_size(monkeypatch):
+    monkeypatch.setattr(settings, 'embedding_dimension', 2)
     provider = _provider(batch_size=2)
     responses = [
         _FakeResponse(200, _embeddings_payload({0: [1.0, 0.0], 1: [0.0, 1.0]})),
@@ -123,6 +129,7 @@ def test_openai_provider_batches_at_batch_size():
     assert mock_post.call_args_list[0].kwargs['json']['model'] == 'test-model'
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_reorders_by_index_field():
     """The response's `data` array arrives out of order -- the provider must
     place each embedding at its `index`, not at its position in the array.
@@ -140,6 +147,7 @@ def test_openai_provider_reorders_by_index_field():
     assert vectors == [[1.0], [2.0], [3.0]]
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_retries_429_then_succeeds(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: sleeps.append(seconds))
@@ -155,6 +163,7 @@ def test_openai_provider_retries_429_then_succeeds(monkeypatch):
     assert len(sleeps) == 1
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_retries_5xx_then_succeeds(monkeypatch):
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: None)
     provider = _provider()
@@ -167,6 +176,7 @@ def test_openai_provider_retries_5xx_then_succeeds(monkeypatch):
     assert mock_post.call_count == 2
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_retries_transport_error_then_succeeds(monkeypatch):
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: None)
     provider = _provider()
@@ -191,6 +201,45 @@ def test_openai_provider_400_raises_without_retry():
         with pytest.raises(EmbeddingProviderError):
             provider.embed_batch(['only'])
     assert mock_post.call_count == 1
+
+
+@pytest.mark.parametrize('vector, message', [
+    ([1.0] * 1536, 'expected 384 dimensions, got 1536'),
+    ([float('nan')] * 384, 'non-finite'),
+    (['x'] * 384, 'non-numeric'),
+])
+def test_openai_provider_refuses_vectors_the_index_cannot_hold(monkeypatch, vector, message):
+    monkeypatch.setattr(settings, 'embedding_dimension', 384)
+    with patch(
+        'app.services.embeddings.httpx.post', return_value=_FakeResponse(200, _embeddings_payload({0: vector})),
+    ):
+        with pytest.raises(EmbeddingProviderError, match=message) as raised:
+            _provider().embed_batch(['only'])
+    assert raised.value.transient is False
+
+
+@pytest.mark.usefixtures('one_dimension')
+def test_openai_provider_halves_a_batch_the_server_refuses_as_too_large():
+    sent: list[int] = []
+
+    def _limited(url, *, headers, json, timeout):
+        sent.append(len(json['input']))
+        if len(json['input']) > 2:
+            return _FakeResponse(413, text='too many inputs')
+        return _FakeResponse(200, _embeddings_payload({i: [float(text)] for i, text in enumerate(json['input'])}))
+
+    with patch('app.services.embeddings.httpx.post', side_effect=_limited):
+        vectors = _provider(batch_size=7).embed_batch([str(number) for number in range(7)])
+    assert vectors == [[float(number)] for number in range(7)]
+    assert sent == [7, 3, 1, 2, 4, 2, 2]
+
+
+def test_openai_provider_413_for_a_single_text_is_a_non_transient_error():
+    with patch('app.services.embeddings.httpx.post', return_value=_FakeResponse(413, text='too long')) as mock_post:
+        with pytest.raises(EmbeddingProviderError, match='HTTP 413') as raised:
+            _provider().embed_batch(['only'])
+    assert mock_post.call_count == 1
+    assert raised.value.transient is False
 
 
 def test_openai_provider_401_raises_without_retry():
@@ -243,6 +292,7 @@ def test_openai_provider_400_raises_non_transient_error():
     assert exc_info.value.transient is False
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_honours_retry_after_header_on_busy_503(monkeypatch):
     """The embeddings service answers its own concurrency-gate busy state
     with `503` + `Retry-After: 5` -- honour it instead of the provider's own
@@ -260,6 +310,7 @@ def test_openai_provider_honours_retry_after_header_on_busy_503(monkeypatch):
     assert sleeps == [5.0]
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_falls_back_to_backoff_without_retry_after_header(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: sleeps.append(seconds))
@@ -286,6 +337,7 @@ def test_openai_provider_dimension_reads_settings(monkeypatch):
     assert _provider().dimension == 42
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_sends_passage_input_type():
     """Indexing always embeds chunk text, never a search query -- see the
     module docstring above _embed_one_batch for why this rides along as its
@@ -298,6 +350,7 @@ def test_openai_provider_sends_passage_input_type():
     assert mock_post.call_args.kwargs['json']['input_type'] == 'passage'
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_model_name_identical_in_request_and_response_path():
     """The model name must never be renamed for the query/passage distinction
     -- input_type carries that instead (see _embed_one_batch's docstring).
@@ -519,6 +572,7 @@ def test_embed_chunks_raises_on_provider_count_mismatch():
         db.close()
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_embed_chunks_model_name_matches_request_sent_over_http():
     """End-to-end through embed_chunks(): the model name stored on the chunk
     and document must be exactly what was sent in the HTTP request's

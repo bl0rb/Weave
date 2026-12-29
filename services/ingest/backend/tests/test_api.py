@@ -7,6 +7,7 @@ import pytest
 import redis as redis_lib
 from fastapi import HTTPException, UploadFile
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import object_session
 
 from app.api.deps import get_current_user
 from app.api.routes import _JOB_LIST_PAGE_LIMIT_MAX
@@ -1447,6 +1448,38 @@ def test_delete_folder_removes_jobs(tmp_path):
         assert db.get(Job, 'job-folder') is None
 
 
+def test_folder_actions_refuse_a_changed_number_of_jobs(monkeypatch):
+    from app.api import routes
+
+    with TestingSessionLocal() as db:
+        db.add_all([
+            Job(
+                id=f'job-expected-{index}',
+                original_filename=f'expected-{index}.pdf',
+                upload_path=f'expected/job-expected-{index}.pdf',
+                upload_object_id=stored_upload(b'pdf'),
+                upload_mime_type='application/pdf',
+                upload_size_bytes=3,
+                status=JobStatus.FINISHED,
+                processing_info={'settings': {'folder': 'expected', 'subfolder': subfolder}},
+            )
+            for index, subfolder in enumerate(('', 'q1'))
+        ])
+        db.commit()
+    delayed: list[tuple] = []
+    monkeypatch.setattr(routes.process_job, 'delay', lambda *args: delayed.append(args))
+
+    assert client.post('/api/v1/folders/expected/restart?expected_jobs=1').status_code == 409
+    assert delayed == []
+    assert client.delete('/api/v1/folders/expected?expected_jobs=1').status_code == 409
+    with TestingSessionLocal() as db:
+        assert db.get(Job, 'job-expected-0').status == JobStatus.FINISHED
+        assert db.get(Job, 'job-expected-1').status == JobStatus.FINISHED
+
+    assert client.post('/api/v1/folders/expected/restart?expected_jobs=2').json()['restarted_jobs'] == 2
+    assert client.delete('/api/v1/folders/expected?expected_jobs=2').json()['deleted_jobs'] == 2
+
+
 def test_download_folder_markdown_zip_recursive_finished_only(tmp_path):
     db = TestingSessionLocal()
     db.add_all(
@@ -1523,8 +1556,8 @@ def test_download_folder_markdown_reads_markdown_only_for_that_folder(tmp_path):
     db.commit()
     db.close()
 
-    statements: list[str] = []
-    listener = lambda conn, cursor, statement, *args: statements.append(statement)  # noqa: E731
+    statements: list[tuple] = []
+    listener = lambda conn, cursor, statement, parameters, *args: statements.append((statement, parameters))  # noqa: E731
     event.listen(engine, 'before_cursor_execute', listener)
     try:
         response = client.get('/api/v1/folders/two-pass/a/download')
@@ -1534,9 +1567,38 @@ def test_download_folder_markdown_reads_markdown_only_for_that_folder(tmp_path):
     assert response.status_code == 200
     names = sorted(zipfile.ZipFile(io.BytesIO(response.content)).namelist())
     assert names == ['b/two-pass-sub-two-pass-sub.md', 'two-pass-in-two-pass-in.md']
-    markdown_reads = [s for s in statements if 'jobs.result_markdown' in s and s.lstrip().upper().startswith('SELECT')]
-    assert markdown_reads, 'expected the matching jobs to be loaded with their markdown'
-    assert all(' IN (' in s for s in markdown_reads)
+    markdown_reads = [
+        parameters for s, parameters in statements
+        if 'jobs.result_markdown' in s and s.lstrip().upper().startswith('SELECT')
+    ]
+    assert sorted(markdown_reads) == [('two-pass-in',), ('two-pass-sub',)]
+
+
+def test_folder_download_loads_one_document_at_a_time(tmp_path, monkeypatch):
+    from app.api import routes
+
+    with TestingSessionLocal() as db:
+        db.add_all([Job(
+            id=f'folder-memory-{index}', original_filename='doc.pdf', result_markdown=f'# {index}',
+            upload_path=str(tmp_path / 'doc.pdf'), status=JobStatus.FINISHED,
+            processing_info={'settings': {'folder': 'folder-memory'}},
+        ) for index in range(3)])
+        db.commit()
+    folder_path = routes._job_folder_path
+    loaded = []
+
+    def _folder_path(job):
+        loaded.append([row.id for row in object_session(job).identity_map.values() if isinstance(row, Job)])
+        return folder_path(job)
+
+    monkeypatch.setattr(routes, '_job_folder_path', _folder_path)
+    security.rate_limiter.reset()
+    responses = [client.get('/api/v1/folders/folder-memory/download') for _ in range(routes.EXPORTS_PER_MINUTE + 1)]
+    security.rate_limiter.reset()
+    assert [response.status_code for response in responses] == [200] * routes.EXPORTS_PER_MINUTE + [429]
+    assert sorted(loaded[:3]) == [[f'folder-memory-{index}'] for index in range(3)]
+    with zipfile.ZipFile(io.BytesIO(responses[0].content)) as archive:
+        assert sorted(archive.read(name) for name in archive.namelist()) == [b'# 0', b'# 1', b'# 2']
 
 
 def test_download_markdown_serves_from_db(tmp_path):

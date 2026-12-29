@@ -1,10 +1,12 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type UIEvent } from 'react';
 import { MessageBubble } from '@/components/chat/message-bubble';
 import { useI18n } from '@/i18n/provider';
 import type { UiMessage } from '@/lib/chat-types';
 import type { MessageFeedback } from '@/types/weave-api';
+
+const NEAR_BOTTOM_PX = 64;
 
 interface MessageListProps {
   messages: UiMessage[];
@@ -39,11 +41,21 @@ export function MessageList({
 }: MessageListProps) {
   const { t } = useI18n();
   const bottomRef = useRef<HTMLDivElement>(null);
+  const nearBottomRef = useRef(true);
+  const lastMessageIdRef = useRef<string | undefined>(undefined);
+  const lastMessageId = messages.at(-1)?.id;
   const latestAnswerId = messages.findLast((message) => message.role !== 'user')?.id;
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ block: 'end' });
-  }, [messages]);
+  useLayoutEffect(() => {
+    const added = lastMessageIdRef.current !== lastMessageId;
+    lastMessageIdRef.current = lastMessageId;
+    if (added || nearBottomRef.current) bottomRef.current?.scrollIntoView({ block: 'end' });
+  }, [messages, lastMessageId]);
+
+  function handleScroll(event: UIEvent<HTMLDivElement>) {
+    const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
+    nearBottomRef.current = scrollHeight - scrollTop - clientHeight <= NEAR_BOTTOM_PX;
+  }
 
   if (messages.length === 0) {
     return (
@@ -58,7 +70,7 @@ export function MessageList({
     // sequentially-appended transcript, implicitly `aria-live="polite"` —
     // announces a finished turn without re-reading the whole history on
     // every render (design target 5, "aria-live for new answers").
-    <div className="chat-message-log flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-8 pt-4" role="log" aria-label={t('chat.messageList.landmarkLabel')}>
+    <div className="chat-message-log flex flex-1 flex-col gap-3 overflow-y-auto px-4 pb-8 pt-4" role="log" onScroll={handleScroll} aria-label={t('chat.messageList.landmarkLabel')}>
       {messages.map((message) => (
         <MessageBubble
           key={message.id}

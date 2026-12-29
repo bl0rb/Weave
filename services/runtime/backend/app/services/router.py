@@ -211,6 +211,89 @@ _ACTION_PATTERNS = _boundary_patterns('buche', 'sende', 'storniere') + (
     _InOrder(re.compile(r'\blege\b'), re.compile(r'\ban\b')),
 )
 
+_TOKEN_RE = re.compile(r'\w+|[.,;:!?()\n–—]|(?<=\s)-+(?=\s)')
+_SENTENCE_END = frozenset('.!?\n')
+_IMPERATIVES = frozenset({
+    'buche', 'sende', 'storniere', 'schick', 'schicke', 'lege', 'erstelle', 'fass', 'fasse', 'übersetze', 'uebersetze',
+})
+_OTHER_VERB_FORM_RE = re.compile(r'(?:schick|fass)\w*')
+_THIRD_PERSON_RE = re.compile(r'(?:schick|fass)t(?:e\w*)?')
+_QUESTION_WORD_RE = re.compile(
+    r'wie|wo|wann|warum|wieso|weshalb|wer|wen|wem|wessen|wohin|woher|womit|wof(?:ü|ue)r|wodurch|was|welche\w*|ob'
+)
+_IMPERSONAL_RE = re.compile(
+    r'ich|wir|man|kann|k(?:ö|oe)nnen|k(?:ö|oe)nnten?|darf|d(?:ü|ue)rfen|muss|m(?:ü|ue)ssen|soll|sollen|sollten?'
+)
+_REQUEST_BEFORE_SIE = frozenset({
+    'können', 'koennen', 'könnten', 'koennten', 'würden', 'wuerden', 'dass',
+})
+_REQUEST_TO_BOT = frozenset({'du', 'kannst', 'könntest', 'koenntest', 'würdest', 'wuerdest'})
+_OWN_SUBJECTS = frozenset({'ich', 'wir', 'man'})
+_WISHES = frozenset({
+    'möchte', 'moechte', 'möchten', 'moechten', 'will', 'wollen', 'würde', 'wuerde', 'würden', 'wuerden',
+})
+_PLURAL_VERBS = frozenset({'schicken', 'fassen'})
+_AFTER_INFINITIVE = frozenset({'sie', 'und', 'oder', 'bitte'})
+_NOMINALISING = frozenset({'zu', 'zum', 'beim'})
+_YES_NO_START = frozenset({'gibt', 'ist', 'sind', 'haben', 'hat', 'werden', 'wird', 'lassen', 'lässt', 'laesst'})
+_SUBORDINATE = frozenset({'wenn', 'falls', 'weil', 'sobald', 'nachdem', 'während', 'waehrend', 'obwohl'})
+
+
+def _without_questions_and_statements(message: str) -> str:
+    tokens = list(_TOKEN_RE.finditer(message))
+    words = [token.group() for token in tokens]
+    last_question = message.rfind('?')
+    kept: list[str] = []
+    end = 0
+    first_person = asked = requested = subordinate = False
+    for index, (token, word) in enumerate(zip(tokens, words, strict=True)):
+        before = words[index - 1] if index else ''
+        after = words[index + 1] if index + 1 < len(words) else ''
+        starts_clause = not before[:1].isalnum()
+        if word in _IMPERATIVES:
+            drop = after == 'ich' or (
+                'bitte' not in (before, after) and (first_person or bool(_QUESTION_WORD_RE.fullmatch(before)))
+            )
+        elif _OTHER_VERB_FORM_RE.fullmatch(word):
+            if starts_clause or before == 'bitte':
+                drop = after in _OWN_SUBJECTS
+            else:
+                states = word in _PLURAL_VERBS and after[:1].isalnum() and after not in _AFTER_INFINITIVE
+                drop = (
+                    asked or before in _NOMINALISING or after in _OWN_SUBJECTS
+                    or bool(_THIRD_PERSON_RE.fullmatch(word)) or (not requested and (subordinate or states))
+                )
+        else:
+            drop = False
+            if not word[0].isalnum():
+                first_person = subordinate = False
+                if word in _SENTENCE_END:
+                    asked = requested = False
+                elif word == ',' and after == 'die':
+                    subordinate = True
+            elif word in _REQUEST_TO_BOT or (word == 'sie' and before in _REQUEST_BEFORE_SIE):
+                asked, requested = False, True
+            elif word == 'bitte':
+                asked = asked and not starts_clause
+                requested = True
+            elif word in ('ich', 'wir') and token.start() > last_question and (before in _WISHES or after in _WISHES):
+                first_person = first_person or word == 'ich'
+                requested = True
+            elif (
+                _QUESTION_WORD_RE.fullmatch(word) or _IMPERSONAL_RE.fullmatch(word)
+                or (starts_clause and word in _YES_NO_START)
+            ):
+                asked = True
+                first_person = first_person or word == 'ich'
+            elif word in _SUBORDINATE:
+                subordinate = True
+        if drop:
+            kept.append(message[end:token.start()])
+            end = token.end()
+    kept.append(message[end:])
+    return ''.join(kept)
+
+
 # "What do you know about?": the person asks which knowledge, topics,
 # sources or documents the bot itself has available. Answered from the
 # knowledge overview in the system prompt (app/services/chat.py's
@@ -228,33 +311,60 @@ _DE_TOPIC_PREPOSITION = r'(?:über|ueber|zu|zum|zur|im|in|von|vom|aus|für|fuer|
 _EN_TOPIC_PREPOSITION = r'(?:about|on|regarding|concerning|for|in|of|from)'
 # No topic after the cue, also behind filler words: "Welche Bereiche gibt
 # es denn in der Police?" asks about the policy, not about the spaces.
-_DE_NO_TOPIC_AFTER = (
-    r'(?=(?:\W+(?:denn|eigentlich|so|alles|alle|mir|uns|da|hier|noch|sonst|insgesamt|überhaupt|ueberhaupt|aktuell|'
-    r'derzeit|momentan|gerade|jetzt|bitte|danke|zugriff|zugreifen|informationen|wissen|daten|inhalte|dokumente|'
-    r'nennen|zeigen|anzeigen|auflisten|durchsuchen|nutzen|verwenden|helfen|weiterhelfen|auskunft|geben|'
-    r'zur\s+(?:verfügung|verfuegung|auswahl))\b)*\W*$)'
+_DE_NO_TOPIC_WORDS = (
+    r'(?:denn|eigentlich|so|alles|alle|mir|uns|euch|da|hier|noch|sonst|schon|insgesamt|überhaupt|ueberhaupt|aktuell|'
+    r'derzeit|momentan|gerade|jetzt|zurzeit|heute|bitte|danke|mal|etwas|und|zugriff|zugreifen|informationen|wissen|'
+    r'daten|inhalte|dokumente|themen|quellen|fragen|antworten|eine|einen|überblick|ueberblick|übersicht|uebersicht|'
+    r'liste|nennen|sagen|zeigen|anzeigen|auflisten|durchsuchen|suchen|finden|lesen|sehen|einsehen|abrufen|öffnen|'
+    r'oeffnen|nutzen|verwenden|helfen|weiterhelfen|beantworten|erklären|erklaeren|anbieten|bereitstellen|liefern|'
+    r'auskunft|zugang|geben|stellen|habe|haben|ich|wir|man|du|dich|dir|die|das|denen|auf|zu|über|ueber|in|'
+    r'aus|mit|nach|an|von|kann|können|koennen|darf|dürfen|duerfen|kannst|hast|kennst|weißt|weisst|nutzt|verwendest|'
+    r'durchsuchst|zugreifst|findest|verfügbar|verfuegbar|vorhanden|gespeichert|hinterlegt|gelesen|zusammenfassen|empfehlen|'
+    r'sprechen|nenne|zeig|zeige|sie|als|bei|deiner|deinem|datenbank|wissensbasis|wie\s+viele|'
+    r'zur\s+(?:verfügung|verfuegung|auswahl))\b'
 )
-_EN_NO_TOPIC_AFTER = (
-    r'(?=(?:\W+(?:access|search|use|to|me|us|right|now|currently|here|please|thanks|thank|you|information|'
-    r'knowledge|documents|data|about|on)\b)*\W*$)'
+_EN_NO_TOPIC_WORDS = (
+    r'(?:access|search|use|using|to|me|us|right|now|currently|here|there|available|already|today|please|thanks|thank|'
+    r'you|i|we|information|knowledge|documents|data|topics|sources|questions|about|on|in|from|with|that|which|and|all|'
+    r'any|else|at\s+the\s+moment|so\s+far|can|could|may|do|have|know|ask|read|see|open|view|find|look|up|show|give|'
+    r'tell|share|provide|offer|list|help|answer|cite|stored|loaded|indexed|'
+    r'summari[sz]e|recommend|talk|them|your|base|database|how\s+many)\b'
+)
+_DE_NO_TOPIC_AFTER = r'(?=(?:\W+' + _DE_NO_TOPIC_WORDS + r')*\W*$)'
+_EN_NO_TOPIC_AFTER = r'(?=(?:\W+' + _EN_NO_TOPIC_WORDS + r')*\W*$)'
+_DE_NO_TOPIC_IN_SENTENCE = r'(?=(?:[^\w.?!\n]+' + _DE_NO_TOPIC_WORDS + r')*[^\w.?!\n]*(?:[.?!\n]|$))'
+_EN_NO_TOPIC_IN_SENTENCE = r'(?=(?:[^\w.?!\n]+' + _EN_NO_TOPIC_WORDS + r')*[^\w.?!\n]*(?:[.?!\n]|$))'
+_DE_NO_TOPIC_BEFORE_NOUN = (
+    r'(?:(?!\b(?:die|das|deren|dessen|über|ueber|zu|zum|zur|im|in|aus|für|fuer|bei|mit|an|am)\b|[.?!]).){0,40}'
+)
+_DE_NO_TOPIC_BEFORE_CUE = (
+    r'(?:(?!\b(?:' + _DE_TOPIC_PREPOSITION + r'|der|des|die|das|deren|dessen|welche\w?|wie|ob|wann|wenn|um|wo|worin)\b|'
+    r'[.?!]).){0,40}'
+)
+_EN_NO_TOPIC_BEFORE_NOUN = (
+    r'(?:(?!\b(?:about|on|regarding|concerning|for|in|that|which|whose|where)\b|[.?!]).){0,40}'
+)
+_EN_NO_TOPIC_BEFORE_CUE = (
+    r'(?:(?!\b(?:' + _EN_TOPIC_PREPOSITION + r'|that|which|whose|where|how|whether|when|\w{1,30}ing)\b|[.?!]).){0,40}'
 )
 _KNOWLEDGE_OVERVIEW_PATTERNS = (
     re.compile(
-        r'\b(?:welche[sn]?|was für)\b.{0,40}\b(?:wissen|wissensbereich\w*|wissensr[äa]e?um\w*|themen\w*|quellen|'
+        r'\b(?:welche[sn]?|was für)\b' + _DE_NO_TOPIC_BEFORE_NOUN +
+        r'\b(?:wissen|wissensbereich\w*|wissensr[äa]e?um\w*|themen\w*|quellen|'
         r'dokumente|informationen|inhalte|daten)\b'
-        r'(?:(?!\b' + _DE_TOPIC_PREPOSITION + r'\b).){0,40}'
+        + _DE_NO_TOPIC_BEFORE_CUE +
         r'\b(?:verfügbar|verfuegbar|vorhanden|zur verfügung|zur verfuegung|zugriff|hast du|kennst du|gibt es|kannst du)\b'
-        r'(?!\s+(?:mir\s+|uns\s+)?' + _DE_TOPIC_PREPOSITION + r'\b)'
+        r'(?!\s+(?:mir\s+|uns\s+)?' + _DE_TOPIC_PREPOSITION + r'\b)' + _DE_NO_TOPIC_IN_SENTENCE
     ),
     # One quantifier per whitespace run before `$`: `\s*\??\s*$` split a long
     # run of spaces in every possible way (cubic).
     re.compile(r'\b(?:was|worüber|worueber)\s+(?:weißt|weisst)\s+du(?:\s+(?:alles|denn|so|eigentlich))?[\s?]*$'),
     re.compile(r'\b(?:wobei|womit|wozu)\s+kannst\s+du\s+(?:mir\s+)?helfen\b'),
     re.compile(
-        r'\b(?:what|which)\b.{0,40}\b(?:knowledge|topics?|sources?|documents?|information)\b'
-        r'(?:(?!\b' + _EN_TOPIC_PREPOSITION + r'\b).){0,40}'
+        r'\b(?:what|which)\b' + _EN_NO_TOPIC_BEFORE_NOUN + r'\b(?:knowledge|topics?|sources?|documents?|information)\b'
+        + _EN_NO_TOPIC_BEFORE_CUE +
         r'\b(?:available|do you have|can you access|have you got|is there|are there|do you know|can you)\b'
-        r'(?!\s+(?:me\s+)?' + _EN_TOPIC_PREPOSITION + r'\b)'
+        r'(?!\s+(?:me\s+)?' + _EN_TOPIC_PREPOSITION + r'\b)' + _EN_NO_TOPIC_IN_SENTENCE
     ),
     re.compile(r'\bwhat\s+do\s+you\s+know[\s?]*$'),
     re.compile(r'\bwhat\s+can\s+you\s+help\b'),
@@ -365,7 +475,13 @@ def _has_multiple_linked_questions(message: str) -> bool:
     return message.count('?') >= 2 and (' und ' in message or ' oder ' in message)
 
 
-def _matched_rules_intent(message: str, memory: bool = False) -> Intent | None:
+def agent_mode_active(bot: BotConfig) -> bool:
+    return bot.agent is not None and bot.agent.enabled and (
+        bot.model.provider == 'fake' or bool(bot.model.supports_tools)
+    )
+
+
+def _matched_rules_intent(message: str, bot: BotConfig, memory: bool = False) -> Intent | None:
     """The lowercased message's intent per the RULES heuristics, checked in
     the task spec's own listed order (greeting, document, action, complex),
     or None if nothing matched -- in which case _decide_rules applies the
@@ -379,9 +495,13 @@ def _matched_rules_intent(message: str, memory: bool = False) -> Intent | None:
         return 'overview'
     if any(pattern.search(message) for pattern in _KNOWLEDGE_OVERVIEW_PATTERNS):
         return 'conversational'
-    if any(pattern.search(message) for pattern in _DOCUMENT_PATTERNS):
+    if bot.model.provider == 'n8n' or agent_mode_active(bot):
+        requests = message
+    else:
+        requests = _without_questions_and_statements(message)
+    if any(pattern.search(requests) for pattern in _DOCUMENT_PATTERNS):
         return 'document'
-    if any(pattern.search(message) for pattern in _ACTION_PATTERNS):
+    if any(pattern.search(requests) for pattern in _ACTION_PATTERNS):
         return 'action'
     if any(pattern.search(message) for pattern in _COMPLEX_PATTERNS) or _has_multiple_linked_questions(message):
         return 'complex'
@@ -401,7 +521,7 @@ def _blocked_by_keywords(message: str, bot: BotConfig) -> str | None:
 
 
 def _decide_rules(message: str, bot: BotConfig, memory: bool = False) -> RouterDecision:
-    matched = _matched_rules_intent(message.lower(), memory)
+    matched = _matched_rules_intent(message.lower(), bot, memory)
     intent = matched if matched is not None else ('knowledge' if bot.retrieval.enabled else 'conversational')
     needs_retrieval, needs_tool = _flags_for_intent(intent, bot)
     confidence = _CONFIDENT if matched is not None else _DEFAULT

@@ -136,7 +136,8 @@ Ergebnis-Reihenfolge. Deshalb:
   kurz". Ueberwacht `warm` aktiv (z.B. per Alerting), nicht nur den reinen
   HTTP-Status von `/health` -- der ist by design IMMER 200, auch waehrend
   des Ladens. `status` ist `starting` (laedt), `ok` (warm) oder `error`
-  (Laden fehlgeschlagen, wird nie warm; Ursache im Log). Die Antwort
+  (Laden fehlgeschlagen, neuer Versuch nach 10 s, dann mit wachsender
+  Pause bis 5 min; Ursache im Log). Die Antwort
   traegt `{status, model, threads, warm, max_documents, version}`
   (`app/schemas/health.py`). `GET /ready`
   antwortet 503, bis das Modell warm ist -- das ist die Readiness-Probe.

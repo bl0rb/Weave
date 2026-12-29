@@ -726,6 +726,7 @@ class RetrievalProviderConfig(Base):
     __tablename__ = 'retrieval_provider_config'
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default='default')
+    managed: Mapped[bool] = mapped_column(Boolean, default=False, server_default='0', nullable=False)
     embedding_provider: Mapped[str] = mapped_column(String(32), default='fake', server_default='fake', nullable=False)
     embedding_base_url: Mapped[str] = mapped_column(String(1024), default='', server_default='', nullable=False)
     embedding_model: Mapped[str] = mapped_column(String(255), default='fake-embed', server_default='fake-embed', nullable=False)
@@ -1034,6 +1035,7 @@ class User(Base):
     # An OIDC account's credentials are honoured only within
     # deps.IDENTITY_REVALIDATION_WINDOW of it; NULL = not since the upgrade.
     oidc_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    oidc_assignment_pending: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False, server_default='0')
     # UI language preference ('de' | 'en'); NULL = no explicit choice (client
     # falls back to browser/Accept-Language). Plain string + application-
     # level validation (UserResponse / PATCH /auth/me), not a DB enum -- see

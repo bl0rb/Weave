@@ -129,3 +129,38 @@ def test_metadata_event_sets_live_tags_in_document_and_chunks(postgres_url):
         assert state() == ([], [], updated_at, [{'team': 't'}] * 2)
     finally:
         engine.dispose()
+
+
+def test_withdrawal_gives_up_while_an_index_run_holds_the_document(postgres_url, monkeypatch):
+    monkeypatch.setattr(events_module, '_WITHDRAWAL_LOCK_TIMEOUT_SECONDS', 1)
+    cfg = _config()
+    engine = create_engine(postgres_url, future=True)
+    sessions = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+    try:
+        command.upgrade(cfg, 'head')
+        with engine.begin() as conn:
+            job_id = _add(conn, {})
+        payload = {'event': 'document.withdrawn', 'job_id': job_id}
+
+        def refused(db):
+            started = time.monotonic()
+            with pytest.raises(HTTPException) as raised:
+                events_module._handle_withdrawal(db, payload, b'{}')
+            assert raised.value.status_code == 503
+            assert time.monotonic() - started < 4
+
+        with engine.connect() as indexing, sessions() as db:
+            indexing.execute(text('SELECT 1 FROM documents WHERE source_job_id = :id FOR UPDATE'), {'id': job_id})
+            refused(db)
+        with sessions() as other, sessions() as db:
+            events_module._lock_source_job(other, job_id)
+            refused(db)
+
+        with sessions() as db:
+            default_timeout = db.scalar(text('SHOW lock_timeout'))
+            assert events_module._handle_withdrawal(db, payload, b'{}').status_code == 200
+            assert db.scalar(text('SHOW lock_timeout')) == default_timeout
+        with sessions() as db:
+            assert db.query(Document).filter_by(source_job_id=job_id).one_or_none() is None
+    finally:
+        engine.dispose()

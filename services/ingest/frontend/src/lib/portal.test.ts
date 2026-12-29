@@ -105,6 +105,13 @@ describe('pipelineStage', () => {
     expect(pipelineStage({ ...document, release: released }, live)).toBe('superseded');
   });
 
+  it('buckets a failed release as superseded only once it is replaced', () => {
+    const release = { ...released, status: 'failed' as const };
+    const live = (state: 'superseded' | 'not_received'): IndexingItem => ({ job_id: document.id, release, indexing: { state, indexed_at: null, chunk_count: 0 } });
+    expect(pipelineStage({ ...document, release }, live('superseded'))).toBe('superseded');
+    expect(pipelineStage({ ...document, release }, live('not_received'))).toBe('error');
+  });
+
   it('buckets a failed release delivery as error', () => {
     expect(pipelineStage({ ...document, release: { ...released, status: 'failed' } })).toBe('error');
   });

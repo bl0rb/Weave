@@ -16,11 +16,11 @@ import { useI18n } from '@/i18n/provider';
 import { deleteJson, getJson, postJson } from '@/lib/api-client';
 import { errorForInterruptedStream, errorForNetworkFailure, errorForStreamEvent, mappedError, type MappedError } from '@/lib/errors';
 import { consumeChatStream } from '@/lib/run-chat-stream';
+import { CONVERSATION_PARAM, safeConversationId } from '@/lib/conversation-link';
 import { useBusyTabIndicator } from '@/lib/busy-tab';
 import {
   applyAgentStatus,
   buildChatRequestBody,
-  newId,
   pendingAssistantMessage,
   scopeLabel,
   uiMessageFromStored,
@@ -76,6 +76,10 @@ export function ChatApp() {
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [selectedEndpointId, setSelectedEndpointId] = useState<string | null>(null);
   const [conversationId, setConversationId] = useState<string | null>(null);
+  const conversationIdRef = useRef(conversationId);
+  useEffect(() => {
+    conversationIdRef.current = conversationId;
+  }, [conversationId]);
   const [messages, setMessages] = useState<UiMessage[]>([]);
   // Title prefix + weaving favicon while an answer streams (lib/busy-tab.ts).
   useBusyTabIndicator(messages.some((m) => m.streaming));
@@ -84,6 +88,7 @@ export function ChatApp() {
 
   const [conversations, setConversations] = useState<ConversationSummary[] | null>(null);
   const [conversationsError, setConversationsError] = useState<MappedError | null>(null);
+  const [conversationActionError, setConversationActionError] = useState<MappedError | null>(null);
 
   // Which assistant message's sources the right-hand SourcesPanel shows —
   // `null` means "the latest one" (see `activeSourceMessage` below), the
@@ -172,7 +177,8 @@ export function ChatApp() {
     } else {
       setBotsError(botsResult.error);
       if (botsResult.error.kind === 'auth_expired') {
-        router.replace('/login');
+        const linked = safeConversationId(new URLSearchParams(window.location.search).get(CONVERSATION_PARAM));
+        router.replace(linked ? `/login?${CONVERSATION_PARAM}=${linked}` : '/login');
         return;
       }
       if (botsResult.error.kind === 'no_access') {
@@ -482,16 +488,17 @@ export function ChatApp() {
       const trimmed = text.trim();
       if (!trimmed || !selectedBotId || sending) return;
 
-      const turnId = newId();
+      const userMsg = userMessage(trimmed);
+      const assistantMsg = pendingAssistantMessage();
+      const turnId = assistantMsg.id;
       activeTurnRef.current = turnId;
       const controller = new AbortController();
       turnAbortRef.current = controller;
       viewSeqRef.current += 1;
 
-      const userMsg = userMessage(trimmed);
-      const assistantMsg = pendingAssistantMessage();
       setMessages((prev) => [...prev, userMsg, assistantMsg]);
       setSelectedSourceMessageId(null);
+      setConversationActionError(null);
       setSending(true);
 
       const body = buildChatRequestBody({
@@ -555,9 +562,16 @@ export function ChatApp() {
     if (id === conversationId) return;
     abandonActiveTurn();
     setSending(false);
+    setConversationActionError(null);
     const seq = viewSeqRef.current;
 
     const result = await getJson<StoredConversation>(`/api/conversations/${encodeURIComponent(id)}`);
+    if (!result.ok || seq !== viewSeqRef.current) {
+      const activeAnswerId = activeTurnRef.current;
+      setMessages((prev) => prev.map((m) => (
+        m.streaming && m.id !== activeAnswerId ? { ...m, streaming: false, error: errorForInterruptedStream() } : m
+      )));
+    }
     // A newer selection, new conversation, bot switch or turn happened
     // while this load was in flight — its result is stale.
     if (seq !== viewSeqRef.current) return;
@@ -566,7 +580,7 @@ export function ChatApp() {
         router.replace('/login');
         return;
       }
-      setConversationsError(result.error);
+      setConversationActionError(result.error);
       return;
     }
 
@@ -590,14 +604,15 @@ export function ChatApp() {
         router.replace('/login');
         return;
       }
-      setConversationsError(result.error);
+      setConversationActionError(result.error);
       return;
     }
 
     setConversationsError(null);
+    setConversationActionError(null);
     setConversations((prev) => prev?.filter((c) => c.id !== id) ?? prev);
-    if (id === conversationId) {
-      abandonActiveTurn();
+    if (id === conversationIdRef.current) {
+      if (activeTurnRef.current) abandonActiveTurn();
       setSending(false);
       setConversationId(null);
       setMessages([]);
@@ -607,6 +622,8 @@ export function ChatApp() {
 
   async function handleDeleteAllConversations() {
     if (!window.confirm(t('chat.confirm.deleteAllConversations'))) return;
+    const seq = viewSeqRef.current;
+    const deletedIds = new Set([conversationIdRef.current, ...(conversations ?? []).map((c) => c.id)]);
 
     const result = await deleteJson('/api/conversations');
     if (!result.ok) {
@@ -614,16 +631,22 @@ export function ChatApp() {
         router.replace('/login');
         return;
       }
-      setConversationsError(result.error);
+      setConversationActionError(result.error);
       return;
     }
 
     setConversationsError(null);
+    setConversationActionError(null);
+    setConversations([]);
+    const openId = conversationIdRef.current;
+    if (activeTurnRef.current && seq !== viewSeqRef.current && (openId === null || !deletedIds.has(openId))) {
+      void refreshConversations();
+      return;
+    }
     abandonActiveTurn();
     setSending(false);
     setConversationId(null);
     setMessages([]);
-    setConversations([]);
     setSelectedSourceMessageId(null);
   }
 
@@ -671,7 +694,7 @@ export function ChatApp() {
     <div className={sourcesPanelShown ? 'chat-shell' : 'chat-shell chat-sources-collapsed'}>
       <Rail
         conversations={conversations}
-        conversationsError={conversationsError}
+        conversationsError={conversationActionError ?? conversationsError}
         selectedConversationId={conversationId}
         onSelectConversation={handleSelectConversation}
         onDeleteConversation={handleDeleteConversation}

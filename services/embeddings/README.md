@@ -93,7 +93,7 @@ curl -s http://localhost:8000/v1/embeddings \
 {"status": "ok", "model": "intfloat/multilingual-e5-small", "dimension": 384, "threads": 10, "warm": true, "version": "..."}
 ```
 
-**`dimension: 384` ist der Wert, den Weave-Knowledge und Weave-Retrieval als `EMBEDDING_DIMENSION` (bzw. die Spaltenbreite ihrer `vector`-Spalte) brauchen.** Vor dem ersten erfolgreichen Laden ist `dimension: null` und `warm: false`, `status: "starting"`; ist das Laden im Hintergrund gescheitert, `status: "error"` (der Prozess wird von selbst nie warm) -- die HTTP-Antwort selbst ist trotzdem immer `200` (siehe naechster Abschnitt).
+**`dimension: 384` ist der Wert, den Weave-Knowledge und Weave-Retrieval als `EMBEDDING_DIMENSION` (bzw. die Spaltenbreite ihrer `vector`-Spalte) brauchen.** Vor dem ersten erfolgreichen Laden ist `dimension: null` und `warm: false`, `status: "starting"`; ist das Laden im Hintergrund gescheitert, `status: "error"`, bis ein erneuter Versuch gelingt (nach 10 s, dann mit wachsender Pause bis 5 min) -- die HTTP-Antwort selbst ist trotzdem immer `200` (siehe naechster Abschnitt).
 
 ### `GET /ready` (kein Auth-Header noetig)
 

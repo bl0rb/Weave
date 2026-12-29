@@ -71,6 +71,7 @@ _DIVIDER_CELL_RE = re.compile(r'^:?-+:?$')
 # Blocks below this size are never split, whatever max_chars says --
 # shredding a small table row by row or a sentence mid-word helps nobody.
 _SPLIT_MIN_CHARS = 1_000
+_HEADING_PATH_MAX_CHARS = 300
 
 
 @dataclass
@@ -196,7 +197,7 @@ def _segment_blocks(body: str) -> list[_Block]:
             text = heading_match.group(2).strip()
             while heading_stack and heading_stack[-1][0] >= level:
                 heading_stack.pop()
-            heading_stack.append((level, text))
+            heading_stack.append((level, text[:_HEADING_PATH_MAX_CHARS]))
             blocks.append(_Block(
                 kind='heading', text=line.rstrip(), page=current_page,
                 heading_path=heading_path(), heading_level=level,

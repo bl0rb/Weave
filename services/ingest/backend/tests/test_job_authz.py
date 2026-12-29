@@ -475,3 +475,34 @@ def test_folder_restart_skips_and_reports_protected_jobs(monkeypatch):
         assert db.get(Job, plain.id).status == JobStatus.PENDING
         kept = db.get(Job, protected.id)
         assert (kept.status, kept.result_markdown) == (JobStatus.FINISHED, '# secret')
+
+
+def test_job_responses_of_a_protected_job_carry_no_quotes_from_the_document():
+    user = create_test_user(username='quotes-owner', email='quotes-owner@example.com')
+    job_id = _make_job(owner_id=user.id, filename='quotes-geheim.pdf').id
+    gate = {
+        'grade': 'C', 'recommendation': 'block', 'issues': ['IBAN DE00 geheim: ungültig'],
+        'findings': [{'line': 1, 'column': 1, 'kind': 'field_validation', 'text': 'IBAN DE00 geheim: ungültig'}],
+    }
+    with _db() as db:
+        db.get(Job, job_id).processing_info = {
+            'settings': {'folder': 'inbox'}, 'execution': {'status': 'finished', 'quality_gate': gate},
+            'portal_analysis': {'summary': 'geheim'},
+        }
+        db.commit()
+    authed = login_as(user.username)
+
+    def answers():
+        return [
+            authed.get(f'/api/v1/jobs/{job_id}').json(),
+            *authed.get('/api/v1/jobs').json()['items'],
+        ]
+
+    assert all('geheim: ung' in str(answer) for answer in answers())
+    _protect(job_id)
+    for answer in answers():
+        assert 'geheim: ung' not in str(answer) and 'summary' not in str(answer)
+        assert answer['processing_info'] == {
+            'settings': {'folder': 'inbox'},
+            'execution': {'status': 'finished', 'quality_gate': {'grade': 'C', 'recommendation': 'block'}},
+        }

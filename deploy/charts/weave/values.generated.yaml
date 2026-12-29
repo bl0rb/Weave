@@ -206,6 +206,7 @@ config:
     S3VECTORS_OVERFETCH: "4"
     S3VECTORS_REGION: ""
     SEARCH_FINAL_K: "5"
+    SEARCH_MAX_CONCURRENT: "40"
     SEARCH_TOP_K: "20"
     WEAVE_RETRIEVAL_TAG: "latest"
   runtime:
@@ -229,6 +230,7 @@ config:
     RETRIEVAL_QUERY_REWRITE_DEFAULT: "true"
     RETRIEVAL_TIMEOUT_SECONDS: "10"
     ROUTER_MODE: "rules"
+    RUNTIME_CHAT_MAX_CONCURRENT: "256"
     TOOLS_BASE_URL: "http://weave-tools-backend:8000"
     WEAVE_RUNTIME_TAG: "latest"
   tools:

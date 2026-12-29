@@ -20,6 +20,13 @@ it.each(['not_received', 'mismatch', 'empty', 'incomplete', 'failed', 'blocked',
   expect(result.label).not.toBe('Für KI verfügbar');
 });
 
+it('keeps a replaced version neutral whatever its delivery ended with', () => {
+  const replaced = { state: 'superseded' as const, indexed_at: null, chunk_count: 0 };
+  expect(publicationState('sent', replaced).label).toBe('Durch neueren Stand ersetzt');
+  expect(publicationState('failed', replaced)).toMatchObject({ label: 'Durch neueren Stand ersetzt', tone: 'neutral' });
+  expect(publicationState('failed', { ...replaced, state: 'not_received' }).label).toBe('Übergabe fehlgeschlagen');
+});
+
 it('marks a stale confirmation with its time and shows a retried outage as neutral', () => {
   const stale = publicationState('sent', { ...indexed, stale: true, checked_at: '2026-09-02T11:35:00Z' });
   expect(stale.tone).toBe('success');

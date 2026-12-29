@@ -42,7 +42,7 @@ import sys
 import uuid
 
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.core.config import settings
 from app.core.db import SessionLocal
@@ -80,7 +80,7 @@ def _target_documents(
     "retry the failed ones" run after a model change -- plus `retry_ids`, the
     documents the previous run failed (they may carry the model name but
     still the vectors of a previous provider)."""
-    query = select(Document).where(Document.status == DocumentStatus.INDEXED)
+    query = select(Document).options(defer(Document.markdown_body)).where(Document.status == DocumentStatus.INDEXED)
     if stale_for is not None:
         retry = [value for value in map(_uuid_or_none, retry_ids or []) if value is not None]
         stale = reindex_runs.stale_document(stale_for)
@@ -102,6 +102,7 @@ def _reindex_one(db: Session, document: Document, provider: EmbeddingProvider) -
         ).scalars().all()
     )
     embed_chunks(db, document, chunks, provider)
+    document.error = None
     return memory.reembed_document_cards(db, document, provider)
 
 

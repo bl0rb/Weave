@@ -25,7 +25,7 @@ def corpus(monkeypatch):
             engine='test', processed_at=datetime.now(timezone.utc),
             status=DocumentStatus.INDEXED, chunk_count=2, indexed_at=datetime.now(timezone.utc),
             frontmatter={'_weave_release_id': reference['release_id'], '_weave_markdown_sha256': reference['markdown_sha256'], 'private': 'not for the portal'},
-            markdown_body='PRIVATE CONTENT', error='internal service credentials',
+            markdown_body='PRIVATE CONTENT',
         )
         db.add(doc)
         db.flush()
@@ -108,6 +108,15 @@ def test_confirms_exact_release_and_committed_embeddings_without_exposing_conten
     assert item['indexed_at'].endswith('Z')
     assert response.headers['cache-control'] == 'no-store'
     assert 'private' not in response.text.lower()
+
+
+def test_failed_reindex_of_a_live_index_is_reported_without_its_error(corpus):
+    reference, doc_id = corpus
+    with TestingSessionLocal() as db:
+        db.get(Document, doc_id).error = 'internal service credentials'
+        db.commit()
+    response = _post([reference])
+    assert response.json()['items'][0] == {**reference, 'state': 'failed', 'chunk_count': 0, 'indexed_at': None}
     assert 'credentials' not in response.text
 
 

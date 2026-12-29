@@ -576,3 +576,22 @@ it('shows how often access was denied and filters the audit history', async () =
   expect(await screen.findByText('Noch keine Audit-Einträge.')).toBeTruthy();
   expect(screen.getByRole('combobox', { name: 'Audit-Einträge' })).toBeTruthy();
 });
+
+it('shows a failed audit request as an error, without entries of the previous filter', async () => {
+  const revoked = { id: 'a1', event: 'revoked', actor: 'admin', details: {}, created_at: '2026-12-22T09:00:00Z' };
+  json.mockImplementation(async path => {
+    if (path === '/api/v1/auth/admin/technical-identities') return { items: [savedIdentity] };
+    if (path === CERTS_PATH) return { items: [certificate] };
+    if (path === `${AUDIT_PATH}?events=all&limit=200`) return { items: [revoked] };
+    if (path === `${AUDIT_PATH}?events=denied&limit=200`) throw new Error('Audit nicht ladbar');
+    return { items: [] };
+  });
+  render(<TechnicalIdentitiesTab />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Audit-Verlauf von n8n-Integration anzeigen' }));
+  expect(await screen.findByText('revoked')).toBeTruthy();
+
+  fireEvent.change(screen.getByRole('combobox', { name: 'Audit-Einträge' }), { target: { value: 'denied' } });
+  expect(screen.queryByText('revoked')).toBeNull();
+  expect(await screen.findByText('Audit nicht ladbar')).toBeTruthy();
+  expect(screen.queryByText('Noch keine Audit-Einträge.')).toBeNull();
+});

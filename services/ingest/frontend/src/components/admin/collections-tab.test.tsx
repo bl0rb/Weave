@@ -63,8 +63,8 @@ it('opens the access dialog and saves the selected teams with their roles', asyn
   await waitFor(() => expect(api.mock.calls.some(([, options]) => options?.method === 'PATCH')).toBe(true));
   const mutation = api.mock.calls.find(([, options]) => options?.method === 'PATCH');
   expect(JSON.parse(mutation?.[1]?.body as string)).toEqual({
-    visibility: 'restricted',
     grants: [{ user_id: 'user', role: 'owner' }, { team_id: 't-service', role: 'member' }, { team_id: 't-recht', role: 'member' }],
+    expected_grants: [{ user_id: 'user', role: 'owner' }, { team_id: 't-service', role: 'member' }],
   });
 });
 

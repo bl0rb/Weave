@@ -124,7 +124,7 @@ function NewImportPageInner() {
   const [autoRelease, setAutoRelease] = useState(false);
   const [capabilities, setCapabilities] = useState<PaddleCapabilities>({ profiles: [] });
   const [selectedProfileId, setSelectedProfileId] = useState('');
-  // '' = no webhook target; only enabled connections are offered.
+  // '' = no webhook target; only enabled connections and the edited import's stored one are offered.
   const [webhookConnections, setWebhookConnections] = useState<WebhookConnection[]>([]);
   const [webhookConnectionId, setWebhookConnectionId] = useState('');
 
@@ -136,6 +136,8 @@ function NewImportPageInner() {
 
   const selectedSource = sources.find((entry) => entry.id === selectedSourceId) ?? null;
   const intervalOptions = refreshIntervalOptions(locale);
+  const storedWebhookId = editingSync?.options.webhook_connection_id ?? '';
+  const storedWebhookUnavailable = Boolean(storedWebhookId) && !webhookConnections.some((connection) => connection.id === storedWebhookId);
 
   // Current-language messages without making `t` an effect dependency: a
   // language switch must not re-run the load and reset the wizard.
@@ -223,7 +225,7 @@ function NewImportPageInner() {
           setAutoRelease(options.auto_release ?? false);
           setTags((options.tags ?? []).join(', '));
           setEmail(options.email ?? '');
-          setWebhookConnectionId(webhookConnectionsPayload.items.some(connection => connection.enabled && connection.id === options.webhook_connection_id) ? options.webhook_connection_id ?? '' : '');
+          setWebhookConnectionId(syncToEdit || webhookConnectionsPayload.items.some(connection => connection.enabled && connection.id === options.webhook_connection_id) ? options.webhook_connection_id ?? '' : '');
           if (syncToEdit) {
             setEditingSync(syncToEdit);
             setSyncEnabled(syncToEdit.enabled);
@@ -954,13 +956,14 @@ function NewImportPageInner() {
                   <p className="text-xs text-slate-600">
                     {t('portal.importWizard.webhookHint')}
                   </p>
-                  {webhookConnections.length > 0 ? (
+                  {webhookConnections.length > 0 || storedWebhookUnavailable ? (
                     <select
                       value={webhookConnectionId}
                       onChange={(event) => setWebhookConnectionId(event.target.value)}
                       className="mt-1 w-full rounded border border-slate-200 bg-slate-50 px-3 py-2 text-slate-950 md:w-1/2"
                     >
                       <option value="">{t('portal.importWizard.webhookNone')}</option>
+                      {storedWebhookUnavailable && <option value={storedWebhookId}>{t('portal.importWizard.webhookUnavailable')}</option>}
                       {webhookConnections.map((connection) => (
                         <option key={connection.id} value={connection.id}>
                           {connection.name}

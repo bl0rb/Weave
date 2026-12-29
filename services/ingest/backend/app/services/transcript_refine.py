@@ -91,15 +91,33 @@ def load_refinement(db: Session, instructions: str, job: Job) -> TranscriptRefin
     )
 
 
+def _split_paragraph(paragraph: str, max_chars: int) -> list[str]:
+    parts = []
+    while len(paragraph) > max_chars:
+        window = paragraph[:max_chars]
+        cut = (
+            max(window.rfind(end, max_chars // 2) for end in ('. ', '? ', '! ', '\n')) + 1
+            or window.rfind(' ') + 1
+            or max_chars
+        )
+        parts.append(paragraph[:cut].rstrip())
+        paragraph = paragraph[cut:].lstrip()
+    return [part for part in (*parts, paragraph) if part]
+
+
 def split_into_chunks(markdown: str, max_chars: int | None = None) -> list[str]:
     """Split on blank lines (turn boundaries in the rendered transcript) so
-    no speaker turn is cut in half; a single oversized paragraph becomes
-    its own chunk."""
+    no speaker turn is cut in half; only a paragraph longer than a chunk is
+    split at sentence or word boundaries."""
     max_chars = _CHUNK_CHARS if max_chars is None else max_chars
     chunks: list[str] = []
     current: list[str] = []
     current_len = 0
-    for paragraph in markdown.split('\n\n'):
+    paragraphs = [
+        part for paragraph in markdown.split('\n\n')
+        for part in (_split_paragraph(paragraph, max_chars) if len(paragraph) > max_chars else [paragraph])
+    ]
+    for paragraph in paragraphs:
         extra = len(paragraph) + 2
         if current and current_len + extra > max_chars:
             chunks.append('\n\n'.join(current))
@@ -149,11 +167,17 @@ def _complete(refinement: TranscriptRefinement, chunk: str, part: int, total: in
     if response.status_code >= 300:
         raise RuntimeError(f'Chat-Provider "{label}" antwortet mit HTTP {response.status_code}')
     try:
-        content = json.loads(response.body)['choices'][0]['message']['content']
-        if not isinstance(content, str):
+        choice = json.loads(response.body)['choices'][0]
+        truncated = choice.get('finish_reason') == 'length'
+        content = choice['message']['content']
+        if not truncated and not isinstance(content, str):
             raise TypeError
-    except (ValueError, KeyError, IndexError, TypeError) as exc:
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         raise RuntimeError(f'Chat-Provider "{label}": Antwort entspricht nicht dem OpenAI-Chat-Format') from exc
+    if truncated:
+        raise RuntimeError(
+            f'Chat-Provider "{label}" hat die Antwort am Token-Limit abgebrochen; das Transkript wäre unvollständig'
+        )
     cleaned = content.strip()
     if cleaned.startswith('```'):
         cleaned = cleaned.strip('`').split('\n', 1)[-1].rstrip('`').strip()

@@ -82,7 +82,7 @@ it('adds files and whole folders, skips unsupported formats and uploads each wit
 it('sends the tags, normalised, with every file and offers the tags of the space', async () => {
   const normal = api.getMockImplementation()!;
   api.mockImplementation(async (path, options) => path === '/api/v1/portal/collections/area/tags'
-    ? { items: [{ name: 'vertrag', count: 4 }, { name: 'preise', count: 2 }] } : normal(path, options));
+    ? { items: [{ name: 'vertrag', count: 4 }, { name: 'vertrieb, marketing', count: 3 }, { name: 'preise', count: 2 }] } : normal(path, options));
   const { container } = render(<SourceForm initialCollection="area" />);
   await screen.findByRole('radio', { name: /Standard – schnell/ });
   const tags = screen.getByLabelText('Tags (optional)') as HTMLInputElement;
@@ -583,4 +583,32 @@ it('sends a larger batch on the bulk lane', async () => {
   const bodies = api.mock.calls.filter(([path]) => path === '/api/v1/collections/area/upload').map(([, options]) => options?.body as FormData);
   expect(bodies).toHaveLength(4);
   expect(bodies.every(body => body.get('interactive') === null)).toBe(true);
+});
+
+it('selects the requested space instead of the one in a leftover draft and asks for the access confirmation again', async () => {
+  const other = { ...space, collection_id: 'other', name: 'Vertrieb' };
+  const previous = api.getMockImplementation()!;
+  const connection = { id: 'c', name: 'Wiki', base_url: 'https://wiki.example', server_kind: 'cloud', auth_type: 'cloud_basic', auth_username: 'a@example.com', has_credential: true };
+  api.mockImplementation(async (path, init) => path === '/api/v1/collections' ? { items: [space, other] }
+    : path === '/api/v1/import/sources' ? { items: [connection, { ...connection, id: 'c2', name: 'Wiki 2' }] } : previous(path, init));
+  const target = () => screen.findByRole('combobox', { name: 'Wohin gehört die Quelle?' }) as Promise<HTMLSelectElement>;
+  const confirmation = () => screen.getByRole('checkbox', { name: /^Ich prüfe die Berechtigten/ }) as HTMLInputElement;
+
+  render(<SourceForm initialCollection="area" initialKind="confluence" initialSourceId="c" />);
+  await target();
+  fireEvent.click(confirmation());
+  expect(confirmation().checked).toBe(true);
+  fireEvent.change(await target(), { target: { value: 'other' } });
+  expect(confirmation().checked).toBe(false);
+  fireEvent.change(await target(), { target: { value: 'area' } });
+  fireEvent.click(confirmation());
+  cleanup();
+
+  render(<SourceForm initialCollection="other" initialKind="confluence" initialSourceId="c" />);
+  expect((await target()).value).toBe('other');
+  expect(confirmation().checked).toBe(false);
+  cleanup();
+
+  render(<SourceForm />);
+  expect((await target()).value).toBe('other');
 });

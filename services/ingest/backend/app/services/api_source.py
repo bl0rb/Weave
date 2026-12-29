@@ -1307,9 +1307,13 @@ class ApiClient:
                     raise error
                 return self._download(item_id, direct_url)
 
+            def fetch_changed(validators: dict, fetch=fetch, size=fields['size']) -> bytes | None:
+                return None if size is None or validators.get('size') == size else fetch()
+
             metas.append(AttachmentMeta(
                 id=item_id, filename=filename, media_type=media_type, size_bytes=fields['size'],
                 download_url=self._stable_download_url(item_id), page_id=record.id, _fetch=fetch,
+                fetch_changed=fetch_changed, validators={} if fields['size'] is None else {'size': fields['size']},
             ))
         if failures:
             # Not cached: a later call may find the complete listing.

@@ -3,8 +3,8 @@ import re
 import threading
 import uuid
 from datetime import date, datetime, time, timezone
-import io
 from pathlib import Path
+import tempfile
 from time import monotonic
 import zipfile
 from urllib.parse import unquote
@@ -22,7 +22,12 @@ from app.api.deps import (
     require_knowledge_registry_reader,
     require_service_caller,
 )
-from app.api.http_utils import _content_disposition  # noqa: F401 -- re-exported for app.api.portal
+from app.api.http_utils import (  # noqa: F401 -- _content_disposition re-exported for app.api.portal
+    EXPORT_SPOOL_BYTES,
+    EXPORTS_PER_MINUTE,
+    _content_disposition,
+    stream_spooled_file,
+)
 from app.api.managed_bots import _runtime_bots
 from app.core.config import settings
 from app.database.session import get_db
@@ -95,7 +100,7 @@ from app.schemas.jobs import (
 )
 from app.schemas.import_ import JobArtifactListResponse, JobArtifactResponse
 from app.services.benchmark_runs import delete_runs_for_document
-from app.services.document_freshness import newer_version_exists
+from app.services.document_freshness import newer_release_exists, newer_version_exists, withdrawn_exists
 from app.services.collection_access import (
     collection_role,
     user_team_roles,
@@ -162,7 +167,20 @@ def _parse_tags(raw_tags: str) -> list[str]:
     return normalize_tags(raw_tags.replace('\n', ',').split(','))
 
 
+def _without_quotes(processing_info: dict | None) -> dict | None:
+    if not isinstance(processing_info, dict):
+        return processing_info
+    info = {key: value for key, value in processing_info.items() if key != 'portal_analysis'}
+    execution = info.get('execution')
+    quality = execution.get('quality_gate') if isinstance(execution, dict) else None
+    if isinstance(quality, dict):
+        quality = {key: value for key, value in quality.items() if key not in ('findings', 'issues')}
+        info['execution'] = {**execution, 'quality_gate': quality}
+    return info
+
+
 def _job_to_response(job: Job, user: User, owner: JobOwner | None = None) -> JobResponse:
+    processing_info = _without_quotes(job.processing_info) if job.password_hash else job.processing_info
     return JobResponse(
         id=job.id,
         original_filename=job.original_filename,
@@ -172,7 +190,7 @@ def _job_to_response(job: Job, user: User, owner: JobOwner | None = None) -> Job
         # Holds quotes from the document (quality findings, the cached
         # analysis) and names of people. A technical identity gets the status
         # here; content only through the routes that need `documents:read`.
-        processing_info=job.processing_info if technical_grant(user) is None else None,
+        processing_info=processing_info if technical_grant(user) is None else None,
         content_sha256=job.content_sha256,
         document_version=job.document_version,
         previous_job_id=job.previous_job_id,
@@ -796,17 +814,21 @@ def _folder_path_from_info(processing_info: object) -> str:
 _FOLDER_JOB_LOAD_CHUNK = 1000
 
 
+def _folder_job_ids(db: Session, candidates, normalized: str) -> list[str]:
+    return [
+        job_id
+        for job_id, info in db.execute(candidates).all()
+        if (fp := _folder_path_from_info(info)) == normalized or fp.startswith(f'{normalized}/')
+    ]
+
+
 def _load_folder_jobs(db: Session, candidates, normalized: str, options: tuple) -> list[Job]:
     """Jobs of folder `normalized` (and its subfolders) in two passes:
     `candidates` selects only `(Job.id, Job.processing_info)` with the
     caller's filters, the folder is matched in Python exactly as
     `_job_folder_path` does, and only the matching rows are then loaded as
     full Jobs with `options` (chunked to stay under bind-parameter limits)."""
-    ids = [
-        job_id
-        for job_id, info in db.execute(candidates).all()
-        if (fp := _folder_path_from_info(info)) == normalized or fp.startswith(f'{normalized}/')
-    ]
+    ids = _folder_job_ids(db, candidates, normalized)
     jobs: list[Job] = []
     for start in range(0, len(ids), _FOLDER_JOB_LOAD_CHUNK):
         chunk = ids[start:start + _FOLDER_JOB_LOAD_CHUNK]
@@ -1103,14 +1125,9 @@ def _collection_job_ids(db: Session, collection_id: str, user: User) -> list[str
     of a collection's jobs they're allowed to see -- relevant mainly for
     admin-created collections a regular member later uploads into.
     """
-    jobs = db.scalars(_apply_visible_filter(select(Job).options(*_JOB_BLOB_DEFER_OPTIONS), user, db=db)).all()
-    ids: list[str] = []
-    for job in jobs:
-        info = job.processing_info if isinstance(job.processing_info, dict) else {}
-        settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
-        if settings_info.get('collection_id') == collection_id:
-            ids.append(job.id)
-    return ids
+    collection_id_expr = Job.processing_info['settings']['collection_id'].as_string()
+    query = select(Job.id).where(collection_id_expr == collection_id)
+    return list(db.scalars(_apply_visible_filter(query, user, db=db)))
 
 
 def _collection_size_statement(collection_ids: list[str]):
@@ -1406,6 +1423,14 @@ def update_collection(
         grants = _validated_grants(db, payload.grants)
         if not any(grant.role == CollectionRole.OWNER for grant in grants):
             raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='A collection needs at least one owner')
+        if payload.expected_grants is not None:
+            db.execute(select(Collection.id).where(Collection.id == collection.id).with_for_update())
+            db.refresh(collection, attribute_names=['grants'])
+            expected = {(grant.user_id, grant.team_id, grant.role) for grant in payload.expected_grants}
+            if expected != {(grant.user_id, grant.team_id, grant.role) for grant in collection.grants}:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT, detail='The access list has changed meanwhile; reload it and try again',
+                )
         _replace_grants(collection, grants)
     if payload.visibility is not None:
         collection.visibility = payload.visibility
@@ -1769,12 +1794,16 @@ def start_collection_processing(
     started = 0
     skipped_import_jobs = 0
     skipped_released_jobs = 0
+    skipped_processed_jobs = 0
     for job in locked_jobs:
         if _is_import_page_job(job):
             skipped_import_jobs += 1
             continue
         if job.id in released_job_ids:
             skipped_released_jobs += 1
+            continue
+        if job.status != JobStatus.PENDING:
+            skipped_processed_jobs += 1
             continue
         info = job.processing_info if isinstance(job.processing_info, dict) else {}
         settings_info = dict(info.get('settings')) if isinstance(info.get('settings'), dict) else {}
@@ -1801,12 +1830,7 @@ def start_collection_processing(
         if payload.webhook_connection_id:
             settings_info['webhook_connection_id'] = payload.webhook_connection_id
         started_info = {**info, 'settings': settings_info}
-        # Only a PENDING job is started by the send below (the claim ignores
-        # the others): only it gets the marker, which replaces execution.
-        job.processing_info = (
-            job_attempts.with_lane(job_attempts.mark_queued(started_info), False)
-            if job.status == JobStatus.PENDING else started_info
-        )
+        job.processing_info = job_attempts.with_lane(job_attempts.mark_queued(started_info), False)
         process_job.delay(
             job.id,
             dispatch_profile_id,
@@ -1823,6 +1847,7 @@ def start_collection_processing(
         profile_id=payload.profile_id,
         skipped_import_jobs=skipped_import_jobs,
         skipped_released_jobs=skipped_released_jobs,
+        skipped_processed_jobs=skipped_processed_jobs,
     )
 
 
@@ -2296,9 +2321,18 @@ def retry_job_with_lower_profile(
     }
 
 
+def _require_expected_folder_jobs(jobs: list[Job], expected_jobs: int | None) -> None:
+    if expected_jobs is not None and len(jobs) != expected_jobs:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='The folder content has changed; check the number of jobs and confirm again',
+        )
+
+
 @router.post('/folders/{folder_path:path}/restart')
 def restart_folder(
-    folder_path: str, request: Request, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    folder_path: str, request: Request, expected_jobs: int | None = Query(default=None, ge=0),
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ) -> dict[str, int | str]:
     enforce_rate_limit(request)
 
@@ -2310,6 +2344,7 @@ def restart_folder(
     candidates = _load_folder_jobs(
         db, _apply_visible_filter(select(Job.id, Job.processing_info), user, db=db), normalized, _JOB_BLOB_DEFER_OPTIONS
     )
+    _require_expected_folder_jobs(candidates, expected_jobs)
     # Row locks first, release check after: a release committed
     # meanwhile is seen and skipped, never wiped by this restart.
     folder_jobs = _lock_jobs(db, [job.id for job in candidates])
@@ -2708,6 +2743,7 @@ def _withdraw_and_delete_job(db: Session, job: Job) -> bool:
             db.delete(release)
         # `document_releases.job_id` is ON DELETE RESTRICT.
         db.flush()
+        _confirm_previous_release(db, job)
     # Profile comparisons of this document: no FK cascades from the
     # document to them, so their variant jobs go explicitly. The row lock
     # first: a comparison start holds it until its run is committed, so the
@@ -2716,6 +2752,26 @@ def _withdraw_and_delete_job(db: Session, job: Job) -> bool:
     delete_runs_for_document(db, job.id)
     db.delete(job)
     return queued
+
+
+def _confirm_previous_release(db: Session, job: Job) -> None:
+    if not publication_tasks.publication_configured():
+        return
+    previous = db.scalar(
+        select(DocumentRelease)
+        .join(Job, Job.id == DocumentRelease.job_id)
+        .where(
+            Job.lineage_id == job.lineage_id,
+            Job.document_version < job.document_version,
+            DocumentRelease.status == 'sent',
+            ~newer_release_exists(),
+            ~withdrawn_exists(),
+        )
+    )
+    if previous is not None:
+        previous.status = 'pending'
+        previous.attempts = 0
+        previous.next_attempt_at = datetime.now(timezone.utc)
 
 
 def dispatch_withdrawals(job_ids: list[str]) -> None:
@@ -2848,29 +2904,27 @@ def _safe_filename_stem(original_filename: str) -> str:
 
 @router.get('/folders/{folder_path:path}/download')
 def download_folder_markdown(
-    folder_path: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    folder_path: str, request: Request, db: Session = Depends(get_db), user: User = Depends(get_current_user)
 ) -> StreamingResponse:
     normalized = _sanitize_storage_path(folder_path)
     if not normalized:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail='Folder path required')
+    enforce_rate_limit(request, bucket=f'portal-export:{user.id}', per_minute=EXPORTS_PER_MINUTE)
 
-    # The markdown is needed here, so pass 2 does not defer it -- but only
-    # for the jobs of this folder.
-    folder_jobs = _load_folder_jobs(
+    job_ids = _folder_job_ids(
         db,
         _apply_visible_filter(select(Job.id, Job.processing_info).where(Job.status == JobStatus.FINISHED), user, db=db),
         normalized,
-        (),
     )
-    if not folder_jobs:
+    if not job_ids:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='No finished jobs found in this folder')
 
-    object_store.preload_offloaded(db, [job for job in folder_jobs if not job.password_hash])
-    archive_buffer = io.BytesIO()
+    archive = tempfile.SpooledTemporaryFile(max_size=EXPORT_SPOOL_BYTES, mode='w+b')
     exported_files = 0
-    with zipfile.ZipFile(archive_buffer, mode='w', compression=zipfile.ZIP_DEFLATED) as zip_file:
-        for job in folder_jobs:
-            if job.password_hash:
+    with zipfile.ZipFile(archive, mode='w', compression=zipfile.ZIP_DEFLATED) as zip_file:
+        for job_id in job_ids:
+            job = db.get(Job, job_id)
+            if job is None or job.password_hash:
                 continue
 
             job_folder = _job_folder_path(job)
@@ -2884,22 +2938,24 @@ def download_folder_markdown(
             exported_files += 1
 
     if exported_files == 0:
+        archive.close()
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail='No downloadable markdown files found in this folder',
         )
 
-    archive_buffer.seek(0)
+    archive.seek(0)
     filename = f"{normalized.replace('/', '_')}-markdown.zip"
     headers = {
         'Content-Disposition': _content_disposition('attachment', filename),
     }
-    return StreamingResponse(archive_buffer, media_type='application/zip', headers=headers)
+    return StreamingResponse(stream_spooled_file(archive), media_type='application/zip', headers=headers)
 
 
 @router.delete('/folders/{folder_path:path}', response_model=FolderActionResponse)
 def delete_folder(
-    folder_path: str, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    folder_path: str, expected_jobs: int | None = Query(default=None, ge=0),
+    db: Session = Depends(get_db), user: User = Depends(get_current_user),
 ) -> FolderActionResponse:
     normalized = _sanitize_storage_path(folder_path)
     if not normalized:
@@ -2908,6 +2964,7 @@ def delete_folder(
     folder_jobs = _load_folder_jobs(
         db, _apply_visible_filter(select(Job.id, Job.processing_info), user, db=db), normalized, _JOB_BLOB_DEFER_OPTIONS
     )
+    _require_expected_folder_jobs(folder_jobs, expected_jobs)
 
     release_job_ids = (
         db.scalars(

@@ -1070,7 +1070,8 @@ def test_lineage_is_stored_canonically_and_contradictions_are_refused(monkeypatc
     assert _post(wrong).status_code == 409
     # Same lineage and version, different job: a forked chain.
     fork = _event_payload(document_version=2, previous_job_id=v1['job_id'], lineage_id=lineage)
-    assert _post(fork).status_code == 409
+    refused = _post(fork)
+    assert (refused.status_code, refused.json()['detail']) == (409, 'version already held by another job of this lineage')
     # A known job re-released under another lineage.
     moved = _event_payload(job_id=v1['job_id'], release_id=str(uuid.uuid4()), lineage_id=str(uuid.uuid4()))
     assert _post(moved).status_code == 409
@@ -1085,9 +1086,14 @@ def test_superseded_version_is_never_reset(monkeypatch, _mock_index_document_del
     with TestingSessionLocal() as db:
         document = db.query(Document).filter_by(source_job_id=payload['job_id']).one()
         document.status = DocumentStatus.SUPERSEDED
-        db.query(IngestEvent).delete()  # a fresh delivery, not a dedup hit
         db.commit()
     _mock_index_document_delay.reset_mock()
+    refused = _post(payload)
+    assert (refused.status_code, refused.json()['detail']) == (409, 'document version is superseded')
+    assert _post({**payload, 'reindex': True}).status_code == 409
+    with TestingSessionLocal() as db:
+        db.query(IngestEvent).delete()  # a fresh delivery, not a dedup hit
+        db.commit()
     assert _post(payload).status_code == 409
     assert _post({**payload, 'reindex': True}).status_code == 409
     assert _get_document(payload['job_id']).status == DocumentStatus.SUPERSEDED

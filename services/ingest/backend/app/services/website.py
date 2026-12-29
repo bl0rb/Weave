@@ -30,10 +30,11 @@ import base64
 import hashlib
 import logging
 import re
+import string
 from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Iterator
-from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 from bs4 import BeautifulSoup
@@ -66,6 +67,7 @@ _SKIP_EXTENSIONS = (
     '.mp3', '.mp4', '.avi', '.mov', '.wmv', '.ogg', '.wav', '.css', '.js', '.json', '.xml', '.rss', '.atom',
     '.doc', '.ppt', '.odt', '.ods', '.odp', '.rtf', '.csv', '.txt',
 )
+_CONDITIONAL_HEADERS = {'etag': 'If-None-Match', 'last-modified': 'If-Modified-Since'}
 _HTML_CONTENT_TYPES = ('text/html', 'application/xhtml+xml')
 _STRIP_TAGS = ('script', 'style', 'noscript', 'template', 'iframe', 'object', 'embed', 'svg', 'canvas', 'button', 'input', 'select', 'textarea')
 # Unwrapped, not dropped: WebForms / classic SharePoint pages wrap the whole
@@ -108,9 +110,9 @@ def normalize_page_url(raw: str, *, base: str | None = None) -> str | None:
     netloc = f'[{hostname}]' if ':' in hostname else hostname.lower()
     if port and not ((parts.scheme == 'http' and port == 80) or (parts.scheme == 'https' and port == 443)):
         netloc = f'{netloc}:{port}'
-    path = parts.path or '/'
+    path = quote(parts.path or '/', safe=string.punctuation)
     query = '&'.join(
-        item for item in parts.query.split('&')
+        quote(item, safe=string.punctuation) for item in parts.query.split('&')
         if item and item.split('=', 1)[0].lower() not in _TRACKING_QUERY_KEYS
     )
     normalized = urlunsplit((parts.scheme.lower(), netloc, path, query, ''))
@@ -267,6 +269,12 @@ def auth_headers(auth_type: ImportAuthType | str, auth_username: str, credential
     raise ConfluenceError(f'authentication method {kind.value!r} is not supported for websites')
 
 
+def _non_html_type(headers: dict[str, str]) -> str | None:
+    received = next((value for name, value in headers.items() if name.lower() == 'content-type'), None) or ''
+    content_type = received.split(';', 1)[0].strip().lower()
+    return content_type if content_type and content_type not in _HTML_CONTENT_TYPES else None
+
+
 def _explain_status(status_code: int) -> str:
     if status_code in (401, 407):
         return 'authentication required or credential rejected'
@@ -279,6 +287,11 @@ def _explain_status(status_code: int) -> str:
     if status_code >= 500:
         return 'server error'
     return 'unexpected response'
+
+
+class NotHtmlPage(ConfluenceError):
+    def __init__(self, url: str, content_type: str) -> None:
+        super().__init__(f'{url} is not an HTML page (content type {content_type})', status_code=415)
 
 
 class WebsiteClient:
@@ -333,11 +346,11 @@ class WebsiteClient:
             headers.update(self._headers)
         return headers
 
-    def _fetch(self, url: str, *, accept: str, max_bytes: int):
+    def _fetch(self, url: str, *, accept: str, max_bytes: int, headers: dict[str, str] | None = None):
         try:
             return safe_fetch(
                 url,
-                headers=self._request_headers(url, accept=accept),
+                headers={**self._request_headers(url, accept=accept), **(headers or {})},
                 timeout=self.timeout,
                 max_bytes=max_bytes,
                 allowed_private_hosts=self.allowed_private_hosts,
@@ -374,15 +387,21 @@ class WebsiteClient:
         url = normalize_page_url(page_id) or page_id
         if not self._robots_allows(url):
             raise ConfluenceError(f'{url} is excluded by the site\'s robots.txt', status_code=403)
-        response = self._fetch(url, accept='text/html,application/xhtml+xml;q=0.9,*/*;q=0.5', max_bytes=self.max_response_bytes)
+        try:
+            response = self._fetch(url, accept='text/html,application/xhtml+xml;q=0.9,*/*;q=0.5', max_bytes=self.max_response_bytes)
+        except ConfluenceError as exc:
+            content_type = _non_html_type(getattr(exc.__cause__, 'headers', {}))
+            if content_type:
+                raise NotHtmlPage(url, content_type) from exc
+            raise
         if response.status_code != 200:
             raise ConfluenceError(
                 f'{url} returned HTTP {response.status_code} ({_explain_status(response.status_code)})',
                 status_code=response.status_code,
             )
-        content_type = (response.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
-        if content_type and content_type not in _HTML_CONTENT_TYPES:
-            raise ConfluenceError(f'{url} is not an HTML page (content type {content_type})', status_code=415)
+        content_type = _non_html_type(response.headers)
+        if content_type:
+            raise NotHtmlPage(url, content_type)
         if _host_key(response.final_url) != _host_key(url):
             raise ConfluenceError(f'{url} redirected to another host ({host_of(response.final_url)}); not imported')
         # Relative links resolve against where the page actually came from
@@ -395,7 +414,7 @@ class WebsiteClient:
 
         soup = BeautifulSoup(response.body, 'html.parser')
         child_urls, document_urls = self._collect_links(soup, page_url=final_url)
-        self._links[url] = (child_urls, document_urls)
+        self._links[url] = self._links[final_url] = (child_urls, document_urls)
         while len(self._links) > _LINK_CACHE_SIZE:
             self._links.popitem(last=False)
         title, main_html = extract_main_html(soup)
@@ -457,18 +476,31 @@ class WebsiteClient:
     def _attachment(self, page_id: str, url: str) -> AttachmentMeta:
         filename = unquote(urlsplit(url).path.rsplit('/', 1)[-1]) or 'document'
 
-        def _download() -> bytes:
-            response = self._fetch(url, accept='*/*', max_bytes=self.max_attachment_bytes)
+        def _download(conditions: dict[str, str] | None = None) -> bytes | None:
+            response = self._fetch(url, accept='*/*', max_bytes=self.max_attachment_bytes, headers=conditions)
+            if conditions and response.status_code == 304:
+                return None
             if response.status_code != 200:
                 raise ConfluenceError(
                     f'{url} returned HTTP {response.status_code} ({_explain_status(response.status_code)})',
                     status_code=response.status_code,
                 )
+            received = {name.lower(): value for name, value in response.headers.items()}
+            attachment.validators = {name: received[name] for name in _CONDITIONAL_HEADERS if received.get(name)}
             return response.body
 
-        return AttachmentMeta(
+        def _fetch_changed(validators: dict) -> bytes | None:
+            if not self._robots_allows(url):
+                return None
+            return _download({
+                header: validators[name] for name, header in _CONDITIONAL_HEADERS.items() if validators.get(name)
+            })
+
+        attachment = AttachmentMeta(
             id=url, filename=filename, media_type='', size_bytes=None, download_url=url, page_id=page_id, _fetch=_download,
+            fetch_changed=_fetch_changed,
         )
+        return attachment
 
     def resolve_space_root(self, space_key: str) -> str:
         raise ConfluenceError('a website import starts from a page URL; there is no space to resolve')
@@ -511,8 +543,8 @@ def probe(
         return False, str(exc), None
     if response.status_code >= 400:
         return False, f'{base_url} returned HTTP {response.status_code} ({_explain_status(response.status_code)})', None
-    content_type = (response.headers.get('content-type') or '').split(';', 1)[0].strip().lower()
-    if content_type and content_type not in _HTML_CONTENT_TYPES:
+    content_type = _non_html_type(response.headers)
+    if content_type:
         return True, f'Reachable (HTTP {response.status_code}); note: the base address is not an HTML page ({content_type})', None
     return True, f'Reachable (HTTP {response.status_code})', None
 

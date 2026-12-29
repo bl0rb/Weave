@@ -23,6 +23,7 @@ export const chat = {
   'rail.deleteConversation': 'Konversation löschen',
   'rail.signedIn': 'Angemeldet',
   'rail.logout': 'Abmelden',
+  'logoutFailed': 'Die Abmeldung ist fehlgeschlagen. Du bist möglicherweise noch angemeldet. Bitte versuche es erneut.',
   'rail.apiAccess': 'API-Zugang',
   'rail.desktop': 'Desktop-App einrichten',
   // components/chat/desktop-setup-dialog.tsx
@@ -56,6 +57,7 @@ export const chat = {
   'apiAccess.createdOnce': 'Token „{label}“ erstellt. Kopiere es jetzt – es wird nur einmal angezeigt.',
   'apiAccess.copy': 'Kopieren',
   'apiAccess.copied': 'Kopiert',
+  'apiAccess.copyFailed': 'Kopieren nicht möglich. Bitte markiere das Token und kopiere es von Hand.',
   'apiAccess.empty': 'Noch keine Tokens.',
   'apiAccess.listLabel': 'Deine Tokens',
   'apiAccess.meta': 'erstellt {created} · gültig bis {expires} · zuletzt genutzt {used}',

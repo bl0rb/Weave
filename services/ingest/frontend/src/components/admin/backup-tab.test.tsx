@@ -281,3 +281,25 @@ it('shows no re-authentication link to an account with a password', async () => 
   await screen.findByLabelText(/^Passphrase für die Sicherung/);
   expect(screen.queryByRole('link', { name: 'Beim Identitätsanbieter erneut anmelden' })).toBeNull();
 });
+
+it('shows the warnings of a finished export', async () => {
+  const warning = '2 Objekt(e) fehlen im Objektspeicher und sind nur ohne Inhalt in der Sicherung: a, b';
+  mockRuns([{ ...finishedExportRun, report: { tables: { users: 1 }, warnings: [warning], missing_objects: 2 } }]);
+  render(<BackupTab />);
+  expect(await screen.findByText(warning)).toBeTruthy();
+  expect(screen.getByText('Unvollständig')).toBeTruthy();
+  expect(screen.queryByText('Fertig')).toBeNull();
+});
+
+it.each([
+  [0, 'Wiederherstellung abgeschlossen.'],
+  [2, 'Wiederherstellung abgeschlossen, aber unvollständig: Inhalte fehlen.'],
+])('shows whether a restore with %i missing objects is complete', async (missing, heading) => {
+  const report = {
+    tables: { users: 1 }, files_restored: 0, warnings: [], skipped: [], requeued_releases: 0, requires_relogin: false,
+    indexing_note: '', missing_objects: missing,
+  };
+  mockRuns([{ ...finishedExportRun, kind: 'import', report }]);
+  render(<BackupTab />);
+  expect(await screen.findByText(heading)).toBeTruthy();
+});

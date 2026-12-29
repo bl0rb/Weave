@@ -167,7 +167,11 @@ def _backoff_seconds(attempt: int) -> int:
 
 
 def _mark_failed(db: Session, document: Document, error: str) -> None:
-    document.status = DocumentStatus.FAILED
+    if document.status == DocumentStatus.INDEXED:
+        document.index_attempts = 0
+        document.embedding_attempts = 0
+    else:
+        document.status = DocumentStatus.FAILED
     document.error = error
     db.commit()
 
@@ -365,6 +369,7 @@ def _run_pipeline(self, db: Session, document: Document, *, reindex: bool = Fals
     # names another space than the release event is refused, not moved.
     if frontmatter.get('collection') != document.collection_slug:
         logger.error('index_document: snapshot of document %s names another knowledge space than its release', document.id)
+        document.status = DocumentStatus.FAILED
         _mark_failed(db, document, 'snapshot collection does not match the release event')
         return
     document.team = frontmatter.get('team')
@@ -524,12 +529,13 @@ def _index_document_unlocked(self, document_id: str, *, reindex: bool = False) -
     """Run fetch -> chunk -> embed -> persist for one Document row.
 
     Never raises on a fetch failure -- both the permanent and the
-    (exhausted) transient case end in a committed status='failed', and a
+    (exhausted) transient case end in a committed status='failed' (an
+    already indexed document keeps its index and status), and a
     still-retryable transient failure re-enqueues itself and returns
     normally -- so a worker restart / task redelivery never sees this task
     as crash-looping. Embedding-provider errors are handled in _run_pipeline
     (transient: retried with backoff up to EMBEDDING_MAX_ATTEMPTS; otherwise
-    status='failed'). Any other unexpected failure (a bug) is still caught
+    the same outcome). Any other unexpected failure (a bug) is still caught
     here and also ends in status='failed', same defensive outer catch-all as
     Weave-Ingest's own deliver_webhook.
     """

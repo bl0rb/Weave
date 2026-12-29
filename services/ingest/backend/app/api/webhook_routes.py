@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
 from app.api.import_routes import _acquire_probe_slot, _probe_semaphore
-from app.api.routes import _require_visible
+from app.api.routes import _reject_benchmark_child_job, _require_visible
 from app.core.config import settings
 from app.database.session import get_db
 from app.models.models import Job, JobStatus, User, WebhookConnection, WebhookDelivery
@@ -339,6 +339,7 @@ def send_webhook(
     if job is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Job not found')
     _require_visible(db, job, user)
+    _reject_benchmark_child_job(job)
     if job.status != JobStatus.FINISHED:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Job is not finished')
     # The payload carries the full markdown, which only the password

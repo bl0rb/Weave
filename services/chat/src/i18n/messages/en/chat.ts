@@ -22,6 +22,7 @@ export const chat: Record<keyof typeof de, string> = {
   'rail.deleteConversation': 'Delete conversation',
   'rail.signedIn': 'Signed in',
   'rail.logout': 'Log out',
+  'logoutFailed': 'Logging out failed. You may still be signed in. Please try again.',
   'rail.apiAccess': 'API access',
   'rail.desktop': 'Set up the desktop app',
   // components/chat/desktop-setup-dialog.tsx
@@ -55,6 +56,7 @@ export const chat: Record<keyof typeof de, string> = {
   'apiAccess.createdOnce': 'Token “{label}” created. Copy it now – it is shown only once.',
   'apiAccess.copy': 'Copy',
   'apiAccess.copied': 'Copied',
+  'apiAccess.copyFailed': 'Copying is not possible. Please select the token and copy it by hand.',
   'apiAccess.empty': 'No tokens yet.',
   'apiAccess.listLabel': 'Your tokens',
   'apiAccess.meta': 'created {created} · valid until {expires} · last used {used}',
