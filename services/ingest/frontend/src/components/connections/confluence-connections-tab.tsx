@@ -2,19 +2,17 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
-import { Cable, CircleCheck, CircleX, LoaderCircle, Pencil, PlugZap, Plus, Trash2 } from 'lucide-react';
+import { Cable, CircleCheck, CircleX, KeyRound, LoaderCircle, Pencil, PlugZap, Plus, Trash2 } from 'lucide-react';
 
 import { Button } from '@/components/ui/button';
 import { ApiError, apiJson } from '@/lib/api';
 import {
   Badge,
-  ConfirmDialog,
   ErrorNotice,
   errorMessage,
   inputClass,
   LoadingState,
   SectionCard,
-  apiSend,
 } from '@/components/admin/admin-shared';
 import {
   TEST_COOLDOWN_FALLBACK_MS,
@@ -30,6 +28,8 @@ import { testFailureDetail } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 import { ConfluenceSetupDialog } from './confluence-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
+import { DeleteConnectionDialog } from './delete-connection-dialog';
+import { ReplaceCredentialDialog } from './replace-credential-dialog';
 import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 export function ConfluenceConnectionsTab() {
@@ -44,6 +44,7 @@ export function ConfluenceConnectionsTab() {
 
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<ImportSource | null>(null);
+  const [replacing, setReplacing] = useState<ImportSource | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -318,6 +319,15 @@ export function ConfluenceConnectionsTab() {
                       <Pencil className="h-4 w-4" />
                     </button>
                     <button
+                      onClick={() => setReplacing(source)}
+                      aria-label={t('portal.connections.confluence.replaceCredentialAria', { name: source.name })}
+                      title={t('portal.connections.confluence.replaceCredential')}
+                      disabled={busyId === source.id || testingId !== null}
+                      className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-50 hover:text-slate-700 disabled:pointer-events-none disabled:opacity-50"
+                    >
+                      <KeyRound className="h-4 w-4" />
+                    </button>
+                    <button
                       onClick={() => setDeleting(source)}
                       aria-label={t('portal.connections.confluence.deleteAria', { name: source.name })}
                       title={t('portal.connections.confluence.delete')}
@@ -353,18 +363,26 @@ export function ConfluenceConnectionsTab() {
         />
       )}
 
+      {replacing && (
+        <ReplaceCredentialDialog
+          source={replacing}
+          cooldownSeconds={cooldownSecondsFor(replacing.id)}
+          onClose={() => setReplacing(null)}
+          onSaved={(updated) => {
+            setSources((current) => current.map((entry) => (entry.id === updated.id ? updated : entry)));
+            setReplacing(null);
+            void testSource(updated);
+          }}
+        />
+      )}
+
       {deleting && (
-        <ConfirmDialog
+        <DeleteConnectionDialog
           title={t('portal.connections.confluence.deleteDialogTitle')}
-          body={
-            <p>
-              <span className="font-semibold text-slate-950">{deleting.name}</span>{t('portal.connections.confluence.deleteDialogSuffix')}
-            </p>
-          }
-          confirmLabel={t('portal.connections.confluence.deleteConfirm')}
+          source={deleting}
+          syncs={syncs}
           onClose={() => setDeleting(null)}
-          onConfirm={async () => {
-            await apiSend(`/api/v1/import/sources/${deleting.id}`, { method: 'DELETE' });
+          onDeleted={async () => {
             setDeleting(null);
             await reload();
           }}

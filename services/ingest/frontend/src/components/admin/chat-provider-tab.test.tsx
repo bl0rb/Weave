@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { apiJson } from '@/lib/api';
+import { apiFetch, apiJson } from '@/lib/api';
 import { ChatEndpointsSection, ChatProviderTab } from './chat-provider-tab';
 
-vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
+vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn(), apiFetch: vi.fn() }));
 const api = vi.mocked(apiJson);
 const initial = { configured: false, enabled: false, base_url: '', model: '', has_api_key: false, timeout_seconds: 60, temperature: null, supports_tools: false, updated_at: null };
 
@@ -51,4 +51,25 @@ it('adds a named endpoint and saves it under its own path', async () => {
   const [path, init] = api.mock.calls.find(([, call]) => call?.method === 'PUT')!;
   expect(path).toBe('/api/v1/auth/admin/chat-provider/endpoints/tools-llm');
   expect(JSON.parse(init?.body as string)).toMatchObject({ name: 'Tool-Modell', enabled: true, model: 'tool-chat' });
+});
+
+it('deletes a named endpoint only after confirmation and shows a refusal in the dialog', async () => {
+  const fetcher = vi.mocked(apiFetch);
+  fetcher.mockResolvedValueOnce(new Response(JSON.stringify({ detail: 'Endpunkt wird noch verwendet' }), { status: 409 }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const onChanged = vi.fn();
+  render(<ChatProviderTab endpointId="tools" initial={{ ...initial, name: 'Tool-Modell', configured: true, has_api_key: true }} onChanged={onChanged} />);
+
+  fireEvent.click(screen.getByRole('button', { name: 'Endpunkt löschen' }));
+  expect(screen.getByText(/„Tool-Modell“ löschen\? Ein hinterlegter API-Schlüssel geht dabei verloren/)).toBeTruthy();
+  expect(fetcher).not.toHaveBeenCalled();
+
+  const confirm = screen.getAllByRole('button', { name: 'Endpunkt löschen' }).at(-1)!;
+  fireEvent.click(confirm);
+  expect(await screen.findByText('Endpunkt wird noch verwendet')).toBeTruthy();
+  expect(onChanged).not.toHaveBeenCalled();
+
+  fireEvent.click(confirm);
+  await waitFor(() => expect(onChanged).toHaveBeenCalledOnce());
+  expect(fetcher).toHaveBeenLastCalledWith('/api/v1/auth/admin/chat-provider/endpoints/tools', { method: 'DELETE' });
 });

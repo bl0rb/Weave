@@ -447,6 +447,7 @@ def test_embedding_calls_are_spans_without_texts_keys_or_urls(otel, monkeypatch)
         return httpx.Response(400, text='rejected: secret passage text', request=httpx.Request('POST', url))
 
     monkeypatch.setattr(embeddings_module.httpx, 'post', post)
+    monkeypatch.setattr(settings, 'embedding_dimension', 2)
     provider = OpenAICompatibleProvider(
         base_url='http://embeddings.test/?tenant=secret-tenant', api_key='secret-api-key', model='e5-small',
         batch_size=2,

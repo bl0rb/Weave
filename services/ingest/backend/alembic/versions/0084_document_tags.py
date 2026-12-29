@@ -96,8 +96,7 @@ def _edited_conversion(info) -> bool:
     return not (isinstance(options, dict) and options.get('mode') == 'import')
 
 
-def _backfill_job_tags(conn) -> None:
-    tag_ids = dict(conn.execute(sa.select(_tags.c.name, _tags.c.id)).all())
+def _documents_with_tags(conn):
     info_text = sa.cast(_jobs.c.processing_info, sa.Text)
     last_id = ''
     while True:
@@ -118,35 +117,55 @@ def _backfill_job_tags(conn) -> None:
         payloads = dict(conn.execute(
             sa.select(_releases.c.job_id, _releases.c.payload).where(_releases.c.job_id.in_(offloaded))
         ).all()) if offloaded else {}
-        links = set(conn.execute(
-            sa.select(_job_tags.c.job_id, _job_tags.c.tag_id).where(_job_tags.c.job_id.in_([row.id for row in rows]))
-        ).all())
-        replaced, new_tags, new_links = [], [], []
+        found = []
         for job_id, markdown, info in rows:
             if markdown is not None:
                 names = _markdown_tags(job_id, markdown)
             else:
                 payload = payloads.get(job_id)
                 names = _tags_value(payload.get('frontmatter')) if isinstance(payload, dict) else None
-            if names is None:
-                continue
+            if names is not None:
+                found.append((job_id, names, info))
+        yield found
+
+
+def _create_tags(conn) -> None:
+    known = set(conn.scalars(sa.select(_tags.c.name)))
+    for found in _documents_with_tags(conn):
+        for name in dict.fromkeys(name for _, names, _ in found for name in names):
+            if name not in known:
+                conn.execute(postgresql.insert(_tags).values(id=str(uuid.uuid4()), name=name).on_conflict_do_nothing())
+                known.add(name)
+
+
+def _backfill_job_tags(conn) -> None:
+    tag_ids = dict(conn.execute(sa.select(_tags.c.name, _tags.c.id)).all())
+    insert = {'postgresql': postgresql.insert, 'sqlite': sqlite.insert}[conn.dialect.name]
+    for found in _documents_with_tags(conn):
+        links = set(conn.execute(
+            sa.select(_job_tags.c.job_id, _job_tags.c.tag_id)
+            .where(_job_tags.c.job_id.in_([job_id for job_id, _, _ in found]))
+        ).all())
+        missing = list(dict.fromkeys(name for _, names, _ in found for name in names if name not in tag_ids))
+        if missing:
+            conn.execute(
+                insert(_tags).on_conflict_do_nothing(), [{'id': str(uuid.uuid4()), 'name': name} for name in missing],
+            )
+            tag_ids.update(conn.execute(sa.select(_tags.c.name, _tags.c.id).where(_tags.c.name.in_(missing))).all())
+        replaced, new_links = [], []
+        for job_id, names, info in found:
             if _edited_conversion(info):
                 replaced.append(job_id)
                 links = {link for link in links if link[0] != job_id}
             for name in names:
-                if name not in tag_ids:
-                    tag_ids[name] = str(uuid.uuid4())
-                    new_tags.append({'id': tag_ids[name], 'name': name})
                 link = (job_id, tag_ids[name])
                 if link not in links:
                     links.add(link)
                     new_links.append({'job_id': job_id, 'tag_id': tag_ids[name]})
         if replaced:
             conn.execute(sa.delete(_job_tags).where(_job_tags.c.job_id.in_(replaced)))
-        if new_tags:
-            conn.execute(_tags.insert(), new_tags)
         if new_links:
-            conn.execute(_job_tags.insert(), new_links)
+            conn.execute(insert(_job_tags).on_conflict_do_nothing(), new_links)
 
 
 def _queue_metadata_updates(conn) -> None:
@@ -179,6 +198,9 @@ def _queue_metadata_updates(conn) -> None:
 
 def upgrade() -> None:
     conn = op.get_bind()
+    if conn.dialect.name == 'postgresql':
+        with op.get_context().autocommit_block():
+            _create_tags(conn)
     _backfill_job_tags(conn)
     _queue_metadata_updates(conn)
 

@@ -229,7 +229,7 @@ SEND_RESERVE_SECONDS = 0.02
 _MIN_RERANK_SECONDS = 0.1
 # One pool per stage, so calls left behind by one slow service cannot take the
 # workers of another stage. Threads start on demand and nearly only wait. Enough
-# for 40 parallel requests (FastAPI's own pool): calls left behind end after
+# for 40 parallel requests (SEARCH_MAX_CONCURRENT): calls left behind end after
 # 2.5-3.5 s at most, and a job still queued at its deadline is cancelled.
 # 'fulltext' is small like _executor (a DB connection each) and separate from
 # it, where a search without a deadline may hold a worker much longer.

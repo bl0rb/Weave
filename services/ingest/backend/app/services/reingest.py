@@ -1423,7 +1423,7 @@ def _rerelease_import_jobs(step: _Step, run: ReingestRun, import_run: ImportRun,
     refused = set(report.get('refused') or [])
     state = import_run.state if isinstance(import_run.state, dict) else {}
     pages_with_errors = {
-        str(entry.get('page_id')) for entry in (state.get('errors') or []) if isinstance(entry, dict)
+        str(entry.get('page_id')) for entry in (state.get('errors') or []) if isinstance(entry, dict) and not entry.get('note')
     }
     rows = db.execute(
         select(Job.id, Job.previous_job_id, Job.processing_info)

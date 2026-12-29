@@ -13,7 +13,6 @@ from app.models.models import (
     CollectionRole,
     DocumentRelease,
     ImportRun,
-    ImportRunStatus,
     Job,
     JobStatus,
     KnowledgeWithdrawal,
@@ -28,6 +27,7 @@ from app.schemas.portal_management import (
     PortalCollectionListResponse,
     PortalManagementOwner,
 )
+from app.services import document_freshness
 
 
 router = APIRouter(prefix='/api/v1/portal')
@@ -50,18 +50,16 @@ def _quality_expressions():
 def _reviewable_job_expression(quality_grade, quality_recommendation):
     """SQL equivalent of portal.py's lightweight release eligibility.
 
-    A reviewable document is a FINISHED job with non-empty result markdown,
+    A reviewable document is the current version, a FINISHED job with non-empty result markdown,
     no password protection, a missing or FINISHED import run, no existing
     DocumentRelease, and a quality recommendation/grade that does not block
     release. This deliberately does not read or validate markdown content;
     canonical validation remains in the detail/release flow.
     """
     return and_(
-        Job.status == JobStatus.FINISHED,
+        *document_freshness.awaiting_review_conditions(),
         Job.markdown_nonempty(),
         Job.password_hash.is_(None),
-        or_(Job.import_run_id.is_(None), ImportRun.status == ImportRunStatus.FINISHED),
-        DocumentRelease.id.is_(None),
         ~select(KnowledgeWithdrawal.job_id).where(KnowledgeWithdrawal.job_id == Job.id).exists(),
         or_(quality_recommendation.is_(None), func.lower(quality_recommendation) != 'block', func.lower(quality_grade) == 'c'),
     )

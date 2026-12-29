@@ -65,6 +65,13 @@ class RuntimeUnavailable(RuntimeClientError):
     responded 5xx, or returned a body that isn't valid JSON. Retrying later
     against an unchanged request might succeed."""
 
+    def __init__(
+        self, message: str, *, status_code: int | None = None, code: str | None = None, stage: str | None = None
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.code = code
+        self.stage = stage
+
 
 class RuntimeRejected(RuntimeClientError):
     """Weave-Runtime is reachable and answered, but declined this specific
@@ -98,7 +105,7 @@ def _client(*, read_timeout: float | None = None) -> httpx.Client:
     return telemetry.instrument_httpx(client)
 
 
-def _error_detail(response: httpx.Response) -> str | None:
+def _error_detail(response: httpx.Response, field: str = 'detail') -> str | None:
     """Best-effort extraction of Weave-Runtime's own `{"detail": "..."}`
     error body shape (the same one this service's own HTTPException
     responses use) -- None for anything else, never raises."""
@@ -106,8 +113,8 @@ def _error_detail(response: httpx.Response) -> str | None:
         body = response.json()
     except ValueError:
         return None
-    if isinstance(body, dict) and isinstance(body.get('detail'), str):
-        return body['detail']
+    if isinstance(body, dict) and isinstance(body.get(field), str):
+        return body[field]
     return None
 
 
@@ -125,6 +132,8 @@ def _raise_for_status(response: httpx.Response, *, description: str) -> None:
         raise RuntimeUnavailable(
             f'Weave-Runtime returned HTTP {response.status_code} for {description}',
             status_code=response.status_code,
+            code=_error_detail(response, 'code'),
+            stage=_error_detail(response, 'stage'),
         )
     raise RuntimeRejected(
         f'Weave-Runtime rejected {description} with HTTP {response.status_code}',
@@ -249,8 +258,15 @@ def get_bot(bot_id: str) -> dict:
     return _get(f'/internal/bots/{bot_id}')
 
 
+_TITLE_QUESTION_MAX_LENGTH = 2000
+_TITLE_ANSWER_MAX_LENGTH = 4000
+
+
 def conversation_title(*, question: str, answer: str) -> str:
-    result = _post('/internal/conversation-title', {'question': question, 'answer': answer})
+    result = _post(
+        '/internal/conversation-title',
+        {'question': question[:_TITLE_QUESTION_MAX_LENGTH], 'answer': answer[:_TITLE_ANSWER_MAX_LENGTH]},
+    )
     if not isinstance(result, dict) or not isinstance(result.get('title'), str):
         raise RuntimeUnavailable('Weave-Runtime returned an invalid conversation title')
     return result['title']
@@ -443,6 +459,18 @@ class ChatStream(Iterator[dict]):
         self._client.close()
 
 
+def _iter_lines(response: httpx.Response) -> Iterator[str]:
+    pending: list[str] = []
+    for text in response.iter_text():
+        first, *rest = text.split('\n')
+        pending.append(first)
+        for part in rest:
+            yield ''.join(pending).removesuffix('\r')
+            pending = [part]
+    if last := ''.join(pending):
+        yield last.removesuffix('\r')
+
+
 def _iter_chat_stream_events(client: httpx.Client, response: httpx.Response) -> Iterator[dict]:
     """The actual lazy SSE body `chat_stream()` above returns -- one parsed
     JSON event per `data: ...` line (Weave-Runtime's own framing: one
@@ -475,7 +503,7 @@ def _iter_chat_stream_events(client: httpx.Client, response: httpx.Response) -> 
     alive too, rather than that 5s cadence being invisible past this point.
     """
     try:
-        for line in response.iter_lines():
+        for line in _iter_lines(response):
             if line.startswith(':'):
                 yield {'type': 'keepalive'}
                 continue

@@ -137,6 +137,16 @@ function jobFolderPath(job: Job): string {
   return parts.slice(0, -1).join('/');
 }
 
+function isInFolder(job: Job, folderPath: string): boolean {
+  const path = jobFolderPath(job);
+  return path === folderPath || path.startsWith(`${folderPath}/`);
+}
+
+function pageCountSortValue(job: Job): number {
+  const pages = Number(pageCountForJob(job));
+  return Number.isNaN(pages) ? -1 : pages;
+}
+
 function isImportJob(job: Job): boolean {
   // Confluence-import page jobs must not be restarted (the backend 409s:
   // a restart would wipe the converted markdown and OCR the raw HTML).
@@ -315,7 +325,8 @@ export function DocumentBrowser({
   const [chipFilter, setChipFilter] = useState<'all' | 'running' | 'completed' | 'failed'>('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [itemsFiltered, setItemsFiltered] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(false);
   const [restartingPending, setRestartingPending] = useState(false);
   const [selectedFolder, setSelectedFolder] = useState<string>(initialFolder?.trim() || 'all');
@@ -399,6 +410,7 @@ export function DocumentBrowser({
       const payload = await response.json();
       const nextItems = (payload.items ?? []) as Job[];
       setItems(nextItems);
+      setItemsFiltered(hasActiveFilters);
       setLoadError(false);
       if (!hasActiveFilters) {
         // Only the canonical (unfiltered) list is safe to publish to the
@@ -416,16 +428,7 @@ export function DocumentBrowser({
 
   useEffect(() => {
     const run = async () => {
-      const response = await apiFetch(`/api/v1/${endpoint}`, {
-        cache: 'no-store',
-      });
-      if (!response.ok) {
-        return;
-      }
-      const payload = await response.json();
-      const nextItems = (payload.items ?? []) as Job[];
-      setItems(nextItems);
-      setCached(cacheKey, nextItems);
+      await loadItems();
     };
     void run();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -463,14 +466,33 @@ export function DocumentBrowser({
     await loadItems();
   };
 
-  const removeFolder = async (folderPath: string) => {
+  const confirmFolderAction = async (kind: 'deleteFolder' | 'restartFolder', folder: { path: string; name: string; count: number }) => {
+    let count = folder.count;
+    if (itemsFiltered) {
+      try {
+        const response = await apiFetch(`/api/v1/${endpoint}`, { cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const payload = await response.json();
+        count = ((payload.items ?? []) as Job[]).filter((job) => isInFolder(job, folder.path)).length;
+      } catch (error) {
+        console.error('Failed to count the jobs of a folder', error);
+        alert(t('portal.jobs.browser.loadFailed'));
+        return;
+      }
+    }
+    setPendingConfirm({ kind, path: folder.path, name: folder.name, count });
+  };
+
+  const removeFolder = async (folderPath: string, expectedJobs: number) => {
     setDeletingFolder(folderPath);
     try {
       const url = new URL(`${API}/api/v1/folders/${encodeFolderPath(folderPath)}`);
+      url.searchParams.set('expected_jobs', String(expectedJobs));
       const response = await apiFetch(url.toString(), { method: 'DELETE' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
         alert(typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.folderDeleteFailed'));
+        if (response.status === 409) await loadItems();
         return;
       }
       if (selectedFolder === folderPath || selectedFolder.startsWith(`${folderPath}/`)) {
@@ -505,27 +527,25 @@ export function DocumentBrowser({
     }
   };
 
-  const restartFolder = async (folderPath: string) => {
+  const restartFolder = async (folderPath: string, expectedJobs: number) => {
     if (endpoint !== 'jobs') {
       return;
     }
     setRestartingFolder(folderPath);
     try {
-      const response = await apiFetch(`/api/v1/folders/${encodeFolderPath(folderPath)}/restart`, { method: 'POST' });
+      const response = await apiFetch(`/api/v1/folders/${encodeFolderPath(folderPath)}/restart?expected_jobs=${expectedJobs}`, { method: 'POST' });
       if (!response.ok) {
         const payload = await response.json().catch(() => ({}));
         const detail = typeof payload?.detail === 'string' ? backendText(payload.detail) : t('portal.jobs.browser.alert.folderRestartFailed');
         alert(detail);
+        if (response.status === 409) await loadItems();
         return;
       }
       const payload = await response.json().catch(() => ({}));
       if (typeof payload?.restarted_jobs === 'number') {
         alert(t('portal.jobs.browser.alert.folderRestarted', { count: payload.restarted_jobs }));
       }
-      markJobsQueued((job) => {
-        const path = jobFolderPath(job);
-        return path === folderPath || path.startsWith(`${folderPath}/`);
-      });
+      markJobsQueued((job) => isInFolder(job, folderPath));
       await loadItems();
     } finally {
       setRestartingFolder(null);
@@ -675,11 +695,8 @@ export function DocumentBrowser({
       if (typeFilter && typeForJob(job) !== typeFilter) {
         return false;
       }
-      if (selectedFolder !== 'all') {
-        const folder = jobFolderPath(job);
-        if (!(folder === selectedFolder || folder.startsWith(`${selectedFolder}/`))) {
-          return false;
-        }
+      if (selectedFolder !== 'all' && !isInFolder(job, selectedFolder)) {
+        return false;
       }
       return true;
     });
@@ -732,7 +749,7 @@ export function DocumentBrowser({
           comparison = profileSortValue(left).localeCompare(profileSortValue(right), undefined, { sensitivity: 'base' });
           break;
         case 'pages':
-          comparison = Number(pageCountForJob(left)) - Number(pageCountForJob(right));
+          comparison = pageCountSortValue(left) - pageCountSortValue(right);
           break;
         case 'created':
           comparison = new Date(left.created_at).getTime() - new Date(right.created_at).getTime();
@@ -911,7 +928,7 @@ export function DocumentBrowser({
                   variant="ghost"
                   className="h-8 w-8 shrink-0 px-0"
                   disabled={restartingFolder === folder.path}
-                  onClick={() => setPendingConfirm({ kind: 'restartFolder', path: folder.path, name: folder.name, count: folder.count })}
+                  onClick={() => void confirmFolderAction('restartFolder', folder)}
                   aria-label={t('portal.jobs.browser.restartFolderAria', { folder: folder.path })}
                   title={t('portal.jobs.browser.restartFolderAria', { folder: folder.path })}
                 >
@@ -923,7 +940,7 @@ export function DocumentBrowser({
                   variant="ghost"
                   className="h-8 w-8 shrink-0 px-0"
                   disabled={deletingFolder === folder.path}
-                  onClick={() => setPendingConfirm({ kind: 'deleteFolder', path: folder.path, name: folder.name, count: folder.count })}
+                  onClick={() => void confirmFolderAction('deleteFolder', folder)}
                   aria-label={t('portal.jobs.browser.deleteFolderAria', { folder: folder.path })}
                   title={t('portal.jobs.browser.deleteFolderAria', { folder: folder.path })}
                 >
@@ -1306,8 +1323,8 @@ export function DocumentBrowser({
           onClose={() => setPendingConfirm(null)}
           onConfirm={async () => {
             if (pendingConfirm.kind === 'deleteJob') await removeJob(pendingConfirm.job.id);
-            else if (pendingConfirm.kind === 'deleteFolder') await removeFolder(pendingConfirm.path);
-            else await restartFolder(pendingConfirm.path);
+            else if (pendingConfirm.kind === 'deleteFolder') await removeFolder(pendingConfirm.path, pendingConfirm.count);
+            else await restartFolder(pendingConfirm.path, pendingConfirm.count);
             setPendingConfirm(null);
           }}
         />

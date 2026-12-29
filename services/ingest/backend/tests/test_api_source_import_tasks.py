@@ -841,7 +841,48 @@ def test_records_still_delivered_by_another_api_import_are_not_missing(sent, ser
     assert run.state['discovery_complete'] is True
     assert sorted(entry['page_id'] for entry in run.state['missing_pages']) == ['r5']
     with _db() as db:
-        assert import_tasks.api_ids_delivered_elsewhere(db, db.get(ImportRun, refresh_id)) == {'r1'}
+        assert import_tasks.ids_delivered_elsewhere(db, db.get(ImportRun, refresh_id), {'r1', 'r5'}) == {'r1'}
+
+
+def test_a_file_whose_reported_size_changed_is_compared(sent, server, monkeypatch):
+    endpoint = copy.deepcopy(ENDPOINT)
+    endpoint['attachments']['size_path'] = 'size'
+    endpoint['updated_path'] = 'updated'
+    env = _setup(endpoint=endpoint)
+    record = server.records['r1']
+    record['updated'] = '2024-01-01'
+    record['files'][1]['size'] = 10
+    content = {'pdf': PDF}
+
+    def fetch(url, **kwargs):
+        response = server(url, **kwargs)
+        if urlsplit(url).path.endswith('/files/doc1'):
+            response.body = content['pdf']
+        return response
+
+    monkeypatch.setattr(api_source, 'safe_fetch', fetch)
+
+    def refresh() -> ImportRun:
+        run_id = _new_run(env, is_refresh=True)
+        import_confluence(run_id, 0)
+        _drain(sent)
+        return _run(run_id)
+
+    import_confluence(env['run_id'], 0)
+    _drain(sent)
+    downloads = server.count('/files/doc1')
+    assert refresh().pages_imported == 0
+    assert server.count('/files/doc1') == downloads
+
+    record['files'][1]['size'] = 11
+    assert refresh().pages_imported == 0
+    assert refresh().pages_imported == 0
+    assert server.count('/files/doc1') == downloads + 1
+
+    record['files'][1]['size'] = 12
+    content['pdf'] = PDF + b' new'
+    assert refresh().pages_imported == 1
+    assert refresh().pages_imported == 0
 
 
 def test_a_repeated_list_page_never_reports_existing_records_missing(sent, server, monkeypatch):

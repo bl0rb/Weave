@@ -382,3 +382,66 @@ def test_reindex_vectors_status_503_when_knowledge_down(monkeypatch):
 
     response = admin.get('/api/v1/admin/retrieval-provider/reindex-status')
     assert response.status_code == 503, response.text
+
+
+def test_reindex_vectors_status_is_missing_without_a_knowledge_service(monkeypatch):
+    admin, _ = _admin('reindex-status-standalone-admin')
+    monkeypatch.setattr(settings, 'portal_knowledge_base_url', '')
+
+    response = admin.get('/api/v1/admin/retrieval-provider/reindex-status')
+    assert response.status_code == 404, response.text
+    assert 'nicht konfiguriert' in response.json()['detail']
+
+
+def test_saved_config_outlives_the_admin_who_saved_it(monkeypatch):
+    _clear()
+    saver, saver_user = _admin('retrieval-config-leaver')
+    saved = saver.put('/api/v1/auth/admin/retrieval-provider', json={
+        'embedding_provider': 'openai', 'embedding_base_url': 'https://emb.example.com/v1', 'embedding_model': 'e5',
+        'rerank_provider': 'api', 'rerank_base_url': 'https://rerank.example.com', 'rerank_model': 'r1', 'confirm_reindex': True,
+    })
+    assert saved.status_code == 200, saved.text
+    other, _ = _admin('retrieval-config-stayer')
+    assert other.delete(f'/api/v1/auth/admin/users/{saver_user.id}').status_code == 200
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
+    internal = other.get('/api/v1/internal/retrieval-provider', headers={'Authorization': 'Bearer knowledge-secret'}).json()
+    assert (internal['embedding_provider'], internal['embedding_base_url'], internal['embedding_model']) == (
+        'openai', 'https://emb.example.com/v1', 'e5',
+    )
+    assert (internal['rerank_provider'], internal['rerank_model']) == ('api', 'r1')
+
+
+def test_unreadable_keys_can_be_entered_again(monkeypatch):
+    _clear()
+    admin, _ = _admin('retrieval-config-unreadable')
+    path = '/api/v1/auth/admin/retrieval-provider'
+    monkeypatch.setattr(settings, 'knowledge_ingest_api_token', 'knowledge-secret')
+
+    def internal():
+        return admin.get('/api/v1/internal/retrieval-provider', headers={'Authorization': 'Bearer knowledge-secret'})
+
+    assert admin.put(path, json={'embedding_api_key': 'emb-key', 'rerank_api_key': 'rerank-key'}).status_code == 200
+    with TestingSessionLocal() as db:
+        row = db.get(RetrievalProviderConfig, 'default')
+        row.embedding_api_key_encrypted = row.rerank_api_key_encrypted = 'not-decryptable'
+        db.commit()
+
+    shown = admin.get(path)
+    assert shown.status_code == 200, shown.text
+    assert (shown.json()['embedding_has_api_key'], shown.json()['embedding_key_source']) == (False, 'unreadable')
+    assert internal().status_code == 503
+
+    saved = admin.put(path, json={'embedding_api_key': 'emb-key-2'})
+    assert saved.status_code == 200, saved.text
+    assert (saved.json()['embedding_key_source'], saved.json()['rerank_key_source']) == ('admin', 'unreadable')
+    assert internal().json()['embedding_api_key'] == 'emb-key-2'
+
+    rerank = {'rerank_provider': 'api', 'rerank_base_url': 'https://rerank.example.com', 'rerank_model': 'r1'}
+    with TestingSessionLocal() as db:
+        row = db.get(RetrievalProviderConfig, 'default')
+        for field, value in rerank.items():
+            setattr(row, field, value)
+        db.commit()
+    assert internal().status_code == 503
+    assert admin.put(path, json={**rerank, 'rerank_api_key': 'rerank-key-2'}).status_code == 200
+    assert internal().json()['rerank_api_key'] == 'rerank-key-2'

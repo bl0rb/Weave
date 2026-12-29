@@ -55,7 +55,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.database.session import SessionLocal
-from app.models.models import Collection, CollectionRole, Job, User, WebhookConnection, WebhookDelivery
+from app.models.models import BenchmarkRun, Collection, CollectionRole, Job, User, WebhookConnection, WebhookDelivery
 from app.services import security
 from app.services.collection_access import collection_role, role_at_least
 from app.services.webhooks import (
@@ -154,6 +154,10 @@ def _recipient_allowed(db, owner_id: str | None, job: Job | None) -> bool:
     owner = db.get(User, owner_id) if owner_id else None
     if owner is None or not owner.is_active:
         return False
+    if job is not None and job.benchmark_run_id is not None:
+        run = db.get(BenchmarkRun, job.benchmark_run_id)
+        source = db.get(Job, run.source_job_id) if run is not None and run.source_job_id is not None else None
+        return source is not None and source.benchmark_run_id is None and _recipient_allowed(db, owner_id, source)
     info = job.processing_info if job is not None and isinstance(job.processing_info, dict) else {}
     settings_info = info.get('settings') if isinstance(info.get('settings'), dict) else {}
     collection_id = settings_info.get('collection_id')

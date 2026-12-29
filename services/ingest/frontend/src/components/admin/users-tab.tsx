@@ -6,6 +6,7 @@ import { Briefcase, LoaderCircle, Pencil, Plus, Trash2, Users as UsersIcon } fro
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
 import type {
+  AdminProvider,
   AdminUserCreateRequest,
   AdminUserUpdateRequest,
   AuthUser,
@@ -105,7 +106,11 @@ export function UsersTab() {
                       </Badge>
                     </td>
                     <td className="hidden py-3 pr-3 sm:table-cell">
-                      {u.oidc_provider_id !== null ? (
+                      {u.oidc_provider_missing ? (
+                        <Badge tone="amber">{t('admin.users.providerMissing')}</Badge>
+                      ) : u.oidc_assignment_pending ? (
+                        <Badge tone="amber">{t('admin.users.assignmentPending')}</Badge>
+                      ) : u.oidc_provider_id !== null ? (
                         <Badge tone="emerald">{t('admin.users.column.sso')}</Badge>
                       ) : (
                         <span className="text-slate-400">—</span>
@@ -294,6 +299,21 @@ function TeamMembershipFields({
   );
 }
 
+function ReassignProviderField({ value, hint, onChange }: { value: string; hint: string; onChange: (id: string) => void }) {
+  const { t } = useI18n();
+  const providers = useAdminList<AdminProvider>('/api/v1/auth/admin/providers');
+  return (
+    <Field label={t('admin.users.reassignProvider')} hint={hint} error={providers.error}>
+      <select className={inputClass} value={value} onChange={(e) => onChange(e.target.value)}>
+        <option value="">{t('admin.users.reassignProviderNone')}</option>
+        {providers.items.map((provider) => (
+          <option key={provider.id} value={provider.id}>{provider.display_name}</option>
+        ))}
+      </select>
+    </Field>
+  );
+}
+
 function CreateUserModal({
   teams,
   onClose,
@@ -416,11 +436,14 @@ function EditUserModal({
   const [email, setEmail] = useState(user.email);
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<UserRole>(user.role);
-  const [teamIds, setTeamIds] = useState<string[]>(user.team_ids ?? (user.team_id ? [user.team_id] : []));
-  const [teamRoles, setTeamRoles] = useState<Record<string, 'member' | 'reader'>>(
-    Object.fromEntries((user.team_ids ?? (user.team_id ? [user.team_id] : [])).map((id) => [id, user.team_roles?.[id] ?? 'member'])),
-  );
+  const reassignable = user.oidc_provider_missing || user.oidc_assignment_pending;
+  const initialTeamIds = user.team_ids ?? (user.team_id ? [user.team_id] : []);
+  const initialTeamRoles: Record<string, 'member' | 'reader'> =
+    Object.fromEntries(initialTeamIds.map((id) => [id, user.team_roles?.[id] ?? 'member']));
+  const [teamIds, setTeamIds] = useState<string[]>(initialTeamIds);
+  const [teamRoles, setTeamRoles] = useState(initialTeamRoles);
   const [isActive, setIsActive] = useState(user.is_active);
+  const [providerId, setProviderId] = useState(user.oidc_provider_id ?? '');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -428,13 +451,14 @@ function EditUserModal({
     e.preventDefault();
     setBusy(true);
     setError(null);
+    const teamsChanged = teamIds.length !== initialTeamIds.length || teamIds.some((id) => teamRoles[id] !== initialTeamRoles[id]);
     const body: AdminUserUpdateRequest = {
-      email: email.trim(),
-      role,
-      is_active: isActive,
+      ...(email.trim() !== user.email ? { email: email.trim() } : {}),
+      ...(role !== user.role ? { role } : {}),
+      ...(isActive !== user.is_active ? { is_active: isActive } : {}),
       ...(password ? { password } : {}),
-      team_ids: teamIds,
-      team_roles: teamRoles,
+      ...(teamsChanged ? { team_ids: teamIds, team_roles: teamRoles } : {}),
+      ...(providerId && reassignable && (password || providerId !== user.oidc_provider_id) ? { oidc_provider_id: providerId } : {}),
     };
     try {
       await apiJson<AuthUser>(`/api/v1/auth/admin/users/${user.id}`, {
@@ -461,6 +485,13 @@ function EditUserModal({
             required
           />
         </Field>
+        {reassignable && (
+          <ReassignProviderField
+            value={providerId}
+            hint={t(user.oidc_provider_missing ? 'admin.users.reassignProviderHint' : 'admin.users.assignmentPendingHint')}
+            onChange={setProviderId}
+          />
+        )}
         <Field label={t('admin.users.newPassword')} hint={t('admin.users.passwordHintEdit')}>
           <input
             type="password"

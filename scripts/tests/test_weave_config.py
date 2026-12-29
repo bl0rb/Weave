@@ -1061,6 +1061,8 @@ def test_compose_passes_the_webhook_key_only_to_runtime():
     ("weave-runtime", "runtime", "RETRIEVAL_QUERY_REWRITE_DEFAULT", "true"),
     ("weave-runtime", "runtime", "CHAT_SUGGESTIONS_TIMEOUT_SECONDS", "12"),
     ("weave-api", "api", "CHAT_MAX_CONCURRENT", "64"),
+    ("weave-runtime", "runtime", "RUNTIME_CHAT_MAX_CONCURRENT", "256"),
+    ("weave-retrieval", "retrieval", "SEARCH_MAX_CONCURRENT", "40"),
 ])
 def test_setting_reaches_compose_and_the_chart(tmp_path, compose_service, service, var, default):
     compose = yaml.safe_load((REPO_ROOT / "deploy" / "docker-compose.weave.yml").read_text(encoding="utf-8"))

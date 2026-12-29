@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.schemas.search import SearchText
+
 FEEDBACK_COMMENT_MAX_LENGTH = 2000
 
 Rating = Literal['helpful', 'wrong', 'outdated']
@@ -18,7 +20,7 @@ class FeedbackRequest(BaseModel):
     veraltet?"), stripped before the length check; blank becomes `None`."""
 
     rating: Rating
-    comment: str | None = Field(default=None, max_length=FEEDBACK_COMMENT_MAX_LENGTH)
+    comment: SearchText | None = Field(default=None, max_length=FEEDBACK_COMMENT_MAX_LENGTH)
 
     @field_validator('comment', mode='before')
     @classmethod

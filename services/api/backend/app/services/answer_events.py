@@ -109,9 +109,16 @@ def error_code_for(exc: Exception, *, mid_stream: bool = False) -> str:
         return 'runtime_rejected'
     if isinstance(exc.__cause__, httpx.TimeoutException):
         return 'timeout'
+    if isinstance(exc, runtime_client.RuntimeUnavailable) and exc.code in ERROR_CODES:
+        return exc.code
     if isinstance(exc, runtime_client.RuntimeClientError):
         return 'upstream_interrupted' if mid_stream else 'runtime_unavailable'
     return 'internal'
+
+
+def error_stage_for(exc: Exception | None) -> str:
+    stage = exc.stage if isinstance(exc, runtime_client.RuntimeUnavailable) else None
+    return stage if stage in STAGES else 'unknown'
 
 
 def stream_error(event: dict) -> tuple[str, str]:

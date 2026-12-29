@@ -123,6 +123,9 @@ spec:
             # serialisieren sich ueber die Advisory-Sperre in alembic/env.py.
             - name: RUN_ALEMBIC_ON_STARTUP
               value: {{ $w.runAlembicOnStartup | quote }}
+          {{- with include "weave.startupProbe" $w.probes }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- if $w.probes.liveness.enabled }}
           livenessProbe:
             httpGet:

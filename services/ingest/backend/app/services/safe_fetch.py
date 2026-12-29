@@ -48,9 +48,10 @@ import ipaddress
 import logging
 import socket
 import ssl
+import string
 import time
 from dataclasses import dataclass
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import quote, urljoin, urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -98,11 +99,13 @@ class SafeFetchError(Exception):
 
     def __init__(
         self, message: str, *, transient: bool = False, blocked_target: bool = False, timed_out: bool = False,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.transient = transient
         self.blocked_target = blocked_target
         self.timed_out = timed_out
+        self.headers = headers or {}
 
 
 @dataclass
@@ -246,7 +249,9 @@ def resolve_and_pin(
         addr_infos = socket.getaddrinfo(hostname, None)
     except (socket.gaierror, UnicodeError, ValueError) as exc:
         logger.info('safe_fetch: DNS resolution failed for %r: %s', hostname, exc)
-        raise SafeFetchError(f'DNS resolution failed for {hostname!r}', transient=True) from exc
+        raise SafeFetchError(
+            f'DNS resolution failed for {hostname!r}', transient=isinstance(exc, socket.gaierror),
+        ) from exc
 
     resolved_ips: list[str] = []
     seen: set[str] = set()
@@ -435,6 +440,8 @@ def _single_request(
 
     request_headers = dict(headers)
     host = f'[{hostname}]' if ':' in hostname else hostname
+    if not host.isascii():
+        host = host.encode('idna').decode('ascii')
     request_headers.setdefault('Host', host if port == _DEFAULT_PORTS[scheme] else f'{host}:{port}')
     request_headers.setdefault('Accept-Encoding', 'identity')
     request_headers.setdefault('Connection', 'close')
@@ -447,14 +454,19 @@ def _single_request(
         conn = _PinnedHTTPConnection(hostname, pinned_ip, port, timeout, deadline=deadline)
 
     try:
-        conn.request(method, path, body=body, headers=request_headers)
+        conn.request(method, quote(path, safe=string.punctuation), body=body, headers=request_headers)
         response = conn.getresponse()
         status_code = response.status
         response_headers = {k: v for k, v in response.getheaders()}
         response_body = response.read(max_bytes + 1)
         if len(response_body) > max_bytes:
-            raise SafeFetchError(f'response body exceeds {max_bytes} byte cap')
+            raise SafeFetchError(f'response body exceeds {max_bytes} byte cap', headers=response_headers)
+        if response.length:
+            raise http.client.IncompleteRead(response_body, response.length)
         location = response_headers.get('Location') or response_headers.get('location')
+    except (UnicodeError, http.client.InvalidURL) as exc:
+        logger.info('safe_fetch: request to %r is not valid HTTP: %s', _display_url(url), exc)
+        raise SafeFetchError(f'request to {_display_url(url)!r} failed') from exc
     except (OSError, http.client.HTTPException) as exc:
         logger.info('safe_fetch: request to %r failed: %s', _display_url(url), exc)
         raise SafeFetchError(
@@ -535,7 +547,7 @@ def safe_fetch(
 
         if status_code in (301, 302, 303, 307, 308) and location:
             try:
-                current_url = urljoin(current_url, location)
+                current_url = urljoin(current_url, quote(location, safe=string.punctuation, encoding='latin-1'))
             except ValueError as exc:
                 raise SafeFetchError('invalid redirect URL') from exc
             if status_code == 303:

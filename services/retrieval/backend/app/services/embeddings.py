@@ -68,6 +68,7 @@ _MIN_ATTEMPT_SECONDS = 1.0
 # once per window, not on every search -- nor on each of the several
 # searches one /memory call runs.
 _FAILURE_COOLDOWN_SECONDS = 10.0
+_REQUEST_SPECIFIC_STATUS_CODES = frozenset({400, 413, 422})
 
 
 def _can_retry(attempt: int, max_attempts: int, deadline: float) -> bool:
@@ -79,6 +80,10 @@ class EmbeddingProviderError(Exception):
     non-2xx response that either exhausted its retries or wasn't retryable
     in the first place, or a response body that doesn't parse as expected.
     """
+
+    def __init__(self, message: str, *, request_specific: bool = False) -> None:
+        super().__init__(message)
+        self.request_specific = request_specific
 
 
 class EmbeddingProvider(Protocol):
@@ -162,7 +167,18 @@ def _parse_embedding_response(response: httpx.Response) -> list[float]:
     embedding = item.get('embedding')
     if not isinstance(embedding, list) or not embedding:
         raise EmbeddingProviderError('embedding response item has no embedding vector')
-    return [float(value) for value in embedding]
+    try:
+        vector = [float(value) for value in embedding]
+    except (TypeError, ValueError) as exc:
+        raise EmbeddingProviderError('embedding response contains a non-numeric value') from exc
+    if len(vector) != settings.embedding_dimension:
+        raise EmbeddingProviderError(
+            f'embedding response has the wrong length: expected {settings.embedding_dimension} dimensions, '
+            f'got {len(vector)}'
+        )
+    if not all(map(math.isfinite, vector)):
+        raise EmbeddingProviderError('embedding response contains a non-finite value')
+    return vector
 
 
 class OpenAICompatibleProvider:
@@ -288,7 +304,10 @@ class OpenAICompatibleProvider:
             # model, ...) is not retryable -- retrying an unchanged request
             # against an unchanged endpoint would only get the same 4xx back.
             # Without the answer's text: it may repeat the question, and this is logged.
-            raise EmbeddingProviderError(f'embedding request to {url!r} returned HTTP {response.status_code}')
+            raise EmbeddingProviderError(
+                f'embedding request to {url!r} returned HTTP {response.status_code}',
+                request_specific=response.status_code in _REQUEST_SPECIFIC_STATUS_CODES,
+            )
 
         # Unreachable -- the loop above always returns or raises once no
         # retry is left (at the latest when attempt == self._max_attempts). Kept as a
@@ -383,7 +402,8 @@ def embed_query(text: str) -> list[float]:
     The key is the exact query text -- providers are whitespace/case
     sensitive, so a hit returns exactly what a miss would -- plus the
     provider identity read per call, because refresh_control_plane() can
-    switch provider/model/dimension at runtime. A provider failure puts
+    switch provider/model/dimension at runtime. A provider failure (not a
+    refusal of this one text, see _REQUEST_SPECIFIC_STATUS_CODES) puts
     that identity into a short cooldown (see _FAILURE_COOLDOWN_SECONDS).
     """
     global _cooldown
@@ -393,9 +413,10 @@ def embed_query(text: str) -> list[float]:
         return vector
     try:
         vector = get_provider().embed_query(text)
-    except EmbeddingProviderError:
-        with _query_cache_lock:
-            _cooldown = (identity, _now() + _FAILURE_COOLDOWN_SECONDS)
+    except EmbeddingProviderError as exc:
+        if not exc.request_specific:
+            with _query_cache_lock:
+                _cooldown = (identity, _now() + _FAILURE_COOLDOWN_SECONDS)
         raise
     if _cache_enabled():
         key = (text, *identity)

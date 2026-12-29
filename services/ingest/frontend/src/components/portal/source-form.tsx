@@ -34,7 +34,7 @@ export type SourceFormKind = 'files' | 'confluence' | 'website' | 'catalog' | 'a
 
 const SOURCE_DRAFT_KEY = 'weave-source-form-draft';
 type SourceDraft = {
-  collectionId: string; kind: SourceFormKind; sourceId: string; scopeType?: 'page' | 'space'; pageUrl: string; automatic: boolean; confirmedAccess: boolean; profileId: string;
+  collectionId: string; kind: SourceFormKind; sourceId: string; scopeType?: 'page' | 'space'; pageUrl: string; automatic: boolean; profileId: string;
   startUrl?: string; crawlScope?: CrawlScope; linkedDocuments?: boolean; legalSource?: boolean; refreshInterval?: number; catalogEntryId?: string;
   // API: the edited endpoint config and the connection it was edited for.
   apiConfig?: ApiEndpointConfig | null; apiConfigFor?: string; ocrAttachments?: boolean;
@@ -46,7 +46,7 @@ function readDraft(): SourceDraft | null {
   try { return JSON.parse(sessionStorage.getItem(SOURCE_DRAFT_KEY) || 'null') as SourceDraft | null; } catch { return null; }
 }
 
-/** `initialKind`/`initialSourceId`/`initialCatalogEntryId` come from /sources/new?kind=…&source=…&catalog=… (e.g. right after the
+/** `initialCollection`/`initialKind`/`initialSourceId`/`initialCatalogEntryId` come from /sources/new?collection=…&kind=…&source=…&catalog=… (e.g. right after the
  * Confluence setup in the new knowledge space flow, or from a catalog card) and win over a saved draft. */
 export function SourceForm({ initialCollection = '', initialKind, initialSourceId, initialCatalogEntryId }: { initialCollection?: string; initialKind?: SourceFormKind; initialSourceId?: string; initialCatalogEntryId?: string }) {
   const { t, locale } = useI18n();
@@ -55,11 +55,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const isAdmin = authUser?.role === 'admin';
   const [spaces, setSpaces] = useState<KnowledgeSpace[] | null>(null);
   const [sources, setSources] = useState<ImportSource[]>([]);
-  const [collectionId, setCollectionId] = useState(() => {
-    if (typeof window === 'undefined') return initialCollection;
-    try { return (JSON.parse(sessionStorage.getItem(SOURCE_DRAFT_KEY) || 'null') as SourceDraft | null)?.collectionId || initialCollection; }
-    catch { return initialCollection; }
-  });
+  const [collectionId, setCollectionId] = useState(() => initialCollection || readDraft()?.collectionId || '');
   const [kind, setKind] = useState<SourceFormKind>(() => {
     if (initialKind) return initialKind;
     if (typeof window === 'undefined') return 'files';
@@ -129,11 +125,10 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
     try { return (JSON.parse(sessionStorage.getItem(SOURCE_DRAFT_KEY) || 'null') as SourceDraft | null)?.automatic ?? true; }
     catch { return true; }
   });
-  const [confirmedAccess, setConfirmedAccess] = useState(() => {
-    if (typeof window === 'undefined') return false;
-    try { return Boolean((JSON.parse(sessionStorage.getItem(SOURCE_DRAFT_KEY) || 'null') as SourceDraft | null)?.confirmedAccess); }
-    catch { return false; }
-  });
+  const accessKey = JSON.stringify([collectionId, kind, kind === 'catalog' ? catalogEntryId : sourceId]);
+  const [confirmedFor, setConfirmedFor] = useState('');
+  const confirmedAccess = confirmedFor === accessKey;
+  const setConfirmedAccess = (confirmed: boolean) => setConfirmedFor(confirmed ? accessKey : '');
   const [autoRelease, setAutoRelease] = useState(false);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState('');
@@ -173,8 +168,8 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const completed = !saving && (results.length > 0 || run !== null);
   const completedHeading = useRef<HTMLHeadingElement>(null);
   useEffect(() => {
-    sessionStorage.setItem(SOURCE_DRAFT_KEY, JSON.stringify({ collectionId, kind, sourceId, scopeType, pageUrl, automatic, confirmedAccess, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId, apiConfig, apiConfigFor, ocrAttachments } satisfies SourceDraft));
-  }, [collectionId, kind, sourceId, scopeType, pageUrl, automatic, confirmedAccess, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId, apiConfig, apiConfigFor, ocrAttachments]);
+    sessionStorage.setItem(SOURCE_DRAFT_KEY, JSON.stringify({ collectionId, kind, sourceId, scopeType, pageUrl, automatic, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId, apiConfig, apiConfigFor, ocrAttachments } satisfies SourceDraft));
+  }, [collectionId, kind, sourceId, scopeType, pageUrl, automatic, profileId, startUrl, crawlScope, linkedDocuments, legalSource, refreshInterval, catalogEntryId, apiConfig, apiConfigFor, ocrAttachments]);
   // A chosen catalog entry prefills scope and options once; the person may still change them, and
   // neither reloading the catalog nor a restored catalog draft overwrites those changes.
   const [prefilledEntryId, setPrefilledEntryId] = useState(() => {
@@ -258,7 +253,7 @@ export function SourceForm({ initialCollection = '', initialKind, initialSourceI
   const tagPrefix = tags.slice(0, tags.lastIndexOf(',') + 1);
   const typedTags = normalizeTags([tagPrefix]);
   const tagOptions = tagSuggestions.collectionId === collectionId
-    ? tagSuggestions.names.filter(name => !typedTags.includes(name)).map(name => `${tagPrefix}${tagPrefix ? ' ' : ''}${name}`) : [];
+    ? tagSuggestions.names.filter(name => !name.includes(',') && !typedTags.includes(name)).map(name => `${tagPrefix}${tagPrefix ? ' ' : ''}${name}`) : [];
   const selected = spaces?.find(space => space.collection_id === collectionId);
   const websiteKind = kind === 'website' || kind === 'catalog';
 

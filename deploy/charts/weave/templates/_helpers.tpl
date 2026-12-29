@@ -1870,3 +1870,16 @@ lifecycle:
       command: ["sleep", "{{ $sleep }}"]
 {{- end -}}
 {{- end -}}
+
+{{- define "weave.startupProbe" -}}
+{{- $s := .startup | default dict -}}
+{{- if and .liveness.enabled (dig "enabled" true $s) -}}
+startupProbe:
+  httpGet:
+    path: {{ .liveness.path | quote }}
+    port: http
+  periodSeconds: {{ $s.periodSeconds | default 5 }}
+  timeoutSeconds: {{ $s.timeoutSeconds | default 3 }}
+  failureThreshold: {{ $s.failureThreshold | default 720 }}
+{{- end -}}
+{{- end -}}

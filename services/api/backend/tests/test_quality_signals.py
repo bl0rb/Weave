@@ -5,12 +5,15 @@ best-effort forwarding to Weave-Ingest's POST /api/v1/quality/signals
 tests/test_streaming_api.py's `runtime` fixture)."""
 
 import json
+import threading
 from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from app.core.config import settings
+from app.main import app
 from app.models.models import Conversation, Message, MessageRole, QualitySignalOutbox
 from app.services import quality_signals, runtime_client
 from tests.conftest import auth_headers, client, make_user_with_token
@@ -537,6 +540,79 @@ def test_flush_prunes_old_unforwarded_rows_even_without_ingest_config(db_session
     assert quality_signals.flush_outbox(db_session) == 0
 
     assert [row.signal_key for row in _outbox(db_session)] == ['unanswered:2']
+
+
+def test_an_unsent_retraction_outlives_the_retention_without_its_text(db_session, ingest):
+    old = datetime.now(timezone.utc) - quality_signals.UNFORWARDED_RETENTION - timedelta(days=1)
+    payload = {'kind': 'feedback', 'rating': 'wrong', 'question': 'Frage', 'comment': 'Kommentar', 'answer_excerpt': 'A'}
+    _add_row(db_session, 'feedback:1', created_at=old, payload={**payload, 'retracted': True})
+    _add_row(db_session, 'feedback:2', created_at=old, payload={**payload, 'retracted': False})
+    _add_row(db_session, 'unanswered:1', created_at=old)
+    stripped = {**payload, 'retracted': True, 'question': None, 'comment': None, 'answer_excerpt': None}
+    ingest.reply = 503
+
+    assert quality_signals.flush_outbox(db_session) == 0
+    assert [(row.signal_key, row.payload) for row in _outbox(db_session)] == [('feedback:1', stripped)]
+
+    ingest.reply = 200
+    assert quality_signals.flush_outbox(db_session) == 1
+    assert ingest.store == {'feedback:1': stripped}
+
+
+def test_an_unsent_retraction_expires_without_ingest_config(db_session):
+    old = datetime.now(timezone.utc) - quality_signals.UNFORWARDED_RETENTION - timedelta(days=1)
+    _add_row(db_session, 'feedback:1', created_at=old, payload=S2)
+
+    assert quality_signals.flush_outbox(db_session) == 0
+    assert _outbox(db_session) == []
+
+
+def test_a_failed_flush_is_retried_without_a_new_signal(db_session, ingest, monkeypatch):
+    _add_row(db_session, 'feedback:1', created_at=datetime.now(timezone.utc), payload=S2)
+    monkeypatch.setattr(quality_signals, 'FLUSH_INTERVAL_SECONDS', 0.05)
+    ingest.reply = 503
+    failed, sent = threading.Event(), threading.Event()
+    record_failure = quality_signals._record_failure
+
+    def recorded(*args):
+        record_failure(*args)
+        ingest.reply = 200
+        failed.set()
+
+    monkeypatch.setattr(quality_signals, '_record_failure', recorded)
+    ingest.after_apply = lambda _body: sent.set()
+    before = set(threading.enumerate())
+
+    with TestClient(app):
+        flush = [thread for thread in set(threading.enumerate()) - before if thread.name == 'quality-signal-flush']
+        assert failed.wait(10) and sent.wait(10)
+
+    for thread in flush:
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    assert ingest.store == {'feedback:1': S2}
+    assert _outbox(db_session)[0].forwarded_at is not None
+
+
+def test_switched_off_forwarding_sends_only_retractions_without_text(db_session, ingest, monkeypatch):
+    now = datetime.now(timezone.utc)
+    expired = now - quality_signals.UNFORWARDED_RETENTION - timedelta(days=1)
+    payload = {'kind': 'feedback', 'rating': 'wrong', 'question': 'Frage', 'comment': 'Kommentar', 'answer_excerpt': 'A'}
+    _add_row(db_session, 'unanswered:1', created_at=expired)
+    _add_row(db_session, 'unanswered:2', created_at=now - timedelta(minutes=3))
+    _add_row(db_session, 'feedback:1', created_at=now - timedelta(minutes=2), payload={**payload, 'retracted': False})
+    _add_row(db_session, 'feedback:2', created_at=now - timedelta(minutes=1), payload={**payload, 'retracted': True})
+    monkeypatch.setattr(settings, 'quality_signals_enabled', False)
+
+    assert quality_signals.flush_outbox(db_session) == 1
+    assert ingest.store == {
+        'feedback:2': {**payload, 'retracted': True, 'question': None, 'comment': None, 'answer_excerpt': None}
+    }
+    waiting = [row.signal_key for row in _outbox(db_session) if row.forwarded_at is None]
+    assert waiting == ['unanswered:2', 'feedback:1']
+
+    monkeypatch.setattr(settings, 'quality_signals_enabled', True)
+    assert quality_signals.flush_outbox(db_session) == 2
 
 
 def test_flush_drains_a_backlog_in_one_call(db_session, ingest):

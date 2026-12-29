@@ -5,7 +5,7 @@ import { Cable, CircleCheck, CircleX, LoaderCircle, Pencil, PlugZap, Plus, Trash
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
-import { Badge, ConfirmDialog, ErrorNotice, errorMessage, LoadingState, SectionCard, apiSend } from '@/components/admin/admin-shared';
+import { Badge, ErrorNotice, errorMessage, LoadingState, SectionCard } from '@/components/admin/admin-shared';
 import { sourceKind, type ApiPreset, type ImportAuthType, type ImportSource, type ImportSourceListResponse, type ImportSourceTestResponse, type ImportSync, type ImportSyncListResponse } from '@/lib/imports';
 import { loadApiPresets } from '@/lib/api-sources';
 import { useAuth } from '@/lib/auth-context';
@@ -14,6 +14,7 @@ import type { MessageKey } from '@/i18n/messages';
 import { useI18n } from '@/i18n/provider';
 import { ApiSetupDialog } from './api-setup-dialog';
 import { ConfluenceSyncs } from './confluence-syncs';
+import { DeleteConnectionDialog } from './delete-connection-dialog';
 import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
 const AUTH_BADGE: Partial<Record<ImportAuthType, MessageKey>> = {
@@ -147,7 +148,7 @@ export function ApiConnectionsTab() {
                       {testingId === source.id ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}
                       {cooldownSecondsFor(source.id) > 0 ? t('portal.connections.confluence.testWithCooldown', { seconds: cooldownSecondsFor(source.id) }) : t('portal.connections.confluence.test')}
                     </Button>
-                    <button onClick={() => setEditing(source)} aria-label={t('portal.connections.api.editAria', { name: source.name })} title={t('portal.connections.api.edit')}
+                    <button onClick={() => setEditing(source)} aria-label={t('portal.connections.api.editAria', { name: source.name })} title={t('portal.connections.api.edit')} disabled={testingId !== null}
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-50 hover:text-slate-700 disabled:pointer-events-none disabled:opacity-50"><Pencil className="h-4 w-4" /></button>
                     <button onClick={() => setDeleting(source)} aria-label={t('portal.connections.confluence.deleteAria', { name: source.name })} title={t('portal.connections.confluence.delete')}
                       className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 transition hover:bg-red-50 hover:text-red-600 disabled:pointer-events-none disabled:opacity-50"><Trash2 className="h-4 w-4" /></button>
@@ -170,12 +171,8 @@ export function ApiConnectionsTab() {
       </SectionCard>
       {creating && <ApiSetupDialog onClose={() => setCreating(false)} onCreated={async () => { setCreating(false); await reload(); }} />}
       {editing && <ApiSetupDialog source={editing} onClose={() => setEditing(null)} onCreated={finishEdit} />}
-      {deleting && (
-        <ConfirmDialog title={t('portal.connections.api.deleteDialogTitle')}
-          body={<p><span className="font-semibold text-slate-950">{deleting.name}</span>{t('portal.connections.confluence.deleteDialogSuffix')}</p>}
-          confirmLabel={t('portal.connections.confluence.deleteConfirm')} onClose={() => setDeleting(null)}
-          onConfirm={async () => { await apiSend(`/api/v1/import/sources/${deleting.id}`, { method: 'DELETE' }); setDeleting(null); await reload(); }} />
-      )}
+      {deleting && <DeleteConnectionDialog title={t('portal.connections.api.deleteDialogTitle')} source={deleting} syncs={syncs}
+        onClose={() => setDeleting(null)} onDeleted={async () => { setDeleting(null); await reload(); }} />}
     </div>
   );
 }

@@ -16,6 +16,7 @@ export function NoAccess({ onRetry }: { onRetry?: () => Promise<void> } = {}) {
   const { t } = useI18n();
   const router = useRouter();
   const [retrying, setRetrying] = useState(false);
+  const [logoutFailed, setLogoutFailed] = useState(false);
 
   async function retry() {
     if (!onRetry) return;
@@ -28,7 +29,12 @@ export function NoAccess({ onRetry }: { onRetry?: () => Promise<void> } = {}) {
   }
 
   async function logout() {
-    await fetch('/api/session/logout', { method: 'POST' }).catch(() => {});
+    setLogoutFailed(false);
+    const response = await fetch('/api/session/logout', { method: 'POST' }).catch(() => null);
+    if (!response?.ok) {
+      setLogoutFailed(true);
+      return;
+    }
     router.replace('/login');
     router.refresh();
   }
@@ -54,6 +60,7 @@ export function NoAccess({ onRetry }: { onRetry?: () => Promise<void> } = {}) {
             {t('chat.noAccess.logout')}
           </Button>
         </div>
+        {logoutFailed ? <p className="mt-3 text-sm text-[var(--err)]">{t('chat.logoutFailed')}</p> : null}
       </div>
     </main>
   );

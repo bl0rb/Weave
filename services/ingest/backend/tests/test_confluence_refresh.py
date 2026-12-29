@@ -835,6 +835,37 @@ def test_refresh_run_changed_page_keeps_the_tags_of_the_lineage(sent, client_hol
         db.close()
 
 
+def test_a_source_tag_removed_by_hand_stays_removed(sent, client_holder) -> None:
+    owner = _make_owner()
+    source_id = _make_source(owner.id)
+
+    def run(version: int, tags: list[str]) -> str:
+        client_holder['client'] = FakeClient(_page('P1', 'Root Page', f'<p>v{version}</p>', version=version))
+        run_id = (_make_normal_run if version == 1 else _make_refresh_run)(owner.id, source_id, scope_value='P1')
+        with _db() as db:
+            row = db.get(ImportRun, run_id)
+            row.options = {**row.options, 'tags': tags}
+            db.commit()
+        import_confluence(run_id, 0)
+        return _get_run(run_id).state['visited']['P1']
+
+    def names(job_id: str) -> list[str]:
+        with _db() as db:
+            return sorted(tag.name for tag in db.get(Job, job_id).tags)
+
+    first = run(1, ['archiv', 'ok'])
+    assert names(first) == ['archiv', 'ok']
+    with _db() as db:
+        job = db.get(Job, first)
+        job.tags = [tag for tag in job.tags if tag.name != 'archiv']
+        db.commit()
+
+    assert names(run(2, ['Archiv', 'ok'])) == ['ok']
+    assert names(run(3, ['archiv', 'ok', 'neu'])) == ['neu', 'ok']
+    assert names(run(4, ['ok', 'neu'])) == ['neu', 'ok']
+    assert names(run(5, ['archiv', 'ok', 'neu'])) == ['archiv', 'neu', 'ok']
+
+
 def test_refresh_run_does_not_add_a_case_variant_of_an_inherited_tag(sent, client_holder) -> None:
     """A tag lowercased by hand (PUT .../tags) does not come back in the
     source's spelling on the next sync: the search filter compares exactly."""
@@ -1102,6 +1133,59 @@ def test_missing_page_withdrawal_only_withdraws_the_synced_space(knowledge_chann
             ImportPageState.source_id == source_id, ImportPageState.collection_id == space_b,
         ))
         assert state_b.job_id == job_b
+
+
+def _visited_run(owner_id: str, source_id: str, scope_value: str, visited: dict, *, minutes_ago: int, sync: bool = True, gone=()) -> str:
+    run_id = _make_finished_run(owner_id, source_id, scope_value=scope_value)
+    with _db() as db:
+        run = db.get(ImportRun, run_id)
+        run.state = {**run.state, 'visited': visited, 'unavailable_pages': list(gone)}
+        run.created_at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+        if not sync:
+            configuration = db.get(ImportSync, run.sync_id)
+            run.sync_id = None
+            db.flush()
+            db.delete(configuration)
+        db.commit()
+    return run_id
+
+
+@pytest.mark.parametrize('scheduled, other_sync, other_minutes_ago, gone, reported', [
+    (True, True, 90, (), False),
+    (False, True, 10, (), False),
+    (False, False, 10, (), False),
+    (False, True, 90, (), True),
+    (True, True, 10, ('moved',), True),
+])
+def test_a_page_another_import_still_delivers_is_not_missing(
+    knowledge_channel, scheduled, other_sync, other_minutes_ago, gone, reported,
+):
+    from tests.conftest import login_as
+
+    owner = _make_owner()
+    source_id = _make_source(owner.id, refresh_enabled=scheduled)
+    job_id = _make_prior_job(owner.id, 'moved', version=1)
+    _make_page_state(source_id, 'moved', version=1, job_id=job_id)
+    previous_id = _visited_run(owner.id, source_id, 'A', {'A': None, 'moved': job_id}, minutes_ago=60)
+    with _db() as db:
+        db.get(Job, job_id).import_run_id = previous_id
+        db.commit()
+    _visited_run(owner.id, source_id, 'B', {'B': None, 'moved': job_id}, minutes_ago=other_minutes_ago, sync=other_sync, gone=gone)
+
+    run_id = _make_refresh_run(owner.id, source_id, scope_value='A')
+    with _db() as db:
+        run = db.get(ImportRun, run_id)
+        state = import_tasks._RunState(run)
+        state.frontier, state.visited = [], {'A': None}
+        import_tasks._detect_missing_pages(db, run, state)
+        assert [entry['page_id'] for entry in state.missing_pages] == (['moved'] if reported else [])
+        state.missing_pages = [{'page_id': 'moved', 'title': 'moved', 'job_id': job_id, 'url': ''}]
+        state.persist(run)
+        run.status = ImportRunStatus.FINISHED
+        db.commit()
+
+    response = login_as(owner.username).post(f'/api/v1/import/runs/{run_id}/missing/moved/withdraw', json={'confirm': True})
+    assert response.status_code == (202 if reported else 409), response.text
 
 
 def test_missing_page_withdrawal_needs_member_rights_at_request_time(knowledge_channel):

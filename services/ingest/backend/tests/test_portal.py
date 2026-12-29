@@ -1,8 +1,10 @@
 import hashlib
 import io
+import json
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -12,6 +14,8 @@ from sqlalchemy.exc import IntegrityError
 from app.core.config import settings
 from app.models.models import (
     Collection,
+    CollectionGrant,
+    CollectionRole,
     DocumentRelease,
     ImportAuthType,
     ImportPageState,
@@ -27,7 +31,8 @@ from app.models.models import (
     UserRole,
     user_teams,
 )
-from app.services import security
+from app.services import security, webhooks
+from app.services.backup import requeue_releases_for_index_rebuild
 from app.workers import publication_tasks
 from tests.conftest import TestingSessionLocal, add_legacy_collection, client, create_test_user, login_as
 
@@ -382,6 +387,53 @@ def test_portal_collection_zip_contains_only_visible_ready_unprotected_markdown(
     assert 'Other marker' not in contents
 
 
+def test_portal_collection_zip_loads_one_document_at_a_time(monkeypatch):
+    from app.api import portal
+
+    _configure(monkeypatch)
+    user = _auto_user('portal-export-memory')
+    collection = _collection(user.id)
+    released, draft = _job(user.id, collection), _job(user.id, collection)
+    with _db() as db:
+        db.add(DocumentRelease(
+            job_id=released.id, owner_id=user.id, markdown_snapshot='# Released', markdown_sha256='0' * 64, payload={}, status='sent',
+        ))
+        db.commit()
+    export = portal._export_markdown
+    loaded = []
+
+    def _export(db, job, *args):
+        loaded.append((job.id, '_result_markdown' in job.__dict__))
+        assert [row.id for row in db.identity_map.values() if isinstance(row, Job)] == [job.id]
+        return export(db, job, *args)
+
+    monkeypatch.setattr(portal, '_export_markdown', _export)
+    authed = login_as(user.username)
+    url = f'/api/v1/portal/collections/{collection.id}/markdown.zip'
+    assert authed.get(url).status_code == 200
+    assert sorted(loaded) == sorted([(released.id, False), (draft.id, True)])
+    assert [authed.get(url).status_code for _ in range(portal.EXPORTS_PER_MINUTE)][-1] == 429
+
+
+@pytest.mark.parametrize('value', ['2026-06-31', '!!timestamp 31.06.2026', '!!int ""', '!!bool foo'])
+def test_unreadable_frontmatter_value_blocks_only_its_own_document(value):
+    owner = create_test_user(
+        username=f'portal-date-owner-{uuid.uuid4().hex[:8]}', email=f'portal-date-owner-{uuid.uuid4().hex[:8]}@example.com'
+    )
+    collection = _collection(owner.id)
+    broken = _job(owner.id, collection, markdown=f'---\nvalid_until: {value}\n---\n\n# Broken marker\n')
+    _job(owner.id, collection, markdown='---\nengine: paddleocr\n---\n\n# Intact marker\n')
+    authed = login_as(owner.username)
+
+    detail = authed.get(f'/api/v1/portal/documents/{broken.id}')
+    assert detail.status_code == 409 and 'frontmatter' in detail.json()['detail']
+    response = authed.get(f'/api/v1/portal/collections/{collection.id}/markdown.zip')
+    assert response.status_code == 200, response.text
+    with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+        contents = '\n'.join(archive.read(name).decode() for name in archive.namelist())
+    assert '# Broken marker' in contents and '# Intact marker' in contents
+
+
 def test_portal_collection_zip_hides_foreign_collection_and_rejects_empty_export():
     owner = create_test_user(
         username=f'portal-empty-owner-{uuid.uuid4().hex[:8]}',
@@ -613,8 +665,11 @@ def test_issued_release_blocks_save_restart_and_is_skipped_by_collection_start(m
     # A collection start skips the released version (and imported pages)
     # instead of refusing to process newly added files.
     new_file = _job(user.id, collection)
+    finished, failed = _job(user.id, collection), _job(user.id, collection)
     import_page = _job(user.id, collection)
     with _db() as db:
+        db.get(Job, new_file.id).status = JobStatus.PENDING
+        db.get(Job, failed.id).status = JobStatus.FAILED
         stored = db.get(Job, import_page.id)
         stored.processing_info = {**stored.processing_info, 'settings': {
             **stored.processing_info['settings'], 'mode': 'import',
@@ -630,7 +685,12 @@ def test_issued_release_blocks_save_restart_and_is_skipped_by_collection_start(m
     assert started.json()['started_jobs'] == 1
     assert started.json()['skipped_released_jobs'] == 1
     assert started.json()['skipped_import_jobs'] == 1
+    assert started.json()['skipped_processed_jobs'] == 2
     assert process_calls == [new_file.id]
+    with _db() as db:
+        assert db.get(Job, new_file.id).processing_info['settings']['profile_id'] == 'ppocrv6_tiny'
+        for untouched in (finished, failed):
+            assert db.get(Job, untouched.id).processing_info == untouched.processing_info
     folder = authed.post('/api/v1/folders/inbox/restart')
     assert folder.status_code == 200, folder.text
     assert folder.json()['skipped_released_jobs'] == 1
@@ -1638,6 +1698,214 @@ def test_retry_of_a_withdrawn_release_is_refused(monkeypatch):
         assert db.get(DocumentRelease, release_id).status == 'failed'
 
 
+def _knowledge_answers(monkeypatch, *answers):
+    sent = []
+    pending = list(answers)
+
+    def fetch(_url, *, body, **_kwargs):
+        sent.append(json.loads(body))
+        status_code, content = pending.pop(0)
+        return SimpleNamespace(status_code=status_code, body=json.dumps(content).encode())
+
+    monkeypatch.setattr(webhooks, 'safe_fetch', fetch)
+    monkeypatch.setattr(publication_tasks, 'SessionLocal', TestingSessionLocal)
+    monkeypatch.setattr(publication_tasks.deliver_release, 'delay', lambda release_id: None)
+    monkeypatch.setattr(publication_tasks.notify_collection_registry_changed, 'delay', lambda slug: None)
+    return sent
+
+
+def _release_of(job_id: str) -> DocumentRelease:
+    with _db() as db:
+        return db.scalar(select(DocumentRelease).where(DocumentRelease.job_id == job_id))
+
+
+def _released_job(authed, job: Job) -> str:
+    sha = authed.get(f'/api/v1/portal/documents/{job.id}').json()['markdown_sha256']
+    response = authed.post(f'/api/v1/portal/documents/{job.id}/release', json={'markdown_sha256': sha})
+    assert response.status_code == 202, response.text
+    return response.json()['id']
+
+
+def _versions(job: Job) -> list[Job]:
+    with _db() as db:
+        return list(db.scalars(select(Job).where(Job.lineage_id == job.lineage_id).order_by(Job.document_version)))
+
+
+@pytest.mark.parametrize('action', ['retry', 'reindex', 'collection'])
+def test_document_knowledge_has_withdrawn_returns_as_a_new_version(monkeypatch, action):
+    _configure(monkeypatch)
+    withdrawn = (200, {'status': 'withdrawn'})
+    sent = _knowledge_answers(monkeypatch, withdrawn, withdrawn, (202, {'status': 'accepted'}))
+    releaser, member = _auto_user('portal-restored'), _auto_user('portal-restored-member')
+    collection = _collection(releaser.id)
+    with _db() as db:
+        db.add(CollectionGrant(collection_id=collection.id, user_id=member.id, role=CollectionRole.OWNER))
+        db.commit()
+    job = _job(releaser.id, collection)
+    release_id = _released_job(login_as(releaser.username), job)
+    authed = login_as(member.username)
+
+    def in_chat():
+        listing = authed.get('/api/v1/portal/documents', params={'review_state': 'in_chat', 'collection_id': collection.id})
+        stats = authed.get('/api/v1/portal/stats').json()['spaces'][0]
+        assert stats['in_chat'] == listing.json()['total']
+        return [item['id'] for item in listing.json()['items']], stats['failed']
+
+    publication_tasks.deliver_release.run(release_id)
+    release = _release_of(job.id)
+    assert (release.status, release.error_message, release.next_attempt_at) == ('failed', webhooks.RELEASE_WITHDRAWN, None)
+    assert in_chat() == ([], 1)
+
+    with _db() as db:
+        requeue_releases_for_index_rebuild(db)
+        db.commit()
+    publication_tasks.deliver_release.run(release_id)
+    assert _release_of(job.id).error_message == webhooks.RELEASE_WITHDRAWN
+    assert len(_versions(job)) == 1
+
+    url = {
+        'retry': f'/api/v1/portal/releases/{release_id}/retry',
+        'reindex': f'/api/v1/portal/documents/{job.id}/reindex',
+        'collection': f'/api/v1/portal/collections/{collection.id}/reindex',
+    }[action]
+    response = authed.post(url)
+    assert response.status_code == 200, response.text
+    publication_tasks.deliver_release.run(release_id)
+    first, second = _versions(job)
+    assert (second.previous_job_id, second.document_version) == (first.id, 2)
+    assert second.processing_info['execution'] == first.processing_info['execution']
+    renewed = _release_of(second.id)
+    assert (renewed.status, renewed.owner_id) == ('pending', member.id)
+    assert '# Guide' in renewed.markdown_snapshot
+    assert (_release_of(first.id).status, _release_of(first.id).error_message) == ('sent', None)
+    publication_tasks.deliver_release.run(renewed.id)
+    assert [payload['job_id'] for payload in sent] == [job.id, job.id, second.id]
+    assert in_chat() == ([second.id], 0)
+
+
+def test_new_version_of_a_withdrawn_document_needs_an_active_releaser(monkeypatch):
+    _configure(monkeypatch)
+    _knowledge_answers(monkeypatch, (200, {'status': 'withdrawn'}))
+    user = _auto_user('portal-restored-inactive')
+    job = _job(user.id, _collection(user.id))
+    authed = login_as(user.username)
+    release_id = _released_job(authed, job)
+    publication_tasks.deliver_release.run(release_id)
+    assert authed.post(f'/api/v1/portal/releases/{release_id}/retry').status_code == 200
+    with _db() as db:
+        db.get(User, user.id).is_active = False
+        db.commit()
+    publication_tasks.deliver_release.run(release_id)
+    assert _release_of(job.id).status == 'failed'
+    assert len(_versions(job)) == 1
+
+
+@pytest.mark.parametrize('answer, status, in_chat', [
+    ((409, {'detail': 'document version is superseded'}), 'failed', False),
+    ((200, {'status': 'duplicate'}), 'sent', True),
+])
+def test_previous_version_counts_as_in_chat_only_if_knowledge_still_serves_it(monkeypatch, answer, status, in_chat):
+    _configure(monkeypatch)
+    accepted = (202, {'status': 'accepted'})
+    sent = _knowledge_answers(monkeypatch, accepted, accepted, answer, accepted)
+    user = _auto_user('portal-previous')
+    collection = _collection(user.id)
+    authed = login_as(user.username)
+    v1 = _job(user.id, collection)
+    v1_release = _released_job(authed, v1)
+    publication_tasks.deliver_release.run(v1_release)
+    v2 = _job(user.id, collection, previous=v1)
+    publication_tasks.deliver_release.run(_released_job(authed, v2))
+
+    def listed():
+        listing = authed.get('/api/v1/portal/documents', params={'review_state': 'in_chat', 'collection_id': collection.id})
+        return [item['id'] for item in listing.json()['items']]
+
+    assert listed() == [v2.id]
+    assert authed.delete(f'/api/v1/jobs/{v2.id}', params={'withdraw': 'true'}).status_code == 200
+    assert listed() == []
+    publication_tasks.deliver_release.run(v1_release)
+    assert [payload['job_id'] for payload in sent] == [v1.id, v2.id, v1.id]
+    assert _release_of(v1.id).status == status
+    assert listed() == ([v1.id] if in_chat else [])
+    if in_chat:
+        return
+    assert authed.post(f'/api/v1/portal/documents/{v1.id}/reindex').status_code == 200
+    publication_tasks.deliver_release.run(v1_release)
+    renewed = _versions(v1)[-1]
+    publication_tasks.deliver_release.run(_release_of(renewed.id).id)
+    assert sent[-1]['job_id'] == renewed.id != v1.id
+    assert listed() == [renewed.id]
+
+
+@pytest.mark.parametrize('answer', [
+    (200, {'status': 'withdrawn'}),
+    (409, {'detail': 'document version is superseded'}),
+    (409, {'detail': 'job already has a different release'}),
+])
+def test_failed_release_no_longer_counts_as_failed_once_it_is_replaced(monkeypatch, answer):
+    _configure(monkeypatch)
+    _knowledge_answers(monkeypatch, answer)
+    user = _auto_user('portal-replaced')
+    collection = _collection(user.id)
+    authed = login_as(user.username)
+    old = _job(user.id, collection)
+    publication_tasks.deliver_release.run(_released_job(authed, old))
+
+    def failed():
+        listing = authed.get('/api/v1/portal/documents', params={'review_state': 'failed', 'collection_id': collection.id}).json()
+        assert listing['total'] == len(listing['items']) == authed.get('/api/v1/portal/stats').json()['spaces'][0]['failed']
+        return [item['id'] for item in listing['items']]
+
+    assert failed() == [old.id]
+    new = _job(user.id, collection, previous=old)
+    assert failed() == [old.id]
+    _released_job(authed, new)
+    assert _release_of(old.id).status == 'failed'
+    assert failed() == []
+
+
+def test_new_version_moves_past_the_versions_a_restore_has_lost(monkeypatch):
+    _configure(monkeypatch)
+    accepted = (202, {'status': 'accepted'})
+    taken = (409, {'detail': 'version already held by another job of this lineage'})
+    sent = _knowledge_answers(monkeypatch, (409, {'detail': 'document version is superseded'}), taken, taken, accepted)
+    user = _auto_user('portal-lost-versions')
+    collection = _collection(user.id)
+    authed = login_as(user.username)
+    job = _job(user.id, collection)
+    release_id = _released_job(authed, job)
+    publication_tasks.deliver_release.run(release_id)
+    for number in (2, 3, 4):
+        assert authed.post(f'/api/v1/portal/documents/{_versions(job)[-1].id}/reindex').status_code == 200
+        publication_tasks.deliver_release.run(release_id)
+        assert [version.document_version for version in _versions(job)] == list(range(1, number + 1))
+        release_id = _release_of(_versions(job)[-1].id).id
+        publication_tasks.deliver_release.run(release_id)
+        newest = _release_of(_versions(job)[-1].id)
+        assert (newest.status, newest.error_message) == (
+            ('sent', None) if number == 4 else ('failed', webhooks.RELEASE_VERSION_TAKEN)
+        )
+    assert [payload['document_version'] for payload in sent] == [1, 2, 3, 4]
+    listing = authed.get('/api/v1/portal/documents', params={'review_state': 'in_chat', 'collection_id': collection.id}).json()
+    assert [item['id'] for item in listing['items']] == [_versions(job)[-1].id]
+
+
+def test_deleting_an_old_version_leaves_the_current_release_alone(monkeypatch):
+    _configure(monkeypatch)
+    accepted = (202, {'status': 'accepted'})
+    _knowledge_answers(monkeypatch, accepted, accepted)
+    user = _auto_user('portal-old-version')
+    collection = _collection(user.id)
+    authed = login_as(user.username)
+    v1 = _job(user.id, collection)
+    publication_tasks.deliver_release.run(_released_job(authed, v1))
+    v2 = _job(user.id, collection, previous=v1)
+    publication_tasks.deliver_release.run(_released_job(authed, v2))
+    assert authed.delete(f'/api/v1/jobs/{v1.id}', params={'withdraw': 'true'}).status_code == 200
+    assert _release_of(v2.id).status == 'sent'
+
+
 # --- Auto-release safety net ---------------------------------------------
 
 # The sweep is global over the shared test database. Its clock runs 30 days
@@ -1741,6 +2009,18 @@ def test_auto_release_sweep_releases_finished_jobs_missed_by_the_inline_call(swe
     sweep_redis._counts.clear()
     assert publication_tasks.sweep_auto_release() == 1
     assert late.id in _released_ids()
+
+
+def test_auto_release_stops_with_the_account_of_its_owner(sweep_redis):
+    user = _auto_user('auto-deactivated')
+    run = _auto_run(user.id, finished_ago=timedelta(hours=2))
+    job = _job(user.id, _collection(user.id), import_run_id=run.id)
+    with _db() as db:
+        db.get(User, user.id).is_active = False
+        db.commit()
+    with _db() as db:
+        assert publication_tasks.auto_release_import_jobs(db, run.id) == 0
+    assert job.id not in _released_ids()
 
 
 def test_auto_release_sweep_catches_up_attachments_finished_after_their_run(sweep_redis):

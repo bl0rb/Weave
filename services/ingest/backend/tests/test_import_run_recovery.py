@@ -7,11 +7,12 @@ DB helpers."""
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import update
+from celery.exceptions import SoftTimeLimitExceeded
+from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 
 from app.core.config import settings
-from app.models.models import ImportRun, ImportRunStatus
+from app.models.models import ImportRun, ImportRunStatus, Job
 from app.services.confluence import ConfluenceError, is_transient
 from app.services.safe_fetch import SafeFetchError
 from app.workers import import_tasks, publication_tasks
@@ -20,12 +21,16 @@ from app.workers.celery_app import celery_app
 from app.workers.import_tasks import import_confluence
 from conftest import TestingSessionLocal
 from test_import_tasks import (  # noqa: F401 -- `sent`/`client_holder` are fixtures
+    PDF_BYTES,
+    _attachment,
     _db,
     _drain_continuations,
     _get_run,
     _make_owner,
     _make_run,
     _make_source,
+    _page,
+    _run_jobs,
     _three_page_tree,
     client_holder,
     sent,
@@ -592,3 +597,242 @@ def test_local_os_errors_are_not_retryable() -> None:
     assert import_tasks._is_retryable_failure(ConnectionResetError('peer reset'))
     assert import_tasks._is_retryable_failure(TimeoutError('timed out'))
     assert import_tasks._is_retryable_failure(ConfluenceError('x', status_code=503))
+
+
+def _down(page_ids: set[str], status_code: int = 500):
+    def fail(page_id: str) -> None:
+        if page_id in page_ids:
+            raise ConfluenceError(f'HTTP {status_code}', status_code=status_code)
+
+    return fail
+
+
+def _wide_tree(count: int):
+    client = _three_page_tree()
+    children = [str(number) for number in range(101, 101 + count)]
+    client.pages.update({page_id: _page(page_id, f'Child {page_id}', '<p>body</p>') for page_id in children})
+    client.children = {'100': children}
+    client.attachments = {}
+    return client
+
+
+@pytest.mark.parametrize('broken', [
+    {'103', '106', '107'},
+    {str(number) for number in range(101, 109)},
+    {str(number) for number in range(103, 111)},
+])
+def test_permanently_failing_pages_do_not_fail_the_run(sent, client_holder, broken) -> None:
+    client = client_holder['client'] = _wide_tree(10)
+    client.on_fetch = _down(broken)
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+    _drain_continuations(sent, max_rounds=60)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 11 - len(broken)
+    assert run.pages_failed == len(broken)
+    assert {entry['page_id'] for entry in run.state['errors']} == broken
+    assert run.error_message is None
+
+
+def test_an_outage_fails_the_run_after_a_bounded_number_of_requests(sent, client_holder) -> None:
+    client = client_holder['client'] = _wide_tree(45)
+    client.on_fetch = lambda page_id: _down(set(client.pages))(page_id) if len(client.fetched) > 1 else None
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+    _drain_continuations(sent, max_rounds=60)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FAILED
+    assert 'failures in a row' in run.error_message
+    assert len(client.fetched) == 1 + import_tasks._MAX_PAGE_FAILURES_IN_A_ROW + 2
+
+
+def test_a_large_broken_section_does_not_block_the_pages_behind_it(sent, client_holder) -> None:
+    client = client_holder['client'] = _wide_tree(45)
+    broken = set(client.children['100'][:40])
+    client.on_fetch = _down(broken)
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+    _drain_continuations(sent, max_rounds=60)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 6
+    assert run.pages_failed == len(broken)
+
+
+@pytest.mark.parametrize('status_code, expected', [(404, ImportRunStatus.FINISHED), (503, ImportRunStatus.FAILED)])
+def test_any_answer_of_the_source_rules_out_an_outage(sent, client_holder, status_code, expected) -> None:
+    client = client_holder['client'] = _wide_tree(30)
+    down = _down(set(client.children['100']))
+
+    def fetch(page_id: str) -> None:
+        down(page_id)
+        if len(client.fetched) > 1:
+            raise ConfluenceError(f'HTTP {status_code}', status_code=status_code)
+
+    client.on_fetch = fetch
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+    _drain_continuations(sent, max_rounds=60)
+    assert _get_run(run_id).status == expected
+
+
+def test_a_transient_failure_to_list_children_is_retried(sent_with_kwargs, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+    real = client.iter_children
+    failures = [429, 503]
+
+    def flaky(page_id: str):
+        if page_id == '100' and failures:
+            raise ConfluenceError('busy', status_code=failures.pop(0))
+        return real(page_id)
+
+    client.iter_children = flaky
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+    countdowns = []
+    while sent_with_kwargs:
+        name, args, kwargs = sent_with_kwargs.pop(0)
+        if name == 'import_confluence':
+            countdowns.append(kwargs.get('countdown'))
+            import_confluence(*args)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 3
+    assert run.state['errors'] == []
+    assert countdowns == [60, 120]
+    assert client.fetched == ['100', '101', '102']
+
+
+def test_children_that_stay_unlistable_are_recorded_after_the_retries(sent, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+    calls = []
+
+    def down(page_id: str):
+        calls.append(page_id)
+        raise ConfluenceError('busy', status_code=503)
+
+    client.iter_children = down
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+
+    import_confluence(run_id, 0)
+    _drain_continuations(sent)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert len(calls) == import_tasks._PAGE_TRANSIENT_RETRIES + 1
+    assert [entry['page_id'] for entry in run.state['errors']] == ['100']
+
+
+class _WorkerKilled(BaseException):
+    pass
+
+
+def _kill_and_reclaim(sent, run_id: str) -> None:
+    with pytest.raises(_WorkerKilled):
+        import_confluence(run_id, 0)
+    _set_run(run_id, updated_at=_stale())
+    import_confluence(run_id, 0)
+    _drain_continuations(sent)
+
+
+def test_a_worker_lost_while_listing_children_loses_no_page(sent, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+    real = client.iter_children
+
+    def killed(page_id: str):
+        client.iter_children = real
+        raise _WorkerKilled()
+
+    client.iter_children = killed
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    _kill_and_reclaim(sent, run_id)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 3
+    assert run.state['errors'] == []
+    assert client.fetched == ['100', '101', '102']
+
+
+def test_a_worker_lost_between_attachments_leaves_a_note_and_loses_no_page(sent, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+
+    def killed() -> bytes:
+        raise _WorkerKilled()
+
+    lost = _attachment('100', 'lost.pdf', PDF_BYTES)
+    lost._fetch = killed
+    client.attachments['100'].append(lost)
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    _kill_and_reclaim(sent, run_id)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 3
+    assert [entry['page_id'] for entry in run.state['errors']] == ['100']
+    assert 'attachments' in run.state['errors'][0]['error']
+    assert run.state['discovery_complete'] is True
+    assert sorted(client.fetched) == ['100', '101', '102']
+
+
+def test_a_soft_time_limit_between_attachments_loses_no_child_page(sent, client_holder) -> None:
+    client = client_holder['client'] = _three_page_tree()
+
+    def limit() -> bytes:
+        raise SoftTimeLimitExceeded()
+
+    late = _attachment('100', 'late.pdf', PDF_BYTES)
+    late._fetch = limit
+    client.attachments['100'].append(late)
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id))
+    import_confluence(run_id, 0)
+    _drain_continuations(sent)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert run.pages_imported == 3
+    assert [entry['page_id'] for entry in run.state['errors']] == ['100']
+
+
+def test_a_broker_error_for_attachment_ocr_does_not_fail_the_page(client_holder, monkeypatch) -> None:
+    client = client_holder['client'] = _three_page_tree()
+    client.attachments['100'].append(_attachment('100', 'root.pdf', PDF_BYTES))
+    monkeypatch.setattr(import_tasks, 'SessionLocal', TestingSessionLocal)
+    continuations = []
+
+    def send(name, args=None, **kwargs):
+        if name == 'process_job':
+            raise OperationalError('redis is gone', None, Exception('redis is gone'))
+        continuations.append((name, list(args or [])))
+
+    monkeypatch.setattr(celery_app, 'send_task', send)
+    owner = _make_owner()
+    run_id = _make_run(owner.id, _make_source(owner.id), options={'ocr_attachments': True, 'ocr_profile_id': 'ppocrv6_small'})
+    import_confluence(run_id, 0)
+    _drain_continuations(continuations)
+
+    run = _get_run(run_id)
+    assert run.status == ImportRunStatus.FINISHED
+    assert (run.pages_imported, run.pages_failed) == (3, 0)
+    with _db() as db:
+        assert db.scalar(select(Job.id).where(Job.id == run.state['visited']['100'])) is not None
+    assert len(_run_jobs(run_id)) == 5

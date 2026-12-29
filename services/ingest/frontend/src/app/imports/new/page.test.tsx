@@ -8,9 +8,10 @@ import NewImportPage from './page';
 const navigation = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn(), query: 'from=old-run' }));
 vi.mock('next/navigation', () => ({ useRouter: () => navigation, useSearchParams: () => new URLSearchParams(navigation.query) }));
 vi.mock('@/lib/api', async importOriginal => ({ ...await importOriginal<typeof import('@/lib/api')>(), apiJson: vi.fn() }));
-vi.mock('@/lib/webhooks', () => ({ listWebhookConnections: async () => ({ items: [] }) }));
+const webhooks = vi.hoisted(() => ({ items: [] as { id: string; name: string; enabled: boolean }[] }));
+vi.mock('@/lib/webhooks', () => ({ listWebhookConnections: async () => webhooks }));
 vi.mock('@/lib/auth-context', () => ({ useAuth: () => ({ user: { role: 'user' } }) }));
-afterEach(() => { cleanup(); navigation.push.mockReset(); navigation.replace.mockReset(); navigation.query = 'from=old-run'; vi.mocked(apiJson).mockReset(); });
+afterEach(() => { cleanup(); navigation.push.mockReset(); navigation.replace.mockReset(); navigation.query = 'from=old-run'; vi.mocked(apiJson).mockReset(); webhooks.items = []; });
 
 const SOURCE = { id: 'source-1', name: 'Confluence', base_url: 'https://wiki.example', server_kind: 'cloud', auth_type: 'cloud_basic', auth_username: 'ada@example.com', has_credential: true };
 const SYNC = {
@@ -117,4 +118,32 @@ it('requires a target knowledge space for a new import', async () => {
   fireEvent.click(await screen.findByRole('button', { name: 'Import starten' }));
   expect(await screen.findByText('Bitte einen Ziel-Wissensbereich wählen.')).toBeTruthy();
   expect(api.mock.calls.some(([path]) => path === '/api/v1/import/runs')).toBe(false);
+});
+
+it.each([
+  { state: 'disabled', items: [{ id: 'hook-1', name: 'Archiv', enabled: false }] },
+  { state: 'not listed', items: [] },
+])('keeps the webhook of an edited import while it is $state, until another target is chosen', async ({ items }) => {
+  webhooks.items = items;
+  navigation.query = 'sync=sync-1';
+  const stored = { ...SYNC, options: { ...SYNC.options, webhook_connection_id: 'hook-1' } };
+  const api = vi.mocked(apiJson);
+  api.mockImplementation(async (path, options) => {
+    if (path === '/api/v1/import/sources') return { items: [SOURCE] };
+    if (path === '/api/v1/import/syncs/sync-1') return stored;
+    if (path === '/api/v1/import/syncs/sync-1/run') return { id: 'sync-run' };
+    return { items: [], profiles: [], method: options?.method };
+  });
+  const savedWebhooks = () => api.mock.calls.filter(([, init]) => init?.method === 'PATCH').map(([, init]) => JSON.parse(String(init?.body)).options.webhook_connection_id);
+  render(<NewImportPage />);
+  const option = await screen.findByRole('option', { name: 'Bisheriger Webhook (deaktiviert oder nicht verfügbar)' });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern & jetzt synchronisieren' }));
+  await waitFor(() => expect(savedWebhooks()).toEqual(['hook-1']));
+  cleanup();
+
+  render(<NewImportPage />);
+  await screen.findByRole('option', { name: option.textContent! });
+  fireEvent.change(screen.getByDisplayValue(option.textContent!), { target: { value: '' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Speichern & jetzt synchronisieren' }));
+  await waitFor(() => expect(savedWebhooks()).toEqual(['hook-1', null]));
 });

@@ -514,6 +514,17 @@
             ],
             "title": "Is Active"
           },
+          "oidc_provider_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oidc Provider Id"
+          },
           "password": {
             "anyOf": [
               {
@@ -5192,6 +5203,11 @@
             "title": "Skipped Import Jobs",
             "type": "integer"
           },
+          "skipped_processed_jobs": {
+            "default": 0,
+            "title": "Skipped Processed Jobs",
+            "type": "integer"
+          },
           "skipped_released_jobs": {
             "default": 0,
             "title": "Skipped Released Jobs",
@@ -5268,6 +5284,21 @@
               }
             ],
             "title": "Description"
+          },
+          "expected_grants": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CollectionGrantInput"
+                },
+                "maxItems": 1000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Grants"
           },
           "grants": {
             "anyOf": [
@@ -6208,7 +6239,7 @@
               "maxLength": 200,
               "type": "string"
             },
-            "maxItems": 50,
+            "maxItems": 200,
             "title": "Tags",
             "type": "array"
           }
@@ -7091,10 +7122,15 @@
             },
             "title": "Items",
             "type": "array"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
           }
         },
         "required": [
-          "items"
+          "items",
+          "total"
         ],
         "title": "ImportRunListResponse",
         "type": "object"
@@ -18737,6 +18773,11 @@
             ],
             "title": "Locale"
           },
+          "oidc_assignment_pending": {
+            "default": false,
+            "title": "Oidc Assignment Pending",
+            "type": "boolean"
+          },
           "oidc_provider_id": {
             "anyOf": [
               {
@@ -18747,6 +18788,11 @@
               }
             ],
             "title": "Oidc Provider Id"
+          },
+          "oidc_provider_missing": {
+            "default": false,
+            "title": "Oidc Provider Missing",
+            "type": "boolean"
           },
           "role": {
             "$ref": "#/components/schemas/UserRole"
@@ -25322,6 +25368,23 @@
               "title": "Folder Path",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "expected_jobs",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Jobs"
+            }
           }
         ],
         "responses": {
@@ -25397,6 +25460,23 @@
             "schema": {
               "title": "Folder Path",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_jobs",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Expected Jobs"
             }
           }
         ],
@@ -25777,6 +25857,29 @@
               "default": false,
               "title": "Active",
               "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 500,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
             }
           }
         ],

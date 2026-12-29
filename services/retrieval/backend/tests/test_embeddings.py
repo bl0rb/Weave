@@ -73,7 +73,13 @@ def _provider(**overrides) -> OpenAICompatibleProvider:
     return OpenAICompatibleProvider(**defaults)
 
 
-def test_openai_provider_sends_single_item_input_and_model():
+@pytest.fixture
+def one_dimension(monkeypatch):
+    monkeypatch.setattr(settings, 'embedding_dimension', 1)
+
+
+def test_openai_provider_sends_single_item_input_and_model(monkeypatch):
+    monkeypatch.setattr(settings, 'embedding_dimension', 2)
     provider = _provider()
     with patch(
         'app.services.embeddings.post_json_within', return_value=_FakeResponse(200, _embedding_payload([1.0, 2.0]))
@@ -87,6 +93,7 @@ def test_openai_provider_sends_single_item_input_and_model():
     assert mock_post.call_args.kwargs['json']['input'] == ['what is the return policy?']
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_sends_query_input_type():
     """This provider only ever embeds the incoming search string, never
     chunk text meant for the index -- see embed_query's own docstring for
@@ -100,6 +107,7 @@ def test_openai_provider_sends_query_input_type():
     assert mock_post.call_args.kwargs['json']['input_type'] == 'query'
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_model_name_identical_in_request_and_property():
     """The model name must never be renamed for the query/passage
     distinction -- input_type carries that instead. Same name goes out on
@@ -116,6 +124,7 @@ def test_openai_provider_model_name_identical_in_request_and_property():
     assert sent_model == provider.model_name
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_retries_429_then_succeeds(monkeypatch):
     sleeps: list[float] = []
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: sleeps.append(seconds))
@@ -131,6 +140,7 @@ def test_openai_provider_retries_429_then_succeeds(monkeypatch):
     assert len(sleeps) == 1
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_retries_5xx_then_succeeds(monkeypatch):
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: None)
     provider = _provider()
@@ -143,6 +153,7 @@ def test_openai_provider_retries_5xx_then_succeeds(monkeypatch):
     assert mock_post.call_count == 2
 
 
+@pytest.mark.usefixtures('one_dimension')
 def test_openai_provider_retries_transport_error_then_succeeds(monkeypatch):
     monkeypatch.setattr('app.services.embeddings.time.sleep', lambda seconds: None)
     provider = _provider()
@@ -159,6 +170,20 @@ def test_openai_provider_retries_transport_error_then_succeeds(monkeypatch):
 
     assert vector == [5.0]
     assert mock_post.call_count == 2
+
+
+@pytest.mark.parametrize('vector, message', [
+    ([1.0] * 1536, 'expected 384 dimensions, got 1536'),
+    ([float('inf')] * 384, 'non-finite'),
+    ([None] * 384, 'non-numeric'),
+])
+def test_openai_provider_refuses_vectors_the_index_cannot_be_compared_with(monkeypatch, vector, message):
+    monkeypatch.setattr(settings, 'embedding_dimension', 384)
+    with patch(
+        'app.services.embeddings.post_json_within', return_value=_FakeResponse(200, _embedding_payload(vector))
+    ):
+        with pytest.raises(EmbeddingProviderError, match=message):
+            _provider().embed_query('only')
 
 
 def test_openai_provider_400_raises_without_retry():
@@ -335,3 +360,26 @@ def test_embed_query_fails_fast_during_the_cooldown_after_a_provider_failure(mon
     clock[0] += embeddings_module._FAILURE_COOLDOWN_SECONDS
     assert embed_query('q') == [3.0, 0.5]
     assert len(provider.calls) == 3
+
+
+@pytest.mark.parametrize('status_code, cools_down', [
+    (400, False), (413, False), (422, False), (401, True), (403, True), (404, True), (429, True), (503, True),
+])
+@pytest.mark.usefixtures('one_dimension')
+def test_only_failures_that_affect_every_query_start_the_cooldown(monkeypatch, status_code, cools_down):
+    monkeypatch.setattr(settings, 'embedding_provider', 'openai')
+    monkeypatch.setattr(embeddings_module, '_RETRY_BACKOFF_SECONDS', 0.0)
+
+    def _answer(url, *, headers, json, deadline):
+        if json['input'] == ['too long']:
+            return _FakeResponse(status_code)
+        return _FakeResponse(200, _embedding_payload([1.0]))
+
+    monkeypatch.setattr(embeddings_module, 'post_json_within', _answer)
+    with pytest.raises(EmbeddingProviderError, match=f'HTTP {status_code}'):
+        embed_query('too long')
+    if cools_down:
+        with pytest.raises(EmbeddingProviderError, match='cooldown'):
+            embed_query('short')
+    else:
+        assert embed_query('short') == [1.0]

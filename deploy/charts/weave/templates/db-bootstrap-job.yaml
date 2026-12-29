@@ -231,7 +231,12 @@ spec:
                                         ('weave_api', :'api_pw'), ('weave_retrieval_ro', :'ro_pw');
               INSERT INTO wanted SELECT :'keda_role', :'keda_pw' WHERE :'keda_role' <> '';
               SELECT format('CREATE ROLE %I', r) FROM wanted WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = r)\gexec
-              SELECT format('ALTER ROLE %I WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L', r, pw) FROM wanted\gexec
+              SELECT format('ALTER ROLE %I WITH LOGIN%s%s%s NOCREATEDB NOCREATEROLE PASSWORD %L', r,
+                            CASE WHEN rolsuper THEN ' NOSUPERUSER' END, CASE WHEN rolreplication THEN ' NOREPLICATION' END,
+                            CASE WHEN rolbypassrls THEN ' NOBYPASSRLS' END, pw)
+              FROM wanted JOIN pg_roles ON rolname = r\gexec
+              SELECT format('GRANT %I TO CURRENT_USER', r)
+              FROM unnest(ARRAY['weave_ingest', 'weave_knowledge', 'weave_api']) AS r WHERE NOT pg_has_role(r, 'USAGE')\gexec
               SELECT format('CREATE DATABASE %I OWNER %I', d, o)
               FROM (VALUES (:'ingest_db', 'weave_ingest'), (:'knowledge_db', 'weave_knowledge'), (:'api_db', 'weave_api')) AS t(d, o)
               WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = d)\gexec
@@ -299,7 +304,10 @@ spec:
               # --- weave_knowledge ------------------------------------------
               # pgvector braucht zum Anlegen einen Superuser; Weave-Knowledges
               # eigenes CREATE EXTENSION IF NOT EXISTS findet sie dann vor.
-              psql -v ON_ERROR_STOP=1 -qtAX --dbname "$DB_KNOWLEDGE" -c 'CREATE EXTENSION IF NOT EXISTS vector'
+              if ! psql -v ON_ERROR_STOP=1 -qtAX --dbname "$DB_KNOWLEDGE" -c 'CREATE EXTENSION IF NOT EXISTS vector'; then
+                echo "${PGUSER} konnte pgvector in ${DB_KNOWLEDGE} nicht anlegen. Einmalig als Superuser dort CREATE EXTENSION vector ausfuehren und das Upgrade wiederholen." >&2
+                exit 1
+              fi
               adopt "$DB_KNOWLEDGE" weave_knowledge
               # Das alte "jede kuenftige Tabelle"-Default-Privileg faellt weg,
               # egal fuer welche Rolle es gesetzt war; SELECT nur auf den

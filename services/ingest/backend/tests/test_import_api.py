@@ -11,7 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import event, select
 
 from app.api import import_routes
 from app.core.config import settings
@@ -20,6 +20,7 @@ from app.models.models import (
     ImportRun,
     ImportRunStatus,
     ImportSource,
+    ImportSync,
     Job,
     JobArtifact,
     JobStatus,
@@ -366,6 +367,44 @@ def test_delete_source_keeps_runs_with_null_source_id():
     row = _get_run_row(run.id)
     assert row is not None
     assert row.source_id is None
+
+
+def test_delete_source_is_refused_while_a_run_is_active():
+    user = _user('imp-src-del-active')
+    source = _make_source(user.id)
+    run = _make_run(user.id, source_id=source.id, status=ImportRunStatus.RUNNING)
+    client = login_as(user.username)
+
+    assert client.delete(f'/api/v1/import/sources/{source.id}').status_code == 409
+    assert _get_run_row(run.id).source_id == source.id
+
+    with _db() as db:
+        db.get(ImportRun, run.id).status = ImportRunStatus.CANCELLED
+        db.commit()
+    assert client.delete(f'/api/v1/import/sources/{source.id}').status_code == 200
+
+
+def test_sync_update_keeps_its_disabled_webhook_but_accepts_no_other_disabled_one():
+    user = _user('imp-sync-webhook')
+    source = _make_source(user.id)
+    stored = _make_webhook_connection(user.id, enabled=False)
+    other = _make_webhook_connection(user.id, enabled=False)
+    with _db() as db:
+        sync = ImportSync(
+            source_id=source.id, owner_id=user.id, scope_type='space', scope_value='DOC',
+            options={'webhook_connection_id': stored.id},
+        )
+        db.add(sync)
+        db.commit()
+        sync_id = sync.id
+    client = login_as(user.username)
+
+    kept = client.patch(f'/api/v1/import/syncs/{sync_id}', json={'options': {'webhook_connection_id': stored.id, 'max_pages': 5}})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()['options']['webhook_connection_id'] == stored.id
+    assert kept.json()['options']['max_pages'] == 5
+    refused = client.patch(f'/api/v1/import/syncs/{sync_id}', json={'options': {'webhook_connection_id': other.id}})
+    assert refused.status_code == 422
 
 
 # --- Sources: /test probe -----------------------------------------------------
@@ -1436,3 +1475,33 @@ def test_create_run_space_scope_rejects_titled_display_link(monkeypatch):
         json={'source_id': source.id, 'scope': {'type': 'space', 'value': 'https://wiki.example.com/display/ENG/Release+Notes'}},
     )
     assert resp.status_code == 422, resp.text
+
+
+def test_run_list_is_paged_and_never_loads_the_crawl_state():
+    user = _user('run-list-pages')
+    missing = [{'page_id': str(index), 'title': 'x', 'job_id': 'j', 'url': ''} for index in range(3)]
+    states = [None, {}, {'visited': {}, 'missing_pages': missing}]
+    runs = [_make_run(user.id, status=ImportRunStatus.FINISHED, state=state) for state in states]
+    client = login_as(user.username)
+
+    statements = []
+
+    def record(_conn, _cursor, statement, *_args):
+        statements.append(statement)
+
+    engine = _db().get_bind()
+    event.listen(engine, 'before_cursor_execute', record)
+    try:
+        listed = client.get('/api/v1/import/runs').json()
+    finally:
+        event.remove(engine, 'before_cursor_execute', record)
+    assert listed['total'] == 3
+    assert [item['id'] for item in listed['items']] == [run.id for run in reversed(runs)]
+    assert [item['missing_page_count'] for item in listed['items']] == [3, 0, 0]
+    assert not [statement for statement in statements if 'import_runs.state AS' in statement or 'import_runs.options AS' in statement]
+
+    pages = [client.get(f'/api/v1/import/runs?limit=2&offset={offset}').json() for offset in (0, 2)]
+    assert [len(page['items']) for page in pages] == [2, 1]
+    assert [item['id'] for page in pages for item in page['items']] == [item['id'] for item in listed['items']]
+    assert client.get('/api/v1/import/runs?active=true').json() == {'items': [], 'total': 0}
+    assert client.get('/api/v1/import/runs?limit=501').status_code == 422

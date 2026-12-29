@@ -420,7 +420,7 @@ docker compose -f docker-compose.weave.yml exec postgres psql -U weave -d weave_
 Die Namen müssen genau so lauten. Einen abgebrochenen Aufbau ersetzt die Migration selbst.
 
 Ohne Vorab-Aufbau kann der Start großer Installationen länger dauern, als die Prüfungen warten:
-im Chart startet die Liveness-Probe den Pod nach etwa 80 s neu, in Compose gilt der Container nach
+im Chart startet die Startup-Probe den Pod nach etwa einer Stunde neu, in Compose gilt der Container nach
 etwa 190 s als ungesund. Die Daten nehmen keinen Schaden: Postgres baut den begonnenen Index zu Ende,
 und der nächste Start macht dort weiter. Nichts von Hand löschen. In Compose bricht `docker compose up -d`
 dann mit `dependency failed to start` ab. Sobald `weave-knowledge` gesund ist, denselben Befehl noch einmal
@@ -1857,8 +1857,9 @@ Regeln, damit der IdP nichts kaputtmacht:
   mehr ab.
 - **Der letzte aktive Admin bleibt Admin**, auch wenn er die Gruppe verlässt
   (Warnung im Worker-Log).
-- **Fehlt der Claim, ändert sich nichts** — weder Teams noch Rolle. Bei Entra ID
-  passiert das bei zu vielen Gruppen (Overage, `_claim_names`).
+- **Fehlt der Claim, zählt das als „keine Gruppe“** (mit Warnung im Worker-Log).
+  Nichts ändert sich, weder Teams noch Rolle, bei zu vielen Gruppen (Entra ID:
+  Overage, `_claim_names`) und wenn der Userinfo-Endpunkt nicht antwortet.
 
 Zwei Dinge, die still schiefgehen:
 
@@ -3149,7 +3150,10 @@ der Pod beim nächsten Start. (`BACKUP_RUN_STALE_SECONDS` gibt es nicht mehr.)
    Tabelle vollständig, wodurch bestehende Sitzungen ungültig werden — der
    Wiederherstellungsbericht weist ausdrücklich darauf hin.
 7. Der Wissensindex baut sich anschließend automatisch neu auf, sobald ein
-   Ingest-Worker läuft (kein manueller Schritt nötig) — siehe oben. Bleiben
+   Ingest-Worker läuft (kein manueller Schritt nötig) — siehe oben. Nur ein
+   Stand, den Weave-Knowledge seit der Sicherung zurückgezogen oder durch eine
+   neuere Version ersetzt hat, endet als „Übergabe fehlgeschlagen“: am Dokument
+   „Übergabe erneut versuchen“, bis es wieder „Für KI verfügbar“ ist. Bleiben
    danach einzelne Veröffentlichungen unerwartet unausgeliefert, lässt sich
    derselbe Neuaufbau manuell über Admin → „Betrieb & Sicherheit“ → „Werkzeuge" →
    „Index-Wartung" → „Index aus Freigaben neu aufbauen" erneut anstoßen. Steht
@@ -3816,7 +3820,7 @@ Worker-Verluste (gezählt, wenn ein Chunk tatsächlich per Lease-Reclaim
 wiederaufgenommen wird, nicht pro Nachstellung — ein Run, der nur hinter
 einem Queue-Stau wartet, bleibt unberührt) und die Backoff-Versuche;
 darüber hinaus endet der Run mit einer entsprechenden Meldung samt letztem
-Fehler. Ein hängender Run zählt weiterhin gegen das Limit aktiver Runs eines
+Fehler, bei einzelnen Seiten zählt nur die Seite als fehlgeschlagen. Ein hängender Run zählt weiterhin gegen das Limit aktiver Runs eines
 Nutzers, bis der Reaper ihn fortsetzt oder er abgebrochen wird.
 
 Nutzer-Webhooks (`webhook_deliveries`) holen sich verlorene Nachrichten
@@ -4665,10 +4669,10 @@ Weiterleitungen folgt es nie: Sie trügen das Token zur neuen Adresse.
 
 7. **60 Turns gegen einen runtime-Pod.** runtime und api auf je eine
    Replik festhalten (HPA: `minReplicas` = `maxReplicas` = 1) und 60 Turns
-   gleichzeitig schicken. Geprüft wird die Annahme, dass die runtime
-   synchrone Teile in einem Thread-Pool mit 40 Plätzen (anyio-Vorgabe)
-   abarbeitet, in runtime und api je Prozess: Die Turns 41 bis 60 sollen
-   warten, nicht scheitern. Hier entscheidet nur „Chat-Fehler“; ohne
+   gleichzeitig schicken. Geprüft wird die Annahme, dass 60 Turns je Prozess
+   unter `RUNTIME_CHAT_MAX_CONCURRENT` (256) und `CHAT_MAX_CONCURRENT` (64)
+   bleiben und retrieval höchstens `SEARCH_MAX_CONCURRENT` (40) Suchen zugleich
+   ausführt: Weitere Suchen sollen warten, nicht scheitern. Hier entscheidet nur „Chat-Fehler“; ohne
    `--baseline` ist die TTFT nur Anzeige, denn längeres Warten ist hier
    erwartet, und `--skip embedding` lässt die Prüfung der Suche aus.
 

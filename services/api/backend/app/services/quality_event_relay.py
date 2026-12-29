@@ -7,7 +7,7 @@ from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import httpx
-from sqlalchemy import ColumnElement, delete, func, select, update
+from sqlalchemy import ColumnElement, case, delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core import db as db_module
@@ -134,7 +134,9 @@ def prune(db: Session, current: datetime) -> int:
         db,
         QualityEventOutbox.status == STATUS_PENDING,
         QualityEventOutbox.event_name != ERASURE_REQUESTED,
-        QualityEventOutbox.created_at < cutoff,
+        QualityEventOutbox.created_at < case(
+            (QualityEventOutbox.event_name == FEEDBACK_DELETED, min(cutoff, current - erasure_retention)), else_=cutoff
+        ),
     )
     _delete_unlocked(
         db,

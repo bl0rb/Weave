@@ -133,14 +133,14 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
+          {{- with include "weave.startupProbe" $c.probes }}
+          {{- . | nindent 10 }}
+          {{- end }}
           {{- if $c.probes.liveness.enabled }}
           # Der Start wartet erst auf Postgres und faehrt dann Alembic
           # (entrypoint.sh des Images), bevor uvicorn ueberhaupt lauscht.
-          # Eine fehlschlagende Readiness kostet in dieser Zeit nichts, eine
-          # fehlschlagende Liveness startet den Pod mitten in der Migration
-          # neu -- mit den Vorgabewerten aus values.yaml bleiben dafuer
-          # initialDelaySeconds + failureThreshold x periodSeconds. Wer
-          # laengere Migrationen erwartet, erhoeht genau die.
+          # Dafuer bleiben mit den Vorgabewerten aus values.yaml
+          # startup.failureThreshold x startup.periodSeconds.
           livenessProbe:
             httpGet:
               path: {{ $c.probes.liveness.path }}

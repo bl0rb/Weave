@@ -28,10 +28,11 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from sqlalchemy import delete
 
 from app.core.config import settings
-from app.models.models import Collection, ImportRun, Job, JobStatus, User, WebhookConnection, WebhookDelivery
-from app.services import security
+from app.models.models import BenchmarkRun, Collection, CollectionGrant, ImportRun, Job, JobStatus, User, WebhookConnection, WebhookDelivery
+from app.services import security, webhooks
 from app.services.webhooks import (
     build_document_processed_payload,
     build_job_payload,
@@ -402,6 +403,11 @@ def test_build_document_processed_payload_carries_version_lineage() -> None:
         assert payload['engine'] == 'pypdf-fallback'
     finally:
         db.close()
+
+
+@pytest.mark.parametrize('value', ['2026-06-31', '!!timestamp foo', '!!int ""', '!!bool foo'])
+def test_frontmatter_with_an_unreadable_value_is_ignored(value) -> None:
+    assert webhooks._parse_frontmatter(f'---\nvalid_until: {value}\n---\n\nText') == {}
 
 
 def test_build_document_processed_payload_falls_back_without_frontmatter() -> None:
@@ -1219,6 +1225,43 @@ def test_dispatch_job_event_never_leaves_a_chat_only_space(db_session) -> None:
     space.chat_only = False
     db.commit()
     assert webhook_tasks._recipient_allowed(db, user.id, job) is True
+
+
+def test_profile_comparison_variant_follows_the_space_of_its_document(db_session) -> None:
+    db = db_session
+    user = create_test_user(username='webhook_variant', email='webhook_variant@example.com')
+    connection = _make_connection(db, user.id)
+    space = add_legacy_collection(db, owner_id=user.id, slug='intern-variant', name='Intern', chat_only=True)
+    source = _make_job(db, user.id)
+    source.processing_info = {'settings': {'collection_id': space.id}}
+    run = BenchmarkRun(owner_id=user.id, original_filename='x.pdf', content_sha256='0' * 64, source_job_id=source.id)
+    db.add(run)
+    db.flush()
+    variant = _make_job(db, user.id)
+    variant.benchmark_run_id = run.id
+    delivery = WebhookDelivery(
+        connection_id=connection.id, connection_name=connection.name, owner_id=user.id, event='job.finished',
+        job_id=variant.id, status='pending',
+    )
+    db.add(delivery)
+    db.commit()
+
+    with patch.object(webhook_tasks, 'send_webhook_request') as send:
+        webhook_tasks.deliver_webhook.run(delivery.id)
+    send.assert_not_called()
+    db.expire_all()
+    assert db.get(WebhookDelivery, delivery.id).status == 'failed'
+
+    space.chat_only = False
+    db.commit()
+    assert webhook_tasks._recipient_allowed(db, user.id, variant) is True
+    db.execute(delete(CollectionGrant).where(CollectionGrant.collection_id == space.id))
+    db.commit()
+    db.expire_all()
+    assert webhook_tasks._recipient_allowed(db, user.id, variant) is False
+    run.source_job_id = str(uuid.uuid4())
+    db.commit()
+    assert webhook_tasks._recipient_allowed(db, user.id, variant) is False
 
 
 def test_dispatch_job_event_document_processed_delivers_when_configured(db_session) -> None:

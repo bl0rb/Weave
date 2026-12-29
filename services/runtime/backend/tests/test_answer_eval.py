@@ -14,12 +14,13 @@ import pytest
 
 from app import eval_cli
 from app.core.config import settings
+from app.schemas.bot import RetrievalFilters
 from app.schemas.chat import ChatResponse, ChatTrace, ChatUser, GuardTrace, Source
 from app.services import answer_eval
 from app.services import llm as llm_service
 from app.services import retrieval_client
 from app.services.answer_eval import AnswerSpec, GoldenItem, LLMJudge
-from app.services.botconfig import BotNotFoundError
+from app.services.botconfig import BotNotFoundError, load_bot
 from app.services.llm import LLMResult, LLMUsage
 from app.services.retrieval_client import RetrievedChunk, RetrievedChunkScores
 from tests.conftest import REPO_BOTS_DIR  # noqa: F401 -- bots_dir set for the real pipeline
@@ -448,6 +449,37 @@ def test_evaluate_answers_aborts_on_configuration_errors(pipeline):
     # legal-support offers no extra endpoints: LlmEndpointNotAllowed is fatal too.
     with pytest.raises(answer_eval.BotPermissionDenied):
         answer_eval.evaluate_answers(GOLDEN, bot_id='legal-support', endpoints=['other'], user=LEGAL_USER)
+
+
+def _bot_without_filters(bot_id):
+    bot = load_bot(bot_id)
+    return bot.model_copy(update={'retrieval': bot.retrieval.model_copy(update={'filters': RetrievalFilters()})})
+
+
+@pytest.mark.parametrize('combined', [True, False])
+def test_evaluate_answers_records_the_search_of_the_knowledge_memory_once(pipeline, monkeypatch, combined):
+    memory_calls = []
+    plain = answer_eval.evaluate_answers(GOLDEN[:1], bot_id='legal-support', user=LEGAL_USER).results[0]
+
+    def _post(url, headers=None, json=None, timeout=None):
+        search = {'results': [_result(c, i) for i, c in enumerate(_CHUNKS[json['query']], 1)], 'trace': {}}
+        if not url.endswith('/memory'):
+            return _FakeResponse(200, search)
+        memory_calls.append(url)
+        memory = {'collections': [], 'documents': []}
+        return _FakeResponse(200, {**memory, 'search': search} if combined else memory)
+
+    monkeypatch.setattr('app.services.retrieval_client.httpx.post', _post)
+    monkeypatch.setattr(settings, 'knowledge_memory_mode', 'extractive')
+    monkeypatch.setattr('app.services.chat.load_bot', _bot_without_filters)
+    original_memory = retrieval_client.memory
+    result = answer_eval.evaluate_answers(GOLDEN[:1], bot_id='legal-support', user=LEGAL_USER).results[0]
+
+    assert retrieval_client.memory is original_memory
+    assert memory_calls
+    assert result.searches == 1 and result.retrieved == plain.retrieved
+    assert result.metrics == plain.metrics
+    assert result.metrics['context_recall'] == result.metrics['mrr'] == 1.0
 
 
 def test_recorders_are_removed_afterwards_and_inert_outside_a_turn(pipeline):

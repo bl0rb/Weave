@@ -534,3 +534,23 @@ def test_different_names_are_bounded_per_package(tmp_path, monkeypatch):
     assert docx_to_markdown(_raw(tmp_path, _doc(_p('Text') + elements), name='ok.docx')) == 'Text\n'
     with pytest.raises(RuntimeError, match='different element and attribute names'):
         docx_to_markdown(_raw(tmp_path, _doc(_p('Text') + elements), {'word/styles.xml': f'<s>{attributes}</s>'}))
+
+
+def test_a_long_comment_is_parsed_in_linear_time(tmp_path):
+    comment = '<!--' + ''.join(f'{index:08d}' for index in range(1_500_000)) + '-->'
+    path = _raw(tmp_path, _doc(comment + _p('Hallo')))
+    start = time.process_time()
+    assert docx_to_markdown(path) == 'Hallo\n'
+    assert time.process_time() - start < 1.5
+
+
+def test_a_reset_default_namespace_is_read(tmp_path):
+    document = _doc(_p('Hallo') + '<x xmlns="urn:acme"><y xmlns=""/></x>')
+    assert docx_to_markdown(_raw(tmp_path, document)) == 'Hallo\n'
+
+
+@pytest.mark.parametrize('encoding', ['utf-8', 'utf-16', 'iso-8859-1'])
+@pytest.mark.parametrize('markup', ['<!--{}-->', '<?pi {}?>'])
+def test_ampersands_in_comments_and_instructions_are_ignored(tmp_path, encoding, markup):
+    document = f'<?xml version="1.0" encoding="{encoding}"?>' + _doc(markup.format('&' * 5_000) + _p('Hallo'))
+    assert docx_to_markdown(_raw(tmp_path, document.encode(encoding))) == 'Hallo\n'

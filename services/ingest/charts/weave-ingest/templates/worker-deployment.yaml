@@ -107,11 +107,11 @@ spec:
               value: /home/weave-ingest
             {{- end }}
             - name: CELERY_TASK_SOFT_TIME_LIMIT_SECONDS
-              value: {{ .Values.worker.celery.taskSoftTimeLimitSeconds | quote }}
+              value: {{ .Values.worker.celery.taskSoftTimeLimitSeconds | int64 | quote }}
             - name: CELERY_TASK_TIME_LIMIT_SECONDS
-              value: {{ .Values.worker.celery.taskTimeLimitSeconds | quote }}
+              value: {{ .Values.worker.celery.taskTimeLimitSeconds | int64 | quote }}
             - name: CELERY_BROKER_VISIBILITY_TIMEOUT_SECONDS
-              value: {{ .Values.worker.celery.visibilityTimeoutSeconds | quote }}
+              value: {{ .Values.worker.celery.visibilityTimeoutSeconds | int64 | quote }}
             - name: WORKER_LOG_CAPTURE_LEVEL
               value: {{ .Values.worker.log.captureLevel | quote }}
             - name: WORKER_LOG_RETENTION_MAX_ROWS

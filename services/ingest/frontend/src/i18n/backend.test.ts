@@ -57,6 +57,20 @@ describe('backendText', () => {
     expect(backendText('Input should be something new', 'de')).toBe('Input should be something new');
   });
 
+  it('translates the run messages of an import', () => {
+    expect(backendText('page https://x/a: https://x/a returned HTTP 500 (server error) (gave up after 21 failures in a row)', 'de'))
+      .toBe('Seite https://x/a: https://x/a hat HTTP 500 zurückgegeben (Serverfehler) (nach 21 Fehlern in Folge aufgegeben)');
+    expect(backendText('listing children of page 100: Confluence API request to https://x returned HTTP 503 (automatic retry in 60s)', 'de'))
+      .toBe('Unterseiten der Seite 100 konnten nicht aufgelistet werden: Confluence-API-Anfrage an https://x lieferte HTTP 503 (automatischer Neuversuch in 60 s)');
+    expect(backendText('API-Liste konnte nicht gelesen werden: Liste (GET /x): HTTP 429 (Ratenlimit erreicht) (gave up after 5 automatic retries)', 'en'))
+      .toBe('API list could not be read: List (GET /x): HTTP 429 (rate limit reached) (gave up after 5 automatic retries)');
+    for (const text of [
+      'interrupted while storing the attachments of this page; some of them may be missing',
+      'time budget reached: not every attachment was checked for changes; the next sync continues there',
+      'listing children of this page failed: timed out',
+    ]) expect(backendText(text, 'de')).not.toBe(text);
+  });
+
   it('has a German text for too many redirects', () => {
     expect(backendText('exceeded max_redirects=5 fetching https://x', 'de')).toBe('Mehr als 5 Weiterleitungen beim Abruf von https://x');
   });

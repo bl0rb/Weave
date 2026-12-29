@@ -234,13 +234,7 @@ def _choose_branch(
     # (chat.py's `prepare_turn`) may have swapped `bot.model` since -- the
     # override sets its own `supports_tools`, so re-checking here is right
     # whether or not an override happened.
-    agent_mode_supported = bot.model.provider == 'fake' or bool(bot.model.supports_tools)
-    if (
-        bot.agent is not None
-        and bot.agent.enabled
-        and agent_mode_supported
-        and decision.intent in chat_service._AGENT_ELIGIBLE_INTENTS
-    ):
+    if router_service.agent_mode_active(bot) and decision.intent in chat_service._AGENT_ELIGIBLE_INTENTS:
         return 'multi_agent' if len(bot.agent.subagents) > 1 else 'agent'
     complex_knowledge_fallback = decision.intent == 'complex' and decision.needs_retrieval and bot.retrieval.enabled
     if decision.intent in chat_service._V1_UNSUPPORTED_INTENTS and not complex_knowledge_fallback:

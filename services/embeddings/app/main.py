@@ -93,7 +93,11 @@ def _uses_query_lane(input_type: str | None, count: int) -> bool:
     )
 
 
-def _load_model_in_background() -> None:
+_LOAD_RETRY_SECONDS = 10.0
+_LOAD_RETRY_MAX_SECONDS = 300.0
+
+
+def _load_model_in_background(stop: threading.Event) -> None:
     """Run on a daemon thread started by `lifespan` below. Looks up
     `encoder_module.build_embedder` (a module attribute, not a value bound
     as this function's own default argument) EVERY time it's called, so
@@ -102,19 +106,27 @@ def _load_model_in_background() -> None:
     triggering startup, without needing to touch this function itself --
     see tests/test_startup.py.
     """
-    try:
-        encoder_state.embedder = encoder_module.build_embedder(settings)
-        encoder_state.warm = True
-    except Exception as exc:  # noqa: BLE001 -- any failure here must set load_error, not crash a daemon thread silently
-        encoder_state.load_error = str(exc)
-        logger.exception('failed to load embeddings model %r', settings.embeddings_model)
+    pause = _LOAD_RETRY_SECONDS
+    while not stop.is_set():
+        try:
+            encoder_state.embedder = encoder_module.build_embedder(settings)
+            encoder_state.load_error = None
+            encoder_state.warm = True
+            return
+        except Exception as exc:  # noqa: BLE001 -- any failure here must set load_error, not crash a daemon thread silently
+            encoder_state.load_error = str(exc)
+            logger.exception('failed to load embeddings model %r, next attempt in %.0f s', settings.embeddings_model, pause)
+        stop.wait(pause)
+        pause = min(pause * 2, _LOAD_RETRY_MAX_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    thread = threading.Thread(target=_load_model_in_background, name='embeddings-model-loader', daemon=True)
+    stop = threading.Event()
+    thread = threading.Thread(target=_load_model_in_background, args=(stop,), name='embeddings-model-loader', daemon=True)
     thread.start()
     yield
+    stop.set()
     # Nothing to release on shutdown: the onnxruntime session and tokenizer
     # are freed when the process exits, and the loader thread is a daemon
     # (never blocks process exit even mid-download).

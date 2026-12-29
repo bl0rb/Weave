@@ -102,7 +102,7 @@ spec:
               value: {{ .Values.backend.runAlembicOnStartup | quote }}
             {{- if .Values.backend.maxUploadBytes }}
             - name: MAX_UPLOAD_BYTES
-              value: {{ .Values.backend.maxUploadBytes | quote }}
+              value: {{ .Values.backend.maxUploadBytes | int64 | quote }}
             {{- end }}
             - name: IMPORT_ENABLED
               value: {{ .Values.importer.enabled | quote }}
@@ -140,6 +140,12 @@ spec:
             # on the worker, which sets this too.
             - name: VL_PRIVATE_HOST_ALLOWLIST
               value: {{ .Values.vl.privateHostAllowlist | toJson | quote }}
+          startupProbe:
+            httpGet:
+              path: /api/v1/health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 720
           livenessProbe:
             httpGet:
               path: /api/v1/health

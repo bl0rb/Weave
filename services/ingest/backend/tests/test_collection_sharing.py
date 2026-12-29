@@ -245,6 +245,28 @@ def test_patch_validates_grants():
     assert _subjects(deduplicated.json()) == [(owner.id, None, 'owner'), (None, team_id, 'reader')]
 
 
+def test_patch_refuses_a_grant_list_based_on_an_outdated_one():
+    owner = _user('share-stale-owner')
+    removed = _user('share-stale-removed')
+    added = _user('share-stale-added')
+    owner_client = login_as(owner.username)
+    me = {'user_id': owner.id, 'role': 'owner'}
+    outdated = [me, {'user_id': removed.id, 'role': 'reader'}]
+    collection_id = _create(owner_client, 'Stale Grants', grants=outdated[1:]).json()['collection_id']
+    url = f'/api/v1/collections/{collection_id}'
+    current = [me, {'user_id': added.id, 'role': 'reader'}]
+    assert owner_client.patch(url, json={'grants': current, 'expected_grants': outdated}).status_code == 200
+
+    refused = owner_client.patch(url, json={'visibility': 'public', 'grants': outdated, 'expected_grants': outdated})
+    assert refused.status_code == 409
+    stored = owner_client.get(url).json()
+    assert stored['visibility'] == 'restricted'
+    assert {subject[0] for subject in _subjects(stored)} == {owner.id, added.id}
+
+    assert owner_client.patch(url, json={'grants': [me], 'expected_grants': list(reversed(current))}).status_code == 200
+    assert owner_client.patch(url, json={'grants': outdated}).status_code == 200
+
+
 def test_patch_changes_the_role_of_an_existing_grant():
     owner = _user('share-role-owner')
     grantee = _user('share-role-grantee')

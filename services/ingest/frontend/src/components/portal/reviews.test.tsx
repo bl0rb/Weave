@@ -316,6 +316,20 @@ it('updates a released preview from indexing to ready without reloading its mark
   expect(api.mock.calls.filter(([path]) => path === '/api/v1/portal/documents/doc')).toHaveLength(1);
 });
 
+it.each([
+  ['not_received', true], ['superseded', false],
+] as const)('explains a failed delivery unless a newer release replaced it (%s)', async (state, shown) => {
+  const release = { id: 'release', created_at: content.created_at, status: 'failed', error_message: 'Knowledge has withdrawn this version for good; delivering it again releases it as a new version' };
+  api.mockImplementation(async path => path === '/api/v1/portal/config' ? config
+    : path.startsWith('/api/v1/portal/indexing-status')
+      ? { items: [{ job_id: 'doc', release, indexing: { state, indexed_at: null, chunk_count: 0 } }] }
+      : { ...content, release: { ...release, error_message: null } });
+  render(<ReviewDocument id="doc" />);
+  await screen.findAllByText(shown ? /Grund: Der Wissensindex hat diesen Stand endgültig zurückgezogen/ : 'Durch neueren Stand ersetzt');
+  expect(Boolean(screen.queryByText(/Die Übergabe ist fehlgeschlagen/))).toBe(shown);
+  expect(Boolean(screen.queryByRole('button', { name: 'Übergabe erneut versuchen' }))).toBe(shown);
+});
+
 it('offers Neu indizieren for a released document and requeues it after confirmation', async () => {
   mockDocument({ release: { id: 'released', created_at: content.created_at, status: 'sent', error_message: null, released_by: 'anna' } });
   render(<ReviewDocument id="doc" />);
@@ -679,4 +693,28 @@ it('sends the hash of the text the editor was opened with', async () => {
   await waitFor(() => expect(api.mock.calls.some(([path]) => path.endsWith('/edit'))).toBe(true));
   const edit = api.mock.calls.find(([path]) => path.endsWith('/edit'));
   expect(JSON.parse(edit![1]!.body as string).markdown_sha256).toBe(content.markdown_sha256);
+});
+
+it('shows the list of the current filter when an older answer arrives last', async () => {
+  const item = (name: string) => ({ id: name, original_filename: name, status: 'FINISHED', collection_id: 'c1', collection_name: 'Service', created_at: '2026-09-01T12:00:00Z', quality_grade: 'A', quality_recommendation: 'allow', can_release: true, release: null, review_decision: null, source: { kind: 'upload', label: 'Hochgeladen', path: null, url: null } });
+  const answers = new Map<string, (page: unknown) => void>();
+  api.mockImplementation(path => new Promise(resolve => { answers.set(new URL(path, 'http://localhost').searchParams.get('review_state') ?? '', resolve); }));
+  render(<ReviewInbox />);
+  fireEvent.click(screen.getByRole('button', { name: 'Übersprungen' }));
+  await waitFor(() => expect(answers.has('skipped')).toBe(true));
+  await act(async () => { answers.get('skipped')!({ items: [item('Skipped.pdf')], total: 1 }); });
+  await act(async () => { answers.get('review')!({ items: [item('Open.pdf')], total: 1 }); });
+  expect(screen.getByText('Skipped.pdf')).toBeTruthy();
+  expect(screen.queryByText('Open.pdf')).toBeNull();
+});
+
+it('keeps unsaved edits when a reload fails', async () => {
+  mockDocument({ can_edit: true });
+  render(<ReviewDocument id="doc" />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Bearbeiten' }));
+  fireEvent.change(screen.getByLabelText('Markdown-Inhalt'), { target: { value: 'Mein Entwurf' } });
+  api.mockImplementation(async () => { throw new ApiError(502, 'Bad Gateway'); });
+  fireEvent.click(screen.getByRole('button', { name: 'Stand neu laden' }));
+  await screen.findByRole('alert');
+  expect((screen.getByLabelText('Markdown-Inhalt') as HTMLTextAreaElement).value).toBe('Mein Entwurf');
 });

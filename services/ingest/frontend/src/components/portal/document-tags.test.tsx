@@ -59,6 +59,28 @@ it('saves text typed but not yet added', async () => {
   expect(field().value).toBe('');
 });
 
+it('keeps a stored tag that contains a comma in one piece', async () => {
+  show({ tags: ['HR', 'vertrieb, marketing'], can_edit: true });
+  expect(save().disabled).toBe(true);
+  fireEvent.change(field(), { target: { value: 'hr, Neu' } });
+  expect(chips()).toEqual(['HR', 'vertrieb, marketing']);
+  fireEvent.click(save());
+  await screen.findByText(/^Tags gespeichert\./);
+  expect(JSON.parse(puts()[0][1]!.body as string)).toEqual({ tags: ['HR', 'vertrieb, marketing', 'neu'] });
+});
+
+it('takes a picked suggestion that contains a comma as one tag', async () => {
+  suggestions = () => ({ items: [{ name: 'vertrieb, marketing', count: 2 }] });
+  const { container } = show({ tags: ['hr'], can_edit: true });
+  await waitFor(() => expect(container.querySelectorAll('datalist option')).toHaveLength(1));
+  fireEvent.change(field(), { target: { value: 'vertrieb, marketing' } });
+  expect(chips()).toEqual(['hr', 'vertrieb, marketing']);
+  expect(field().value).toBe('');
+  fireEvent.click(save());
+  await screen.findByText(/^Tags gespeichert\./);
+  expect(JSON.parse(puts()[0][1]!.body as string)).toEqual({ tags: ['hr', 'vertrieb, marketing'] });
+});
+
 it('removes a tag and saves an empty list', async () => {
   show({ tags: ['vertrag'], can_edit: true });
   fireEvent.click(screen.getByRole('button', { name: 'Tag „vertrag“ entfernen' }));

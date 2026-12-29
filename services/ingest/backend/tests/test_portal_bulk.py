@@ -69,6 +69,8 @@ def test_review_total_ignores_superseded_versions(monkeypatch):
     def review():
         listing = authed.get('/api/v1/portal/documents', params={'review_state': 'review'}).json()
         badge = authed.get('/api/v1/portal/sidebar-summary').json()['review_documents']
+        stats = authed.get('/api/v1/portal/stats').json()
+        assert (stats['spaces'][0]['review'], stats['review_waiting']) == (listing['total'], listing['total'])
         return [item['id'] for item in listing['items']], listing['total'], badge
 
     assert review() == ([second.id], 1, 1)
@@ -359,3 +361,17 @@ def test_bulk_retry_reports_unreachable_queue(monkeypatch):
     assert response.status_code == 200, response.text
     assert response.json()['done'] == 0
     assert [error['job_id'] for error in response.json()['errors']] == [job.id]
+
+
+def test_bulk_release_accepts_a_repeated_document_id(monkeypatch):
+    _configure(monkeypatch)
+    monkeypatch.setattr(publication_tasks.deliver_release, 'delay', lambda *args: None)
+    suffix = uuid.uuid4().hex[:8]
+    user = create_test_user(username=f'repeated-{suffix}', email=f'repeated-{suffix}@example.com')
+    collection = _collection(user.id)
+    first, second = _job(user.id, collection), _job(user.id, collection)
+    response = login_as(user.username).post(
+        '/api/v1/portal/documents/bulk', json={'job_ids': [first.id, second.id, first.id], 'action': 'release'},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {'done': 2, 'errors': []}

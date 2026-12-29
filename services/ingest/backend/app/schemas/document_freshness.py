@@ -43,7 +43,7 @@ class DocumentTagsUpdate(BaseModel):
     the current ones (normalized: trimmed, lowercased, at most 64
     characters, duplicates dropped; [] removes all)."""
 
-    tags: list[Annotated[str, Field(max_length=200)]] = Field(max_length=50)
+    tags: list[Annotated[str, Field(max_length=200)]] = Field(max_length=200)
 
 
 class DocumentTagsResponse(PortalDocumentTags):

@@ -129,6 +129,20 @@ def test_admin_vl_connection_update_keeps_key_on_blank_omit():
         db.close()
 
 
+def test_admin_vl_connection_new_base_url_requires_the_api_key():
+    admin = login_as(_user('vlurl', role=UserRole.ADMIN).username)
+    connection = _make_vl_connection(base_url='https://vl.example.com', api_key='original-key-value')
+    path = f'/api/v1/auth/admin/vl-connections/{connection.id}'
+
+    assert admin.put(path, json={'base_url': 'https://vl.example.com/', 'model': 'other'}).status_code == 200
+    assert admin.put(path, json={'base_url': 'https://other.example.com'}).status_code == 422
+    with _db() as db:
+        assert db.get(VlConnection, connection.id).base_url == 'https://vl.example.com'
+    changed = admin.put(path, json={'base_url': 'https://other.example.com', 'api_key': 'other-key'})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()['base_url'] == 'https://other.example.com'
+
+
 def test_admin_vl_connection_delete():
     admin_user = _user('vldel', role=UserRole.ADMIN)
     admin = login_as(admin_user.username)

@@ -2537,3 +2537,111 @@ def test_0084_document_tags_round_trip(tmp_path, monkeypatch):
     # Running it again adds nothing twice.
     assert job_tags()['a2'] == ['Neu', 'vorhanden']
     engine.dispose()
+
+
+@pytest.mark.parametrize('columns,managed', [
+    ({}, False),
+    ({'updated_by_id': 'u1'}, True),
+    ({'embedding_provider': 'openai', 'embedding_model': 'e5'}, True),
+    ({'rerank_api_key_encrypted': 'x'}, True),
+])
+def test_0085_retrieval_provider_managed_round_trip(tmp_path, monkeypatch, columns, managed):
+    db_url = f'sqlite:///{tmp_path / "retrieval_managed.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0084_document_tags')
+    engine.dispose()
+    values = {'id': 'default', **columns}
+    with engine.begin() as conn:
+        conn.execute(
+            text(f"INSERT INTO retrieval_provider_config ({', '.join(values)}) VALUES ({', '.join(f':{name}' for name in values)})"),
+            values,
+        )
+        conn.execute(text(
+            'INSERT INTO users (id, username, email, role, is_active, created_at, updated_at)'
+            " VALUES ('u1', 'u1', 'u1@example.com', 'USER', 1, '2026-12-01', '2026-12-01')"
+        ))
+
+    command.upgrade(cfg, '0085_retrieval_provider_managed')
+    with engine.connect() as conn:
+        assert bool(conn.execute(text('SELECT managed FROM retrieval_provider_config')).scalar_one()) is managed
+        assert conn.execute(text('SELECT oidc_assignment_pending FROM users')).scalar_one() == 0
+
+    command.downgrade(cfg, '0084_document_tags')
+    engine.dispose()
+    assert 'managed' not in {c['name'] for c in inspect(engine).get_columns('retrieval_provider_config')}
+    assert 'oidc_assignment_pending' not in {c['name'] for c in inspect(engine).get_columns('users')}
+    engine.dispose()
+
+
+def test_0086_removes_answer_excerpts_shared_between_spaces(tmp_path, monkeypatch):
+    db_url = f'sqlite:///{tmp_path / "shared_excerpts.db"}'
+    monkeypatch.setattr(settings, 'database_url', db_url)
+    engine = create_engine(db_url, future=True)
+    _build_legacy_metadata().create_all(bind=engine)
+    cfg = _alembic_config()
+    command.stamp(cfg, '0003_job_markdown_versions')
+    command.upgrade(cfg, '0085_retrieval_provider_managed')
+    engine.dispose()
+    signals = {
+        'f1|a': ('col-a', 't-a', {'answer_excerpt': 'geteilt', 'question': 'Q', 'comment': 'C', 'collections': []}),
+        'f1|b': ('col-b', None, {'answer_excerpt': 'geteilt', 'collections': []}),
+        'f2|a': ('col-a', 't-a', {'answer_excerpt': 'nur A', 'collections': ['a'], 'sources': [{'collection': 'a'}]}),
+        'f3|a': ('col-a', 't-a', {'answer_excerpt': 'gesucht', 'collections': ['a', 'gone']}),
+        'f4|a': ('col-a', None, {'answer_excerpt': 'zitiert', 'collections': ['a'], 'sources': [{'collection': 'b'}, {}]}),
+        'f5|a': ('col-a', 't-a', {'answer_excerpt': 'ohne Bereich', 'collections': ['a'], 'sources': [
+            {'source_job_id': 'job-a', 'collection': None}, {'source_job_id': 'job-none', 'collection': None},
+        ]}),
+        'f6|a': ('col-a', 't-a', {'answer_excerpt': 'auch nur A', 'collections': ['a'], 'sources': [
+            {'source_job_id': 'job-a', 'collection': None},
+        ]}),
+    }
+    samples = [
+        {'question': 'Q', 'answer_excerpt': excerpt} for excerpt in ('geteilt', 'nur A', 'gesucht', 'verwaist', None, 'ohne Bereich', 'auch nur A')
+    ]
+    now = '2026-12-01 00:00:00'
+    with engine.begin() as conn:
+        for slug in ('a', 'b'):
+            conn.execute(text(
+                'INSERT INTO collections (id, slug, name, description, visibility, folder, subfolder, email, department, created_at, updated_at)'
+                f" VALUES ('col-{slug}', '{slug}', '{slug}', '', 'restricted', '', '', '', '', '{now}', '{now}')"
+            ))
+        for task_id, kind, details in (
+            ('t-a', 'answer_feedback', {'counts': {'wrong': 3}, 'samples': samples}), ('t-gap', 'knowledge_gap', {'questions': ['Q']}),
+        ):
+            conn.execute(text(
+                'INSERT INTO review_tasks (id, collection_id, kind, status, title, cluster_key, details, first_seen_at, last_seen_at)'
+                f" VALUES ('{task_id}', 'col-a', '{kind}', 'done', 'T', 'k', :details, '{now}', '{now}')"
+            ), {'details': json.dumps(details)})
+        for key, (collection_id, task_id, payload) in signals.items():
+            conn.execute(text(
+                'INSERT INTO quality_signals (id, signal_key, kind, collection_id, job_id, task_id, payload)'
+                f" VALUES (:key, :key, 'feedback', '{collection_id}', :job_id, :task_id, :payload)"
+            ), {'key': key, 'job_id': 'job-a' if payload.get('sources') else None, 'task_id': task_id, 'payload': json.dumps(payload)})
+    command.upgrade(cfg, '0086_shared_answer_excerpts')
+
+    def excerpts() -> tuple[dict, list, dict]:
+        with engine.begin() as conn:
+            payloads = {key: json.loads(payload) for key, payload in conn.execute(text('SELECT id, payload FROM quality_signals'))}
+            details = {task_id: json.loads(value) for task_id, value in conn.execute(text('SELECT id, details FROM review_tasks'))}
+        assert (payloads['f1|a']['question'], payloads['f1|a']['comment']) == ('Q', 'C')
+        assert details['t-a']['counts'] == {'wrong': 3}
+        return (
+            {key: payload['answer_excerpt'] for key, payload in payloads.items()},
+            [sample['answer_excerpt'] for sample in details['t-a']['samples']],
+            details['t-gap'],
+        )
+
+    expected = (
+        {'f1|a': None, 'f1|b': None, 'f2|a': 'nur A', 'f3|a': None, 'f4|a': None, 'f5|a': None, 'f6|a': 'auch nur A'},
+        [None, 'nur A', None, None, None, None, 'auch nur A'],
+        {'questions': ['Q']},
+    )
+    assert excerpts() == expected
+    command.downgrade(cfg, '0085_retrieval_provider_managed')
+    command.upgrade(cfg, 'head')
+    assert excerpts() == expected
+    engine.dispose()

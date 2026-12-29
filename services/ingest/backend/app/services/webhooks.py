@@ -23,6 +23,7 @@ import yaml
 from sqlalchemy import select
 
 from app.core.config import settings
+from app.core.yaml_errors import YAML_ERRORS
 from app.models.models import Tag, job_tags
 from app.services.safe_fetch import SafeFetchError, safe_fetch
 
@@ -52,6 +53,14 @@ def _sign_body(body: bytes, secret: str) -> str:
 # of the same key (indexing-status signatures).
 KNOWLEDGE_EVENT_CONTEXT = b'weave.ingest-event.v2\n'
 
+RELEASE_WITHDRAWN = 'Knowledge has withdrawn this version for good; delivering it again releases it as a new version'
+RELEASE_SUPERSEDED = 'Knowledge has replaced this version for good; delivering it again releases it as a new version'
+RELEASE_VERSION_TAKEN = (
+    'Knowledge already has another document under this version number, for example from before a restore; '
+    'delivering it again releases it under the next version number'
+)
+RELEASE_REFUSALS = (RELEASE_WITHDRAWN, RELEASE_SUPERSEDED, RELEASE_VERSION_TAKEN)
+
 
 def sign_knowledge_event(body: bytes, secret: str, timestamp: str, event_id: str) -> str:
     message = KNOWLEDGE_EVENT_CONTEXT + f'{timestamp}\n{event_id}\n'.encode('ascii') + body
@@ -67,7 +76,8 @@ def send_knowledge_event(
     """POST one Ingest->Knowledge event (contract v2). Each call is a new
     delivery with its own timestamp and event id, so a retry is never a
     replay. Refuses to send without a key (fail closed). Same return shape
-    as send_webhook_request."""
+    as send_webhook_request, except that a release Knowledge never serves
+    again comes back as one of RELEASE_REFUSALS, whatever the HTTP status."""
     if not secret or not secret.strip():
         return 0, 'Knowledge event key is not configured'
     body = json.dumps(payload).encode('utf-8')
@@ -81,7 +91,26 @@ def send_knowledge_event(
         'X-Weave-Ingest-Event-Id': event_id,
         'X-Weave-Ingest-Signature': sign_knowledge_event(body, secret, timestamp, event_id),
     }
-    return _post(url, body, headers, allowed_private_hosts)
+    http_status, error, answer = _send(url, body, headers, allowed_private_hosts)
+    if payload.get('event') == 'document.released':
+        error = _release_refusal(http_status, answer) or error
+    return http_status, error
+
+
+def _release_refusal(http_status: int, answer: bytes) -> str | None:
+    try:
+        parsed = json.loads(answer)
+    except ValueError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    if http_status == 200 and parsed.get('status') == 'withdrawn':
+        return RELEASE_WITHDRAWN
+    if http_status == 409 and parsed.get('detail') == 'document version is superseded':
+        return RELEASE_SUPERSEDED
+    if http_status == 409 and parsed.get('detail') == 'version already held by another job of this lineage':
+        return RELEASE_VERSION_TAKEN
+    return None
 
 
 def send_webhook_request(
@@ -120,6 +149,12 @@ def send_webhook_request(
 
 
 def _post(url: str, body: bytes, headers: dict, allowed_private_hosts: frozenset[str]) -> tuple[int, str | None]:
+    return _send(url, body, headers, allowed_private_hosts)[:2]
+
+
+def _send(
+    url: str, body: bytes, headers: dict, allowed_private_hosts: frozenset[str],
+) -> tuple[int, str | None, bytes]:
     try:
         response = safe_fetch(
             url,
@@ -132,14 +167,14 @@ def _post(url: str, body: bytes, headers: dict, allowed_private_hosts: frozenset
             allowed_private_hosts=allowed_private_hosts,
         )
     except SafeFetchError as exc:
-        return 0, str(exc)[:_ERROR_DETAIL_MAX_CHARS]
+        return 0, str(exc)[:_ERROR_DETAIL_MAX_CHARS], b''
 
     if 200 <= response.status_code < 300:
-        return response.status_code, None
+        return response.status_code, None, response.body
 
     # Status only: the receiver's error body may be an internal service's
     # page, and this detail is shown to whoever configured the webhook.
-    return response.status_code, f'HTTP {response.status_code}'
+    return response.status_code, f'HTTP {response.status_code}', response.body
 
 
 def _job_download_url(job_id: str) -> str:
@@ -215,7 +250,7 @@ def _parse_frontmatter(markdown: str | None) -> dict:
     block = markdown[4:end + 1]
     try:
         parsed = yaml.safe_load(block)
-    except yaml.YAMLError:
+    except YAML_ERRORS:
         return {}
     return parsed if isinstance(parsed, dict) else {}
 

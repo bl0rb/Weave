@@ -86,7 +86,7 @@ class ModelsResponse(BaseModel):
 class HealthResponse(BaseModel):
     # 'ok': model loaded and serving. 'starting': still loading (first run
     # downloads the model -- see README). 'error': the background load
-    # raised; this process will never become warm on its own. The HTTP
+    # raised and is retried. The HTTP
     # status code is 200 in all three cases (see app/main.py's healthcheck
     # docstring for why) -- callers that need readiness, not just liveness,
     # check this field or `warm`, not the status code.

@@ -426,6 +426,39 @@ def test_payload_is_whitelisted_no_identity_is_stored():
         assert leaked not in stored
 
 
+@pytest.mark.parametrize('spread', ['jobs', 'collections', 'source_collection', 'job_without_space', 'unknown_job'])
+@pytest.mark.parametrize('rating', ['helpful', 'wrong'])
+def test_answer_from_several_spaces_keeps_no_excerpt(rating, spread):
+    space, other = _space(), _space('Vertraulich')
+    job_id, other_job = _job(space), _job(other)
+    payload = _feedback(
+        rating, jobs=(job_id, other_job) if spread == 'jobs' else (job_id,),
+        slugs=(space.slug, other.slug) if spread == 'collections' else (space.slug,), comment='stimmt so',
+    )
+    if spread == 'source_collection':
+        payload['sources'].append({'source_job_id': None, 'collection': other.slug})
+    if spread == 'job_without_space':
+        with TestingSessionLocal() as db:
+            db.get(Job, other_job).processing_info = {}
+            db.commit()
+        payload['sources'].append({'source_job_id': other_job, 'collection': None})
+    if spread == 'unknown_job':
+        payload['sources'].append({'source_job_id': str(uuid.uuid4()), 'collection': None})
+    assert _post((_key(), payload)).status_code == 200
+    member = login_as(space.member.username)
+    feedback = member.get('/api/v1/portal/quality/feedback').json()['items']
+    assert [(item['answer_excerpt'], item['question'], item['comment']) for item in feedback] == [
+        (None, 'Wie hoch ist das Tagegeld?', 'stimmt so'),
+    ]
+    samples = [sample for task in _tasks(space.id) for sample in task.details['samples']]
+    assert [sample['answer_excerpt'] for sample in samples] == ([None] if rating == 'wrong' else [])
+
+    single = _space()
+    assert _post((_key(), _feedback(rating, jobs=[_job(single)], slugs=[single.slug]))).status_code == 200
+    items = login_as(single.member.username).get('/api/v1/portal/quality/feedback').json()['items']
+    assert [item['answer_excerpt'] for item in items] == ['Das Tagegeld beträgt 24 Euro.']
+
+
 def test_signal_moving_to_another_document_retracts_the_old_target():
     space = _space()
     first, second = _job(space, 'a.pdf'), _job(space, 'b.pdf')
@@ -670,7 +703,8 @@ def test_quality_feedback_list_matches_summary_and_hides_identity():
     assert not any(item['id'] in (helpful, outdated, two_docs) for item in body['items'])
     wrong = body['items'][2]
     assert wrong['rating'] == 'wrong' and wrong['comment'] == 'stimmt nicht'
-    assert wrong['question'] == 'Wie hoch ist das Tagegeld?' and wrong['answer_excerpt'] == 'Das Tagegeld beträgt 24 Euro.'
+    assert wrong['question'] == 'Wie hoch ist das Tagegeld?' and wrong['answer_excerpt'] is None
+    assert body['items'][0]['answer_excerpt'] == 'Das Tagegeld beträgt 24 Euro.'
     assert wrong['collection'] == {'id': space.id, 'name': space.name, 'slug': space.slug}
     # Only documents of visible spaces.
     assert {doc['job_id'] for doc in wrong['documents']} == {job_a, job_b}

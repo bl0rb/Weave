@@ -23,6 +23,7 @@ import { DocumentReviewPanel } from './document-review-panel';
 import { useIndexingStatus } from '@/lib/use-indexing-status';
 import { currentReleaseStatus } from '@/lib/indexing-status';
 import { useI18n } from '@/i18n/provider';
+import { backendText } from '@/i18n/backend';
 import { translate, type MessageKey } from '@/i18n/messages';
 import type { Locale } from '@/i18n/config';
 
@@ -76,9 +77,13 @@ export function ReviewInbox() {
   const [qualityGrade, setQualityGrade] = useState<QualityGradeFilter>('');
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
-  const load = useCallback(() => loadDocuments(undefined, offset, reviewState, qualityGrade || undefined)
-    .then(docs => { setDocuments(docs); setError(''); })
-    .catch(err => setError(portalError(err, locale))), [offset, reviewState, qualityGrade, locale]);
+  const requestSeq = useRef(0);
+  const load = useCallback(() => {
+    const seq = ++requestSeq.current;
+    return loadDocuments(undefined, offset, reviewState, qualityGrade || undefined)
+      .then(docs => { if (seq === requestSeq.current) { setDocuments(docs); setError(''); } })
+      .catch(err => { if (seq === requestSeq.current) setError(portalError(err, locale)); });
+  }, [offset, reviewState, qualityGrade, locale]);
   useEffect(() => { void load(); }, [load]);
   const bulk = useBulkSelection({ documents: documents?.items ?? [], acrossPages: true, onNotice: setNotice, onError: setError, onDone: () => { setDocuments(null); return load(); } });
   return <PortalPage title={t('portal.reviews.title')} description={t('portal.reviews.description')} actions={<Button variant="outline" onClick={load}>{t('common.refresh')}</Button>}>
@@ -146,12 +151,14 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
   // language switch must not reload and reset the confirmation/reprocess form.
   const localeRef = useRef(locale);
   useEffect(() => { localeRef.current = locale; }, [locale]);
+  const editingRef = useRef(editing);
+  useEffect(() => { editingRef.current = editing; }, [editing]);
   const load = useCallback(() => Promise.all([apiJson<DocumentPreview>(`/api/v1/portal/documents/${encodeURIComponent(id)}`), apiJson<PortalConfig>('/api/v1/portal/config')])
     .then(([content, configuration]) => { setPreview(content); setConfig(configuration); setLoads(count => count + 1);
       // `?edit=1` (from the old job page): open the editor once, as soon as the document may be edited.
       if (initialEdit && !editOpened.current && content.can_edit) { editOpened.current = true; setEditing(true); }
       setError(''); setConfirmed(false); setReprocessOpen(false); })
-    .catch(err => { setPreview(null); setError(portalError(err, localeRef.current)); }), [id, initialEdit]);
+    .catch(err => { if (!editingRef.current) setPreview(null); setError(portalError(err, localeRef.current)); }), [id, initialEdit]);
   useEffect(() => { void load(); }, [load]);
   // Saved tags are stamped into the snapshot (canonical_snapshot): take over its new markdown and
   // hash, or a release/reprocess with the old hash answers 409.
@@ -234,6 +241,8 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
   const state = preview && documentState(preview, live, locale);
   const releaseStatus = preview?.release ? currentReleaseStatus(preview.release, live) : null;
   const delivery = releaseStatus?.delivery ?? null;
+  const deliveryFailed = delivery === 'failed' && releaseStatus?.indexing?.state !== 'superseded';
+  const deliveryError = (live?.release && live.release.id === preview?.release?.id ? live.release : preview?.release)?.error_message;
   const indexingFailed = releaseStatus?.indexing?.state === 'failed';
   const queueIds = queue?.ids ?? null;
   const position = queueIds ? queueIds.indexOf(id) : -1;
@@ -288,7 +297,7 @@ function ReviewDocumentContent({ id, initialEdit }: { id: string; initialEdit: b
         <DocumentAnalysisPanel id={id} configured={Boolean(config?.analysis_configured)} />
         {preview.quality_grade?.trim().toUpperCase() === 'C' ? <Notice>{t('portal.reviews.noticeGradeC')}</Notice> : preview.quality_recommendation?.trim().toLowerCase() === 'block' && <Notice error>{t('portal.reviews.noticeBlocked')}</Notice>}
         {(!preview.quality_recommendation || preview.quality_recommendation.trim().toLowerCase() === 'warn') && <Notice>{t('portal.reviews.noticeWarn')}</Notice>}
-        {preview.release ? <><div className="portal-release-receipt"><CheckCheck size={23} /><strong>{t('portal.reviews.releaseSaved')}</strong><span>{dateLabel(preview.release.created_at, locale)}</span>{preview.release.released_by && <span>{t('portal.documents.releasedBy', { name: preview.release.released_by })}</span>}</div><p>{t('portal.reviews.releaseImmutable')}</p>{delivery === 'failed' && <><Notice error>{t('portal.reviews.deliveryFailedNotice')}</Notice>{preview.can_release && <Button disabled={saving} onClick={retry}>{t('portal.reviews.retryDelivery')}</Button>}</>}<IndexingProgress release={preview.release} live={live} />{preview.can_release && (confirmReindex ? <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={saving} onClick={() => setConfirmReindex(false)}>{t('common.cancel')}</Button><Button variant={indexingFailed ? 'default' : 'outline'} disabled={saving} onClick={() => void reindex()}><RefreshCw size={16} />{saving ? t('portal.reviews.reindexTriggering') : t('portal.reviews.reindexConfirmYes')}</Button></div> : <Button className="w-full" variant={indexingFailed ? 'default' : 'outline'} disabled={saving} onClick={() => setConfirmReindex(true)}><RefreshCw size={16} />{t('portal.spaces.reindexConfirm')}</Button>)}</> : preview.review_decision === 'skipped' ? <>
+        {preview.release ? <><div className="portal-release-receipt"><CheckCheck size={23} /><strong>{t('portal.reviews.releaseSaved')}</strong><span>{dateLabel(preview.release.created_at, locale)}</span>{preview.release.released_by && <span>{t('portal.documents.releasedBy', { name: preview.release.released_by })}</span>}</div><p>{t('portal.reviews.releaseImmutable')}</p>{deliveryFailed && <><Notice error>{t('portal.reviews.deliveryFailedNotice')}{deliveryError && <> {t('portal.reviews.deliveryFailedReason', { reason: backendText(deliveryError, locale) })}</>}</Notice>{preview.can_release && <Button disabled={saving} onClick={retry}>{t('portal.reviews.retryDelivery')}</Button>}</>}<IndexingProgress release={preview.release} live={live} />{preview.can_release && (confirmReindex ? <div className="flex flex-wrap gap-2"><Button variant="outline" disabled={saving} onClick={() => setConfirmReindex(false)}>{t('common.cancel')}</Button><Button variant={indexingFailed ? 'default' : 'outline'} disabled={saving} onClick={() => void reindex()}><RefreshCw size={16} />{saving ? t('portal.reviews.reindexTriggering') : t('portal.reviews.reindexConfirmYes')}</Button></div> : <Button className="w-full" variant={indexingFailed ? 'default' : 'outline'} disabled={saving} onClick={() => setConfirmReindex(true)}><RefreshCw size={16} />{t('portal.spaces.reindexConfirm')}</Button>)}</> : preview.review_decision === 'skipped' ? <>
           <p className="portal-field-hint">{t('portal.reviews.skippedHint')}</p>
           <Button className="w-full" variant="outline" disabled={saving || Boolean(deciding)} onClick={() => void decide('unskip')}>{deciding === 'unskip' ? t('portal.reviews.unskipping') : t('portal.reviews.unskip')}</Button>
         </> : reprocessOpen ? <ReprocessForm currentProfileId={preview.profile_id} busy={saving} onSubmit={reprocess} onCancel={() => { setReprocessOpen(false); setError(''); }} /> : <>

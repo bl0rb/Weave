@@ -46,18 +46,21 @@ a live run is never failed for taking long.
 
 from __future__ import annotations
 
+import inspect
 import io
 import logging
 import os
 import re
 import threading
 import uuid
+from collections.abc import Callable, Generator
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
+from starlette.types import Receive, Scope, Send
 
 from app.api.auth import _clear_failed_logins, _login_locked, _register_failed_login
 from app.api.deps import origin_guard, require_session_admin, session_cookie_name
@@ -203,6 +206,10 @@ def _audit(action: str, outcome: str, *, run_id: str | None, user_id: str | None
     )
 
 
+def _finished_outcome(result: dict) -> str:
+    return 'incomplete' if result.get('missing_objects') else 'finished'
+
+
 def _active_run(db: Session) -> BackupRun | None:
     return db.scalar(
         select(BackupRun).where(BackupRun.status.in_([BackupRunStatus.QUEUED, BackupRunStatus.RUNNING]))
@@ -342,8 +349,12 @@ def _stream_export(run_id: str, passphrase: str, holder: RunHolder, actor: dict)
             size_bytes += len(chunk)
             yield chunk
         db.rollback()  # end the read-only snapshot
-        _finish_run(run_id, size_bytes, {'tables': manifest.get('tables', {})})
-        _audit('export', 'finished', run_id=run_id, target='download', **actor)
+        _finish_run(run_id, size_bytes, {
+            'tables': manifest.get('tables', {}),
+            'warnings': manifest.get('warnings', []),
+            'missing_objects': manifest.get('missing_objects', 0),
+        })
+        _audit('export', _finished_outcome(manifest), run_id=run_id, target='download', **actor)
     except BaseException as exc:  # GeneratorExit included: the download was aborted
         db.rollback()
         if not isinstance(exc, GeneratorExit):
@@ -356,6 +367,30 @@ def _stream_export(run_id: str, passphrase: str, holder: RunHolder, actor: dict)
     finally:
         db.close()
         holder.release()
+
+
+def _abandon_export(run_id: str, holder: RunHolder, actor: dict) -> None:
+    try:
+        with SessionLocal() as run_db:
+            _fail_run(run_db, run_id, BackupError('Der Download wurde abgebrochen.'))
+        _audit('export', 'failed', run_id=run_id, target='download', **actor)
+    finally:
+        holder.release()
+
+
+class _ExportStreamingResponse(StreamingResponse):
+    def __init__(self, generator: Generator[bytes], *, on_abandoned: Callable[[], None], **kwargs) -> None:
+        super().__init__(generator, **kwargs)
+        self._generator = generator
+        self._on_abandoned = on_abandoned
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            if inspect.getgeneratorstate(self._generator) == inspect.GEN_CREATED:
+                self._generator.close()
+                self._on_abandoned()
 
 
 def _run_s3_export(run_id: str, passphrase: str, key: str, holder: RunHolder, actor: dict) -> None:
@@ -379,9 +414,11 @@ def _run_s3_export(run_id: str, passphrase: str, key: str, holder: RunHolder, ac
         db.rollback()  # end the read-only snapshot
         _finish_run(run_id, counted['bytes'], {
             'tables': manifest.get('tables', {}),
+            'warnings': manifest.get('warnings', []),
+            'missing_objects': manifest.get('missing_objects', 0),
             'location': target,
         })
-        _audit('s3_export', 'finished', run_id=run_id, target=target, **actor)
+        _audit('s3_export', _finished_outcome(manifest), run_id=run_id, target=target, **actor)
     except Exception as exc:  # noqa: BLE001 -- any failure must still flip the run to FAILED
         logger.exception('backup s3 export run %s failed', run_id)
         db.rollback()
@@ -424,7 +461,7 @@ def _run_import(
         run.report = report
         run.progress = _pop_live_progress(run_id) or {}
         db.commit()
-        _audit(action, 'finished', run_id=run_id, target=target, **actor)
+        _audit(action, _finished_outcome(report), run_id=run_id, target=target, **actor)
     except Exception as exc:  # noqa: BLE001 -- any failure must still flip the run to FAILED
         logger.exception('backup import run %s failed', run_id)
         _fail_run(db, run_id, exc)
@@ -463,8 +500,10 @@ def create_export(
     _audit('export', 'started', run_id=run_id, target='download', **_actor(user))
     # Contains every secret in the system (passphrase-protected) -- never
     # cacheable by an intermediary or the browser's own disk cache.
-    return StreamingResponse(
-        _stream_export(run_id, payload.passphrase, holder, _actor(user)),
+    actor = _actor(user)
+    return _ExportStreamingResponse(
+        _stream_export(run_id, payload.passphrase, holder, actor),
+        on_abandoned=lambda: _abandon_export(run_id, holder, actor),
         media_type='application/octet-stream',
         headers={
             'Content-Disposition': f'attachment; filename="{file_name}"',

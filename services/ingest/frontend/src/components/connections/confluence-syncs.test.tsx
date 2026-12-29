@@ -41,6 +41,17 @@ it('toggles auto-sync and starts a run now', async () => {
   expect(api).toHaveBeenCalledWith('/api/v1/import/syncs/sync-1/run', { method: 'POST' });
 });
 
+it('switches a manual import on with the interval it shows', async () => {
+  const api = vi.mocked(apiJson);
+  api.mockResolvedValue(sync());
+  render(<ConfluenceSyncs sourceId="source-1" syncs={[sync({ enabled: false, interval_seconds: null })]} onChanged={async () => {}} />);
+  const shown = Number((screen.getByRole('combobox') as HTMLSelectElement).value);
+  expect(shown).toBe(86400);
+  fireEvent.click(screen.getByRole('switch', { name: 'Automatisch aktualisieren' }));
+  await waitFor(() => expect(api).toHaveBeenCalled());
+  expect(JSON.parse(api.mock.calls[0][1]!.body as string)).toEqual({ enabled: true, interval_seconds: shown });
+});
+
 it('explains an empty connection', () => {
   render(<ConfluenceSyncs sourceId="source-1" syncs={[]} onChanged={async () => {}} />);
   expect(screen.getByText('Über diese Verbindung ist noch kein Import eingerichtet.')).toBeTruthy();

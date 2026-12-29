@@ -8,7 +8,7 @@ import { apiJson } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { ErrorNotice, errorMessage, Field, inputClass, Modal } from '@/components/admin/admin-shared';
 import type { ImportAuthType, ImportSource } from '@/lib/imports';
-import { releasePrivateTarget, testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
+import { releasePrivateTarget, testFailureMessage, useHandOver, useImportSourceTest } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 
 type WebsiteAuthType = Extract<ImportAuthType, 'none' | 'http_basic' | 'bearer'>;
@@ -41,6 +41,7 @@ export function WebsiteSetupDialog({ onClose, onCreated, initialBaseUrl = '', in
   const [privateBlocked, setPrivateBlocked] = useState(false);
   const [releasing, setReleasing] = useState(false);
   const { test, testingId, cooldownSecondsFor } = useImportSourceTest();
+  const handOver = useHandOver(onCreated);
   const testing = testingId !== null;
   const cooldownSeconds = created ? cooldownSecondsFor(created.id) : 0;
 
@@ -49,7 +50,7 @@ export function WebsiteSetupDialog({ onClose, onCreated, initialBaseUrl = '', in
     setPrivateBlocked(false);
     const outcome = await test(source.id);
     if (outcome.kind === 'result' && outcome.result.ok) {
-      await onCreated({ ...source, server_kind: outcome.result.server_kind ?? source.server_kind, last_validated_at: new Date().toISOString() });
+      await handOver({ ...source, server_kind: outcome.result.server_kind ?? source.server_kind, last_validated_at: new Date().toISOString() });
       return;
     }
     if (outcome.kind === 'result') {
@@ -114,7 +115,7 @@ export function WebsiteSetupDialog({ onClose, onCreated, initialBaseUrl = '', in
   );
 
   return (
-    <Modal title={t('portal.connections.website.modalTitle')} onClose={created ? () => void onCreated(created) : onClose}>
+    <Modal title={t('portal.connections.website.modalTitle')} onClose={busy ? () => {} : created ? () => void handOver(created) : onClose}>
       <form onSubmit={submit} className="space-y-4">
         <fieldset disabled={created !== null} className="min-w-0 space-y-4 border-0 p-0">
           <Field label={t('portal.connections.confluence.nameLabel')}>
@@ -153,7 +154,7 @@ export function WebsiteSetupDialog({ onClose, onCreated, initialBaseUrl = '', in
         )}
         {created ? (
           <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="outline" size="sm" onClick={() => void onCreated(created)} disabled={testing || releasing}>{t('portal.connections.confluence.keepUntested')}</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => void handOver(created)} disabled={testing || releasing}>{t('portal.connections.confluence.keepUntested')}</Button>
             {offerRelease && (
               <Button type="button" variant="outline" size="sm" onClick={() => void releaseAndRetest(created)} disabled={testing || releasing || cooldownSeconds > 0}>
                 {releasing && <LoaderCircle className="h-4 w-4 animate-spin" />}

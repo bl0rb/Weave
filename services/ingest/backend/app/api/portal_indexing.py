@@ -10,6 +10,7 @@ from app.database.session import get_db
 from app.models.models import DocumentRelease, Job, User
 from app.schemas.indexing import PortalIndexingItem, PortalIndexingResponse
 from app.schemas.portal import PortalReleaseSummary
+from app.services.document_freshness import newer_release_exists
 from app.services.indexing_status import ReleaseReference, fetch_indexing_status, fetch_indexing_diagnostics
 
 router = APIRouter(prefix='/api/v1/portal')
@@ -64,15 +65,25 @@ def indexing_status(
     query = select(
         Job.id.label('job_id'), DocumentRelease.id.label('release_id'),
         DocumentRelease.markdown_sha256, DocumentRelease.payload, DocumentRelease.status,
-        DocumentRelease.created_at,
+        DocumentRelease.error_message, DocumentRelease.created_at, newer_release_exists().label('replaced'),
     ).select_from(Job).outerjoin(DocumentRelease, DocumentRelease.job_id == Job.id).where(
         Job.id.in_([str(value) for value in job_id]), Job.password_hash.is_(None),
     )
     rows = db.execute(_apply_visible_filter(query, user, db=db)).all()
     references = [ReleaseReference(row.job_id, row.release_id, _released_sha256(row.payload, row.markdown_sha256)) for row in rows if row.release_id]
     statuses = fetch_indexing_status(references)
+    for row in rows:
+        indexing = statuses.get(row.job_id)
+        if indexing is None or indexing.state == 'indexed':
+            continue
+        if row.replaced and (row.status == 'failed' or indexing.state == 'not_received'):
+            indexing.state = 'superseded'
+        elif not row.replaced and row.status == 'failed' and indexing.state == 'superseded':
+            indexing.state = 'not_received'
     return PortalIndexingResponse(items=[PortalIndexingItem(
         job_id=row.job_id,
-        release=PortalReleaseSummary(id=row.release_id, status=row.status, created_at=row.created_at) if row.release_id else None,
+        release=PortalReleaseSummary(
+            id=row.release_id, status=row.status, error_message=row.error_message, created_at=row.created_at,
+        ) if row.release_id else None,
         indexing=statuses.get(row.job_id),
     ) for row in rows])

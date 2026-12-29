@@ -456,7 +456,10 @@ def test_db_bootstrap_creates_the_roles_with_the_contract_table_list() -> None:
     env = {e["name"]: e.get("value") for e in container["env"]}
     assert env["ADOPT_EXISTING"] == "false"  # no automatic migration of an existing installation
     script = container["command"][-1]
-    assert "NOSUPERUSER NOCREATEDB NOCREATEROLE" in script
+    assert "NOCREATEDB NOCREATEROLE PASSWORD" in script
+    for attribute, column in (("NOSUPERUSER", "rolsuper"), ("NOREPLICATION", "rolreplication"), ("NOBYPASSRLS", "rolbypassrls")):
+        assert script.count(attribute) == 1 and f"WHEN {column} THEN ' {attribute}'" in script, attribute
+    assert script.index("GRANT %I TO CURRENT_USER") < script.index("CREATE DATABASE %I OWNER %I")
     assert "GRANT SELECT ON TABLES" not in script  # no default privilege for future tables
 
     def tables(text: str) -> list[str]:
@@ -1457,6 +1460,26 @@ def test_notes_warn_when_bundled_redis_runs_without_persistence() -> None:
 
 def _worker_command(docs: list[dict], name: str) -> list[str]:
     return _deployment(docs, name)["spec"]["template"]["spec"]["containers"][0]["command"]
+
+
+def test_services_that_migrate_at_start_are_not_restarted_by_liveness_for_an_hour() -> None:
+    docs = _docs()
+    for name in ("t-weave-ingest-backend", "t-weave-knowledge", "t-weave-api"):
+        container = _deployment(docs, name)["spec"]["template"]["spec"]["containers"][0]
+        assert "RUN_ALEMBIC_ON_STARTUP" in _env(_deployment(docs, name)), name
+        startup, liveness = container["startupProbe"], container["livenessProbe"]
+        assert startup["httpGet"] == liveness["httpGet"], name
+        assert startup["periodSeconds"] * startup["failureThreshold"] == 3600, name
+    without = _deployment(_docs("api.probes.startup.enabled=false"), "t-weave-api")
+    assert "startupProbe" not in without["spec"]["template"]["spec"]["containers"][0]
+
+
+def test_values_of_a_release_without_startup_probes_still_render() -> None:
+    sections = {"t-weave-ingest-backend": "ingestBackend", "t-weave-knowledge": "knowledge", "t-weave-api": "api"}
+    reused = _docs(*(f"{section}.probes.startup=null" for section in sections.values()))
+    current = _docs()
+    for name in sections:
+        assert _deployment(reused, name) == _deployment(current, name)
 
 
 def test_knowledge_worker_pools_split_queues_and_grace() -> None:

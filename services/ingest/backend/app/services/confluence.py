@@ -212,6 +212,8 @@ class AttachmentMeta:
     download_url: str
     page_id: str
     _fetch: Callable[[], bytes] = field(repr=False, compare=False)
+    fetch_changed: Callable[[dict], bytes | None] | None = field(default=None, repr=False, compare=False)
+    validators: dict = field(default_factory=dict, repr=False, compare=False)
 
     def fetch_bytes(self) -> bytes:
         """Download the attachment through safe_fetch (auth header attached,

@@ -30,6 +30,7 @@ from app.services.llm import LLMError, OpenAICompatibleLLM
 from app.services.n8n_client import N8nUnavailable
 from app.services.retrieval_client import RetrievalUnavailable
 from app.services.search_query import rewrite_search_query
+from app.services.stream_bridge import stream_error
 
 router = APIRouter(prefix='/internal', dependencies=[Depends(require_service_token)])
 ingest_router = APIRouter(prefix='/internal', dependencies=[Depends(require_ingest_token)])
@@ -221,6 +222,12 @@ def search_query(request: SearchQueryRequest) -> SearchQueryResponse:
     )
 
 
+class UpstreamUnavailable(HTTPException):
+    def __init__(self, exc: RetrievalUnavailable | N8nUnavailable) -> None:
+        super().__init__(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+        self.error = stream_error(exc)
+
+
 def _run_pipeline_step(step: Callable[[], _T]) -> _T:
     """Call `step()` and translate the four app/services/chat.py exceptions
     BOTH `/internal/chat` and `/internal/chat/stream` map to a status code,
@@ -264,7 +271,7 @@ def _run_pipeline_step(step: Callable[[], _T]) -> _T:
         # 502 to ITS caller (app/api/chat.py in that service) -- this
         # service's own 503 is deliberately more specific than that
         # downstream 502 ever is.
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise UpstreamUnavailable(exc) from exc
     except N8nUnavailable as exc:
         # The n8n-provider analogue of RetrievalUnavailable immediately
         # above -- same "upstream SERVICE is the problem" 503, same
@@ -272,7 +279,7 @@ def _run_pipeline_step(step: Callable[[], _T]) -> _T:
         # docstring for exactly which failures land here (n8n unreachable,
         # timed out, or answered 5xx) versus N8nError (left uncaught,
         # default 500 -- see app/services/chat.py's own docstring).
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        raise UpstreamUnavailable(exc) from exc
     except ChatConfigUnavailable as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     except chat_service.BenchmarkSideEffects as exc:
@@ -297,7 +304,7 @@ def _sse_event(event: ChatStreamEvent) -> str:
     section promises, one such line per event, no other SSE fields (`id:`,
     `event:`, ...) needed since every event already self-describes its own
     kind via its own `type` field."""
-    return f'data: {event.model_dump_json()}\n\n'
+    return f'data: {event.model_dump_json(ensure_ascii=True)}\n\n'
 
 
 def _iter_sse(events: Iterator[ChatStreamEvent | chat_service.Keepalive]) -> Iterator[str]:

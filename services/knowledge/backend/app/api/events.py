@@ -134,6 +134,7 @@ _EVENT_FIELDS = (
 # Values that may change after the release, see _handle_metadata.
 _LIVE_FIELDS = ('classification', 'last_reviewed_at', 'review_due_at')
 _LOCK_NOT_AVAILABLE = '55P03'
+_WITHDRAWAL_LOCK_TIMEOUT_SECONDS = 5
 
 
 def _verify_signature(
@@ -446,7 +447,22 @@ def _handle_withdrawal(db: Session, raw_payload: dict, raw_body: bytes) -> Respo
         job_id = str(UUID(raw_payload['job_id']))
     except (KeyError, TypeError, ValueError, AttributeError):
         raise HTTPException(status_code=400, detail='Invalid withdrawal job_id') from None
+    try:
+        return _withdraw(db, job_id, raw_body)
+    except OperationalError as exc:
+        if getattr(exc.orig, 'sqlstate', None) != _LOCK_NOT_AVAILABLE:
+            raise
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail='document is locked') from None
+
+
+def _lock_withdrawn_job(db: Session, job_id: str) -> None:
+    if db.bind.dialect.name == 'postgresql':
+        db.execute(text(f"SET LOCAL lock_timeout = '{_WITHDRAWAL_LOCK_TIMEOUT_SECONDS}s'"))
     _lock_source_job(db, job_id)
+
+
+def _withdraw(db: Session, job_id: str, raw_body: bytes) -> Response:
+    _lock_withdrawn_job(db, job_id)
     event_key = f'withdrawn:{job_id}'
     if db.scalar(select(IngestEvent.id).where(IngestEvent.event_key == event_key)) is None:
         db.add(IngestEvent(event_key=event_key, event_type='document.withdrawn', payload_sha256=hashlib.sha256(raw_body).hexdigest()))
@@ -454,7 +470,7 @@ def _handle_withdrawal(db: Session, raw_payload: dict, raw_body: bytes) -> Respo
             db.flush()
         except IntegrityError:
             db.rollback()
-            _lock_source_job(db, job_id)
+            _lock_withdrawn_job(db, job_id)
     document = db.scalar(select(Document).where(Document.source_job_id == job_id).with_for_update())
     collection_slug = None
     vector_keys: list[str] = []
@@ -619,6 +635,8 @@ def ingest_event(
         document = db.execute(
             select(Document).where(Document.source_job_id == event.job_id)
         ).scalar_one_or_none()
+        if document is not None and document.status == DocumentStatus.SUPERSEDED:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='document version is superseded')
         # "Neu indizieren" (incident 2026-09-22): Ingest's reindex endpoint
         # re-queues the SAME release (same release_id -> same event_key
         # here), so a reindex delivery always lands in this duplicate-event
@@ -632,7 +650,7 @@ def ingest_event(
         # "Neu indizieren" is not a way to bypass that gate.
         if (
             document is not None
-            and document.status not in (DocumentStatus.BLOCKED, DocumentStatus.SUPERSEDED)
+            and document.status != DocumentStatus.BLOCKED
             and (document.status == DocumentStatus.PENDING or event.reindex)
         ):
             # The previous delivery may have committed the Document and then

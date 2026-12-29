@@ -5,7 +5,7 @@ import { CheckCircle2, KeyRound, LoaderCircle, PlugZap, Plus, Trash2 } from 'luc
 
 import { Button } from '@/components/ui/button';
 import { apiJson } from '@/lib/api';
-import { ErrorNotice, Field, LoadingState, SectionCard, Toggle, apiSend, errorMessage, inputClass } from './admin-shared';
+import { ConfirmDialog, ErrorNotice, Field, LoadingState, SectionCard, Toggle, apiSend, errorMessage, inputClass } from './admin-shared';
 import { useI18n } from '@/i18n/provider';
 import { backendText } from '@/i18n/backend';
 
@@ -43,6 +43,7 @@ export function ChatProviderTab({
   const [loading, setLoading] = useState(!initial);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
@@ -105,13 +106,9 @@ export function ChatProviderTab({
   }
 
   async function remove() {
-    setError(null);
-    try {
-      await apiSend(path, { method: 'DELETE' });
-      onChanged?.();
-    } catch (err) {
-      setError(errorMessage(err));
-    }
+    await apiSend(path, { method: 'DELETE' });
+    setDeleting(false);
+    onChanged?.();
   }
 
   return (
@@ -167,12 +164,21 @@ export function ChatProviderTab({
           <div className="flex flex-wrap items-center gap-3 border-t border-slate-100 pt-4">
             <Button onClick={save} disabled={saving}>{saving && <LoaderCircle className="h-4 w-4 animate-spin" />}{saving ? t('admin.chatProvider.saving') : t('common.save')}</Button>
             <Button variant="outline" onClick={test} disabled={testing || !config.configured}>{testing ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <PlugZap className="h-4 w-4" />}{t('admin.chatProvider.testConnection')}</Button>
-            {!isDefault && config.configured && <Button variant="outline" onClick={remove}><Trash2 className="h-4 w-4" />{t('admin.chatProvider.endpoints.delete')}</Button>}
+            {!isDefault && config.configured && <Button variant="outline" onClick={() => setDeleting(true)}><Trash2 className="h-4 w-4" />{t('admin.chatProvider.endpoints.delete')}</Button>}
             <span aria-live="polite" className="text-sm text-slate-600">{message}</span>
           </div>
           {testResult && <div role="status" className={`rounded-xl border px-4 py-3 text-sm ${testResult.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}>{backendText(testResult.detail)}{testResult.latency_ms !== null ? ` · ${testResult.latency_ms} ms` : ''}</div>}
           <p className="text-xs text-slate-500">{t('admin.chatProvider.apiKeyNote')}</p>
         </div>
+      )}
+      {deleting && (
+        <ConfirmDialog
+          title={t('admin.chatProvider.endpoints.delete')}
+          body={<p>{t('admin.chatProvider.endpoints.deleteBody', { name: config?.name || endpointId })}</p>}
+          confirmLabel={t('admin.chatProvider.endpoints.delete')}
+          onClose={() => setDeleting(false)}
+          onConfirm={remove}
+        />
       )}
     </SectionCard>
   );

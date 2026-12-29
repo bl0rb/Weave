@@ -1272,6 +1272,11 @@ services:
         value: 5
         type: int
         required: false
+      SEARCH_MAX_CONCURRENT:
+        secret: false
+        value: 40
+        type: int
+        required: false
       RRF_K:
         secret: false
         value: 60
@@ -1457,6 +1462,11 @@ services:
         type: string
         required: false
         comment: "Forwarded verbatim to n8n as `tools_base_url` in every webhook call."
+      RUNTIME_CHAT_MAX_CONCURRENT:
+        secret: false
+        value: 256
+        type: int
+        required: false
       WEAVE_RUNTIME_TAG:
         secret: false
         value: latest

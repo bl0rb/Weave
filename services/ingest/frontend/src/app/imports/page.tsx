@@ -15,11 +15,15 @@ import { useI18n } from '@/i18n/provider';
 import { useAuth } from '@/lib/auth-context';
 import { activeLocale, INTL_LOCALE } from '@/i18n/config';
 
+const PAGE_SIZE = 100;
+
 export default function ImportsPage() {
   const { t, locale } = useI18n();
   const { user } = useAuth();
   const [runs, setRuns] = useState<ImportRun[]>([]);
+  const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -28,9 +32,10 @@ export default function ImportsPage() {
     let cancelled = false;
     const load = async () => {
       try {
-        const runsPayload = await apiJson<ImportRunListResponse>('/api/v1/import/runs', { cache: 'no-store' });
+        const runsPayload = await apiJson<ImportRunListResponse>(`/api/v1/import/runs?limit=${PAGE_SIZE}`, { cache: 'no-store' });
         if (cancelled) return;
         setRuns(runsPayload.items);
+        setTotal(runsPayload.total);
         setLoadError(null);
       } catch (error) {
         if (!cancelled) {
@@ -49,6 +54,23 @@ export default function ImportsPage() {
   const loadAll = () => {
     setLoading(true);
     setReloadNonce((nonce) => nonce + 1);
+  };
+
+  const loadOlder = async () => {
+    setLoadingMore(true);
+    try {
+      const older = await apiJson<ImportRunListResponse>(`/api/v1/import/runs?limit=${PAGE_SIZE}&offset=${runs.length}`, { cache: 'no-store' });
+      setRuns((current) => {
+        const known = new Set(current.map((run) => run.id));
+        return [...current, ...older.items.filter((run) => !known.has(run.id))];
+      });
+      setTotal(older.total);
+      setLoadError(null);
+    } catch (error) {
+      setLoadError(error instanceof ApiError ? error.detail : t('portal.importsList.loadFailed'));
+    } finally {
+      setLoadingMore(false);
+    }
   };
 
   return (
@@ -76,7 +98,7 @@ export default function ImportsPage() {
         <section className="mb-6 rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-4">
             <h2 className="text-[17px] font-semibold">{t('portal.importsList.runsHeading')}</h2>
-            <p className="text-sm text-slate-500">{t('portal.importsList.runsCount', { count: runs.length })}</p>
+            <p className="text-sm text-slate-500">{t('portal.importsList.runsCount', { count: total })}</p>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full table-auto text-left text-xs sm:text-sm">
@@ -136,6 +158,14 @@ export default function ImportsPage() {
                 ))}
               </tbody>
             </table>
+            {runs.length < total && (
+              <div className="mt-3 flex justify-center">
+                <Button variant="outline" size="sm" onClick={() => void loadOlder()} disabled={loading || loadingMore}>
+                  {loadingMore && <LoaderCircle className="h-4 w-4 animate-spin" />}
+                  {t('portal.importsList.loadOlder')}
+                </Button>
+              </div>
+            )}
             {runs.length === 0 && !loading && (
               <div className="flex flex-col items-center gap-3 py-10 text-center">
                 <Inbox className="h-8 w-8 text-slate-300" />

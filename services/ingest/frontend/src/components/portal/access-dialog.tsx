@@ -2,8 +2,9 @@
 
 import { useEffect, useState, type FormEvent } from 'react';
 import { Button } from '@/components/ui/button';
-import { ErrorNotice, Modal } from '@/components/admin/admin-shared';
-import { portalError, updateCollectionAccess, type CollectionGrant, type KnowledgeSpace } from '@/lib/portal';
+import { ErrorNotice, LoadingState, Modal } from '@/components/admin/admin-shared';
+import { ApiError, apiJson } from '@/lib/api';
+import { portalError, updateCollectionAccess, type CollectionGrant, type GrantInput, type KnowledgeSpace } from '@/lib/portal';
 import { useI18n } from '@/i18n/provider';
 import { AccessModeStep, AccessPersonsStep, AccessReviewRows, AccessTeamsStep, ReviewProblems, StepNav, useAccessDraft } from './access-steps';
 
@@ -20,6 +21,8 @@ export type AccessDialogCollection = {
 const STEPS = ['mode', 'persons', 'teams', 'review'] as const;
 type AccessStep = typeof STEPS[number];
 
+const grantKeys = (grants: GrantInput[]) => grants.map(grant => JSON.stringify([grant.user_id ?? null, grant.team_id ?? null, grant.role])).sort().join();
+
 /**
  * Knowledge-space access dialog (ADR 0008): who may read the space, and
  * which persons and teams are owners, members or readers. Reuses the app's
@@ -34,6 +37,33 @@ export function AccessDialog({ collection, onClose, onSaved }: {
   onSaved: (updated: KnowledgeSpace) => void;
 }) {
   const { t, locale } = useI18n();
+  const [current, setCurrent] = useState<AccessDialogCollection | null>(null);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const collectionId = collection.collection_id;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    apiJson<KnowledgeSpace>(`/api/v1/collections/${encodeURIComponent(collectionId)}`, { cache: 'no-store', signal: controller.signal })
+      .then(setCurrent)
+      .catch(err => { if (!controller.signal.aborted) setLoadError(err); });
+    return () => controller.abort();
+  }, [collectionId]);
+
+  // Modal itself has no focus trap or return -- restore focus to whatever
+  // opened the dialog (the "Ändern"/"Zugriff ändern" button) once it closes.
+  useEffect(() => {
+    const opener = document.activeElement as HTMLElement | null;
+    return () => opener?.focus?.();
+  }, []);
+
+  if (current) return <AccessEditor collection={current} onClose={onClose} onSaved={onSaved} />;
+  return <Modal size="lg" title={collection.name} onClose={onClose}>
+    {loadError ? <ErrorNotice message={portalError(loadError, locale)} /> : <LoadingState label={t('portal.access.dialog.loading')} />}
+  </Modal>;
+}
+
+function AccessEditor({ collection, onClose, onSaved }: { collection: AccessDialogCollection; onClose: () => void; onSaved: (updated: KnowledgeSpace) => void }) {
+  const { t, locale } = useI18n();
   const draft = useAccessDraft({
     initialMode: collection.visibility,
     initialPersons: collection.grants.filter(grant => grant.user_id)
@@ -45,22 +75,20 @@ export function AccessDialog({ collection, onClose, onSaved }: {
   const [error, setError] = useState('');
   const [step, setStep] = useState<AccessStep>('mode');
 
-  // Modal itself has no focus trap or return -- restore focus to whatever
-  // opened the dialog (the "Ändern"/"Zugriff ändern" button) once it closes.
-  useEffect(() => {
-    const opener = document.activeElement as HTMLElement | null;
-    return () => opener?.focus?.();
-  }, []);
-
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft.hasOwner) return;
     setSaving(true);
     setError('');
     try {
-      onSaved(await updateCollectionAccess(collection.collection_id, { visibility: draft.mode, grants: draft.grants() }));
+      const grants = draft.grants();
+      const expected = collection.grants.map(({ user_id, team_id, role }) => (user_id ? { user_id, role } : { team_id: team_id as string, role }));
+      onSaved(await updateCollectionAccess(collection.collection_id, {
+        ...(draft.mode === collection.visibility ? {} : { visibility: draft.mode }),
+        ...(grantKeys(grants) === grantKeys(expected) ? {} : { grants, expected_grants: expected }),
+      }));
     } catch (err) {
-      setError(portalError(err, locale));
+      setError(err instanceof ApiError && err.status === 409 ? t('portal.access.dialog.conflict') : portalError(err, locale));
       setSaving(false);
     }
   }

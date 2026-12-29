@@ -78,6 +78,7 @@ def indexing_status(
         Document.frontmatter['_weave_release_id'].as_string().label('release_id'),
         Document.frontmatter['_weave_markdown_sha256'].as_string().label('markdown_sha256'),
         Document.status, Document.chunk_count, Document.indexed_at,
+        Document.error.is_not(None).label('last_run_failed'),
         chunk_count.label('stored_chunks'), embedded_count.label('embedded_chunks'),
     ).where(Document.source_job_id.in_([str(item.job_id) for item in payload.items]))).all()
     by_job = {row.source_job_id: row for row in rows}
@@ -93,6 +94,8 @@ def indexing_status(
                     result.state = 'empty'
                 elif row.indexed_at is None or not (row.chunk_count == row.stored_chunks == row.embedded_chunks > 0):
                     result.state = 'incomplete'
+                elif row.last_run_failed:
+                    result.state = 'failed'
                 else:
                     result.state = 'indexed'
                     result.indexed_at = row.indexed_at if row.indexed_at.tzinfo else row.indexed_at.replace(tzinfo=timezone.utc)

@@ -18,10 +18,10 @@ from app.services.encoder import Embedder
 class EncoderState:
     embedder: Embedder | None = None
     warm: bool = False
-    # Set if build_embedder() raised during the background load -- surfaced
-    # by GET /health's `status` field (see app/main.py) so a deployment can
-    # tell "still downloading" apart from "will never come up" without
-    # digging through logs.
+    # Set while the last build_embedder() of the background load failed (it is
+    # retried) -- surfaced by GET /health's `status` field (see app/main.py)
+    # so a deployment can tell "still downloading" apart from "cannot load"
+    # without digging through logs.
     load_error: str | None = None
 
 

@@ -460,8 +460,9 @@ def _final_results_per_agent(
 
 def _gap_notes(results: list[agents_service.SubagentResult], subagents_by_id: dict[str, SubagentConfig]) -> list[str]:
     notes = []
+    with_facts = {result.agent_id for result in results if result.facts}
     for result in _final_results_per_agent(results).values():
-        if result.status in ('failed', 'partial') and not result.facts:
+        if result.status in ('failed', 'partial') and result.agent_id not in with_facts:
             subagent = subagents_by_id.get(result.agent_id)
             name = subagent.name if subagent is not None else result.agent_id
             notes.append(_GAP_NOTE_TEMPLATE.format(name=name))

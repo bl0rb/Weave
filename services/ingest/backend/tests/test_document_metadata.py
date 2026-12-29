@@ -568,12 +568,12 @@ def test_tags_are_validated_before_they_are_normalized():
     space = _space()
     owner = login_as(space.owner.username)
     job_id = _released(space)
-    assert _tag(owner, job_id, [f't{index}' for index in range(51)]).status_code == 422
+    assert _tag(owner, job_id, [f't{index}' for index in range(201)]).status_code == 422
     assert _tag(owner, job_id, ['x' * 201]).status_code == 422
     assert _tag(owner, job_id, [1]).status_code == 422
     assert owner.put(f'/api/v1/portal/documents/{job_id}/tags', json={}).status_code == 422
     assert _tags(job_id) == []
-    assert _tag(owner, job_id, [f't{index}' for index in range(50)]).status_code == 200
+    assert _tag(owner, job_id, [f't{index}' for index in range(200)]).status_code == 200
     assert _tag(owner, job_id, ['X' * 200]).json()['tags'] == ['x' * 64]
     assert _tag(owner, job_id, []).json() == {'tags': [], 'can_edit': True}
     assert _tags(job_id) == []

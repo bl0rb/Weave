@@ -16,9 +16,9 @@ import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import and_, delete, func, or_, select, update
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, defer
 
 from app.api.deps import _aware_utc, get_current_user
 from app.api.routes import (
@@ -663,6 +663,13 @@ def delete_import_source(
 ) -> dict[str, str]:
     enforce_rate_limit(request)
     source = _get_owned_source(db, source_id, user)
+    if db.scalar(select(ImportRun.id).where(
+        ImportRun.source_id == source.id, ImportRun.status.in_([ImportRunStatus.PENDING, ImportRunStatus.RUNNING])
+    ).limit(1)):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail='An import of this connection is running; cancel it or wait for it to finish',
+        )
     # Runs keep their history: the ORM relationship nulls import_runs.source_id
     # on flush (sqlite never enables PRAGMA foreign_keys, so the DB-level
     # SET NULL cannot be relied on).
@@ -860,7 +867,7 @@ def _require_tested_source(source: ImportSource) -> None:
 
 
 def _validated_run_options(
-    db: Session, user: User, requested: ImportRunOptions, *, source_kind: str = 'confluence',
+    db: Session, user: User, requested: ImportRunOptions, *, source_kind: str = 'confluence', stored_webhook_connection_id: str | None = None,
 ) -> tuple[Collection | None, dict]:
     """Validate and normalise run options -- shared by POST /runs and
     PATCH /syncs/{id}. Returns the target collection and the options dict
@@ -878,7 +885,7 @@ def _validated_run_options(
     # Imported from app.api.routes rather than reimplemented here: no
     # circular import, this module already imports several helpers from
     # that one.
-    if requested.webhook_connection_id:
+    if requested.webhook_connection_id and requested.webhook_connection_id != stored_webhook_connection_id:
         _validated_webhook_connection(db, user, requested.webhook_connection_id)
 
     # options.api is the whole import configuration of an API source and
@@ -1177,22 +1184,35 @@ def create_import_run(
 
 @router.get('/runs', response_model=ImportRunListResponse)
 def list_import_runs(
-    active: bool = False, db: Session = Depends(get_db), user: User = Depends(get_current_user)
+    active: bool = False,
+    offset: int = Query(0, ge=0),
+    limit: int = Query(200, ge=1, le=500),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
 ) -> ImportRunListResponse:
     # `active=true` limits the list to runs still pending/running (the
     # sidebar's activity poll); the full history grows without bound.
-    query = select(ImportRun).order_by(ImportRun.created_at.desc())
+    conditions = []
     if active:
-        query = query.where(ImportRun.status.in_([ImportRunStatus.PENDING, ImportRunStatus.RUNNING]))
+        conditions.append(ImportRun.status.in_([ImportRunStatus.PENDING, ImportRunStatus.RUNNING]))
     visible_filter = _visible_run_filter(user, db)
     if visible_filter is not None:
-        query = query.where(visible_filter)
-    runs = db.scalars(query).all()
-    return ImportRunListResponse(items=[ImportRunResponse.model_validate(run).model_copy(update={
-        'can_sync': _can_sync_run(db, run, user),
-        'can_edit': _can_edit_run(run, user),
-        'missing_page_count': len((run.state or {}).get('missing_pages') or []),
-    }) for run in runs])
+        conditions.append(visible_filter)
+    rows = db.execute(
+        select(ImportRun, func.coalesce(func.json_array_length(ImportRun.state['missing_pages']), 0))
+        .where(*conditions)
+        .order_by(ImportRun.created_at.desc(), ImportRun.id.desc())
+        .offset(offset).limit(limit)
+        .options(defer(ImportRun.state), defer(ImportRun.options))
+    ).all()
+    return ImportRunListResponse(
+        items=[ImportRunResponse.model_validate(run).model_copy(update={
+            'can_sync': _can_sync_run(db, run, user),
+            'can_edit': _can_edit_run(run, user),
+            'missing_page_count': missing_page_count,
+        }) for run, missing_page_count in rows],
+        total=db.scalar(select(func.count()).select_from(ImportRun).where(*conditions)) or 0,
+    )
 
 
 @router.get('/runs/{run_id}', response_model=ImportRunDetailResponse)
@@ -1385,6 +1405,7 @@ def update_import_sync(
         _collection, options = _validated_run_options(
             db, user, payload.options.model_copy(update={'collection_id': sync.collection_id}),
             source_kind=source_kind,
+            stored_webhook_connection_id=(sync.options or {}).get('webhook_connection_id'),
         )
         if source_kind == 'api':
             # The list request IS the import's identity (its scope): mapping,
@@ -1477,18 +1498,22 @@ def withdraw_missing_page(
     tracked = db.scalar(select(ImportPageState).where(ImportPageState.source_id == source.id, in_space, ImportPageState.page_id == page_id))
     if tracked is None or tracked.job_id != candidate.get('job_id'):
         raise HTTPException(status_code=409, detail='Page changed since this sync; synchronize again')
-    source_runs = db.scalars(select(ImportRun).where(ImportRun.source_id == source.id)).all()
-    if any(_aware_utc(item.created_at) > _aware_utc(run.created_at) and page_id in ((item.state or {}).get('visited') or {}) for item in source_runs):
+    newer_visited = db.scalars(
+        select(ImportRun.state['visited']).where(ImportRun.source_id == source.id, ImportRun.created_at > run.created_at),
+        execution_options={'yield_per': 1},
+    )
+    if any(page_id in (visited or {}) for visited in newer_visited):
         raise HTTPException(status_code=409, detail='Page was seen by a newer sync; synchronize again')
-    if run.scope_type == 'api':
-        # Imported lazily: the API process otherwise never loads the worker.
-        from app.workers.import_tasks import api_ids_delivered_elsewhere
+    # Imported lazily: the API process otherwise never loads the worker.
+    from app.workers.import_tasks import ids_delivered_elsewhere
 
-        if page_id in api_ids_delivered_elsewhere(db, run):
-            raise HTTPException(
-                status_code=409, detail='Record is still delivered by another API import of this connection; removal refused',
-            )
-    jobs = db.scalars(select(Job).where(Job.import_run_id.in_([item.id for item in source_runs])).options(*_JOB_BLOB_DEFER_OPTIONS)).all()
+    if ids_delivered_elsewhere(db, run, {page_id}):
+        raise HTTPException(status_code=409, detail=(
+            'Record is still delivered by another API import of this connection; removal refused'
+            if run.scope_type == 'api'
+            else 'Page is still delivered by another import of this connection; removal refused'
+        ))
+    jobs = db.scalars(select(Job).where(Job.import_run_id.in_(select(ImportRun.id).where(ImportRun.source_id == source.id))).options(*_JOB_BLOB_DEFER_OPTIONS)).all()
     matching = [
         job for job in jobs
         if str((((job.processing_info or {}).get('settings') or {}).get('import') or {}).get('source_page_id') or '') == page_id

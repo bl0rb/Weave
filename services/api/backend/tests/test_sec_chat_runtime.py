@@ -244,6 +244,49 @@ def test_malformed_sse_line_raises_runtime_unavailable(transport, bad_line):
         next(events)
 
 
+def test_only_line_feeds_end_an_sse_line(transport):
+    text = 'Zeile eins\u2028Zeile zwei\u2029Zeile\u0085drei'
+    delta = {'type': 'delta', 'text': text}
+    body = f'data: {json.dumps(delta, ensure_ascii=False)}\r\n\r\n: keepalive\n\ndata: {json.dumps(DONE_EVENT)}'.encode()
+    transport.handler = lambda request: httpx.Response(200, content=(body[i:i + 1] for i in range(len(body))))
+
+    events = runtime_client.chat_stream(bot_id='b', message='Hi', history=[], user={'id': 'u'})
+    assert list(events) == [delta, {'type': 'keepalive'}, DONE_EVENT]
+
+
+def test_a_long_first_turn_still_gets_a_title(transport, caller, db_session):
+    user, headers = caller
+    sent: list[dict] = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        if request.url.path != '/internal/conversation-title':
+            return httpx.Response(200, json={'answer': 'a' * 4001, 'sources': [], 'trace': None})
+        sent.append(body)
+        fits = len(body['question']) <= 2000 and len(body['answer']) <= 4000
+        return httpx.Response(200, json={'title': 'Titel'}) if fits else httpx.Response(422)
+
+    transport.handler = handler
+    message = 'q' * 2001
+
+    response = client.post('/v1/chat', json={'bot_id': 'legal-support', 'message': message}, headers=headers)
+
+    assert response.status_code == 200
+    assert response.json()['answer'] == 'a' * 4001
+    assert sent == [{'question': 'q' * 2000, 'answer': 'a' * 4000}]
+    assert db_session.query(Conversation).filter(Conversation.user_id == user.id).one().title == 'Titel'
+
+
+@pytest.mark.parametrize('text', ['\\u0000', '\\ud83d', 'a\\udc00b'])
+@pytest.mark.parametrize('body', ['{"bot_id": "b", "message": "x%s"}', '{"bot_id": "b%s", "message": "x"}'])
+@pytest.mark.parametrize('path', ['/v1/chat', '/v1/chat/stream'])
+def test_text_the_database_refuses_is_422(caller, db_session, path, body, text):
+    user, headers = caller
+    response = client.post(path, content=body % text, headers={**headers, 'Content-Type': 'application/json'})
+    assert response.status_code == 422
+    assert db_session.query(Conversation).filter(Conversation.user_id == user.id).count() == 0
+
+
 def test_malformed_sse_line_becomes_in_band_error_event(transport, caller, db_session):
     user, headers = caller
     body = f'data: {json.dumps(TRACE_EVENT)}\n\ndata: {{broken\n\n'.encode()

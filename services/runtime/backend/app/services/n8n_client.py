@@ -56,6 +56,7 @@ import httpx
 from pydantic import ValidationError
 
 from app.core.config import settings
+from app.core.stream_lines import iter_stream_lines
 from app.schemas.bot import BotConfig
 from app.schemas.chat import ChatUser, Source
 from app.services.delegation import DelegationConfigError, mint_delegation_token
@@ -410,7 +411,7 @@ def _iter_sse_frames(response: httpx.Response, *, webhook_url: str, cancel: thre
     early (no further event is yielded, including no synthetic `done`) --
     see `run_flow_stream`'s own docstring for who sets it and why.
     """
-    for raw_line in response.iter_lines():
+    for raw_line in iter_stream_lines(response):
         if cancel is not None and cancel.is_set():
             return
         line = raw_line.strip()
@@ -471,7 +472,7 @@ def _iter_ndjson_frames(response: httpx.Response, *, webhook_url: str, cancel: t
     silently skipped rather than rejected -- tolerance, not validation, is
     this parser's whole reason to exist.
     """
-    for raw_line in response.iter_lines():
+    for raw_line in iter_stream_lines(response):
         if cancel is not None and cancel.is_set():
             return
         line = raw_line.strip()

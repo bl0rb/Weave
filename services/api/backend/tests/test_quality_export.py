@@ -477,6 +477,8 @@ def test_a_failed_enqueue_keeps_the_answer_and_counts_the_loss(db_session, runti
     'exc, code',
     [
         (runtime_client.RuntimeUnavailable('Weave-Runtime unreachable'), 'runtime_unavailable'),
+        (runtime_client.RuntimeUnavailable('HTTP 502', status_code=502), 'runtime_unavailable'),
+        (runtime_client.RuntimeUnavailable('HTTP 500', status_code=500, code='neu', stage='neu'), 'runtime_unavailable'),
         (runtime_client.RuntimeRejected('rejected', status_code=403, detail='bot not permitted'), 'runtime_rejected'),
     ],
 )
@@ -503,6 +505,36 @@ def test_a_runtime_failure_before_the_answer_queues_failed(db_session, runtime, 
         'stage': 'unknown',
     }
     assert 'detail' not in json.dumps(payload) and 'unreachable' not in json.dumps(payload)
+
+
+@pytest.mark.parametrize('status_code, code, stage', [
+    (500, 'llm_unavailable', 'generation'), (500, 'llm_failed', 'generation'), (503, 'internal', 'retrieval'),
+])
+@pytest.mark.parametrize('path, channel', [
+    ('/v1/chat', 'chat'), ('/v1/chat/stream', 'chat_stream'),
+    ('/v1/chat/completions', 'openai'), ('/v1/chat/completions', 'openai_stream'),
+])
+def test_a_failure_the_runtime_names_is_exported_with_its_code_and_stage(
+    db_session, export, monkeypatch, status_code, code, stage, path, channel
+):
+    token = _token(db_session)
+    answer = httpx.Response(status_code, json={'detail': 'geheim', 'code': code, 'stage': stage})
+    monkeypatch.setattr(
+        runtime_client, '_client',
+        lambda **_kwargs: httpx.Client(transport=httpx.MockTransport(lambda _request: answer), base_url='http://runtime'),
+    )
+    body = {'bot_id': 'hr-bot', 'message': 'Frage'} if channel.startswith('chat') else {
+        'model': 'hr-bot', 'messages': [{'role': 'user', 'content': 'Frage'}], 'stream': channel == 'openai_stream',
+    }
+
+    response = client.post(path, json=body, headers=auth_headers(token))
+
+    assert response.status_code == 502
+    assert 'geheim' not in response.text
+    [payload] = _payloads(db_session)
+    _assert_valid(payload)
+    assert payload['data']['channel'] == channel
+    assert (payload['data']['error_code'], payload['data']['stage']) == (code, stage)
 
 
 @pytest.mark.parametrize('stream', [False, True])
@@ -1694,6 +1726,24 @@ def test_relay_drops_old_undelivered_events_but_never_erasures(db_session, expor
     assert answer_events.counters['dropped'] == 1
 
 
+def test_a_withdrawn_rating_waits_as_long_as_erasures_are_kept(db_session, export, pulse):
+    now = answer_events.now()
+    waiting = now - timedelta(hours=settings.quality_export_outbox_max_age_hours, minutes=1)
+    expired = now - timedelta(days=settings.quality_export_erasure_retention_days, minutes=1)
+    [withdrawn] = _queue(db_session, 1, event_name=answer_events.FEEDBACK_DELETED, created_at=waiting)
+    [isolated] = _queue(db_session, 1, event_name=answer_events.FEEDBACK_DELETED, created_at=waiting)
+    isolated.status = 'isolated'
+    db_session.commit()
+    _queue(db_session, 1, event_name=answer_events.FEEDBACK_DELETED, created_at=expired)
+    pulse.respond(_accepted)
+
+    assert quality_event_relay.relay_once(db_session) == 1
+
+    assert [request.headers['idempotency-key'] for request in pulse.requests] == [str(withdrawn.event_id)]
+    assert [row.event_id for row in _rows(db_session)] == [withdrawn.event_id]
+    assert answer_events.counters['dropped'] == 1
+
+
 def test_relay_never_prunes_an_isolated_erasure(db_session, export):
     old = answer_events.now() - timedelta(days=30)
     [erasure] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED, created_at=old)
@@ -1797,7 +1847,7 @@ def test_relay_does_nothing_while_export_is_disabled(db_session, export, pulse, 
 def test_a_start_without_export_reports_waiting_deletions_and_prunes(db_session, export, pulse, monkeypatch, caplog):
     old = answer_events.now() - timedelta(hours=settings.quality_export_outbox_max_age_hours + 1)
     erasures = _queue(db_session, 2, event_name=answer_events.ERASURE_REQUESTED, created_at=old)
-    [withdrawn] = _queue(db_session, 1, event_name=answer_events.FEEDBACK_DELETED)
+    [withdrawn] = _queue(db_session, 1, event_name=answer_events.FEEDBACK_DELETED, created_at=old)
     [delivered] = _queue(db_session, 1, event_name=answer_events.ERASURE_REQUESTED)
     delivered.status, delivered.delivered_at = 'delivered', answer_events.now()
     db_session.commit()

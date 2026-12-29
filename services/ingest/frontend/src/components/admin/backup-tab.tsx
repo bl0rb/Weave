@@ -37,11 +37,12 @@ type ImportReport = {
   warnings: string[];
   skipped: string[];
   requeued_releases: number;
+  missing_objects?: number;
   requires_relogin: boolean;
   indexing_note: string;
 };
 
-type ExportReport = { tables: Record<string, number>; location?: string };
+type ExportReport = { tables: Record<string, number>; location?: string; warnings?: string[]; missing_objects?: number };
 
 type BackupRun = {
   id: string;
@@ -501,7 +502,7 @@ function ExportRunRow({ run }: { run: BackupRun }) {
           <span className="font-medium text-slate-950">
             {run.file_name ?? t('admin.backup.unnamedBackup', { id: run.id.slice(0, 8) })}
           </span>
-          <RunStatusBadge status={run.status} />
+          {report?.missing_objects ? <Badge tone="amber">{t('admin.backup.statusIncomplete')}</Badge> : <RunStatusBadge status={run.status} />}
         </div>
         <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-xs text-slate-500">
           <span>{formatDate(run.created_at, { dateStyle: 'medium', timeStyle: 'short' })}</span>
@@ -519,6 +520,9 @@ function ExportRunRow({ run }: { run: BackupRun }) {
         {run.status === 'failed' && run.error_message && (
           <p className="mt-1 text-xs text-red-600">{backendText(run.error_message)}</p>
         )}
+        {report?.warnings?.map((warning, index) => (
+          <p key={index} className="mt-1 text-xs text-amber-800">{backendText(warning)}</p>
+        ))}
       </div>
     </li>
   );
@@ -677,7 +681,9 @@ function ImportRunStatusPanel({ run }: { run: BackupRun }) {
     const report = run.report as ImportReport;
     return (
       <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
-        <p className="font-medium">{t('admin.backup.restoreComplete')}</p>
+        {report.missing_objects
+          ? <p className="font-medium text-amber-800">{t('admin.backup.restoreIncomplete')}</p>
+          : <p className="font-medium">{t('admin.backup.restoreComplete')}</p>}
         <ul className="mt-2 space-y-0.5">
           <li>{t('admin.backup.rowsRestored', { rows: rowTotal(report.tables), tables: Object.keys(report.tables).length })}</li>
           <li>{t('admin.backup.filesRestored', { count: report.files_restored })}</li>

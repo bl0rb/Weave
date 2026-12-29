@@ -268,6 +268,22 @@ def _recording_search(original: Callable[..., Any]) -> Callable[..., Any]:
     return search
 
 
+def _recording_memory(original: Callable[..., Any]) -> Callable[..., Any]:
+    def memory(*args, **kwargs):
+        result = original(*args, **kwargs)
+        recording = _ACTIVE.get()
+        hits = result.get('search')
+        if recording is not None and hits is not None:
+            recording.searches += 1
+            recording.hits.extend(hits)
+        return result
+
+    return memory
+
+
+_RETRIEVAL_RECORDERS = {'search': _recording_search, 'memory': _recording_memory}
+
+
 def _recording_llm_method(original: Callable[..., Any]) -> Callable[..., Any]:
     def method(self, *args, **kwargs):
         recording = _ACTIVE.get()
@@ -294,13 +310,13 @@ def _recorders_installed() -> Iterator[None]:
     """Install the recording wrappers for the duration of an evaluation and
     restore the exact previous attributes afterwards. The wrappers record
     only while `_ACTIVE` holds a recording; otherwise they pass through."""
-    targets: list[tuple[Any, str]] = [(retrieval_client, 'search')]
+    targets: list[tuple[Any, str]] = [(retrieval_client, name) for name in _RETRIEVAL_RECORDERS]
     for cls in (llm_service.FakeLLM, llm_service.OpenAICompatibleLLM):
         targets.extend((cls, name) for name in ('chat', 'chat_with_tools') if name in vars(cls))
     saved = [(owner, name, vars(owner)[name]) for owner, name in targets]
     try:
         for owner, name, original in saved:
-            wrap = _recording_search if owner is retrieval_client else _recording_llm_method
+            wrap = _RETRIEVAL_RECORDERS[name] if owner is retrieval_client else _recording_llm_method
             setattr(owner, name, wrap(original))
         yield
     finally:

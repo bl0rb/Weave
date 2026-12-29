@@ -6,6 +6,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore', hide_input_in_errors=True)
 
     app_name: str = 'Weave Runtime'
+    runtime_chat_max_concurrent: int = Field(256, ge=1)
 
     # --- Incoming service auth (see app/core/auth.py). Bearer token every
     # caller of THIS service (Weave-API's gateway today) must present in

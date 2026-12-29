@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import origin_guard, require_admin
 from app.database.session import get_db
-from app.models.models import BackupRun, BackupRunKind, BackupRunStatus, DocumentRelease, KnowledgeWithdrawal, User
+from app.models.models import BackupRun, BackupRunKind, BackupRunStatus, DocumentRelease, Job, KnowledgeWithdrawal, User
 from app.schemas.knowledge_maintenance import (
     KnowledgeOrphanCleanupRequest,
     KnowledgeOrphanCleanupResponse,
@@ -36,6 +36,7 @@ from app.schemas.knowledge_maintenance import (
     KnowledgeRebuildStatusResponse,
 )
 from app.services.backup import requeue_releases_for_index_rebuild
+from app.services.document_freshness import newer_release_exists
 from app.services.knowledge_orphans import KnowledgeInventoryError, find_orphans, queue_withdrawals
 from app.services.publications import publication_configured
 from app.services.security import enforce_rate_limit
@@ -78,7 +79,11 @@ def rebuild_knowledge_index_status(request: Request, db: Session = Depends(get_d
     withdrawn = db.scalar(select(func.count()).select_from(releases).where(releases.c.job_id.in_(withdrawn_job_ids))) or 0
     pending = db.scalar(select(func.count()).select_from(releases).where(releases.c.status == 'pending')) or 0
     sent = db.scalar(select(func.count()).select_from(releases).where(releases.c.status == 'sent')) or 0
-    failed = db.scalar(select(func.count()).select_from(releases).where(releases.c.status == 'failed')) or 0
+    superseded_job_ids = select(Job.id).where(newer_release_exists())
+    failed = db.scalar(
+        select(func.count()).select_from(releases)
+        .where(releases.c.status == 'failed', releases.c.job_id.not_in(superseded_job_ids))
+    ) or 0
     last_sent_at = db.scalar(select(func.max(releases.c.updated_at)).where(releases.c.status == 'sent'))
     return KnowledgeRebuildStatusResponse(
         total_releases=total_releases, withdrawn=withdrawn, pending=pending, sent=sent, failed=failed,

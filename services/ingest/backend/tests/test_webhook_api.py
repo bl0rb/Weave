@@ -9,7 +9,7 @@ network/broker is needed.
 from unittest.mock import patch
 
 from app.core.config import settings
-from app.models.models import Job, JobStatus, WebhookConnection, WebhookDelivery
+from app.models.models import BenchmarkRun, Job, JobStatus, WebhookConnection, WebhookDelivery
 from app.services import security
 from tests.conftest import TestingSessionLocal, create_test_user, login_as
 
@@ -392,3 +392,21 @@ def test_send_still_returns_201_when_the_broker_refuses_the_message() -> None:
         assert db.get(WebhookDelivery, resp.json()['id']).status == 'pending'
     finally:
         db.close()
+
+
+def test_send_refuses_a_profile_comparison_variant() -> None:
+    user = create_test_user(username='wh_variant', email='wh_variant@example.com')
+    authed = login_as('wh_variant')
+    connection = authed.post(
+        '/api/v1/webhooks/connections',
+        json={'name': 'Variant', 'url': 'https://n8n.example.com/webhook/x', 'events': ['job.finished']},
+    ).json()
+    source_id, variant_id = _make_finished_job(user.id, 'source.pdf'), _make_finished_job(user.id, 'variant.pdf')
+    with TestingSessionLocal() as db:
+        run = BenchmarkRun(owner_id=user.id, original_filename='source.pdf', content_sha256='0' * 64, source_job_id=source_id)
+        db.add(run)
+        db.flush()
+        db.get(Job, variant_id).benchmark_run_id = run.id
+        db.commit()
+    response = authed.post('/api/v1/webhooks/send', json={'connection_id': connection['id'], 'job_id': variant_id})
+    assert response.status_code == 409, response.text

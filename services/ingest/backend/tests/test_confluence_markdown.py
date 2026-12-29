@@ -286,6 +286,16 @@ def test_script_style_iframe_and_handlers_stripped():
     assert 'text' in markdown
 
 
+def test_malformed_links_are_dropped_without_failing_the_page():
+    body, images, _ = html_to_markdown(
+        '<p><a href="http://[server]/pfad">Server</a> <img src="http://host:port/a.png"><img src="//[x/b.png">'
+        '<a href="/wiki/ok">Gut</a></p>',
+        base_url='https://wiki.example.com',
+    )
+    assert body == 'Server [Gut](https://wiki.example.com/wiki/ok)'
+    assert images == []
+
+
 def test_javascript_link_unwrapped_to_text():
     result = _convert('<p><a href="javascript:alert(1)">click me</a></p>')
     assert 'click me' in result.markdown
@@ -448,6 +458,12 @@ def test_add_frontmatter_keys_does_not_overwrite_existing():
     meta, _ = _split_frontmatter(result)
     assert meta['space'] == 'ALREADY'
     assert meta['depth'] == 3
+
+
+@pytest.mark.parametrize('value', ['2026-06-31', '!!timestamp foo', '!!int ""', '!!bool foo'])
+def test_add_frontmatter_keys_unreadable_value_returns_unchanged(value):
+    markdown = f'---\nvalid_until: {value}\n---\n\nBody\n'
+    assert add_frontmatter_keys(markdown, {'space': 'DOCS'}) == markdown
 
 
 def test_add_frontmatter_keys_no_frontmatter_returns_unchanged():

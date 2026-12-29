@@ -76,11 +76,16 @@ def test_set_tags_statements(sessions):
     assert _tags(sessions, 'v2') == ['vertrag']
 
 
-def test_backfill_takes_edited_tags_and_keeps_imported_ones(sessions):
+def _migration_0084():
     path = BACKEND_DIR / 'alembic' / 'versions' / '0084_document_tags.py'
     spec = importlib.util.spec_from_file_location('migration_0084', path)
     migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(migration)
+    return migration
+
+
+def test_backfill_takes_edited_tags_and_keeps_imported_ones(sessions):
+    migration = _migration_0084()
     with sessions() as db:
         for job_id in ('v2', 'other'):
             document_freshness.set_tags(db, db.get(Job, job_id), ['entwurf'])
@@ -105,6 +110,74 @@ def test_backfill_takes_edited_tags_and_keeps_imported_ones(sessions):
     assert _tags(sessions, 'v1') == ['ab', 'vertrag']
     assert _tags(sessions, 'v2') == ['frist']
     assert _tags(sessions, 'other') == ['entwurf', 'vertrag']
+
+
+def test_backfill_accepts_a_tag_an_upload_creates_at_the_same_time(sessions):
+    migration = _migration_0084()
+    with sessions() as db:
+        db.execute(text("UPDATE jobs SET result_markdown = :markdown WHERE id = 'v1'"),
+                   {'markdown': '---\ntags: [frist, vertrag]\n---\n'})
+        db.commit()
+    failures = []
+    done = threading.Event()
+
+    def backfill():
+        try:
+            with sessions() as db:
+                migration._backfill_job_tags(db.connection())
+                db.commit()
+        except Exception as exc:
+            failures.append(exc)
+        done.set()
+
+    with sessions() as uploading:
+        uploading.add(Tag(id='upload', name='vertrag', jobs=[uploading.get(Job, 'v1')]))
+        uploading.flush()
+        thread = threading.Thread(target=backfill)
+        thread.start()
+        assert not done.wait(0.5)
+        uploading.commit()
+        thread.join(10)
+    assert done.is_set() and failures == []
+    assert _tags(sessions, 'v1') == ['frist', 'vertrag']
+    with sessions() as db:
+        assert db.scalar(select(Tag.id).where(Tag.name == 'vertrag')) == 'upload'
+
+
+@pytest.mark.parametrize('change', ['upload', 'set_tags'])
+def test_migration_does_not_deadlock_with_tags_written_meanwhile(sessions, change):
+    cfg = Config()
+    cfg.set_main_option('script_location', str(BACKEND_DIR / 'alembic'))
+    command.downgrade(cfg, '0083_identity_search_settings')
+    with sessions() as db:
+        for job_id, tags in (('other', 'aaa, ccc'), ('v1', 'bbb')):
+            db.execute(text('UPDATE jobs SET result_markdown = :markdown WHERE id = :id'),
+                       {'id': job_id, 'markdown': f'---\ntags: [{tags}]\n---\n'})
+        db.commit()
+    failures = []
+
+    def migrate():
+        try:
+            command.upgrade(cfg, '0084_document_tags')
+        except Exception as exc:
+            failures.append(exc)
+
+    with sessions() as writing:
+        if change == 'upload':
+            writing.add(Tag(id='upload', name='bbb'))
+            writing.flush()
+        else:
+            writing.execute(select(Job.id).where(Job.id == 'v1').with_for_update())
+        thread = threading.Thread(target=migrate)
+        thread.start()
+        thread.join(1)
+        assert thread.is_alive()
+        document_freshness._tag_ids(writing, ['aaa'])
+        writing.commit()
+        thread.join(10)
+    assert not thread.is_alive() and failures == []
+    assert _tags(sessions, 'other') == ['aaa', 'ccc']
+    assert _tags(sessions, 'v1') == ['bbb']
 
 
 def test_a_version_added_at_the_same_time_gets_the_tags(sessions):

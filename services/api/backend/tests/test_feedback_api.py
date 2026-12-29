@@ -129,6 +129,7 @@ def test_put_feedback_again_updates_the_same_row(db_session):
         {},
         {'rating': 'wrong', 'comment': 'x' * 2001},
         {'rating': 'wrong', 'comment': 42},
+        {'rating': 'wrong', 'comment': 'a\x00b'},
     ],
 )
 def test_put_feedback_rejects_invalid_bodies(db_session, payload):

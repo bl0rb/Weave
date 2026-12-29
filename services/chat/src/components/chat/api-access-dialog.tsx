@@ -84,8 +84,14 @@ export function ApiAccessDialog({ onClose }: { onClose: () => void }) {
 
   async function copy() {
     if (!created) return;
-    await navigator.clipboard?.writeText(created.token).catch(() => {});
-    setCopied(true);
+    setError('');
+    try {
+      await navigator.clipboard.writeText(created.token);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+      setError(t('chat.apiAccess.copyFailed'));
+    }
   }
 
   const date = (value: string | null) => value ? new Date(value).toLocaleDateString(locale === 'en' ? 'en-GB' : 'de-DE') : '—';

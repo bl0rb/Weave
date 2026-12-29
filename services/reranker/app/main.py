@@ -20,15 +20,25 @@ from app.services.model import reranker_model
 logger = logging.getLogger(__name__)
 
 
-def _load_model_in_background() -> None:
+_LOAD_RETRY_SECONDS = 10.0
+_LOAD_RETRY_MAX_SECONDS = 300.0
+
+
+def _load_model_in_background(stop: threading.Event) -> None:
     """Run on the daemon loader thread started by `lifespan`. A failure is
     recorded (and logged) instead of dying silently with the thread, so
     GET /health can report it."""
-    try:
-        reranker_model.load()
-    except Exception as exc:  # any failure must set load_error, not vanish with the thread
-        reranker_model.load_error = str(exc)
-        logger.exception('failed to load reranker model %r', settings.reranker_model)
+    pause = _LOAD_RETRY_SECONDS
+    while not stop.is_set():
+        try:
+            reranker_model.load()
+            reranker_model.load_error = None
+            return
+        except Exception as exc:  # any failure must set load_error, not vanish with the thread
+            reranker_model.load_error = str(exc)
+            logger.exception('failed to load reranker model %r, next attempt in %.0f s', settings.reranker_model, pause)
+        stop.wait(pause)
+        pause = min(pause * 2, _LOAD_RETRY_MAX_SECONDS)
 
 
 @asynccontextmanager
@@ -43,8 +53,10 @@ async def lifespan(app: FastAPI):
     # rather than uvicorn's own startup blocking for however long that
     # takes. POST /rerank (app/api/rerank.py) is the one route that
     # actually waits on `reranker_model.warm`.
-    threading.Thread(target=_load_model_in_background, name='reranker-model-loader', daemon=True).start()
+    stop = threading.Event()
+    threading.Thread(target=_load_model_in_background, args=(stop,), name='reranker-model-loader', daemon=True).start()
     yield
+    stop.set()
 
 
 # Internal service: no interactive API docs or OpenAPI schema (404).
@@ -60,8 +72,8 @@ def healthcheck() -> HealthResponse:
     # as the PROCESS is up. `warm` is the separate, honest signal for "can
     # this thing actually serve a rerank request yet"; see README.md's
     # "Betriebshinweis" for why that distinction matters here specifically.
-    # `status` mirrors weave-embeddings: "error" once loading failed for
-    # good, "starting" while it is still running, "ok" when warm.
+    # `status` mirrors weave-embeddings: "error" while the last load attempt
+    # failed, "starting" while the first is still running, "ok" when warm.
     if reranker_model.load_error is not None:
         health_status = 'error'
     elif reranker_model.warm:

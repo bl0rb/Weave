@@ -16,6 +16,7 @@ conftest.py) -- cascades to `sessions` and invalidates the very session
 cookie the polling client would otherwise be using.
 """
 
+import asyncio
 import logging
 import time
 import uuid
@@ -24,12 +25,14 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import update
+from sqlalchemy import delete, update
+from starlette.requests import ClientDisconnect
 
 from app.api.deps import session_cookie_name
 from app.core.config import settings
 from app.main import app
-from app.models.models import BackupRun, BackupRunKind, BackupRunStatus, Session as SessionModel, User, UserRole
+from app.models.models import BackupRun, BackupRunKind, BackupRunStatus, Session as SessionModel, StoredObject, User, UserRole
+from app.schemas.backup import BackupExportRequest
 from app.services import backup as backup_engine
 from app.services.security import hash_session_token
 from conftest import BROWSER_HEADERS, DEFAULT_TEST_PASSWORD, TestingSessionLocal, create_test_user, login_as
@@ -120,6 +123,60 @@ def test_export_streams_the_archive_and_records_the_run(tmp_path, caplog):
     # Nothing was kept on the pod: the old download route is gone.
     assert admin.get(f"/api/v1/admin/backup/exports/{run['id']}/download").status_code in (404, 405)
     assert not list((settings.backup_dir).rglob('*.tar')) if settings.backup_dir.exists() else True
+
+
+def test_export_and_import_of_objects_without_content_are_marked_incomplete(caplog):
+    admin, _user = _admin('backup-incomplete')
+    with TestingSessionLocal() as db:
+        db.add(StoredObject(id='object-without-content', sha256='a' * 64, size_bytes=5, backend='db', chunk_bytes=65536))
+        db.commit()
+    try:
+        with caplog.at_level(logging.INFO, logger='app.audit'):
+            exported = admin.post('/api/v1/admin/backup/exports', json=_EXPORT)
+            assert exported.status_code == 200, exported.text
+            run = next(row for row in admin.get('/api/v1/admin/backup/runs').json()['runs'] if row['size_bytes'] == len(exported.content))
+            assert run['status'] == 'finished'
+            assert run['report']['missing_objects'] == 1
+            assert 'object-without-content' in run['report']['warnings'][0]
+
+            started = admin.post(
+                '/api/v1/admin/backup/imports',
+                files={'file': ('b.weave-backup', exported.content, 'application/octet-stream')},
+                data={**_EXPORT, 'force': 'true'},
+            )
+            assert started.status_code == 202, started.text
+            report = _wait_for_run(started.json()['id'])['report']
+        assert report['missing_objects'] == 1
+        audit = [record.getMessage() for record in caplog.records if 'backup_audit' in record.getMessage()]
+        assert any('action=export outcome=incomplete' in line for line in audit)
+        assert any('action=import outcome=incomplete' in line for line in audit)
+    finally:
+        with TestingSessionLocal() as db:
+            db.execute(delete(StoredObject).where(StoredObject.id == 'object-without-content'))
+            db.commit()
+
+
+def test_export_whose_client_left_before_the_first_byte_does_not_block_the_next_run():
+    admin, user = _admin('backup-gone-client')
+    with TestingSessionLocal() as db:
+        response = backup_api.create_export(BackupExportRequest(**_EXPORT), db=db, user=db.get(User, user.id))
+        run_id = backup_api._active_run(db).id
+
+    async def receive():
+        return {'type': 'http.disconnect'}
+
+    async def send(message):
+        raise OSError('client is gone')
+
+    with pytest.raises(ClientDisconnect):
+        asyncio.run(response({'type': 'http', 'asgi': {'spec_version': '2.4'}}, receive, send))
+
+    with TestingSessionLocal() as db:
+        assert not backup_engine.run_is_live(db, run_id)
+        abandoned = db.get(BackupRun, run_id)
+        assert abandoned.status == BackupRunStatus.FAILED
+        assert 'abgebrochen' in abandoned.error_message
+    assert admin.post('/api/v1/admin/backup/exports', json=_EXPORT).status_code == 200
 
 
 def test_run_history_cannot_be_deleted():

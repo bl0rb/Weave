@@ -104,6 +104,9 @@ class _FakeStreamResponse:
                 time.sleep(self._delays[index])
             yield line
 
+    def iter_text(self):
+        return (f'{line}\n' for line in self.iter_lines())
+
     def read(self) -> None:
         pass
 

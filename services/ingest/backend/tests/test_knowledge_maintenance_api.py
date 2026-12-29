@@ -147,6 +147,23 @@ def test_rebuild_status_reports_counts(monkeypatch):
     assert body['last_sent_at'] is not None
 
 
+def test_rebuild_status_leaves_out_failed_releases_of_replaced_versions():
+    admin, user = _admin('rebuild-status-replaced')
+
+    def failed() -> int:
+        return admin.get(f'{BASE}/rebuild-status').json()['failed']
+
+    before = failed()
+    with TestingSessionLocal() as db:
+        old_id = _make_job_and_release(db, owner_id=user.id, status='failed', withdrawn=False)
+    assert failed() == before + 1
+    with TestingSessionLocal() as db:
+        new = db.get(Job, _make_job_and_release(db, owner_id=user.id, status='sent', withdrawn=False))
+        new.lineage_id, new.previous_job_id, new.document_version = old_id, old_id, 2
+        db.commit()
+    assert failed() == before
+
+
 def test_rebuild_status_denies_non_admin():
     unique = 'rebuild-status-nonadmin'
     user = create_test_user(username=unique, email=f'{unique}@example.com', role=UserRole.USER)

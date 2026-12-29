@@ -209,21 +209,10 @@ export function TeamsTab() {
       </SectionCard>
 
       {deleting && (
-        <ConfirmDialog
-          title={t('admin.teams.deleteTitle')}
-          body={
-            <>
-              <p>
-                {t('admin.teams.deleteBodyPrefix')} <span className="font-semibold text-slate-950">{deleting.name}</span>
-                {t('admin.teams.deleteBodySuffix')}
-              </p>
-              <TeamUsage teamId={deleting.id} />
-            </>
-          }
-          confirmLabel={t('admin.teams.deleteTitle')}
+        <DeleteTeamDialog
+          team={deleting}
           onClose={() => setDeleting(null)}
-          onConfirm={async () => {
-            await apiSend(`/api/v1/auth/admin/teams/${deleting.id}`, { method: 'DELETE' });
+          onDeleted={async () => {
             setDeleting(null);
             await teams.reload();
           }}
@@ -237,14 +226,52 @@ export function TeamsTab() {
 type TeamUsageItem = { id: string; name: string; role?: string | null };
 type TeamUsageResponse = { member_count: number; collections: TeamUsageItem[]; responsible_for: TeamUsageItem[]; bots: TeamUsageItem[] };
 
-/** What loses access when the team is deleted (ADR 0008). */
-function TeamUsage({ teamId }: { teamId: string }) {
+function DeleteTeamDialog({ team, onClose, onDeleted }: { team: Team; onClose: () => void; onDeleted: () => Promise<void> }) {
   const { t } = useI18n();
   const [usage, setUsage] = useState<TeamUsageResponse | null>(null);
+  const [usageError, setUsageError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    apiJson<TeamUsageResponse>(`/api/v1/auth/admin/teams/${teamId}/usage`).then(setUsage).catch(() => setUsage(null));
-  }, [teamId]);
-  if (!usage) return null;
+    let cancelled = false;
+    apiJson<TeamUsageResponse>(`/api/v1/auth/admin/teams/${team.id}/usage`)
+      .then((value) => { if (!cancelled) setUsage(value); })
+      .catch((err) => { if (!cancelled) setUsageError(errorMessage(err)); });
+    return () => { cancelled = true; };
+  }, [team.id, attempt]);
+
+  return (
+    <ConfirmDialog
+      title={t('admin.teams.deleteTitle')}
+      body={
+        <>
+          <p>
+            {t('admin.teams.deleteBodyPrefix')} <span className="font-semibold text-slate-950">{team.name}</span>
+            {t('admin.teams.deleteBodySuffix')}
+          </p>
+          {usage ? <TeamUsage usage={usage} /> : usageError ? (
+            <div className="mt-3">
+              <ErrorNotice message={usageError} />
+              <Button variant="outline" size="sm" onClick={() => { setUsageError(null); setAttempt((n) => n + 1); }}>
+                {t('common.retry')}
+              </Button>
+            </div>
+          ) : <LoadingState />}
+        </>
+      }
+      confirmLabel={t('admin.teams.deleteTitle')}
+      confirmDisabled={!usage}
+      onClose={onClose}
+      onConfirm={async () => {
+        await apiSend(`/api/v1/auth/admin/teams/${team.id}`, { method: 'DELETE' });
+        await onDeleted();
+      }}
+    />
+  );
+}
+
+/** What loses access when the team is deleted (ADR 0008). */
+function TeamUsage({ usage }: { usage: TeamUsageResponse }) {
+  const { t } = useI18n();
   const sections: [string, TeamUsageItem[]][] = [
     [t('admin.teams.usage.collections'), usage.collections],
     [t('admin.teams.usage.responsible'), usage.responsible_for],

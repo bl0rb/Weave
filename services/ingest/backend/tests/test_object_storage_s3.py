@@ -273,6 +273,79 @@ def test_backup_carries_s3_objects_into_either_backend(s3, tmp_path, monkeypatch
     assert len(s3.objects) == (4 if target_backend == 's3' else 0)
 
 
+@pytest.mark.parametrize('target_backend', ['db', 's3'])
+def test_backup_without_a_lost_s3_object_names_it_and_restores_the_rest(s3, tmp_path, monkeypatch, target_backend) -> None:
+    source_engine = create_engine(f'sqlite:///{tmp_path / "source.db"}', future=True)
+    Base.metadata.create_all(bind=source_engine)
+    SourceSession = sessionmaker(bind=source_engine, autoflush=False, expire_on_commit=False)
+    monkeypatch.setattr(settings, 'backup_dir', tmp_path / 'backups')
+    archive = tmp_path / 'export.weave-backup'
+    with SourceSession() as db:
+        lost = object_store.put_bytes(db, b'lost', content_type='application/pdf')
+        upload = object_store.put_bytes(db, DATA, content_type='application/pdf')
+        _add_document(db, 'job-kept', upload.id)
+        db.commit()
+        lost_id, upload_id = lost.id, upload.id
+        del s3.objects[lost.storage_key]
+        exported = backup.export_backup(db, passphrase='pw', out_path=archive)
+    assert exported['missing_objects'] == 1
+    assert len(exported['warnings']) == 1 and lost_id in exported['warnings'][0]
+    assert upload_id not in exported['warnings'][0]
+
+    monkeypatch.setattr(settings, 'object_storage_backend', target_backend)
+    target_engine = create_engine(f'sqlite:///{tmp_path / "target.db"}', future=True)
+    Base.metadata.create_all(bind=target_engine)
+    TargetSession = sessionmaker(bind=target_engine, autoflush=False, expire_on_commit=False)
+    with TargetSession() as db:
+        admin = User(username='admin', email='admin@example.com', password_hash=hash_password('Boots1'), role=UserRole.ADMIN)
+        db.add(admin)
+        db.commit()
+        verified = backup.open_archive(archive, 'pw')
+        try:
+            report = backup.import_backup(db, archive=verified, importing_admin_id=admin.id)
+        finally:
+            verified.discard()
+        assert report['missing_objects'] == 1
+        assert any(lost_id in warning for warning in report['warnings'])
+        with pytest.raises(object_store.ObjectNotFoundError):
+            object_store.read_bytes(db, lost_id)
+        second = backup.export_backup(db, passphrase='pw', out_path=archive)
+        assert second['missing_objects'] == 1
+        assert len(second['warnings']) == 1 and lost_id in second['warnings'][0]
+        verified = backup.open_archive(archive, 'pw')
+        try:
+            report = backup.import_backup(db, archive=verified, importing_admin_id=admin.id, force=True)
+        finally:
+            verified.discard()
+        assert any(lost_id in warning for warning in report['warnings'])
+    _assert_document_readable(TargetSession, 'job-kept', upload_id)
+
+
+def test_cli_export_tells_a_complete_an_incomplete_and_an_empty_backup_apart(s3, Session, tmp_path, monkeypatch, capsys) -> None:
+    import app.cli as cli
+
+    monkeypatch.setattr(cli, 'SessionLocal', Session)
+    monkeypatch.setenv('WEAVE_BACKUP_PASSPHRASE', 'a-decent-passphrase')
+    archive = tmp_path / 'cli.weave-backup'
+    with Session() as db:
+        lost, kept, empty = (object_store.put_bytes(db, data) for data in (b'lost', b'kept', b''))
+        db.commit()
+    assert cli.main(['backup', 'export', '--out', str(archive)]) == 0
+    assert capsys.readouterr().err == ''
+
+    del s3.objects[lost.storage_key]
+    archive.unlink()
+    assert cli.main(['backup', 'export', '--out', str(archive)]) == 3
+    assert lost.id in capsys.readouterr().err
+    assert archive.exists()
+
+    s3.objects.clear()
+    archive.unlink()
+    assert cli.main(['backup', 'export', '--out', str(archive)]) == 1
+    assert 'Keines der 3 Objekte' in capsys.readouterr().err
+    assert not archive.exists()
+
+
 @pytest.mark.parametrize('to', ['s3', 'db'])
 def test_reader_follows_an_object_migrated_mid_read(s3, Session, monkeypatch, to) -> None:
     monkeypatch.setattr(settings, 'object_storage_backend', 'db' if to == 's3' else 's3')

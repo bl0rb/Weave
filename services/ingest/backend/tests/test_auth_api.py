@@ -15,6 +15,8 @@ import hmac
 import json
 import time
 import uuid
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
@@ -1550,6 +1552,21 @@ def test_handoff_start_requires_a_session(client: TestClient, handoff_enabled) -
     assert resp.status_code == 401
 
 
+def test_handoff_start_refuses_a_personal_api_token(client: TestClient, handoff_enabled) -> None:
+    user = _create_user(username='handoffbearer', email='handoffbearer@example.com', password='CorrectHorse1')
+    grant_knowledge_access(user.id, slug='handoff-bearer')
+    _login(client, 'handoffbearer', 'CorrectHorse1')
+    token = client.post('/api/v1/auth/tokens', json={'name': 'script'}).json()['token']
+    client.cookies.clear()
+
+    resp = client.get(
+        '/api/v1/auth/handoff/start', params={'state': HANDOFF_STATE},
+        headers={'Authorization': f'Bearer {token}'}, follow_redirects=False,
+    )
+    assert resp.status_code == 403
+    assert 'location' not in resp.headers
+
+
 def test_handoff_round_trip_carries_username_email_team_and_admin_bit(
     client: TestClient, handoff_enabled
 ) -> None:
@@ -2015,10 +2032,16 @@ def test_oidc_group_sync_creates_teams_and_maintains_only_synced_memberships(cli
     with _db() as db:
         assert _team_names(db, user_id) == {synced_legal: provider.id, manual: None}
 
-    # A missing claim (e.g. Entra groups overage) changes nothing.
-    _oidc_login(client, monkeypatch, 'group-sync', sub=sub, email=f'{sub}@example.com')
+    # Groups left out of the token for their number (Entra groups overage) change nothing.
+    _oidc_login(
+        client, monkeypatch, 'group-sync', sub=sub, email=f'{sub}@example.com', _claim_names={'groups': 'src1'},
+    )
     with _db() as db:
         assert _team_names(db, user_id) == {synced_legal: provider.id, manual: None}
+
+    _oidc_login(client, monkeypatch, 'group-sync', sub=sub, email=f'{sub}@example.com')
+    with _db() as db:
+        assert _team_names(db, user_id) == {manual: None}
 
 
 def test_oidc_group_sync_off_ignores_groups_claim(client, monkeypatch) -> None:
@@ -2056,7 +2079,7 @@ def _role_of(sub: str) -> tuple[UserRole, bool]:
         return user.role, user.role_from_oidc
 
 
-def test_oidc_role_follows_groups_and_missing_claim_changes_nothing(client, monkeypatch) -> None:
+def test_oidc_role_follows_groups_and_a_missing_claim_means_none(client, monkeypatch) -> None:
     _role_provider('role-sync')
     # Another active admin, so demoting the synced one is allowed.
     _create_user(username='role-sync-keeper', email='role-sync-keeper@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
@@ -2071,8 +2094,38 @@ def test_oidc_role_follows_groups_and_missing_claim_changes_nothing(client, monk
     login(groups=['weave-bot-admins'])
     assert _role_of(sub) == (UserRole.BOT_ADMIN, True)
     login()
+    assert _role_of(sub) == (UserRole.USER, False)
+    login(groups=['weave-admins'])
+    login(groups=None)
+    assert _role_of(sub) == (UserRole.USER, False)
+
+
+_USERINFO = {'userinfo_endpoint': 'https://idp.example.com/userinfo'}
+
+
+@pytest.mark.parametrize('login_options', [
+    {'_claim_names': {'groups': 'src1'}},
+    {'hasgroups': True},
+    {'discovery_extra': _USERINFO, 'userinfo_raises': True},
+    {'discovery_extra': _USERINFO, 'userinfo_response': {'sub': 'someone-else'}},
+], ids=['overage', 'overage-implicit', 'userinfo-failed', 'userinfo-discarded'])
+def test_oidc_role_is_kept_while_the_groups_are_unknown(client, monkeypatch, login_options) -> None:
+    slug = f'role-unknown-{uuid.uuid4().hex[:6]}'
+    _role_provider(slug)
+    sub = f'{slug}-sub'
+    _oidc_login(client, monkeypatch, slug, sub=sub, email=f'{sub}@example.com', groups=['weave-bot-admins'])
+    _oidc_login(client, monkeypatch, slug, sub=sub, email=f'{sub}@example.com', **login_options)
     assert _role_of(sub) == (UserRole.BOT_ADMIN, True)
-    login(groups=[])
+
+
+def test_oidc_role_is_withdrawn_when_userinfo_has_no_groups_either(client, monkeypatch) -> None:
+    _role_provider('role-userinfo')
+    sub = f'role-userinfo-{uuid.uuid4().hex[:6]}'
+    _oidc_login(client, monkeypatch, 'role-userinfo', sub=sub, email=f'{sub}@example.com', groups=['weave-bot-admins'])
+    _oidc_login(
+        client, monkeypatch, 'role-userinfo', sub=sub, email=f'{sub}@example.com',
+        discovery_extra=_USERINFO, userinfo_response={'sub': sub},
+    )
     assert _role_of(sub) == (UserRole.USER, False)
 
 
@@ -2209,6 +2262,25 @@ def test_oidc_return_to_does_not_change_a_handoff_login(client, monkeypatch) -> 
     location = response.headers['location']
     assert location.startswith(HANDOFF_CALLBACK)
     assert parse_qs(urlsplit(location).query)['state'] == ['abc']
+
+
+def test_oidc_access_denial_ends_the_chat_identity(client, monkeypatch) -> None:
+    monkeypatch.setattr(settings, 'handoff_secret', HANDOFF_SECRET)
+    slug = f'access-chat-{uuid.uuid4().hex[:6]}'
+    _access_provider(slug)
+    sub = f'{slug}-sub'
+
+    def chat_identity_status(*groups: str) -> int:
+        _oidc_login(client, monkeypatch, slug, sub=sub, email=f'{sub}@example.com', groups=list(groups))
+        with _db() as db:
+            user_id = db.scalar(select(User.id).where(User.oidc_subject == sub))
+        return client.get(
+            f'/api/v1/auth/handoff/identity/{user_id}', headers={'X-Weave-Handoff-Secret': HANDOFF_SECRET}
+        ).status_code
+
+    assert chat_identity_status('weave-users') == 200
+    assert chat_identity_status('other') == 404
+    assert chat_identity_status('weave-users') == 200
 
 
 def test_oidc_access_group_keeps_an_existing_user_out_without_touching_the_account(client, monkeypatch) -> None:
@@ -2549,3 +2621,201 @@ def test_api_token_of_a_reauthenticated_admin_cannot_start_a_backup(client, monk
     assert callback.status_code == 302
     bare = TestClient(app, headers={**BROWSER_HEADERS, 'Authorization': f'Bearer {raw_token}'})
     assert bare.post('/api/v1/admin/backup/exports', json=_REAUTH_EXPORT).status_code == 403
+
+
+def _account_without_provider(client, monkeypatch, slug: str) -> tuple[str, str]:
+    provider = _make_oidc_provider(slug)
+    sub = f'{slug}-sub'
+    _oidc_login(client, monkeypatch, slug, sub=sub, email=f'{sub}@example.com')
+    client.cookies.clear()
+    _create_user(username=f'{slug}-admin', email=f'{slug}-admin@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+    _login(client, f'{slug}-admin', 'CorrectHorse1')
+    assert client.delete(f'/api/v1/auth/admin/providers/{provider.id}').status_code == 200
+    with _db() as db:
+        user = db.scalar(select(User).where(User.oidc_subject == sub))
+        user.oidc_validated_at = datetime.now(timezone.utc) - timedelta(hours=13)
+        db.commit()
+        return user.id, sub
+
+
+def test_password_reset_turns_an_account_without_provider_into_a_local_one(client, monkeypatch) -> None:
+    slug = f'gone-local-{uuid.uuid4().hex[:6]}'
+    user_id, sub = _account_without_provider(client, monkeypatch, slug)
+    listed = client.get('/api/v1/auth/admin/users').json()['items']
+    assert next(item for item in listed if item['id'] == user_id)['oidc_provider_missing'] is True
+
+    reset = client.patch(f'/api/v1/auth/admin/users/{user_id}', json={'password': 'NewPassword1'})
+    assert reset.status_code == 200, reset.text
+    assert reset.json()['oidc_provider_missing'] is False
+
+    client.cookies.clear()
+    assert _login(client, f'{sub}@example.com', 'NewPassword1').status_code == 200
+    assert client.get('/api/v1/auth/me').json()['id'] == user_id
+
+
+def test_account_without_provider_can_be_assigned_to_the_recreated_one(client, monkeypatch) -> None:
+    slug = f'gone-again-{uuid.uuid4().hex[:6]}'
+    user_id, sub = _account_without_provider(client, monkeypatch, slug)
+    recreated = _make_oidc_provider(f'{slug}-new')
+
+    assigned = client.patch(f'/api/v1/auth/admin/users/{user_id}', json={'oidc_provider_id': recreated.id})
+    assert assigned.status_code == 200, assigned.text
+    assert assigned.json()['oidc_provider_id'] == recreated.id
+    assert assigned.json()['oidc_assignment_pending'] is True
+
+    client.cookies.clear()
+    assert _oidc_login(client, monkeypatch, recreated.slug, sub=sub, email=f'{sub}@example.com').status_code == 302
+    me = client.get('/api/v1/auth/me').json()
+    assert (me['id'], me['oidc_assignment_pending']) == (user_id, False)
+
+    client.cookies.clear()
+    _login(client, f'{slug}-admin', 'CorrectHorse1')
+    again = client.patch(f'/api/v1/auth/admin/users/{user_id}', json={'oidc_provider_id': recreated.id})
+    assert again.status_code == 409
+
+
+def test_a_wrong_provider_assignment_can_be_corrected_until_the_first_sign_in(client, monkeypatch) -> None:
+    slug = f'gone-wrong-{uuid.uuid4().hex[:6]}'
+    user_id, sub = _account_without_provider(client, monkeypatch, slug)
+    wrong, right = _make_oidc_provider(f'{slug}-wrong'), _make_oidc_provider(f'{slug}-right')
+    path = f'/api/v1/auth/admin/users/{user_id}'
+    for provider in (wrong, wrong, right):
+        assigned = client.patch(path, json={'oidc_provider_id': provider.id})
+        assert assigned.status_code == 200, assigned.text
+        assert assigned.json()['oidc_provider_id'] == provider.id
+
+    client.cookies.clear()
+    assert _oidc_login(client, monkeypatch, right.slug, sub=sub, email=f'{sub}@example.com').status_code == 302
+    assert client.get('/api/v1/auth/me').json()['id'] == user_id
+
+
+def test_password_reset_undoes_an_unconfirmed_provider_assignment(client, monkeypatch) -> None:
+    slug = f'gone-undo-{uuid.uuid4().hex[:6]}'
+    user_id, sub = _account_without_provider(client, monkeypatch, slug)
+    wrong = _make_oidc_provider(f'{slug}-wrong')
+    path = f'/api/v1/auth/admin/users/{user_id}'
+    assert client.patch(path, json={'oidc_provider_id': wrong.id}).status_code == 200
+
+    reset = client.patch(path, json={'password': 'NewPassword1'}).json()
+    assert (reset['oidc_provider_id'], reset['oidc_assignment_pending'], reset['oidc_provider_missing']) == (None, False, False)
+    client.cookies.clear()
+    assert _login(client, f'{sub}@example.com', 'NewPassword1').status_code == 200
+
+
+def test_password_reset_keeps_the_link_after_an_access_denial(client, monkeypatch) -> None:
+    slug = f'denied-link-{uuid.uuid4().hex[:6]}'
+    provider = _access_provider(slug)
+    sub = f'{slug}-sub'
+    for group in ('weave-users', 'other'):
+        _oidc_login(client, monkeypatch, slug, sub=sub, email=f'{sub}@example.com', groups=[group])
+    client.cookies.clear()
+    _create_user(username=f'{slug}-admin', email=f'{slug}-admin@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+    _login(client, f'{slug}-admin', 'CorrectHorse1')
+    with _db() as db:
+        user_id = db.scalar(select(User.id).where(User.oidc_subject == sub))
+    reset = client.patch(f'/api/v1/auth/admin/users/{user_id}', json={'password': 'NewPassword1'})
+    assert reset.json()['oidc_provider_id'] == provider.id
+
+
+def test_assigning_a_provider_refuses_an_identity_that_is_taken(client, monkeypatch) -> None:
+    slug = f'gone-taken-{uuid.uuid4().hex[:6]}'
+    user_id, sub = _account_without_provider(client, monkeypatch, slug)
+    other = _make_oidc_provider(f'{slug}-new')
+    path = f'/api/v1/auth/admin/users/{user_id}'
+    assert client.patch(path, json={'oidc_provider_id': 'unknown'}).status_code == 404
+    with _db() as db:
+        db.add(User(username=f'{slug}-twin', email=f'{slug}-twin@example.com', role=UserRole.USER, oidc_provider_id=other.id, oidc_subject=sub))
+        db.commit()
+    assert client.patch(path, json={'oidc_provider_id': other.id}).status_code == 409
+
+
+def test_local_login_is_refused_while_the_provider_confirmation_is_stale(client, monkeypatch) -> None:
+    user = _create_user(username='stalesso', email='stalesso@example.com', password='CorrectHorse1')
+    with _db() as db:
+        db.get(User, user.id).oidc_subject = 'stale-sso-sub'
+        db.commit()
+    resp = _login(client, 'stalesso', 'CorrectHorse1')
+    assert resp.status_code == 401
+    assert auth_module.session_cookie_name() not in resp.cookies
+
+
+@contextmanager
+def _no_other_admins():
+    with _db() as db:
+        others = db.scalars(select(User).where(User.role == UserRole.ADMIN, User.is_active.is_(True))).all()
+        for other in others:
+            other.is_active = False
+        db.commit()
+        other_ids = [other.id for other in others]
+    try:
+        yield
+    finally:
+        with _db() as db:
+            for other in db.scalars(select(User).where(User.id.in_(other_ids))).all():
+                other.is_active = True
+            db.commit()
+
+
+def test_deleting_or_disabling_the_provider_of_all_admins_is_refused(client, monkeypatch) -> None:
+    slug = f'only-admins-{uuid.uuid4().hex[:6]}'
+    provider = _role_provider(slug)
+    path = f'/api/v1/auth/admin/providers/{provider.id}'
+    with _no_other_admins():
+        _oidc_login(client, monkeypatch, slug, sub=f'{slug}-sub', email=f'{slug}@example.com', groups=['weave-admins'])
+        assert client.delete(path).status_code == 409
+        assert client.patch(path, json={'enabled': False}).status_code == 409
+        assert client.patch(path, json={'enabled': True, 'display_name': 'Login'}).json()['enabled'] is True
+        _create_user(username=f'{slug}-local', email=f'{slug}-local@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+        assert client.patch(path, json={'enabled': False}).json()['enabled'] is False
+        assert client.delete(path).status_code == 200
+
+
+def _stranded_admin(state: str) -> None:
+    slug = f'stranded-{uuid.uuid4().hex[:6]}'
+    provider = _make_oidc_provider(slug)
+    with _db() as db:
+        db.get(AuthProvider, provider.id).enabled = state != 'disabled'
+        db.add(User(
+            username=slug, email=f'{slug}@example.com', role=UserRole.ADMIN, oidc_subject=slug,
+            oidc_provider_id=None if state == 'deleted' else provider.id,
+            oidc_validated_at=None if state == 'unconfirmed' else datetime.now(timezone.utc),
+        ))
+        db.commit()
+
+
+@pytest.mark.parametrize('state', ['deleted', 'disabled', 'unconfirmed'])
+def test_an_admin_who_cannot_sign_in_does_not_count_as_the_remaining_one(client, monkeypatch, state) -> None:
+    slug = f'last-usable-{uuid.uuid4().hex[:6]}'
+    with _no_other_admins():
+        _stranded_admin(state)
+        admin = _create_user(username=slug, email=f'{slug}@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+        _login(client, slug, 'CorrectHorse1')
+        path = f'/api/v1/auth/admin/users/{admin.id}'
+        assert client.patch(path, json={'role': 'user'}).status_code == 409
+        assert client.patch(path, json={'is_active': False}).status_code == 409
+        assert client.delete(path).status_code == 409
+
+
+def test_oidc_role_of_the_last_admin_who_can_sign_in_is_kept(client, monkeypatch) -> None:
+    slug = f'last-synced-{uuid.uuid4().hex[:6]}'
+    _role_provider(slug)
+    with _no_other_admins():
+        _stranded_admin('deleted')
+        for claims in ({'groups': ['weave-admins']}, {}):
+            _oidc_login(client, monkeypatch, slug, sub=f'{slug}-sub', email=f'{slug}@example.com', **claims)
+            assert _role_of(f'{slug}-sub') == (UserRole.ADMIN, True)
+
+
+def test_a_new_issuer_requires_the_client_secret(client: TestClient) -> None:
+    provider = _make_oidc_provider(f'issuer-{uuid.uuid4().hex[:6]}')
+    _create_user(username='issueradmin', email='issueradmin@example.com', password='CorrectHorse1', role=UserRole.ADMIN)
+    _login(client, 'issueradmin', 'CorrectHorse1')
+    path = f'/api/v1/auth/admin/providers/{provider.id}'
+
+    assert client.patch(path, json={'issuer_url': 'https://idp.example.com/', 'display_name': 'Gleich'}).status_code == 200
+    refused = client.patch(path, json={'issuer_url': 'https://other.example.com'})
+    assert refused.status_code == 422
+    with _db() as db:
+        assert db.get(AuthProvider, provider.id).issuer_url == 'https://idp.example.com/'
+    changed = client.patch(path, json={'issuer_url': 'https://other.example.com', 'client_secret': 'other-secret'})
+    assert changed.status_code == 200, changed.text

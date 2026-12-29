@@ -63,6 +63,9 @@ class _FakeStreamResponse:
     def iter_lines(self):
         return iter(self._lines)
 
+    def iter_text(self):
+        return (f'{line}\n' for line in self.iter_lines())
+
     def read(self) -> None:
         pass
 

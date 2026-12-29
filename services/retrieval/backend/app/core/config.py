@@ -85,6 +85,7 @@ class Settings(BaseSettings):
     # cite it.
     search_top_k: int = 20
     search_final_k: int = 5
+    search_max_concurrent: int = Field(default=40, ge=1)
     rrf_k: int = 60
     semantic_weight: float = 0.5
     lexical_weight: float = 0.5

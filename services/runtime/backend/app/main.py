@@ -1,20 +1,27 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+import anyio
+import anyio.to_thread
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
+from app.api.internal import UpstreamUnavailable
 from app.api.internal import ingest_router as internal_ingest_router
 from app.api.internal import router as internal_router
 from app.core import telemetry
+from app.core.chat_limit import ChatLimitMiddleware, worker_threads
 from app.core.config import settings
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 from app.services.botconfig import BotConfigError, count_invalid_local_bots, list_local_bots
 from app.services.chat_config_client import ChatConfigUnavailable
+from app.services.stream_bridge import stream_error
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    anyio.to_thread.current_default_thread_limiter().total_tokens = worker_threads()
     telemetry.init(app)
     yield
     telemetry.shutdown()
@@ -22,8 +29,21 @@ async def lifespan(app: FastAPI):
 
 # Internal service: no interactive API docs or OpenAPI schema (404).
 app = FastAPI(title=settings.app_name, lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(ChatLimitMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 logger = logging.getLogger(__name__)
+
+_HEALTH_LIMITER = anyio.CapacityLimiter(2)
+
+
+@app.exception_handler(UpstreamUnavailable)
+async def upstream_unavailable(request: Request, exc: UpstreamUnavailable) -> JSONResponse:
+    return JSONResponse({'detail': exc.detail, **exc.error}, status_code=exc.status_code)
+
+
+@app.exception_handler(Exception)
+async def internal_error(request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse({'detail': 'Internal Server Error', **stream_error(exc)}, status_code=500)
 
 
 # Unversioned and unauthenticated on purpose -- a liveness/readiness probe
@@ -41,7 +61,11 @@ logger = logging.getLogger(__name__)
 # The response carries only counts: error texts echo bot
 # configuration values and paths, so they go to the server log only.
 @app.get('/health', response_model=HealthResponse)
-def healthcheck() -> HealthResponse:
+async def healthcheck() -> HealthResponse:
+    return await anyio.to_thread.run_sync(_health, limiter=_HEALTH_LIMITER)
+
+
+def _health() -> HealthResponse:
     try:
         bots = list_local_bots()
     except OSError:

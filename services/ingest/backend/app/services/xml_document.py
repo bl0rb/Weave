@@ -334,6 +334,13 @@ class _FragmentRenderer:
         return '\n\n'.join(record for record in records if record)
 
 
+def _is_web_url(url: str) -> bool:
+    try:
+        return urlsplit(url).scheme.lower() in ('http', 'https')
+    except ValueError:
+        return False
+
+
 def _prepare(soup: BeautifulSoup, resolve_link: LinkResolver | None) -> None:
     for element in soup.find_all(string=lambda value: isinstance(value, Comment)):
         element.extract()
@@ -345,7 +352,7 @@ def _prepare(soup: BeautifulSoup, resolve_link: LinkResolver | None) -> None:
             if cleaned != str(text):
                 text.replace_with(cleaned)
     for image in soup.find_all('img'):
-        if urlsplit((image.get('src') or '').strip()).scheme.lower() not in ('http', 'https'):
+        if not _is_web_url((image.get('src') or '').strip()):
             image.decompose()
     # Nested emphasis would render as `******x******`.
     for tag in soup.find_all(['strong', 'b', 'em', 'i']):
@@ -363,7 +370,7 @@ def _prepare(soup: BeautifulSoup, resolve_link: LinkResolver | None) -> None:
             if _fold(title) != _fold(text):
                 anchor.append(f' → {title}' if text else f'→ {title}')
             anchor.unwrap()
-        elif urlsplit(href).scheme.lower() not in ('http', 'https'):
+        elif not _is_web_url(href):
             anchor.unwrap()
         else:
             anchor.attrs = {'href': href}

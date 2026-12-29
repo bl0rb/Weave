@@ -656,11 +656,10 @@ def internal_managed_bots(response: Response, db: Session = Depends(get_db)) -> 
     for row in rows:
         try:
             auth_token = decrypt_managed_bot_auth_token(row.auth_token_encrypted) if row.auth_token_encrypted else ''
-        except ValueError as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f'credential unavailable for bot {row.id}',
-            ) from exc
+        except ValueError:
+            logger.error('Bot %s left out of the roster: its stored token cannot be decrypted', row.id)
+            disabled_ids.add(row.id)
+            continue
         items.append(ManagedBotInternalResponse(
             id=row.id,
             kind=row.kind,

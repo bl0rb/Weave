@@ -40,3 +40,23 @@ it('explains that a token login cannot manage tokens', async () => {
   expect(await screen.findByText(/nur verwalten, wenn du über die Weave-Anmeldung angemeldet bist/)).toBeTruthy();
   expect(screen.queryByRole('button', { name: 'Token erstellen' })).toBeNull();
 });
+
+it.each([
+  ['missing', undefined],
+  ['rejecting', { writeText: () => Promise.reject(new Error('denied')) }],
+])('does not claim a copy with a %s clipboard', async (_state, clipboard) => {
+  vi.stubGlobal('navigator', Object.create(navigator, { clipboard: { value: clipboard } }));
+  fetchMock
+    .mockResolvedValueOnce(json(200, { items: [] }))
+    .mockResolvedValueOnce(json(201, { id: 't1', label: 'CI', created_at: '2026-09-27T08:00:00Z', expires_at: null, last_used_at: null, token: 'raw-secret-token' }))
+    .mockResolvedValueOnce(json(200, { items: [] }));
+  renderDialog();
+  fireEvent.change(await screen.findByRole('textbox', { name: 'Bezeichnung' }), { target: { value: 'CI' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Token erstellen' }));
+  await screen.findByText('raw-secret-token');
+
+  fireEvent.click(screen.getByRole('button', { name: 'Kopieren' }));
+
+  expect((await screen.findByRole('alert')).textContent).toContain('kopiere es von Hand');
+  expect(screen.queryByRole('button', { name: 'Kopiert' })).toBeNull();
+});

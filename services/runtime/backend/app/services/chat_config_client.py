@@ -30,7 +30,7 @@ class ChatProviderSnapshot:
     # not something this client can probe. Defaults to False (the safe,
     # pre-existing behaviour) whenever the control plane doesn't send it,
     # which also covers talking to an older Ingest version that predates
-    # this field. See app/services/chat.py's `agent_mode_supported`, which
+    # this field. See app/services/router.py's `agent_mode_active`, which
     # is the sole reader.
     supports_tools: bool = False
     # ADR-0009: the knowledge-memory mode an admin saved in Weave-Ingest;

@@ -33,12 +33,14 @@ import re
 import socket
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
 
 from celery.exceptions import SoftTimeLimitExceeded
 from kombu.exceptions import OperationalError as BrokerOperationalError
-from sqlalchemy import Row, func, select, update
+from sqlalchemy import Row, func, or_, select, update
 from sqlalchemy.exc import OperationalError as DbOperationalError
 from sqlalchemy.orm import defer
 from sqlalchemy.orm.attributes import flag_modified
@@ -81,7 +83,7 @@ from app.services.collection_access import collection_role, role_at_least
 from app.services.confluence import AttachmentMeta, ConfluenceError, Page, PageSource, create_client, is_transient
 from app.services.confluence_markdown import add_frontmatter_keys, convert_page, rewrite_cross_page_links, sanitize_filename
 from app.services.paddle_service import effective_pipeline_profile_id, vl_settings_for_worker
-from app.services.website import convert_web_page, create_website_client, private_hosts_for
+from app.services.website import NotHtmlPage, convert_web_page, create_website_client, private_hosts_for
 from app.workers import publication_tasks, webhook_tasks
 from app.workers.celery_app import celery_app
 
@@ -293,6 +295,15 @@ class _RunState:
         self.transient_retries = int(raw.get('transient_retries') or 0)
         page_retries = raw.get('page_retries') if isinstance(raw.get('page_retries'), dict) else {}
         self.page_retries: dict[str, int] = {str(key): int(value) for key, value in page_retries.items()}
+        self.page_failures = int(raw.get('page_failures') or 0)
+        pending_children = raw.get('pending_children') if isinstance(raw.get('pending_children'), list) else []
+        self.pending_children: list[list] = [
+            [str(page_id), int(depth), [str(title) for title in child_path], int(retries)]
+            for page_id, depth, child_path, retries in pending_children
+        ]
+        attachments_page = raw.get('attachments_page')
+        self.attachments_page: str | None = attachments_page if isinstance(attachments_page, str) else None
+        self.checked_files: dict[str, tuple[str, dict]] = {}
         # API runs (kind 'api'): the resumable enumeration position --
         # {'done', 'cursor', 'requests', 'truncated', 'last_total'} (see
         # app/services/api_source.py's initial_enum_state) -- and the list
@@ -318,7 +329,9 @@ class _RunState:
         self.api_detail_ok = int(raw.get('api_detail_ok') or 0)
         self.api_detail_skipped = int(raw.get('api_detail_skipped') or 0)
 
-    def add_error(self, page_id: str, title: str, error: str, *, level: int = logging.WARNING) -> None:
+    def add_error(
+        self, page_id: str, title: str, error: str, *, level: int = logging.WARNING, note: bool = False,
+    ) -> None:
         # Every recorded per-page problem also becomes a log line -- this is
         # the ONE place all of them funnel through, so it is where the whole
         # crawl's diagnosability lives: a swallowed sub-page (the reported
@@ -328,12 +341,13 @@ class _RunState:
         # byte cap) to INFO -- those are not failures, and logging them at
         # WARNING would make an intentionally-truncated tree look broken.
         logger.log(level, 'import run %s, page %s (%r): %s', self._run_id, page_id, title or '(unknown title)', error)
-        if len(self.errors) < _ERROR_LIST_MAX_ENTRIES:
+        if len(self.errors) < (_ERROR_LIST_MAX_ENTRIES // 2 if note else _ERROR_LIST_MAX_ENTRIES):
             self.errors.append(
                 {
                     'page_id': str(page_id),
                     'title': _truncate(str(title), _ERROR_ENTRY_MAX_CHARS),
                     'error': _truncate(str(error), _ERROR_ENTRY_MAX_CHARS),
+                    **({'note': True} if note else {}),
                 }
             )
 
@@ -364,6 +378,9 @@ class _RunState:
             'requeued_at': self.requeued_at,
             'transient_retries': self.transient_retries,
             'page_retries': dict(self.page_retries),
+            'page_failures': self.page_failures,
+            'pending_children': [[*entry[:2], list(entry[2]), entry[3]] for entry in self.pending_children],
+            'attachments_page': self.attachments_page,
             'api_enum': {key: (dict(value) if isinstance(value, dict) else value) for key, value in self.api_enum.items()},
             'api_items': {key: list(value) for key, value in self.api_items.items()},
             'missing_baseline': list(self.missing_baseline),
@@ -491,6 +508,7 @@ def _cancel_run(db, run: ImportRun, state: _RunState, claimed_seq: int) -> None:
 # Transient per-page failures (429/5xx/network) put the page back at the
 # END of the frontier this many times before it counts as failed.
 _PAGE_TRANSIENT_RETRIES = 3
+_MAX_PAGE_FAILURES_IN_A_ROW = 20
 _TRANSIENT_BACKOFF_BASE_SECONDS = 60
 _TRANSIENT_BACKOFF_MAX_SECONDS = 600
 
@@ -532,6 +550,19 @@ def _defer_run(db, run: ImportRun, state: _RunState, message: str, claimed_seq: 
         'import run %s: transient failure, retry %s/%s in %ss: %s',
         run.id, state.transient_retries, settings.import_max_recoveries, delay, message,
     )
+    _retry_chunk_later(db, run, state, message, delay, claimed_seq, app)
+
+
+def _defer_failed_page(db, run: ImportRun, state: _RunState, message: str, claimed_seq: int, app) -> None:
+    state.page_failures += 1
+    _retry_chunk_later(
+        db, run, state, message, _transient_backoff_seconds(state.page_failures), claimed_seq, app,
+    )
+
+
+def _retry_chunk_later(
+    db, run: ImportRun, state: _RunState, message: str, delay: int, claimed_seq: int, app,
+) -> None:
     run.error_message = _truncate(f'{message} (automatic retry in {delay}s)', _ERROR_MESSAGE_MAX_CHARS)
     state.persist(run)
     _commit_owned(db, run.id, claimed_seq)
@@ -576,8 +607,9 @@ def _note_progress(run: ImportRun, state: _RunState) -> None:
     to CONSECUTIVE failures only, and an interim "automatic retry/restart"
     note must not outlive the recovery. Persisted by the caller's next
     lease-guarded commit."""
-    if state.transient_retries or run.error_message:
+    if state.transient_retries or state.page_failures or run.error_message:
         state.transient_retries = 0
+        state.page_failures = 0
         run.error_message = None
 
 
@@ -594,33 +626,46 @@ def _page_state_in_space(collection_id: str | None):
     return ImportPageState.collection_id == collection_id
 
 
-def api_ids_delivered_elsewhere(db, run: ImportRun) -> set[str]:
-    """Record ids the OTHER API imports (syncs) of the same connection and
-    knowledge space still deliver: the visited ids of each one's most recent
-    finished run. ImportPageState is shared per (connection, space, record
-    id), so a record that left this import's list but is still listed by
-    another one is not missing -- withdrawing it would remove the other
-    import's document too."""
+def ids_delivered_elsewhere(db, run: ImportRun, page_ids: set[str]) -> set[str]:
+    """The `page_ids` that ANOTHER import of the same connection and
+    knowledge space still delivers: visited, and not gone, in the most
+    recent finished run of its scope. ImportPageState is shared per
+    (connection, space, page id), so such a page is not missing --
+    withdrawing it would remove the other import's document too."""
+    if not page_ids:
+        return set()
     collection_id = _run_collection_id(run)
     in_space = ImportSync.collection_id.is_(None) if collection_id is None else ImportSync.collection_id == collection_id
-    scopes = set(db.scalars(select(ImportSync.scope_value).where(
-        ImportSync.source_id == run.source_id, ImportSync.scope_type == 'api', in_space,
-        ImportSync.scope_value != run.scope_value,
-    )))
-    if not scopes:
-        return set()
+    standing = {tuple(row) for row in db.execute(select(ImportSync.scope_type, ImportSync.scope_value).where(
+        ImportSync.source_id == run.source_id, in_space, or_(ImportSync.enabled, ImportSync.scope_type == 'api'),
+    ))}
+    own_scope = (run.scope_type, run.scope_value)
+    own_run_ids: list[str] = []
     delivered: set[str] = set()
-    pending = set(scopes)
-    for candidate in db.scalars(select(ImportRun).where(
-        ImportRun.source_id == run.source_id, ImportRun.scope_type == 'api', ImportRun.scope_value.in_(scopes),
-        ImportRun.status == ImportRunStatus.FINISHED,
-    ).order_by(ImportRun.created_at.desc(), ImportRun.id.desc())):
-        if candidate.scope_value not in pending or _run_collection_id(candidate) != collection_id:
+    seen_scopes = {own_scope}
+    for candidate in db.execute(select(ImportRun.id, ImportRun.scope_type, ImportRun.scope_value, ImportRun.options).where(
+        ImportRun.source_id == run.source_id, ImportRun.id != run.id, ImportRun.status == ImportRunStatus.FINISHED,
+    ).order_by(ImportRun.created_at.desc(), ImportRun.id.desc())).all():
+        scope = (candidate.scope_type, candidate.scope_value)
+        if _run_collection_id(candidate) != collection_id:
             continue
-        pending.discard(candidate.scope_value)
-        delivered.update(str(key) for key in ((candidate.state or {}).get('visited') or {}))
-        if not pending:
-            break
+        if scope == own_scope:
+            own_run_ids.append(candidate.id)
+        if scope in seen_scopes:
+            continue
+        seen_scopes.add(scope)
+        visited, gone = db.execute(
+            select(ImportRun.state['visited'], ImportRun.state['unavailable_pages']).where(ImportRun.id == candidate.id)
+        ).one()
+        found = page_ids.intersection(visited or {}).difference(gone or [], delivered)
+        if scope not in standing:
+            for own_run_id in own_run_ids:
+                if not found:
+                    break
+                found.difference_update(
+                    db.scalar(select(ImportRun.state['visited']).where(ImportRun.id == own_run_id)) or {}
+                )
+        delivered |= found
     return delivered
 
 
@@ -707,7 +752,7 @@ def _detect_missing_api_records(db, run: ImportRun, state: _RunState) -> None:
         ImportRun.source_id == run.source_id, ImportRun.id != run.id,
         ImportRun.scope_type == run.scope_type, ImportRun.scope_value == run.scope_value,
         ImportRun.status == ImportRunStatus.FINISHED,
-    ).order_by(ImportRun.created_at.desc(), ImportRun.id.desc())).all() if _run_collection_id(candidate) == collection_id), None)
+    ).order_by(ImportRun.created_at.desc(), ImportRun.id.desc()).options(defer(ImportRun.state))).all() if _run_collection_id(candidate) == collection_id), None)
     page_ids: set[str] = set()
     if previous is not None:
         previous_state = previous.state if isinstance(previous.state, dict) else {}
@@ -735,7 +780,7 @@ def _detect_missing_api_records(db, run: ImportRun, state: _RunState) -> None:
         missing_ids = page_ids.intersection(state.unavailable_pages)
         state.missing_baseline = sorted(unconfirmed)
     if missing_ids:
-        missing_ids -= api_ids_delivered_elsewhere(db, run)
+        missing_ids -= ids_delivered_elsewhere(db, run, missing_ids)
     tracked = db.scalars(select(ImportPageState).where(
         ImportPageState.source_id == run.source_id, _page_state_in_space(collection_id),
         ImportPageState.page_id.in_(missing_ids),
@@ -752,17 +797,21 @@ def _detect_missing_pages(db, run: ImportRun, state: _RunState) -> None:
         return
     if not (run.options or {}).get('is_refresh') or not run.source_id:
         return
-    complete = not (state.errors or state.frontier or run.pages_failed) and state.discovery_complete
+    failed = run.pages_failed or any(not entry.get('note') for entry in state.errors)
+    complete = not (failed or state.frontier) and state.discovery_complete
     collection_id = _run_collection_id(run)
-    previous_runs = [previous for previous in db.scalars(select(ImportRun).where(
+    page_ids = set()
+    previous_ids = []
+    for previous in db.execute(select(
+        ImportRun.id, ImportRun.options, ImportRun.state['visited'].label('visited'),
+    ).where(
         ImportRun.source_id == run.source_id, ImportRun.id != run.id,
         ImportRun.scope_type == run.scope_type, ImportRun.scope_value == run.scope_value,
         ImportRun.status == ImportRunStatus.FINISHED,
-    )).all() if _run_collection_id(previous) == collection_id]
-    page_ids = set()
-    for previous in previous_runs:
-        page_ids.update((previous.state or {}).get('visited', {}))
-    previous_ids = [previous.id for previous in previous_runs]
+    ), execution_options={'yield_per': 1}):
+        if _run_collection_id(previous) == collection_id:
+            previous_ids.append(previous.id)
+            page_ids.update(previous.visited or {})
     for job in db.scalars(select(Job).where(Job.import_run_id.in_(previous_ids)).options(
         defer(Job._result_markdown),
     )).all():
@@ -771,14 +820,17 @@ def _detect_missing_pages(db, run: ImportRun, state: _RunState) -> None:
             page_id = (job_settings.get('import') or {}).get('source_page_id')
             if page_id:
                 page_ids.add(str(page_id))
-    missing_ids = page_ids.difference(state.visited) if complete else page_ids.intersection(state.unavailable_pages)
-    tracked = db.scalars(select(ImportPageState).where(
+    missing_ids = page_ids.intersection(state.unavailable_pages)
+    if complete:
+        missing_ids |= page_ids.difference(state.visited)
+    tracked = [page for page in db.scalars(select(ImportPageState).where(
         ImportPageState.source_id == run.source_id, _page_state_in_space(collection_id),
-        ImportPageState.page_id.in_(missing_ids),
-    )).all()
+        ImportPageState.job_id.is_not(None),
+    )) if page.page_id in missing_ids]
+    delivered = ids_delivered_elsewhere(db, run, {page.page_id for page in tracked})
     state.missing_pages = [
         {'page_id': page.page_id, 'title': page.title, 'job_id': page.job_id, 'url': page.url}
-        for page in tracked if page.job_id
+        for page in tracked if page.page_id not in delivered
     ]
 
 
@@ -826,6 +878,7 @@ def _finalize_run(db, run: ImportRun, state: _RunState, claimed_seq: int) -> Non
     run.status = ImportRunStatus.FINISHED
     run.finished_at = datetime.now(timezone.utc)
     run.current_page_title = ''
+    run.error_message = None
     duration_seconds = (
         (run.finished_at - _aware_utc(run.started_at)).total_seconds() if run.started_at else None
     )
@@ -918,6 +971,7 @@ def _attachments_signature(attachments: list[AttachmentMeta]) -> str:
 # an unchanged page stays unchanged until its content or attachment listing
 # changes, instead of a new version on every refresh.
 _ATTACHMENT_RETRY_ROUNDS = 3
+_GENERATED_FILE_MAX_AGE = timedelta(hours=1)
 
 
 def _attachment_retry_due(import_settings: dict) -> bool:
@@ -929,7 +983,15 @@ def _attachment_retry_due(import_settings: dict) -> bool:
     return (attempts if isinstance(attempts, int) else 1) < _ATTACHMENT_RETRY_ROUNDS
 
 
-def _attachments_changed(db, client: PageSource, page: Page, existing_job: Job) -> bool:
+def _import_settings(job: Job | None) -> dict:
+    info = job.processing_info if job is not None and isinstance(job.processing_info, dict) else {}
+    job_settings = info.get('settings') if isinstance(info.get('settings'), dict) else {}
+    return job_settings.get('import') if isinstance(job_settings.get('import'), dict) else {}
+
+
+def _attachments_changed(
+    db, run: ImportRun, state: _RunState, client: PageSource, page: Page, existing_job: Job, claimed_seq: int,
+) -> bool:
     """Whether an unchanged-version page's attachments differ from what its
     last job stored -- or files it could not fetch are due for a retry
     (_attachment_retry_due). Adding/removing an attachment in Confluence
@@ -946,12 +1008,111 @@ def _attachments_changed(db, client: PageSource, page: Page, existing_job: Job) 
     import_settings = ((existing_job.processing_info or {}).get('settings') or {}).get('import') or {}
     stored_signature = import_settings.get('attachments_signature')
     if stored_signature is not None:
-        return stored_signature != _attachments_signature(attachments) or _attachment_retry_due(import_settings)
+        return (
+            stored_signature != _attachments_signature(attachments)
+            or _attachment_retry_due(import_settings)
+            or _attachment_replaced(db, run, state, page, existing_job, attachments, claimed_seq)
+        )
     # Job imported before signatures were recorded, or after an incomplete
     # listing: fall back to "is any listed attachment not stored as an
     # artifact yet".
     stored_urls = set(db.scalars(select(JobArtifact.source_url).where(JobArtifact.job_id == existing_job.id)))
-    return any(attachment.download_url[:2048] not in stored_urls for attachment in attachments)
+    return any(
+        attachment.download_url[:2048] not in stored_urls for attachment in attachments
+    ) or _attachment_replaced(db, run, state, page, existing_job, attachments, claimed_seq)
+
+
+def _attachment_replaced(
+    db, run: ImportRun, state: _RunState, page: Page, existing_job: Job, attachments: list[AttachmentMeta], claimed_seq: int,
+) -> bool:
+    checkable = [attachment for attachment in attachments if attachment.fetch_changed is not None]
+    if not checkable:
+        return False
+    stored = {
+        artifact.source_url: artifact
+        for artifact in db.execute(
+            select(JobArtifact.source_url, JobArtifact.sha256, JobArtifact.size_bytes).where(JobArtifact.job_id == existing_job.id)
+        )
+    }
+    import_info = _import_settings(existing_job)
+    known = import_info.get('attachments_validators') or {}
+    unconfirmed = import_info.get('attachments_unconfirmed') or {}
+    resume_at = import_info.get('attachments_check_from')
+    first = next((index for index, attachment in enumerate(checkable) if attachment.id == resume_at), 0)
+    deadline = time.monotonic() + _import_chunk_budget_seconds()
+    for attachment in checkable[first:] + checkable[:first]:
+        artifact = stored.get(attachment.download_url[:2048])
+        if artifact is None:
+            continue
+        if time.monotonic() >= deadline:
+            _update_import_settings(db, run, existing_job, claimed_seq, attachments_check_from=attachment.id)
+            state.add_error(
+                page.id, page.title,
+                'time budget reached: not every attachment was checked for changes; the next sync continues there', note=True,
+            )
+            return False
+        validators = known.get(attachment.id) or {'size': artifact.size_bytes}
+        if attachment.download_url not in state.checked_files:
+            try:
+                data = attachment.fetch_changed(validators)
+            except ApiAuthError:
+                raise
+            except ConfluenceError as exc:
+                logger.warning('change check of attachment %r of page %s failed: %s', attachment.filename, page.id, exc)
+                _commit_owned(db, run.id, claimed_seq)
+                continue
+            _commit_owned(db, run.id, claimed_seq)
+            if data is None:
+                if attachment.id in unconfirmed:
+                    return True
+                continue
+            if _classify_attachment(attachment.filename, data) is None:
+                continue
+            state.checked_files[attachment.download_url] = (hashlib.sha256(data).hexdigest(), attachment.validators)
+        sha256, current_validators = state.checked_files[attachment.download_url]
+        changed_sha256 = sha256 if sha256 != artifact.sha256 else None
+        if changed_sha256 and (
+            changed_sha256 == unconfirmed.get(attachment.id) or _validators_prove_change(validators, current_validators)
+        ):
+            return True
+        if current_validators != known.get(attachment.id, {}) or changed_sha256 != unconfirmed.get(attachment.id):
+            known = _with_entry(known, attachment.id, current_validators)
+            unconfirmed = _with_entry(unconfirmed, attachment.id, changed_sha256)
+            _update_import_settings(
+                db, run, existing_job, claimed_seq, attachments_validators=known, attachments_unconfirmed=unconfirmed,
+            )
+    if resume_at:
+        _update_import_settings(db, run, existing_job, claimed_seq, attachments_check_from=None)
+    return False
+
+
+def _validators_prove_change(known: dict, current: dict) -> bool:
+    if 'size' in current:
+        return True
+    modified = current.get('last-modified')
+    if not modified or modified == known.get('last-modified'):
+        return False
+    try:
+        return _aware_utc(parsedate_to_datetime(modified)) < datetime.now(timezone.utc) - _GENERATED_FILE_MAX_AGE
+    except ValueError:
+        return False
+
+
+def _with_entry(entries: dict, key: str, value) -> dict:
+    remaining = {name: entry for name, entry in entries.items() if name != key}
+    return {**remaining, key: value} if value else remaining
+
+
+def _update_import_settings(db, run: ImportRun, job: Job, claimed_seq: int, **changes) -> None:
+    db.refresh(job, ['processing_info'], with_for_update=True)
+    import_info = _import_settings(job)
+    for key, value in changes.items():
+        if value:
+            import_info[key] = value
+        else:
+            import_info.pop(key, None)
+    flag_modified(job, 'processing_info')
+    _commit_owned(db, run.id, claimed_seq)
 
 
 def _released(db, job_id: str | None) -> bool:
@@ -988,10 +1149,19 @@ def _force_reimport(db, options: dict, existing_job: Job | None) -> bool:
 
 
 def _is_forced(job: Job | None) -> bool:
-    info = job.processing_info if job is not None and isinstance(job.processing_info, dict) else {}
-    job_settings = info.get('settings') if isinstance(info.get('settings'), dict) else {}
-    import_info = job_settings.get('import') if isinstance(job_settings.get('import'), dict) else {}
-    return bool(import_info.get('forced_reimport'))
+    return bool(_import_settings(job).get('forced_reimport'))
+
+
+def _source_tags(tags: list[str]) -> list[str]:
+    return [name for name in (clip_tag_name(tag) for tag in tags if isinstance(tag, str)) if name]
+
+
+def _new_source_tags(previous: Job | None, tags: list[str]) -> list[str]:
+    known = _import_settings(previous).get('source_tags')
+    if not isinstance(known, list):
+        return tags
+    seen = {tag.casefold() for tag in known}
+    return [tag for tag in tags if tag.casefold() not in seen]
 
 
 def _carried_review(previous: Job | None) -> dict:
@@ -1001,26 +1171,36 @@ def _carried_review(previous: Job | None) -> dict:
 
 
 def _previous_attachment_versions(db, page_job: Job, page: Page, filename: str) -> list[Job]:
-    """The newest versions of the same attachment of the page's previous
-    version: same import run as that page (children are created with their
-    page; a portal edit keeps the run), same file, same source page."""
-    previous_page = db.get(Job, page_job.previous_job_id) if page_job.previous_job_id else None
-    if previous_page is None or previous_page.import_run_id is None:
-        return []
-    return [
-        candidate
-        for candidate in db.scalars(
-            select(Job).where(Job.import_run_id == previous_page.import_run_id, Job.original_filename == filename)
-        )
-        if _attachment_of(candidate, page.id)
-        and db.scalar(select(Job.id).where(Job.previous_job_id == candidate.id).limit(1)) is None
-    ]
+    """The newest versions of the same attachment of the latest earlier
+    version of the page that has any: same import run as that page (children
+    are created with their page; a portal edit keeps the run), same file,
+    same source page."""
+    previous_id = page_job.previous_job_id
+    while previous_id:
+        previous = db.execute(select(Job.import_run_id, Job.previous_job_id).where(Job.id == previous_id)).one_or_none()
+        if previous is None:
+            break
+        if previous.import_run_id:
+            versions = [
+                candidate
+                for candidate in db.scalars(
+                    select(Job)
+                    .where(Job.import_run_id == previous.import_run_id, Job.original_filename == filename)
+                    .options(defer(Job._result_markdown))
+                )
+                if _attachment_of(candidate, page.id)
+                and db.scalar(select(Job.id).where(Job.previous_job_id == candidate.id).limit(1)) is None
+            ]
+            if versions:
+                return versions
+        previous_id = previous.previous_job_id
+    return []
 
 
 def _attachment_exception(db, page_job: Job, page: Page, filename: str, collection_id: str | None) -> str | None:
     """The classification an owner gave this attachment at an earlier version of
-    the page: an ordinary sync stores attachments as new documents, which inherit
-    nothing. Looks further back when a version has no such file (its download
+    the page: an ordinary sync stores changed attachments as new documents, which
+    inherit nothing. Looks further back when a version has no such file (its download
     failed). Every version of a document has the same value; of several documents
     the strictest counts."""
     found: set[str | None] = set()
@@ -1093,6 +1273,7 @@ def _store_attachments(
     # artifacts instead.
     listing_complete = True
     retry_ids: list[str] = []
+    validators: dict[str, dict] = {}
     try:
         attachments: list[AttachmentMeta] = list(client.iter_attachments(page.id))
     except AttachmentListingIncomplete as exc:
@@ -1159,6 +1340,7 @@ def _store_attachments(
                 f'attachment stored as {filename!r}: another attachment on this page already sanitized to '
                 f'{sanitized_name!r}, so inline references to that name show the other file',
             )
+        sha256 = hashlib.sha256(data).hexdigest()
         stored = object_store.put_bytes(db, data, content_type=content_type)
         db.add(
             JobArtifact(
@@ -1169,9 +1351,11 @@ def _store_attachments(
                 object_id=stored.id,
                 size_bytes=len(data),
                 source_url=attachment.download_url[:2048],
-                sha256=hashlib.sha256(data).hexdigest(),
+                sha256=sha256,
             )
         )
+        if attachment.validators:
+            validators[attachment.id] = attachment.validators
         run.attachments_saved += 1
         run.artifact_bytes += len(data)
         if stored_names is not None:
@@ -1183,13 +1367,18 @@ def _store_attachments(
             # supersedes them in Knowledge -- under the same rules as pages.
             page_forced = _is_forced(job)
             previous_child: Job | None = None
+            previous_children = _previous_attachment_versions(db, job, page, filename)
             if page_forced:
-                previous_children = _previous_attachment_versions(db, job, page, filename)
                 if len(previous_children) > 1:
                     continue  # ambiguous (deduplicated names follow the listing order): keep them
                 previous_child = previous_children[0] if previous_children else None
                 if previous_child is not None and not _may_reconvert(db, options, previous_child):
                     continue  # keep the current version of this attachment
+            elif any(
+                previous.content_sha256 == sha256 and previous.status != JobStatus.FAILED for previous in previous_children
+            ):
+                continue
+            run_tags = _source_tags(options.get('tags') or [])
             child_id = str(uuid.uuid4())
             folder_path = '/'.join(filter(None, [folder, subfolder])) or 'inbox'
             child_storage_folder = f'{folder_path}/{child_id}'
@@ -1202,7 +1391,7 @@ def _store_attachments(
                 upload_object_id=stored.id,
                 upload_mime_type=content_type,
                 upload_size_bytes=len(data),
-                content_sha256=hashlib.sha256(data).hexdigest(),
+                content_sha256=sha256,
                 status=JobStatus.PENDING,
                 owner_id=run.owner_id,
                 import_run_id=run.id,
@@ -1230,6 +1419,7 @@ def _store_attachments(
                         'import': {
                             'parent_job_id': job.id,
                             'source_page_id': page.id,
+                            'source_tags': run_tags,
                             # The parent's provenance, so a released
                             # attachment is attributed to the right origin.
                             **_child_provenance(job),
@@ -1254,13 +1444,15 @@ def _store_attachments(
                 },
             )
             db.add(child)
-            _attach_tags(db, child, options.get('tags') or [])
+            _attach_tags(db, child, _new_source_tags(previous_child, run_tags))
             child_job_ids.append(child_id)
 
     if listing_complete:
         import_info = job.processing_info['settings']['import']
         signature = _attachments_signature(attachments)
         import_info['attachments_signature'] = signature
+        if validators:
+            import_info['attachments_validators'] = validators
         import_info.pop('attachments_retry', None)
         import_info.pop('attachments_retry_attempts', None)
         if retry_ids:
@@ -1447,12 +1639,15 @@ def _import_one_page(
     options: dict,
     claimed_seq: int,
     *,
+    depth: int,
+    max_depth: int,
     path_titles: list[str] | None = None,
     parent_page_id: str | None = None,
 ) -> tuple[Page | None, bool]:
     """Fetch + convert + persist one page (per-page commit). Returns
-    (page, byte_cap_hit); page is None when the page failed or the cap
-    stopped the run before importing it.
+    (page, byte_cap_hit); page is None when the page failed, the cap
+    stopped the run before importing it, its address redirects to a page
+    this run already visited, or a queued page may redirect to it.
 
     `path_titles` is this page's ancestor-title path (space root down to its
     direct parent, this page itself never included -- see PageContext/
@@ -1461,7 +1656,32 @@ def _import_one_page(
     popped from (see import_confluence's main loop and _discover_children).
     Both are None/empty for the run root and for a legacy pre-feature
     frontier entry (_normalize_frontier_entry's resume tolerance)."""
+    collection_id = options.get('collection_id') or None
+    is_refresh = bool(options.get('is_refresh'))
     page = client.fetch_page(page_id)
+    redirect_target = page.url if run.kind == 'website' and page.url != page.id else None
+    if redirect_target:
+        tracked = _has_document(_page_state(db, run, collection_id, page.id))
+        target_tracked = _has_document(_page_state(db, run, collection_id, redirect_target))
+        if redirect_target in state.visited and not (is_refresh and tracked):
+            state.visited[page_id] = state.visited[redirect_target]
+            run.pages_discovered = max(run.pages_discovered - 1, 0)
+            state.persist(run)
+            _commit_owned(db, run.id, claimed_seq)
+            return None, False
+    if run.kind == 'website' and is_refresh and _known_redirect_queued(db, run, state, collection_id, page):
+        state.frontier.append([page_id, depth, list(path_titles or []), parent_page_id])
+        state.persist(run)
+        _commit_owned(db, run.id, claimed_seq)
+        return None, False
+    if redirect_target:
+        if target_tracked and not tracked:
+            page = replace(page, id=redirect_target)
+        elif target_tracked and is_refresh:
+            redirect_target = None
+        queued = next((entry for entry in state.frontier if entry[0] == redirect_target), None)
+        if queued is not None and queued[1] < depth:
+            _, depth, path_titles, parent_page_id = queued
     html_bytes = page.html.encode('utf-8')
 
     if run.artifact_bytes + run.content_bytes + len(html_bytes) > settings.import_run_max_total_bytes:
@@ -1485,19 +1705,7 @@ def _import_one_page(
     # comparison itself (skip unchanged / version-chain changed); normal runs
     # always take the plain-import path below, unchanged from before this
     # feature. Another space's copy of the page is never looked at.
-    collection_id = options.get('collection_id') or None
-    existing_state = (
-        db.scalar(
-            select(ImportPageState).where(
-                ImportPageState.source_id == run.source_id,
-                _page_state_in_space(collection_id),
-                ImportPageState.page_id == str(page.id),
-            )
-        )
-        if run.source_id
-        else None
-    )
-    is_refresh = bool(options.get('is_refresh'))
+    existing_state = _page_state(db, run, collection_id, page.id)
     # The predecessor job the state row points to, looked up once and reused
     # below by both branches -- it may be gone (deleted independently of its
     # state row, notably on sqlite where ImportPageState.job_id's ON DELETE
@@ -1514,7 +1722,8 @@ def _import_one_page(
         and existing_state.page_version == page.version
         and existing_job is not None
         and not (
-            options.get('include_attachments', True) and _attachments_changed(db, client, page, existing_job)
+            options.get('include_attachments', True)
+            and _attachments_changed(db, run, state, client, page, existing_job, claimed_seq)
         )
     )
     # Admin re-ingest (app/services/reingest.py): convert an unchanged page
@@ -1537,7 +1746,10 @@ def _import_one_page(
         # re-imports it (existing_job is None there too, so it starts a
         # fresh version-1 chain, exactly like a page seen for the first
         # time).
-        state.visited[str(page.id)] = existing_state.job_id
+        existing_state.url = page.url[:2048]
+        state.visited[page_id] = state.visited[str(page.id)] = existing_state.job_id
+        _cover_redirect_target(run, state, redirect_target, existing_state.job_id)
+        _note_children_due(run, state, page, depth, max_depth, path_titles)
         # An unchanged page must not consume max_pages (checked against
         # pages_discovered in _discover_children), or trees near the cap
         # would silently stop discovering new pages on refresh.
@@ -1601,6 +1813,9 @@ def _import_one_page(
             {'collection': collection_slug, 'collection_name': collection_name},
         )
 
+    job_tags = _job_tags(options, path_titles)
+    job_tags.extend(tag for tag in record_tags if tag not in job_tags)
+    job_tags = _source_tags(job_tags)
     folder = options.get('folder') or _default_folder(run)
     subfolder = options.get('subfolder') or ''
     folder_path = '/'.join(filter(None, [folder, subfolder])) or 'inbox'
@@ -1648,6 +1863,7 @@ def _import_one_page(
                 'import': {
                     'source_page_id': page.id,
                     'source_page_version': page.version,
+                    'source_tags': job_tags,
                     **provenance,
                     # Converted again by an admin re-ingest (not changed upstream).
                     **({'forced_reimport': True} if force_reimport else {}),
@@ -1669,9 +1885,7 @@ def _import_one_page(
     # PRAGMA foreign_keys=ON, which is why the test suite pins that on; see
     # tests/conftest.py.)
     db.flush()
-    job_tags = _job_tags(options, path_titles)
-    job_tags.extend(tag for tag in record_tags if tag not in job_tags)
-    _attach_tags(db, job, job_tags)
+    _attach_tags(db, job, _new_source_tags(existing_job, job_tags))
 
     # Upsert ImportPageState -- spec AUFGABE 2/5: written for BOTH normal
     # and refresh runs, so a later refresh always has real prior state to
@@ -1697,7 +1911,9 @@ def _import_one_page(
                 )
             )
 
-    state.visited[str(page.id)] = job_id
+    state.visited[page_id] = state.visited[str(page.id)] = job_id
+    _cover_redirect_target(run, state, redirect_target, job_id)
+    _note_children_due(run, state, page, depth, max_depth, path_titles)
     state.add_child_title(parent_page_id, page.title)
     run.pages_imported += 1
     run.content_bytes += len(html_bytes)
@@ -1705,6 +1921,7 @@ def _import_one_page(
     child_job_ids: list[str] = []
     stored_names: dict[str, str] = {}
     if options.get('include_attachments', True):
+        state.attachments_page = str(page.id)
         child_job_ids = _store_attachments(
             db, run, state, job, page, client, options, folder, subfolder, claimed_seq, stored_names=stored_names,
         )
@@ -1714,23 +1931,97 @@ def _import_one_page(
         # plain text.
         job.result_markdown = resolve_artifact_refs(conversion.markdown, stored_names)
 
+    state.attachments_page = None
     state.persist(run)
     # Lease-guarded commit; also the per-page staleness heartbeat.
     _commit_owned(db, run.id, claimed_seq)
 
     # Enqueue child OCR jobs only after their rows are committed.
     for child_id in child_job_ids:
-        celery_app.send_task(
-            'process_job',
-            args=[
-                child_id,
-                effective_pipeline_profile_id(options.get('ocr_profile_id')),
-                'import_attachment',
-                options.get('email') or '',
-                None,
-            ],
-        )
+        try:
+            celery_app.send_task(
+                'process_job',
+                args=[
+                    child_id,
+                    effective_pipeline_profile_id(options.get('ocr_profile_id')),
+                    'import_attachment',
+                    options.get('email') or '',
+                    None,
+                ],
+            )
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            logger.exception('could not enqueue attachment job %s of import run %s', child_id, run.id)
     return page, False
+
+
+def _page_state(db, run: ImportRun, collection_id: str | None, page_id: str) -> ImportPageState | None:
+    if not run.source_id:
+        return None
+    return db.scalar(
+        select(ImportPageState).where(
+            ImportPageState.source_id == run.source_id,
+            _page_state_in_space(collection_id),
+            ImportPageState.page_id == str(page_id),
+        )
+    )
+
+
+def _has_document(page_state: ImportPageState | None) -> bool:
+    return page_state is not None and page_state.job_id is not None
+
+
+def _known_redirect_queued(db, run: ImportRun, state: _RunState, collection_id: str | None, page: Page) -> bool:
+    if any(_has_document(_page_state(db, run, collection_id, known)) for known in {page.id, page.url}):
+        return False
+    redirecting = set(db.scalars(select(ImportPageState.page_id).where(
+        ImportPageState.source_id == run.source_id, _page_state_in_space(collection_id),
+        ImportPageState.url == page.url[:2048], ImportPageState.page_id != page.url, ImportPageState.job_id.is_not(None),
+    )))
+    return any(entry[0] in redirecting for entry in state.frontier)
+
+
+def _cover_redirect_target(run: ImportRun, state: _RunState, target: str | None, job_id: str) -> None:
+    if target is None:
+        return
+    state.visited.setdefault(target, job_id)
+    remaining = [entry for entry in state.frontier if entry[0] != target]
+    run.pages_discovered = max(run.pages_discovered - (len(state.frontier) - len(remaining)), 0)
+    state.frontier = remaining
+
+
+def _source_answers(state: _RunState, client: PageSource) -> bool:
+    page_id = next((page_id for page_id, job_id in state.visited.items() if job_id), None) or next(
+        entry[0] for entry in reversed(state.frontier) if entry[0] not in state.page_retries
+    )
+    try:
+        client.fetch_page(page_id)
+    except ConfluenceError as exc:
+        return not is_transient(exc)
+    return True
+
+
+def _note_children_due(
+    run: ImportRun, state: _RunState, page: Page, depth: int, max_depth: int, path_titles: list[str] | None,
+) -> None:
+    if run.kind == 'api':
+        return
+    if depth < max_depth:
+        state.pending_children.append([str(page.id), depth, [*(path_titles or []), page.title], 0])
+    else:
+        state.discovery_complete = False
+
+
+def _forget_rolled_back_page(db, state: _RunState, page_id: str) -> None:
+    job_id = state.visited.get(page_id)
+    if job_id is None or db.scalar(select(Job.id).where(Job.id == job_id)) is not None:
+        return
+    forgotten = {key for key, value in state.visited.items() if value == job_id}
+    for key in forgotten:
+        del state.visited[key]
+    state.pending_children = [entry for entry in state.pending_children if entry[0] not in forgotten]
+    state.attachments_page = None
 
 
 def _discover_children(
@@ -1738,14 +2029,13 @@ def _discover_children(
     run: ImportRun,
     state: _RunState,
     client: PageSource,
-    page: Page,
-    depth: int,
     max_pages: int,
     claimed_seq: int,
-    path_titles: list[str] | None = None,
-) -> None:
-    """Append child page ids to the frontier (bounded by max_pages and the
-    frontier link-bomb guard). Failures are recorded, never fatal.
+    app,
+) -> bool:
+    """Append the child page ids of the first page in state.pending_children
+    to the frontier (bounded by max_pages and the frontier link-bomb guard).
+    Failures are never fatal: recorded, or retried later (returns False).
 
     Each new frontier entry carries the child's own path (`path_titles` --
     this page's path plus this page's own title, per the PageContext/
@@ -1754,10 +2044,11 @@ def _discover_children(
     state.add_child_title once the child is actually imported."""
     frontier_cap = max_pages * 4
     frontier_ids = {entry[0] for entry in state.frontier}
-    child_path = [*(path_titles or []), page.title]
+    page_id, depth, child_path, retries = state.pending_children[0]
+    title = child_path[-1]
     capped_reason: str | None = None
     try:
-        for child_id in client.iter_children(page.id):
+        for child_id in client.iter_children(page_id):
             child_id = str(child_id)
             if child_id in state.visited or child_id in frontier_ids:
                 continue
@@ -1767,15 +2058,21 @@ def _discover_children(
             if len(state.frontier) >= frontier_cap:
                 capped_reason = f'frontier link-bomb guard ({frontier_cap}) reached'
                 break
-            state.frontier.append([child_id, depth + 1, list(child_path), str(page.id)])
+            state.frontier.append([child_id, depth + 1, list(child_path), page_id])
             frontier_ids.add(child_id)
             run.pages_discovered += 1
     except ConfluenceError as exc:
         # This is exactly where a whole undiscovered sub-tree disappears
         # silently today (spec: "genau da verschwinden Sub-Pages heute
-        # stumm") -- page.id/page.title here are the PARENT whose children
+        # stumm") -- page_id/title here are the PARENT whose children
         # could not be listed, giving the admin the context to act on.
-        state.add_error(page.id, page.title, f'listing children of this page failed: {exc}')
+        if is_transient(exc) and retries < _PAGE_TRANSIENT_RETRIES and state.page_failures < settings.import_max_recoveries:
+            state.pending_children[0][3] += 1
+            _defer_failed_page(db, run, state, f'listing children of page {page_id}: {exc}', claimed_seq, app)
+            return False
+        state.add_error(page_id, title, f'listing children of this page failed: {exc}')
+    else:
+        _note_progress(run, state)
     if capped_reason is not None:
         # Pages beyond the cap were never visited: they must not be reported
         # as missing (_detect_missing_pages).
@@ -1784,10 +2081,12 @@ def _discover_children(
         # this does not read as an error next to the real ones above).
         logger.info(
             'import run %s: child discovery under page %s (%r) stopped -- %s',
-            run.id, page.id, page.title, capped_reason,
+            run.id, page_id, title, capped_reason,
         )
+    del state.pending_children[0]
     state.persist(run)
     _commit_owned(db, run.id, claimed_seq)
+    return True
 
 
 def _api_max_items(options: dict) -> int:
@@ -1985,6 +2284,12 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
             return
         state = _RunState(run)
         options = run.options if isinstance(run.options, dict) else {}
+        if state.attachments_page is not None:
+            state.add_error(
+                state.attachments_page, run.current_page_title,
+                'interrupted while storing the attachments of this page; some of them may be missing',
+            )
+            state.attachments_page = None
 
         if claimed_seq == chunk_seq + 2:
             # Stale-lease reclaim: the previous execution of this chunk died
@@ -2183,7 +2488,11 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
         # re-imports at most the in-flight page -- never silently drops it).
         in_flight: tuple[str, int, list[str], str | None] | None = None
         try:
-            while state.frontier and pages_this_chunk < settings.import_chunk_pages:
+            while state.pending_children or (state.frontier and pages_this_chunk < settings.import_chunk_pages):
+                if state.pending_children:
+                    if not _discover_children(db, run, state, client, max_pages, claimed_seq, self.app):
+                        return
+                    continue
                 if run.pages_imported - state.forced_reimports >= max_pages:
                     # Not a failure -- an intentional stop, logged at INFO so
                     # an admin reading the logs does not mistake a capped
@@ -2227,7 +2536,7 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                 try:
                     page, byte_cap_hit = _import_one_page(
                         db, run, state, client, page_id, options, claimed_seq,
-                        path_titles=path_titles, parent_page_id=parent_page_id,
+                        depth=int(depth), max_depth=max_depth, path_titles=path_titles, parent_page_id=parent_page_id,
                     )
                 except (SoftTimeLimitExceeded, _LeaseLost):
                     raise
@@ -2238,7 +2547,12 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                     run = db.get(ImportRun, run_id)
                     if run is None:
                         return
-                    if is_transient(exc) and state.page_retries.get(page_id, 0) < _PAGE_TRANSIENT_RETRIES:
+                    _forget_rolled_back_page(db, state, page_id)
+                    if (
+                        is_transient(exc)
+                        and state.page_retries.get(page_id, 0) < _PAGE_TRANSIENT_RETRIES
+                        and state.page_failures < settings.import_max_recoveries
+                    ):
                         # Rate limit / server error / network blip: the page
                         # goes back to the END of the frontier and this chunk
                         # ends with a backed-off continuation -- retrying
@@ -2249,16 +2563,24 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                             'import run %s, page %s: transient failure, retry %s/%s queued: %s',
                             run.id, page_id, state.page_retries[page_id], _PAGE_TRANSIENT_RETRIES, exc,
                         )
-                        _defer_run(db, run, state, f'page {page_id}: {exc}', claimed_seq, self.app)
+                        _defer_failed_page(db, run, state, f'page {page_id}: {exc}', claimed_seq, self.app)
                         return
+                    if is_transient(exc):
+                        state.page_failures += 1
+                        if state.page_failures > _MAX_PAGE_FAILURES_IN_A_ROW and any(
+                            entry[0] not in state.page_retries for entry in state.frontier
+                        ):
+                            if not _source_answers(state, client):
+                                _fail_run(
+                                    db, run, state,
+                                    f'page {page_id}: {exc} (gave up after {state.page_failures} failures in a row)', claimed_seq,
+                                )
+                                return
+                            state.page_failures = settings.import_max_recoveries
                     if getattr(exc, 'fatal', False):
                         # API credentials rejected even after a fresh login
                         # (detail call or attachment phase): every further
-                        # record would fail the same way. A page whose job
-                        # row was rolled back is not visited.
-                        committed_job_id = state.visited.get(page_id)
-                        if committed_job_id is not None and db.scalar(select(Job.id).where(Job.id == committed_job_id)) is None:
-                            del state.visited[page_id]
+                        # record would fail the same way.
                         _fail_run(db, run, state, str(exc), claimed_seq)
                         return
                     state.api_items.pop(page_id, None)
@@ -2276,6 +2598,16 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                         _commit_owned(db, run.id, claimed_seq)
                         in_flight = None
                         continue
+                    if isinstance(exc, NotHtmlPage) and parent_page_id is not None:
+                        run.pages_discovered = max(run.pages_discovered - 1, 0)
+                        state.unavailable_pages.add(page_id)
+                        state.visited[page_id] = None
+                        state.add_error(page_id, '', str(exc), level=logging.INFO, note=True)
+                        state.persist(run)
+                        _commit_owned(db, run.id, claimed_seq)
+                        in_flight = None
+                        continue
+                    state.attachments_page = None
                     run.pages_failed += 1
                     if isinstance(exc, ConfluenceError) and exc.status_code in (404, 410):
                         state.unavailable_pages.add(page_id)
@@ -2299,44 +2631,24 @@ def import_confluence(self, run_id: str, chunk_seq: int) -> None:
                     state.persist(run)
                     _commit_owned(db, run.id, claimed_seq)
                     break
-                if run.kind == 'api':
-                    pass  # flat records: no children, and no depth rule
-                elif page is not None and int(depth) < max_depth:
-                    _discover_children(db, run, state, client, page, int(depth), max_pages, claimed_seq, path_titles=path_titles)
-                elif page is not None:
-                    state.discovery_complete = False
                 in_flight = None
         except SoftTimeLimitExceeded:
             # Same continuation path as a full chunk, but first discard the
             # half-imported page's uncommitted rows and put the in-flight
             # page back at the head of the frontier -- otherwise the popped
-            # page (and its whole undiscovered subtree) would be silently
-            # omitted from the import.
+            # page would be silently omitted from the import.
             db.rollback()
             run = db.get(ImportRun, run_id)
             if run is None:
                 return
             if in_flight is not None:
                 flight_id, flight_depth, flight_path_titles, flight_parent_page_id = in_flight
-                committed_job_id = state.visited.get(flight_id)
-                if committed_job_id is not None and db.scalar(select(Job.id).where(Job.id == committed_job_id)) is None:
-                    # The page's job row was rolled back with the session:
-                    # forget the phantom visited entry so the continuation
-                    # re-imports the page (idempotent -- nothing was stored).
-                    del state.visited[flight_id]
-                    committed_job_id = None
+                # A job row rolled back with the session: forget the phantom
+                # visited entry so the continuation re-imports the page
+                # (idempotent -- nothing was stored).
+                _forget_rolled_back_page(db, state, flight_id)
                 if flight_id not in state.visited:
                     state.frontier.insert(0, [flight_id, flight_depth, flight_path_titles, flight_parent_page_id])
-                elif committed_job_id is not None:
-                    # Page committed, but its attachment phase / child
-                    # discovery may have been cut short; re-importing would
-                    # duplicate the page, so record the possible omission
-                    # instead of hiding it.
-                    state.add_error(
-                        flight_id,
-                        run.current_page_title,
-                        'chunk time limit hit while processing this page; some attachments or child pages may be missing',
-                    )
             state.recoveries = 0  # this chunk got through; losses are counted consecutively
             state.persist(run)
             _commit_owned(db, run.id, claimed_seq)

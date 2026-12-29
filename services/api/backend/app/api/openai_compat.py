@@ -285,7 +285,7 @@ def _record_failed(
         bot_id=bot_id,
         duration_ms=answer_events.elapsed(request),
         error_code=answer_events.error_code_for(exc),
-        stage='unknown',
+        stage=answer_events.error_stage_for(exc),
         fallback_scope=fallback_scope,
         benchmark=benchmark,
     )

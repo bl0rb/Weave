@@ -89,6 +89,7 @@ class CollectionUpdateRequest(BaseModel):
     visibility: CollectionVisibility | None = None
     responsible_team_id: str | None = None
     grants: list[CollectionGrantInput] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
+    expected_grants: list[CollectionGrantInput] | None = Field(default=None, max_length=MAX_LIST_ITEMS)
     review_interval_days: int | None = Field(default=None, ge=1, le=3650)
     memory_cards_enabled: bool | None = None
     chat_only: bool | None = None
@@ -235,6 +236,7 @@ class CollectionStartResponse(BaseModel):
     profile_id: str
     skipped_import_jobs: int = 0
     skipped_released_jobs: int = 0
+    skipped_processed_jobs: int = 0
 
 
 class JobSaveRequest(BaseModel):

@@ -20,6 +20,8 @@ export interface AuthUser {
   team_roles?: Record<string, 'member' | 'reader'>;
   is_active: boolean;
   oidc_provider_id: string | null;
+  oidc_provider_missing?: boolean;
+  oidc_assignment_pending?: boolean;
   /** The role comes from the login provider's admin/bot-admin group. */
   role_from_oidc?: boolean;
   created_at: string;
@@ -110,6 +112,7 @@ export interface AdminUserUpdateRequest {
   /** Explicit team removal (distinct from "leave unchanged"). */
   clear_team?: boolean;
   is_active?: boolean;
+  oidc_provider_id?: string;
 }
 
 /** POST/PATCH /api/v1/auth/admin/teams */

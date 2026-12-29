@@ -8,15 +8,14 @@ import { apiJson } from '@/lib/api';
 import { useAuth } from '@/lib/auth-context';
 import { ErrorNotice, errorMessage, Field, inputClass, Modal } from '@/components/admin/admin-shared';
 import type { ImportAuthType, ImportSource } from '@/lib/imports';
-import { testFailureMessage, useImportSourceTest } from '@/lib/use-import-source-test';
+import { testFailureMessage, useHandOver, useImportSourceTest } from '@/lib/use-import-source-test';
 import { useI18n } from '@/i18n/provider';
 
 /**
  * First-time Confluence setup: creates the signed-in user's own connection
  * (POST /api/v1/import/sources). Server / Data Center with a personal access
  * token is preselected -- the common on-premises case; Cloud stays one click
- * away. Create-only: credentials are write-only, so there is nothing to
- * prefill for an edit variant. Used by the connections tab, the new
+ * away. Create-only. Used by the connections tab, the new
  * knowledge space flow and the "add source" form.
  */
 export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => void; onCreated: (source: ImportSource) => void | Promise<void> }) {
@@ -34,6 +33,7 @@ export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => v
   // the create form is locked so it can never POST a second connection.
   const [created, setCreated] = useState<ImportSource | null>(null);
   const { test, testingId, cooldownSecondsFor } = useImportSourceTest();
+  const handOver = useHandOver(onCreated);
   const testing = testingId !== null;
   const cooldownSeconds = created ? cooldownSecondsFor(created.id) : 0;
 
@@ -45,7 +45,7 @@ export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => v
     setError(null);
     const outcome = await test(source.id);
     if (outcome.kind === 'result' && outcome.result.ok) {
-      await onCreated({ ...source, server_kind: outcome.result.server_kind ?? source.server_kind, last_validated_at: new Date().toISOString() });
+      await handOver({ ...source, server_kind: outcome.result.server_kind ?? source.server_kind, last_validated_at: new Date().toISOString() });
       return;
     }
     if (outcome.kind === 'result') {
@@ -111,7 +111,7 @@ export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => v
     // Once the connection exists on the server, closing the dialog any way
     // (X, Escape) hands it to the caller like "keep without testing" does, so
     // the list it belongs to never misses a connection that is already there.
-    <Modal title={t('portal.connections.confluence.modalTitle')} onClose={created ? () => void onCreated(created) : onClose}>
+    <Modal title={t('portal.connections.confluence.modalTitle')} onClose={busy ? () => {} : created ? () => void handOver(created) : onClose}>
       <form onSubmit={submit} className="space-y-4">
         <fieldset disabled={created !== null} className="min-w-0 space-y-4 border-0 p-0">
         <Field label={t('portal.connections.confluence.nameLabel')}>
@@ -162,7 +162,7 @@ export function ConfluenceSetupDialog({ onClose, onCreated }: { onClose: () => v
         )}
         {created ? (
           <div className="flex justify-end gap-2 pt-1">
-            <Button type="button" variant="outline" size="sm" onClick={() => void onCreated(created)} disabled={testing}>
+            <Button type="button" variant="outline" size="sm" onClick={() => void handOver(created)} disabled={testing}>
               {t('portal.connections.confluence.keepUntested')}
             </Button>
             <Button type="button" size="sm" onClick={() => void testCreated(created)} disabled={testing || cooldownSeconds > 0}>

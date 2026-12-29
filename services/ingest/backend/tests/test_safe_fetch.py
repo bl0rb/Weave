@@ -25,6 +25,7 @@ class _FakeHTTPResponse:
         self.status = status
         self._headers = headers
         self._body = body
+        self.length = None
 
     def getheaders(self):
         return list(self._headers.items())
@@ -690,3 +691,95 @@ def test_total_deadline_check_marks_the_error_as_timed_out() -> None:
         )
     assert error.value.transient is True
     assert error.value.timed_out is True
+
+
+def _serve_once(response: bytes) -> tuple[int, socket.socket, list[bytes]]:
+    server = socket.socket()
+    server.bind(('127.0.0.1', 0))
+    server.listen(1)
+    received: list[bytes] = []
+
+    def serve() -> None:
+        conn, _ = server.accept()
+        received.append(conn.recv(65536))
+        conn.sendall(response)
+        conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return server.getsockname()[1], server, received
+
+
+@pytest.mark.parametrize('body', [b'', b'%PDF-1.4 only the start'])
+def test_a_body_shorter_than_its_content_length_is_a_transient_error(body: bytes) -> None:
+    port, server, _ = _serve_once(b'HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n' + body)
+    try:
+        with pytest.raises(SafeFetchError) as error:
+            safe_fetch(f'http://127.0.0.1:{port}/', allowed_private_hosts=frozenset({f'127.0.0.1:{port}'}))
+    finally:
+        server.close()
+    assert error.value.transient is True
+
+
+def test_a_body_over_the_cap_still_tells_the_response_headers() -> None:
+    port, server, _ = _serve_once(b'HTTP/1.1 200 OK\r\nContent-Type: application/pdf\r\nContent-Length: 20\r\n\r\n' + b'x' * 20)
+    try:
+        with pytest.raises(SafeFetchError, match='exceeds 10 byte cap') as error:
+            safe_fetch(f'http://127.0.0.1:{port}/', max_bytes=10, allowed_private_hosts=frozenset({f'127.0.0.1:{port}'}))
+    finally:
+        server.close()
+    assert error.value.headers['Content-Type'] == 'application/pdf'
+
+
+def test_responses_without_a_body_are_not_taken_for_truncated() -> None:
+    port, server, _ = _serve_once(b'HTTP/1.1 304 Not Modified\r\nContent-Length: 1000\r\n\r\n')
+    try:
+        response = safe_fetch(f'http://127.0.0.1:{port}/', allowed_private_hosts=frozenset({f'127.0.0.1:{port}'}))
+    finally:
+        server.close()
+    assert (response.status_code, response.body) == (304, b'')
+
+
+def test_umlauts_and_spaces_in_a_url_are_percent_encoded() -> None:
+    port, server, received = _serve_once(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+    try:
+        response = safe_fetch(
+            f'http://127.0.0.1:{port}/geb\u00fchren 2024/a%20b.pdf?q=\u00e4&x=%C3%A4',
+            allowed_private_hosts=frozenset({f'127.0.0.1:{port}'}),
+        )
+    finally:
+        server.close()
+    assert response.body == b'ok'
+    assert received[0].startswith(b'GET /geb%C3%BChren%202024/a%20b.pdf?q=%C3%A4&x=%C3%A4 HTTP/1.1\r\n')
+
+
+def test_a_redirect_location_with_raw_utf8_bytes_is_followed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'site.example': '93.184.216.34'}))
+    requests_made = _install_fake_transport(monkeypatch, {
+        'site.example:443/alt': (301, {'Location': '/\u00fcber uns'.encode('utf-8').decode('latin-1')}, b''),
+        'site.example:443/%C3%BCber%20uns': (200, {}, b'ok'),
+    })
+    response = safe_fetch('https://site.example/alt')
+    assert response.body == b'ok'
+    assert response.final_url == 'https://site.example/%C3%BCber%20uns'
+    assert len(requests_made) == 2
+
+
+def test_the_host_header_of_an_umlaut_domain_is_ascii(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(socket, 'getaddrinfo', _mock_getaddrinfo({'m\u00fcller.example': '93.184.216.34'}))
+    header_log: list[tuple[str, dict[str, str]]] = []
+    _install_fake_transport(monkeypatch, {'m\u00fcller.example:443/': (200, {}, b'ok')}, header_log)
+    safe_fetch('https://m\u00fcller.example/')
+    assert header_log[0][1]['Host'] == 'xn--mller-kva.example'
+
+
+def test_a_request_that_is_not_valid_http_is_not_transient() -> None:
+    port, server, _ = _serve_once(b'')
+    try:
+        with pytest.raises(SafeFetchError) as error:
+            safe_fetch(
+                f'http://127.0.0.1:{port}/', headers={'X-Name': '\u20ac'},
+                allowed_private_hosts=frozenset({f'127.0.0.1:{port}'}),
+            )
+    finally:
+        server.close()
+    assert error.value.transient is False

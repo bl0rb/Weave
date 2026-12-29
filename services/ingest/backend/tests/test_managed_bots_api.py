@@ -948,3 +948,24 @@ def test_owner_edits_every_setting_but_keeps_connection_and_owners(monkeypatch):
     assert endpoints.status_code == 200, endpoints.text
     assert all(set(entry) == {'id', 'name', 'model', 'enabled', 'supports_tools'} for entry in endpoints.json()['items'])
     assert login_as(colleague.username).get('/api/v1/bots/llm-endpoints').status_code == 404
+
+
+def test_a_bot_with_an_unreadable_token_does_not_take_down_the_roster(monkeypatch):
+    admin = _identity('bot-unreadable-admin', role=UserRole.ADMIN)
+    admin_client = login_as(admin.username)
+    team_name = _team()
+    collection_slug = _scope(admin_client, team_name)
+    broken = _payload(team_name, collection_slug)
+    healthy = _payload(team_name, collection_slug, auth_token=None)
+    for payload in (broken, healthy):
+        assert admin_client.post('/api/v1/auth/admin/bots', json=payload).status_code == 201
+    with TestingSessionLocal() as db:
+        db.get(ManagedBot, broken['id']).auth_token_encrypted = 'not-decryptable'
+        db.commit()
+
+    monkeypatch.setattr(settings, 'chat_config_service_token', 'runtime-control-token')
+    roster = admin_client.get('/api/v1/internal/bots', headers={'Authorization': 'Bearer runtime-control-token'})
+    assert roster.status_code == 200, roster.text
+    ids = {item['id'] for item in roster.json()['items']}
+    assert healthy['id'] in ids and broken['id'] not in ids
+    assert broken['id'] in roster.json()['disabled_ids']

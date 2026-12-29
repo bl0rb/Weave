@@ -4,6 +4,7 @@ single OCR worker; before the fix a few KB of spanning table cells or an
 unterminated tag kept it busy for minutes."""
 
 import time
+from xml.etree import ElementTree
 
 import pytest
 from bs4 import BeautifulSoup
@@ -110,3 +111,39 @@ def test_dtd_cannot_multiply_the_text(monkeypatch, declaration, content):
     assert 'xxx' in xml_to_markdown(text.format(content * 2))
     with pytest.raises(ValueError, match='Inhalt zu groß'):
         xml_to_markdown(text.format(content * 10))
+
+
+@pytest.mark.parametrize('token', ['<!--{}-->', '<a b="{}"/>', '<?pi {}?>'])
+def test_a_long_token_is_parsed_in_linear_time(token):
+    text = '<r>' + token.format('x' * 15_000_000) + '<c>Text</c></r>'
+    start = time.process_time()
+    assert 'Text' in xml_to_markdown(text)
+    assert time.process_time() - start < 1.5
+
+
+def test_limits_apply_at_once_behind_a_long_token():
+    comment = '<!--' + 'x' * 5_000_000 + '-->'
+    start = time.process_time()
+    with pytest.raises(ValueError, match='namespace URI is longer'):
+        xml_to_markdown('<r>' + comment + '<n xmlns:x="' + 'u' * 500_000 + '">' + '<x:a x:b=""/>' * 300_000 + '</n></r>')
+    with pytest.raises(ValueError, match='nested deeper'):
+        xml_to_markdown('<r>' + comment + '<a>' * 1_500_000)
+    assert time.process_time() - start < 5
+
+
+@pytest.mark.parametrize('text', ['<r>', '<r><a></r>', '<r>&x;</r>', '<!DOCTYPE r SYSTEM "r.dtd"><r>&x;</r>', 'x'])
+def test_malformed_xml_is_a_parse_error(text):
+    with pytest.raises(ElementTree.ParseError):
+        xml_to_markdown(text)
+
+
+def test_a_reset_default_namespace_is_read():
+    text = '<Export xmlns="urn:acme:export"><Artikel xmlns=""><Name>Schraube</Name></Artikel></Export>'
+    assert 'Schraube' in xml_to_markdown(text)
+
+
+def test_malformed_links_do_not_fail_the_document():
+    markdown = html_fragment_to_markdown(
+        '<p><a href="http://[server]/x">Server</a> <img src="http://[server]/a.png"> <a href="https://example.com/">Gut</a></p>'
+    )
+    assert markdown == 'Server [Gut](https://example.com/)'

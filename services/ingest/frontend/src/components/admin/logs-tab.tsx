@@ -150,11 +150,11 @@ export function LogsTab() {
   function resetFilters() {
     setLevel('');
     setWorker('');
+    setService('');
     setQuery('');
     // The setters above only land on the next render, and this closure's
     // `load` still sees the old state — pass the cleared values explicitly.
     setRefreshing(true);
-    void load(0, { level: '', worker: '', service: '', query: '' });
     void load(0, { level: '', worker: '', service: '', query: '' });
   }
 

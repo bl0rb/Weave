@@ -39,6 +39,7 @@ import yaml
 from bs4 import BeautifulSoup
 from markdownify import MarkdownConverter
 
+from app.core.yaml_errors import YAML_ERRORS
 from app.services.confluence import extract_page_id
 
 _STRIP_TAGS = ('script', 'style', 'iframe', 'form', 'object', 'embed', 'noscript')
@@ -197,12 +198,16 @@ def _prepare(
         href = anchor['href'].strip()
         if not href or href.startswith('#'):
             continue
-        scheme = urlsplit(href).scheme.lower()
+        try:
+            scheme = urlsplit(href).scheme.lower()
+            absolute = urljoin(base_url + '/', href)
+        except ValueError:
+            anchor.unwrap()
+            continue
         if scheme and scheme not in ('http', 'https'):
             # javascript:, data:, vbscript:, ... -- keep the text, drop the link.
             anchor.unwrap()
             continue
-        absolute = urljoin(base_url + '/', href)
         anchor['href'] = absolute
         page_ref = extract_page_id(absolute)
         if page_ref and page_ref not in linked_page_ids:
@@ -215,8 +220,13 @@ def _prepare(
         if not src or src.startswith('data:'):
             img.decompose()
             continue
-        absolute = urljoin(base_url + '/', src)
-        parts = urlsplit(absolute)
+        try:
+            absolute = urljoin(base_url + '/', src)
+            parts = urlsplit(absolute)
+            on_base_host = capture_attachments and _host_key(parts) == base_host
+        except ValueError:
+            img.decompose()
+            continue
         if parts.scheme.lower() not in ('http', 'https'):
             img.decompose()
             continue
@@ -224,7 +234,7 @@ def _prepare(
         # artifacts (include_attachments on) -- otherwise every rewritten ref
         # would dangle; the absolute source URL is the acceptable fallback,
         # same treatment as external-host images.
-        if capture_attachments and _host_key(parts) == base_host and _ATTACHMENT_PATH_RE.search(parts.path):
+        if on_base_host and _ATTACHMENT_PATH_RE.search(parts.path):
             filename = sanitize_filename(unquote(parts.path.rsplit('/', 1)[-1]))
             img['src'] = f'artifacts/{filename}'
             if filename not in seen_filenames:
@@ -284,7 +294,7 @@ def add_frontmatter_keys(markdown: str, extra: dict) -> str:
     body = markdown[end + len('\n---\n'):]
     try:
         meta = yaml.safe_load(frontmatter_block)
-    except yaml.YAMLError:
+    except YAML_ERRORS:
         return markdown
     if not isinstance(meta, dict):
         return markdown

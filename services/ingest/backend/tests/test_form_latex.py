@@ -24,6 +24,7 @@ def _norm_ws(s: str) -> str:
     r'$$\begin{equation} x = 1 \end{equation}$$',
     r'$x_i$',
     r'$$ \frac{7}{12}\frac{21}{1}\cdot\frac{0}{1} $$',
+    'Die Rate kostet $500 pro Monat, also $6000 pro Jahr.',
 ])
 def test_negative_cases_preserved_literally(text):
     result, count = normalize_form_latex(text)

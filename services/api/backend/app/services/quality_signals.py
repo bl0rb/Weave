@@ -25,6 +25,7 @@ gave a piece of feedback.
 """
 
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from itertools import batched
 
@@ -45,13 +46,15 @@ LAST_ERROR_MAX_LENGTH = 500
 FORWARDED_RETENTION = timedelta(days=30)
 # Rows never forwarded (Weave-Ingest unconfigured, or down for this long)
 # are dropped after the same period: question text must not pile up with
-# no retention at all.
+# no retention at all. A retraction for a configured Weave-Ingest only loses
+# its text.
 UNFORWARDED_RETENTION = timedelta(days=30)
 # Upper bound of batches one flush drains, so an outage backlog is sent in
 # one go without a single background task running unbounded.
 MAX_FLUSH_BATCHES = 50
 LOAD_BLOCK_SIZE = 100
 RETRACT_BLOCK_SIZE = 500
+FLUSH_INTERVAL_SECONDS = 300.0
 # Weave-Runtime's NO_COLLECTION_SENTINEL ("documents without a collection"),
 # which may appear in `trace.retrieval.collections` -- never a real slug.
 NO_COLLECTION_SENTINEL = '__none__'
@@ -66,6 +69,8 @@ _SOURCE_KEYS = (
     'chunk_id',
     'original_filename',
 )
+_TEXT_KEYS = ('question', 'answer_excerpt', 'comment', 'rewritten_query')
+_IS_RETRACTION = QualitySignalOutbox.payload['retracted'].as_boolean().is_(True)
 
 
 def _now() -> datetime:
@@ -280,6 +285,11 @@ def retract_conversation_signals(db: Session, conversation_ids: list) -> int:
     return sum(_retract(db, block) for block in batched(signals, RETRACT_BLOCK_SIZE))
 
 
+def _without_text(payload: object) -> dict:
+    payload = payload if isinstance(payload, dict) else {}
+    return {key: None if key in _TEXT_KEYS else value for key, value in payload.items()}
+
+
 def _retract(db: Session, signals: tuple[tuple[str, str, str], ...]) -> int:
     keys = [key for key, _kind, _bot in signals]
     rows = db.scalars(select(QualitySignalOutbox).where(QualitySignalOutbox.signal_key.in_(keys))).all()
@@ -293,12 +303,7 @@ def _retract(db: Session, signals: tuple[tuple[str, str, str], ...]) -> int:
             )
     created = len(signals) - len(present)
     for row in rows:
-        payload = dict(row.payload) if isinstance(row.payload, dict) else {}
-        for field in ('question', 'answer_excerpt', 'comment', 'rewritten_query'):
-            if field in payload:
-                payload[field] = None
-        payload['retracted'] = True
-        row.payload = payload
+        row.payload = {**_without_text(row.payload), 'retracted': True}
         row.created_at = _now()
         row.forwarded_at = None
         row.attempts = 0
@@ -360,10 +365,13 @@ def _flush_batch(db: Session, limit: int) -> tuple[int, int, bool]:
     """One POST of up to `limit` unforwarded rows (oldest first); returns
     (rows marked forwarded, rows re-queued by `_requeue_superseded`,
     whether Weave-Ingest accepted the request)."""
+    sendable = [QualitySignalOutbox.forwarded_at.is_(None)]
+    if not settings.quality_signals_enabled:
+        sendable.append(_IS_RETRACTION)
     rows = list(
         db.scalars(
             select(QualitySignalOutbox)
-            .where(QualitySignalOutbox.forwarded_at.is_(None))
+            .where(*sendable)
             .order_by(QualitySignalOutbox.created_at, QualitySignalOutbox.id)
             .limit(limit)
             # SessionLocal does not expire on commit: refresh rows this
@@ -418,7 +426,9 @@ def _flush_batch(db: Session, limit: int) -> tuple[int, int, bool]:
 def flush_outbox(db: Session, limit: int = 100) -> int:
     """Forward up to `limit` unforwarded outbox rows (oldest first) to
     Weave-Ingest in one request; returns how many were marked forwarded.
-    Rows older than the retention periods are pruned first -- also while
+    While quality signals are disabled, only retractions go out, without text.
+    Rows older than the retention periods are pruned first (an unsent
+    retraction only loses its text while Weave-Ingest is configured) -- also while
     `INGEST_API_URL` or `INGEST_SERVICE_TOKEN` is unset, when nothing is
     forwarded (0) -- so the outbox never keeps question text indefinitely.
     Up to MAX_FLUSH_BATCHES batches are sent per call, so a backlog drains
@@ -439,15 +449,18 @@ def flush_outbox(db: Session, limit: int = 100) -> int:
             QualitySignalOutbox.forwarded_at < now - FORWARDED_RETENTION,
         ).execution_options(synchronize_session=False)
     )
-    db.execute(
-        delete(QualitySignalOutbox).where(
-            QualitySignalOutbox.forwarded_at.is_(None),
-            QualitySignalOutbox.created_at < now - UNFORWARDED_RETENTION,
-        ).execution_options(synchronize_session=False)
-    )
+    configured = bool(settings.ingest_api_url and settings.ingest_service_token)
+    unforwarded = QualitySignalOutbox.forwarded_at.is_(None)
+    expired = [unforwarded, QualitySignalOutbox.created_at < now - UNFORWARDED_RETENTION]
+    if configured:
+        without_text = expired if settings.quality_signals_enabled else [unforwarded]
+        for row in db.scalars(select(QualitySignalOutbox).where(*without_text, _IS_RETRACTION)):
+            row.payload = _without_text(row.payload)
+        expired.append(_IS_RETRACTION.is_not(True))
+    db.execute(delete(QualitySignalOutbox).where(*expired).execution_options(synchronize_session=False))
     db.commit()
 
-    if not settings.ingest_api_url or not settings.ingest_service_token:
+    if not configured:
         return 0
 
     # Drain the backlog (e.g. after a Weave-Ingest outage) batch by batch
@@ -476,3 +489,16 @@ def flush_outbox_in_background() -> None:
         db.rollback()
     finally:
         db.close()
+
+
+def _flush_until(stopped: threading.Event) -> None:
+    while True:
+        flush_outbox_in_background()
+        if stopped.wait(FLUSH_INTERVAL_SECONDS):
+            return
+
+
+def start_flush() -> threading.Event:
+    stopped = threading.Event()
+    threading.Thread(target=_flush_until, args=(stopped,), name='quality-signal-flush', daemon=True).start()
+    return stopped

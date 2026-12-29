@@ -1,19 +1,21 @@
 import logging
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI, HTTPException, status
+import anyio
+import anyio.to_thread
+from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from sqlalchemy.orm import Session
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.api.collections import router as collections_router
 from app.api.health import router as health_router
 from app.api.memory import router as memory_router
 from app.api.search import router as search_router
+from app.core import db as db_module
 from app.core import telemetry
 from app.core.config import settings
-from app.core.db import get_db
+from app.core.search_limit import SearchLimitMiddleware, worker_threads
 from app.core.version import weave_version
 from app.schemas.health import HealthResponse
 
@@ -82,6 +84,7 @@ class BodySizeLimitMiddleware:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    anyio.to_thread.current_default_thread_limiter().total_tokens = worker_threads()
     telemetry.init(app)
     yield
     telemetry.shutdown()
@@ -89,8 +92,19 @@ async def lifespan(app: FastAPI):
 
 # Internal service: no interactive API docs or OpenAPI schema (404).
 app = FastAPI(title=settings.app_name, docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+app.add_middleware(SearchLimitMiddleware)
 app.add_middleware(BodySizeLimitMiddleware)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
+
+_HEALTH_LIMITER = anyio.CapacityLimiter(2)
+
+
+def _ping_database() -> None:
+    with db_module.SessionLocal() as db:
+        # Actually round-trips to the database -- a fresh SELECT 1 catches a
+        # missing/unreachable weave_knowledge database (or a misconfigured
+        # read-only role with no CONNECT grant), not just "the process is up".
+        db.execute(text('SELECT 1'))
 
 
 # Unversioned and unauthenticated on purpose -- a liveness/readiness probe
@@ -98,11 +112,8 @@ logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name
 # versioning either; contrast with the versioned, auth-guarded /api/v1
 # surface registered below.
 @app.get('/health', response_model=HealthResponse)
-def healthcheck(db: Session = Depends(get_db)) -> HealthResponse:
-    # Actually round-trips to the database -- a fresh SELECT 1 catches a
-    # missing/unreachable weave_knowledge database (or a misconfigured
-    # read-only role with no CONNECT grant), not just "the process is up".
-    db.execute(text('SELECT 1'))
+async def healthcheck() -> HealthResponse:
+    await anyio.to_thread.run_sync(_ping_database, limiter=_HEALTH_LIMITER)
     return HealthResponse(status='healthy', version=weave_version())
 
 

@@ -31,7 +31,7 @@ from app.services.publications import (
     release_endpoint,
 )
 from app.services import document_freshness, object_store
-from app.services.webhooks import send_knowledge_event
+from app.services.webhooks import RELEASE_REFUSALS, send_knowledge_event
 from app.workers import tick_lock
 from app.workers.celery_app import celery_app, enqueued_at, parse_utc
 
@@ -82,7 +82,7 @@ def auto_release_import_jobs(
     if not publication_configured():
         return 0
     owner = db.get(User, run.owner_id)
-    if owner is None:
+    if owner is None or not owner.is_active:
         return 0
     query = select(Job.id).where(Job.import_run_id == run.id, Job.status == JobStatus.FINISHED)
     if job_ids is not None:
@@ -305,6 +305,37 @@ def _finish(db, release_id: str, token: str, values: dict) -> None:
     db.commit()
 
 
+def _release_as_new_version(db, release: DocumentRelease, token: str, job: Job) -> None:
+    from app.api.portal import _collection_for_job, _new_edit_version, release_portal_document
+    from app.schemas.portal import PortalReleaseRequest
+    from fastapi import HTTPException
+
+    release_id = release.id
+    try:
+        owner = db.get(User, release.owner_id) if release.owner_id else None
+        collection = _collection_for_job(db, job)
+        if owner is None or not owner.is_active or collection is None:
+            raise PublicationValidationError('Nobody can release this document as a new version; edit it in the portal')
+        if document_freshness.has_newer_version(db, job):
+            raise PublicationValidationError('A newer version of this document exists; only the current version can be released')
+        version = _new_edit_version(db, job)
+        version.result_markdown = job.result_markdown
+        db.flush()
+        digest = canonical_snapshot(db, version, collection)[1]
+        quality_override = bool(release.payload.get('quality_override'))
+        release.status, release.error_message, release.next_attempt_at = 'sent', None, None
+        release.lease_token, release.lease_until = None, None
+        release_portal_document(
+            version.id, PortalReleaseRequest(markdown_sha256=digest, accept_quality_warning=quality_override), db, owner,
+        )
+    except (HTTPException, PublicationValidationError) as exc:
+        db.rollback()
+        _finish(db, release_id, token, {
+            'status': 'failed', 'error_message': str(getattr(exc, 'detail', exc))[:_MAX_ERROR_CHARS],
+            'next_attempt_at': None,
+        })
+
+
 @celery_app.task(name=DELIVERY_TASK_NAME, bind=True, acks_late=True, reject_on_worker_lost=True)
 def deliver_release(self, release_id: str) -> None:
     db = SessionLocal()
@@ -329,6 +360,9 @@ def deliver_release(self, release_id: str) -> None:
                 'next_attempt_at': None,
             })
             return
+        if release.error_message in RELEASE_REFUSALS:
+            _release_as_new_version(db, release, token, job)
+            return
         payload = dict(release.payload)
         # The lineage identity comes from the job, the single owner of it --
         # also for payloads frozen before contract v2.
@@ -349,7 +383,10 @@ def deliver_release(self, release_id: str) -> None:
             })
             return
 
-        final = 400 <= http_status < 500 or attempt >= max(1, settings.publication_max_attempts)
+        final = (
+            error_message in RELEASE_REFUSALS or 400 <= http_status < 500
+            or attempt >= max(1, settings.publication_max_attempts)
+        )
         _finish(db, release_id, token, {
             'status': 'failed' if final else 'pending',
             'attempts': attempt,

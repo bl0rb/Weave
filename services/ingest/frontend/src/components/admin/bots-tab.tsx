@@ -482,7 +482,13 @@ export function BotEditor({ bot, teams, spaces, onClose, onSaved, owner = false 
       blocked_topics: (draft.blocked_topics ?? []).map(topic => ({ name: topic.name.trim(), description: topic.description?.trim() || null, keywords: cleanList(topic.keywords) })),
       blocked_topic_reply: draft.blocked_topic_reply?.trim() || null,
       collection_notices: (draft.collection_notices ?? []).map(notice => ({ collection: notice.collection, text: notice.text.trim() })),
-      agent: draft.kind === 'llm' && draft.agent?.enabled ? draft.agent : null,
+      agent: draft.kind === 'llm' && draft.agent?.enabled ? {
+        ...draft.agent,
+        subagents: draft.agent.subagents.map(subagent => {
+          const tags = cleanList(subagent.filters.tags ?? []);
+          return { ...subagent, filters: { ...subagent.filters, tags: tags.length ? tags : undefined } };
+        }),
+      } : null,
       llm_endpoint: draft.kind === 'llm' ? draft.llm_endpoint || null : null,
       llm_endpoints: draft.kind === 'llm' ? draft.llm_endpoints ?? [] : [],
       ...(!bot ? { id: draft.id } : {}),
@@ -734,7 +740,7 @@ function SubagentEditor({
       ...subagent,
       filters: {
         ...subagent.filters,
-        tags: value.trim() ? value.split(',').map(tag => tag.trim()).filter(Boolean) : undefined,
+        tags: value ? value.split(',') : undefined,
       },
     });
   const toggleCollection = (slug: string) =>
@@ -794,7 +800,7 @@ function SubagentEditor({
       <Field label={t('admin.bots.field.filter.tags')} hint={t('admin.bots.field.filter.tagsHint')}>
         <input
           className={inputClass}
-          value={(subagent.filters.tags || []).join(', ')}
+          value={(subagent.filters.tags || []).join(',')}
           onChange={event => setTagsFilter(event.target.value)}
         />
       </Field>

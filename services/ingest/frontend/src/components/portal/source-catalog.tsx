@@ -90,7 +90,7 @@ function CatalogEntryEditor({ entry, onClose, onSaved }: { entry: SourceCatalogE
   const [form, setForm] = useState<SourceCatalogEntryInput>({
     title: entry?.title ?? '', description: entry?.description ?? '', category: entry?.category ?? 'reference', publisher: entry?.publisher ?? '',
     start_url: entry?.start_url ?? '', crawl_scope: entry?.crawl_scope ?? 'prefix', include_linked_documents: entry?.include_linked_documents ?? false,
-    max_pages: entry?.max_pages ?? null, interval_seconds: entry?.interval_seconds ?? 604800, legal_source: entry?.legal_source ?? false,
+    max_pages: entry?.max_pages ?? null, interval_seconds: entry ? entry.interval_seconds : 604800, legal_source: entry?.legal_source ?? false,
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');

@@ -246,6 +246,11 @@ ingestBackend:
     capabilities:
       drop: ["ALL"]
   probes:
+    startup:
+      enabled: true
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 720
     liveness:
       enabled: true
       path: /api/v1/health
@@ -562,6 +567,11 @@ knowledge:
     capabilities:
       drop: ["ALL"]
   probes:
+    startup:
+      enabled: true
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 720
     liveness:
       enabled: true
       path: /health
@@ -898,6 +908,11 @@ api:
     capabilities:
       drop: ["ALL"]
   probes:
+    startup:
+      enabled: true
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 720
     liveness:
       enabled: true
       path: /health
