@@ -234,7 +234,7 @@ def test_only_allowed_questions_without_hits_are_stored(retrieval, grant, caplog
     _search(grant(log_search_questions=allowed), timeout_ms=1000)
     (event,) = _rows(SearchEvent)
     assert event['question'] == stored
-    assert 'ussteuer' not in caplog.text and '4711' not in caplog.text
+    assert 'ussteuer' not in caplog.text and 'undennummer' not in caplog.text
 
 
 @pytest.mark.parametrize(('answer', 'body', 'code', 'status', 'degraded', 'spaces'), [

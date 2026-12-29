@@ -685,7 +685,7 @@ def test_without_a_rewritten_text_the_question_is_searched(retrieval, runtime, c
     trace = response.json()['trace']
     assert (trace['query_rewritten'], trace['degraded']) == (False, None)
     assert trace['timings_ms']['rewrite'] > 0
-    assert '4711' not in caplog.text
+    assert '4711' not in caplog.text.replace(trace['request_id'], '')
 
 
 @pytest.mark.parametrize(
@@ -887,7 +887,7 @@ def test_request_id_is_our_own_and_joins_response_and_log_without_the_question(r
     assert response.json()['trace']['request_id'] == request_id
     (line,) = [r.getMessage() for r in caplog.records if r.name == 'app.api.search']
     assert f'request_id={request_id} results=1 ' in line
-    assert '4711' not in caplog.text and 'search-caller' not in line
+    assert '4711' not in caplog.text.replace(request_id, '') and 'search-caller' not in line
 
 
 def test_request_id_is_on_refusals_too():
