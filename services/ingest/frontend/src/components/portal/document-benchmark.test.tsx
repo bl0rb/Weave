@@ -177,6 +177,7 @@ it('polls a running comparison until every variant is terminal', async () => {
     expect(screen.getAllByText('Wird noch verarbeitet').length).toBeGreaterThan(0);
     expect(screen.getAllByRole('button', { name: 'Diese Version übernehmen' })).toHaveLength(1);
     expect(polls()).toBe(1);
+    await act(async () => {});
     vi.advanceTimersByTime(BENCHMARK_POLL_MS);
     await waitFor(() => expect(polls()).toBe(2));
     current = completed;
